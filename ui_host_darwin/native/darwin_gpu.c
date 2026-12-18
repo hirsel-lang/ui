@@ -68,6 +68,8 @@ enum {
     SAMPLER_FILTER_LINEAR = 1,
     TEXTURE_USAGE_RENDER_TARGET = 4,
     STORAGE_PRIVATE = 2,
+    STORAGE_MEMORYLESS = 3,
+    GPU_FAMILY_APPLE2 = 1002,
 };
 
 // Matches `struct PostParams` in shaders/uber.metal.
@@ -115,10 +117,9 @@ typedef struct DarwinGpuState {
     id pipe_post_copy;
     id pipe_post_blend;
     id post_sampler;
-    // Offscreen colour targets the size of the drawable: two for the blur, one per layer depth.
-    id blur_a;
-    id blur_b;
-    id layer_tex[MAX_LAYER_DEPTH];
+    // Open layers occupy the bottom slots. A blur borrows the next free slot.
+    id post_tex[MAX_LAYER_DEPTH + 1u];
+    uint32_t post_count;
     uint64_t post_w;
     uint64_t post_h;
     id outline_buf;
@@ -292,28 +293,42 @@ static id make_color_texture(DarwinGpuState *st, uint64_t w, uint64_t h) {
 }
 
 static void release_post_targets(DarwinGpuState *st) {
-    release(&st->blur_a);
-    release(&st->blur_b);
-    for (uint32_t i = 0; i < MAX_LAYER_DEPTH; i++) release(&st->layer_tex[i]);
-    st->post_w = 0u;
-    st->post_h = 0u;
+    while (st->post_count) release(&st->post_tex[--st->post_count]);
 }
 
-// Makes the blur and layer targets match the drawable. Returns 0 when any is missing.
-static BOOL ensure_post_targets(DarwinGpuState *st, id color_tex) {
+// Mirror the encoder's bounded layer stack. Serial layers and blur passes
+// can reuse a texture, but a blur inside a layer must not overwrite it.
+static uint32_t post_target_count(const uint32_t *words, uint64_t count) {
+    uint32_t depth = 0, peak = 0;
+    for (uint64_t i = 0; i < count; ++i) {
+        uint32_t kind = words[i * 32u + 17u];
+        if (kind == KIND_LAYER && depth < MAX_LAYER_DEPTH) ++depth;
+        if (kind == KIND_LAYER_END && depth) --depth;
+        uint32_t needed = depth + (kind == KIND_BACKDROP_BLUR);
+        if (needed > peak) peak = needed;
+    }
+    return peak;
+}
+
+// Reserve before encoding so allocation failure can still fall back to a
+// single pass. In-flight command buffers retain their own texture references.
+static BOOL ensure_post_targets(DarwinGpuState *st, id color_tex, uint32_t needed) {
+    while (st->post_count > needed) release(&st->post_tex[--st->post_count]);
+    if (!needed) return 1;
     uint64_t w = MSG0(uint64_t, color_tex, SEL_("width"));
     uint64_t h = MSG0(uint64_t, color_tex, SEL_("height"));
     if (st->post_w != w || st->post_h != h) {
         release_post_targets(st);
-        st->blur_a = make_color_texture(st, w, h);
-        st->blur_b = make_color_texture(st, w, h);
-        for (uint32_t i = 0; i < MAX_LAYER_DEPTH; i++) st->layer_tex[i] = make_color_texture(st, w, h);
         st->post_w = w;
         st->post_h = h;
     }
-    if (!st->blur_a || !st->blur_b) return 0;
-    for (uint32_t i = 0; i < MAX_LAYER_DEPTH; i++) {
-        if (!st->layer_tex[i]) return 0;
+    while (st->post_count < needed) {
+        id tex = make_color_texture(st, w, h);
+        if (!tex) {
+            release_post_targets(st);
+            return 0;
+        }
+        st->post_tex[st->post_count++] = tex;
     }
     return 1;
 }
@@ -415,8 +430,16 @@ static id depth_texture_for(DarwinGpuState *st, id color_tex) {
                    SEL_("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"),
                    uint64_t, (uint64_t)PIXEL_DEPTH32_FLOAT, uint64_t, w, uint64_t, h, BOOL, 0);
     MSG1(void, desc, SEL_("setUsage:"), uint64_t, (uint64_t)TEXTURE_USAGE_RENDER_TARGET);
-    MSG1(void, desc, SEL_("setStorageMode:"), uint64_t, (uint64_t)STORAGE_PRIVATE);
-    st->depth_tex = MSG1(id, st->device, SEL_("newTextureWithDescriptor:"), id, desc);
+    // Every batch clears depth and discards it at the end of the pass.
+    // On Apple GPUs the attachment can live entirely in tile memory.
+    if (MSG1(BOOL, st->device, SEL_("supportsFamily:"), uint64_t, (uint64_t)GPU_FAMILY_APPLE2)) {
+        MSG1(void, desc, SEL_("setStorageMode:"), uint64_t, (uint64_t)STORAGE_MEMORYLESS);
+        st->depth_tex = MSG1(id, st->device, SEL_("newTextureWithDescriptor:"), id, desc);
+    }
+    if (!st->depth_tex) {
+        MSG1(void, desc, SEL_("setStorageMode:"), uint64_t, (uint64_t)STORAGE_PRIVATE);
+        st->depth_tex = MSG1(id, st->device, SEL_("newTextureWithDescriptor:"), id, desc);
+    }
     st->depth_w = w;
     st->depth_h = h;
     return st->depth_tex;
@@ -473,7 +496,7 @@ void *hdarg_create(
     if (st->layer) {
         MSG1(void, st->layer, SEL_("setDevice:"), id, st->device);
         MSG1(void, st->layer, SEL_("setPixelFormat:"), uint64_t, (uint64_t)PIXEL_BGRA8_UNORM);
-        // The blur pass copies the drawable into a sampled texture.
+        // The horizontal blur samples the drawable directly.
         MSG1(void, st->layer, SEL_("setFramebufferOnly:"), BOOL, 0);
         set_drawable_size(st);
     }
@@ -656,12 +679,7 @@ static void encode_frame(
     // Blur and layer markers cut the stream into batches. Without the post pipelines or their
     // targets the markers are skipped and everything draws straight into the drawable.
     BOOL post_ok = st->pipe_post_copy && st->pipe_post_blend && st->post_sampler;
-    BOOL has_marker = 0;
-    for (uint64_t i = 0; i < inst_count && !has_marker; i++) {
-        uint32_t kind = instances_ptr[i * 32u + 17u];
-        has_marker = kind == KIND_BACKDROP_BLUR || kind == KIND_LAYER || kind == KIND_LAYER_END;
-    }
-    if (has_marker && post_ok) post_ok = ensure_post_targets(st, color_tex);
+    if (post_ok) post_ok = ensure_post_targets(st, color_tex, post_target_count(instances_ptr, inst_count));
 
     // The render-target stack: the drawable, then one offscreen target per open layer.
     id stack_tex[MAX_LAYER_DEPTH + 1u];
@@ -680,7 +698,7 @@ static void encode_frame(
         if (i < inst_count) {
             w = instances_ptr + i * 32u;
             kind = w[17];
-            BOOL marker = has_marker && post_ok
+            BOOL marker = post_ok
                 && (kind == KIND_BACKDROP_BLUR || kind == KIND_LAYER || kind == KIND_LAYER_END);
             if (!marker) continue;
         }
@@ -695,11 +713,9 @@ static void encode_frame(
         if (i == inst_count) break;
 
         if (kind == KIND_BACKDROP_BLUR) {
-            // Copy the target, blur the copy horizontally, then blur that vertically back onto
-            // the target inside the panel's rounded rectangle.
-            id blit = MSG0(id, cmd, SEL_("blitCommandEncoder"));
-            MSG2(void, blit, SEL_("copyFromTexture:toTexture:"), id, stack_tex[top], id, st->blur_a);
-            MSG0(void, blit, SEL_("endEncoding"));
+            // Sample the current target into a single horizontal blur texture,
+            // then composite vertically back into the original target.
+            id scratch = st->post_tex[top];
             PostParams pp;
             memset(&pp, 0, sizeof(pp));
             for (int k = 0; k < 4; k++) {
@@ -711,12 +727,12 @@ static void encode_frame(
             pp.scale_factor = scale_factor;
             pp.sigma = word_f32(w[18]);
             pp.mode = 0u;
-            encode_post(st, cmd, st->blur_b, st->blur_a, 0, &pp);
+            encode_post(st, cmd, scratch, stack_tex[top], 0, &pp);
             pp.mode = 1u;
-            encode_post(st, cmd, stack_tex[top], st->blur_b, 1, &pp);
+            encode_post(st, cmd, stack_tex[top], scratch, 1, &pp);
         } else if (kind == KIND_LAYER) {
             if (top < MAX_LAYER_DEPTH) {
-                stack_tex[top + 1u] = st->layer_tex[top];
+                stack_tex[top + 1u] = st->post_tex[top];
                 stack_opacity[top + 1u] = word_f32(w[18]);
                 stack_fresh[top + 1u] = 1;
                 top += 1u;
