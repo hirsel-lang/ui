@@ -80,6 +80,50 @@ static void configuredWindows(void) {
     hdarw_close(b.host);
 }
 
+// A blur must sample the current layer, preserve its input outside the
+// mask and keep every open parent intact. Reuse one GPU across transitions.
+static void postTargets(void *gpu) {
+    enum { W = 64, H = 32, Layer = 8, End = 9, Blur = 11 };
+    const unsigned depths[] = {0, 4, 1, 0, 0};
+    uint8_t pixels[H][W][4];
+    for (unsigned step = 0; step < 5; ++step) {
+        union { uint32_t u[32]; float f[32]; } scene[12] = {0};
+        unsigned depth = depths[step], n = 0;
+        for (unsigned i = 0; i < depth; ++i) {
+            scene[n].u[17] = Layer;
+            scene[n++].f[18] = i == 0 ? 0.5f : 1.0f;
+        }
+        // Solid red on the left. Blur only the middle half vertically.
+        scene[n].f[2] = W / 2;
+        scene[n].f[3] = H;
+        scene[n].f[8] = scene[n].f[11] = 1;
+        scene[n].f[26] = W;
+        scene[n++].f[27] = H;
+        if (step < 4) {
+            scene[n].f[1] = H / 4;
+            scene[n].f[2] = W;
+            scene[n].f[3] = H / 2;
+            scene[n].u[17] = Blur;
+            scene[n++].f[18] = 2;
+        }
+        for (unsigned i = 0; i < depth; ++i) scene[n++].u[17] = End;
+        if (step == 3) {
+            // An empty layer reuses the blur slot and must clear it first.
+            scene[n].u[17] = Layer;
+            scene[n++].f[18] = 1;
+            scene[n++].u[17] = End;
+        }
+        assert(!hdarg_render_offscreen(gpu, scene[0].u, n * 32, W, H, 1, 0x000000ff,
+                                       &pixels[0][0][0], sizeof(pixels)));
+        int red = depth ? 128 : 255;
+        assert(abs(pixels[H/2][4][0] - red) <= 1);
+        assert(!pixels[H/2][W-4][0] && !pixels[1][W/2][0]);
+        // The first black column receives two red samples out of five.
+        int edge = step < 4 ? red * 2 / 5 : 0;
+        assert(abs(pixels[H/2][W/2][0] - edge) <= 1);
+    }
+}
+
 // Exercise the actual Metal handoff used inside AppKit's resize transaction.
 // Both submissions must be pending simultaneously. A single global drawable
 // would give the second window the first one's frame, or lose one on teardown.
@@ -90,6 +134,7 @@ static void resizeTransactions(Fixture *a, Fixture *b) {
     void *first = hdarg_create(a->meta[0], 360, 240, NULL, 0);
     void *second = hdarg_create(b->meta[0], 360, 240, NULL, 0);
     assert(first && second);
+    postTargets(first);
     left.presentsWithTransaction = right.presentsWithTransaction = YES;
     assert(!hdarg_submit_frame(first, NULL, 0, 360, 240, 1, 0xff0000ff));
     assert(!hdarg_submit_frame(second, NULL, 0, 360, 240, 1, 0x00ff00ff));
