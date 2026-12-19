@@ -1,6 +1,5 @@
 #version 450
 // Vulkan 1.3 fragment shader matching ui_core/scene.hirsel and ui_text/outline.hirsel.
-// Shared identically by Linux (libvulkan.so.1) and Fuchsia (libvulkan.so) hosts!
 
 const uint KIND_RECT         = 0u;
 const uint KIND_SHADOW       = 1u;

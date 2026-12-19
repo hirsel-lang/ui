@@ -1,17 +1,17 @@
 # Host FFI protocol (`FFI-5` / `FFI-7`)
 
-The native hosts (`ui_host_darwin`, `ui_host_linux`) separate window and GPU operations under Hirsel `FFI-7`. macOS also has optional [native services and plugins](../docs/macos-plugins.md). See the [macOS app guide](../docs/macos.md) for the public window API. The Fuchsia entries below describe a planned host. The web host uses typed events without FFI.
+The native hosts (`ui_host_darwin`, `ui_host_linux`) separate window and GPU operations under Hirsel `FFI-7`. macOS also has optional [native services and plugins](../docs/macos-plugins.md). See the [macOS app guide](../docs/macos.md) for the public window API. The web host uses typed events without FFI.
 
 1. **`window` module (`thread: Some(Initial)`)**
-   - Owns the OS main-thread event loop, window handles, IME mirror, clipboard, cursors, and native compositor layers (`CALayer`, `wl_subsurface`, Flatland `TransformId`).
+   - Owns the OS main-thread event loop, window handles, IME mirror, clipboard, cursors, and native compositor layers (`CALayer` on macOS and `wl_subsurface` on Linux).
    - All native OS callbacks stay strictly inside the static `.a` archive and push POD records into an internal ring buffer. Zero callbacks ever enter Hirsel (`FFI-1` / `R5`).
    - Exposes a bounded-timeout `waits` `poll_events(cap, win, timeout_ms, mut ring_out) -> u32` call that waits for OS events, display ticks or a wake, then returns the number of fixed 8-word records copied. macOS reads IME strings with `event_payload`. Linux uses `ime_take_text`.
    - Takes window operations through `window_command(cap, win, command)` and `set_min_size(cap, win, width, height)` (Linux and macOS).
 
 2. **`gpu` module (`thread: Some(Any)`)**
    - Encodes Metal (`.metallib`) or Vulkan 1.3 (`SPIR-V`) commands from `ui_core`'s flat `instances: List[u32]` (128 B = `32 x u32` per instance), `outlines: List[u32]` (Windfoil `Rgba32Uint` bands), and `layers: List[u32]` via zero-copy immutable `FFI-5` scalar list loans.
-   - Exposes a non-blocking `wake_pump(g) -> i32` (`dispatch_async` to main queue on macOS, `eventfd`/`pipe` write on Linux, `zx_port_queue` on Fuchsia) so background Hirsel tasks wake a sleeping `Initial` pump without serializing behind the `Initial` lane.
-   - Shares native surface state (`CAMetalLayer*`, `(wl_display*, wl_surface*)`, Flatland Sysmem2 buffer collection) with the `Initial` archive via prefixed archive symbols under an archive-owned lock (handles never cross Hirsel interfaces under `FFI-6`).
+   - Exposes a non-blocking `wake_pump(g) -> i32` (`dispatch_async` to the main queue on macOS or an `eventfd`/`pipe` write on Linux) so background Hirsel tasks wake a sleeping `Initial` pump without serializing behind the `Initial` lane.
+   - Shares native surface state (`CAMetalLayer*` on macOS or `(wl_display*, wl_surface*)` on Linux) with the `Initial` archive via prefixed archive symbols under an archive-owned lock (handles never cross Hirsel interfaces under `FFI-6`).
 
 ## 8-word (`32 B`) scalar event record
 
@@ -121,7 +121,7 @@ Roles (`role_to_u32`): `0` window, `1` group, `2` button, `3` label, `4` text in
 - A **press** sends a primary click at the centre of a node's bounds. On macOS, only clickable nodes and text inputs can receive this action. The host checks that the element is enabled, its centre is inside the content and its window has no blocking sheet. Each window owns its own element identities.
 - A clickable popup also implements show-menu. The macOS range actions use tag 34 and `SemAdjust` keys. The root checks the tree version, visibility, modal state, disabled state and range bounds before activating the corresponding action.
 - Tag 35 carries two `u32` UTF-8 byte offsets for a selection or UTF-8 text for a replacement. The native host converts AppKit’s UTF-16 ranges, refusing split surrogate pairs. The root checks focus, tree version, current value and visibility before applying an edit. Read-only fields permit selection only. Active IME compositions block changes.
-- **Hosts**: macOS builds one `NSAccessibilityElement` per node under the view (the root's children attach to the view, since the `NSWindow` is the accessibility window). The web builds one DOM element per node in `web/a11y_dom.js`; the canvas keeps DOM focus and names the focused node with `aria-activedescendant`. Linux stores the wire and nothing reads it (no AT-SPI bridge). The Fuchsia host does not take it.
+- **Hosts**: macOS builds one `NSAccessibilityElement` per node under the view (the root's children attach to the view, since the `NSWindow` is the accessibility window). The web builds one DOM element per node in `web/a11y_dom.js`; the canvas keeps DOM focus and names the focused node with `aria-activedescendant`. Linux stores the encoded tree but has no AT-SPI bridge.
 
 ## Window commands (`ui_core.window.CMD_*`)
 
@@ -160,6 +160,3 @@ Permission codes: `0` allowed, `1` allowed quietly, `2` not decided, `3` denied,
 - **Linux (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`):**
   - `window` (`Initial`): `["wayland-client", "xkbcommon"]` (static `wayland-scanner` tables localized to satisfy `FFI-3` prefix check).
   - `gpu` (`Any`): `["vulkan"]` (`libvulkan.so.1` >= 1.3.239).
-- **Fuchsia (`x86_64-unknown-fuchsia`, `aarch64-unknown-fuchsia`, on `fuchsia-ui-ffi` branch):**
-  - `window` (`Initial`): `["zircon", "fdio"]` (static FIDL wire v2 over `zx_port_wait`; `input3.Keyboard` replaces `xkbcommon`).
-  - `gpu` (`Any`): `["zircon", "fdio", "vulkan"]` (`libvulkan.so` with no `.1` suffix; Sysmem2 + `VK_FUCHSIA_buffer_collection` + `VK_EXT_queue_family_foreign` + `VK_FUCHSIA_external_semaphore`, plus CPU linear VMO + `zx_cache_flush` fallback).
