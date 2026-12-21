@@ -20,7 +20,7 @@ Every platform shares the same pure-Hirsel UI engine (`authority: []`), flat 128
 - **`ui_host_web`** (pure Hirsel, no FFI): the event and frame types a Wasm build exchanges with the browser (`protocol.hirsel`: pointer, wheel, key, paste and IME events in; instances, outlines and the accessibility tree out), and the browser side (`web/host.js`, with WebGPU and WebGL2 renderers and their WGSL shaders, `web/a11y_dom.js`, the ARIA mirror of the accessibility tree, and `web/notify.js`, system notifications through the browser's `Notification`).
 - **[Pyra](docs/macos-apps.md)** builds and signs macOS app bundles. The Hirsel executable reads `pyra.toml`, runs the compiler and assembles the app. A pinned Python companion provides `create`, `sync`, `doctor`, `preview` and `distribute`. Install with `./tools/pyra/install.sh` and reinstall after compiler or macOS updates. The default destination is `~/.local/bin`.
 - **`examples/workbench_app`**: Hirsel Studio, the host-independent app (`app.hirsel`): its view, messages and state, and the one `on_signal` function every host hands the root's signals to.
-- **`examples/workbench`**, **`examples/workbench_darwin`** & **`examples/workbench_web`**: the hosts' entry points for it on Linux (Wayland + Vulkan, or headless 2x HiDPI PNG output when there is no compositor), macOS (AppKit + Metal) and the browser (`./examples/workbench_web/build.sh` builds `dist/`, `serve.py` serves it on port 8787).
+- **`examples/workbench`**, **`examples/workbench_darwin`** & **`examples/workbench_web`**: the hosts' entry points for it on Linux (Wayland + Vulkan, or headless 2x HiDPI PNG output when there is no compositor), macOS (AppKit + Metal) and the browser (`./examples/workbench_web/build.sh` builds `dist/`; the shared static server below serves it on port 8787).
   The workbench inspects its own UI. Its window is the `shell_page` shell: a sidebar that lists the pages by category of widget (Studio, Inputs, Selection and menus, Overlays and feedback, Containers, Data, Views, Content, Charts, Shell), one page per widget family. Sections fold, a filter field finds a page by its title or by a widget on it (Enter opens the first match), and the list is one tab stop with arrow keys and type-ahead. The sidebar resizes by its edge, closes with the toolbar button or Ctrl+Shift+B (Shift+Cmd+B on macOS) and peeks back in from the window's left edge. The toolbar is the window's title bar and names the open page's category and title. The Studio pages are Overview (an editable code panel and a 10,000-row virtual list), Scene tree, Pass metrics (counters, a frame-time chart, a table) and the [Interaction lab](docs/interaction-lab.md). The others show one family each, from Number field and Date picker through Table, Tree, Diff, Markdown, Rich text editor and the charts to the App shell. Light and dark themes, spring animations, a draggable divider, a frosted Run Suite dialog, and a layout that follows the window. On macOS it draws on demand and sleeps when idle.
   The pages come from one table in `examples/workbench_app/nav.hirsel`; the comment at the top of `app.hirsel` says how to add one.
 - **`examples/demo_linux`** & **`examples/demo_darwin`**: Native counter demos on Linux and macOS.
@@ -56,7 +56,7 @@ hirsel build examples/chat_darwin -o target/chat_darwin
 
 # Browser: WebGPU or WebGL2
 ./examples/chat_web/build.sh
-python3 examples/chat_web/serve.py     # then open http://127.0.0.1:8787/?app=infinite&turns=1000
+(cd examples/chat_web/dist && serve)  # then open http://127.0.0.1:8787/?app=infinite&turns=1000
 ```
 
 Without a compositor the Linux host writes `chat_main.png`, `chat_picker_open.png`, `chat_sidebar_collapsed.png` and `chat_1000_turns_scrolled.png`, or for the infinite history `infinite_main.png`, `infinite_loading_older.png` and `infinite_after_jump.png`.
@@ -170,7 +170,7 @@ hirsel build --release examples/card_field_darwin -o target/card_field_darwin
 
 ```bash
 ./examples/card_field_web/build.sh          # needs a toolchain with the wasm32 compute kit
-python3 examples/card_field_web/serve.py    # http://127.0.0.1:8788, add ?renderer=webgl2 for the fallback
+(cd examples/card_field_web/dist && serve 8788)  # add ?renderer=webgl2 for the fallback
 ```
 
 Every viewer of the card field can share one view. `examples/card_field_store` is a small store written in Hirsel on `std` alone: it holds the shared state (the camera, the waves in flight and when the clock started), keeps it in `out/card_field.state`, serves the browser build, and takes WebSocket viewers on the same port. A viewer sends it operations (pan, zoom, start a wave); the store puts them in order and sends each to everyone, and every viewer applies it with the same function (`examples/card_field_app/sync.hirsel`), so all hold the same state to the bit. A viewer shows its own input at once and replays it over the store's order as that arrives. The cards need no syncing: each is a function of its cell and the shared clock. The macOS window and the page each join the store when it is running and run by themselves when it is not.
@@ -188,4 +188,4 @@ The one part not in Hirsel is the page's socket: a Wasm module cannot open one, 
 
 - **Linux**: Tested on x86_64 Linux with Clang + `naga-cli`. Live presentation uses a Wayland compositor and a Vulkan 1.3 ICD (such as Mesa RADV, ANV, or lavapipe).
 - **macOS**: Tested on Apple Silicon with Xcode Command Line Tools (`./ui_host_darwin/native/build.sh`).
-- **Web**: `./examples/workbench_web/build.sh`, then `python3 examples/workbench_web/serve.py` and open `http://127.0.0.1:8787/` in a browser with WebGPU or WebGL2.
+- **Web**: `./examples/workbench_web/build.sh`, then `serve` from `examples/workbench_web/dist` and open `http://127.0.0.1:8787/` in a browser with WebGPU or WebGL2. `serve` is the shared static server in [hirsel-lang/testing](https://github.com/hirsel-lang/testing) `tools/serve`, built there once with `hirsel build . --frozen --grant ReadOnlyDir=. --grant 'Net=Listen 127.0.0.1/32 0-65535' --grant Tasks --grant Stderr --grant Clock --grant Stdout -o serve`. It serves its working directory on loopback (port 8787, or the port given) with the Wasm, module, WGSL and font types the examples need.

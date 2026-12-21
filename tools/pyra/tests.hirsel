@@ -1,16 +1,82 @@
 fn words(take a: String, take b: String, take c: String) -> List[String] {
     let mut out: List[String] = list.new()
-    if string.byte_len(a) > 0 { list.push(mut out, take a) }
-    if string.byte_len(b) > 0 { list.push(mut out, take b) }
-    if string.byte_len(c) > 0 { list.push(mut out, take c) }
+    if string.byte_len(a) > 0 {
+        list.push(mut out, take a)
+    }
+    if string.byte_len(b) > 0 {
+        list.push(mut out, take b)
+    }
+    if string.byte_len(c) > 0 {
+        list.push(mut out, take c)
+    }
     out
+}
+
+fn parsed(take ws: List[String]) -> Result[main.Request, String] {
+    match main.parse_args(ws) {
+        Ok(take r) => Ok(take r),
+        Error(Rule(take e)) => Error(take e),
+        Error(Refused(take e)) => Error(take e),
+    }
 }
 
 fn args_error(take ws: List[String]) -> String {
     match main.parse_args(ws) {
-        Ok(_) => string.new(),
-        Error(take e) => take e,
+        Error(Rule(take e)) => take e,
+        _ => string.new(),
     }
+}
+
+fn refused(take ws: List[String], word: String) -> bool {
+    match main.parse_args(ws) {
+        Error(Refused(take report)) => std.string.contains(report, word),
+        _ => false,
+    }
+}
+
+fn decoded(xml: String) -> Result[Map[String, plist.Value], String] {
+    match plist.decode(string.as_bytes(xml), plist.defaults()) {
+        Ok(Dict(take m)) => Ok(take m),
+        _ => Error("not a property-list dictionary"),
+    }
+}
+
+fn text_of(m: Map[String, plist.Value], key: String) -> String {
+    match map.get(m, key) {
+        Some(Text(s)) => string.from(s),
+        _ => string.new(),
+    }
+}
+
+fn is_true(m: Map[String, plist.Value], key: String) -> bool {
+    match map.get(m, key) {
+        Some(Boolean(b)) => b,
+        _ => false,
+    }
+}
+
+fn strings_at(m: Map[String, plist.Value], key: String) -> List[String] {
+    let mut out: List[String] = list.new()
+    if let Some(Array(items)) = map.get(m, key) {
+        for item in items {
+            if let Text(s) = item {
+                list.push(mut out, string.from(s))
+            }
+        }
+    }
+    out
+}
+
+// The one dictionary in the array at `key`, as Launch Services reads CFBundleURLTypes.
+fn only_dict(m: Map[String, plist.Value], key: String) -> Result[Map[String, plist.Value], String] {
+    if let Some(Array(items)) = map.get(m, key) {
+        if list.len(items) == 1 {
+            if let Dict(d) = items[0] {
+                return Ok(clone(d))
+            }
+        }
+    }
+    Error("\(key) is not an array of one dictionary")
 }
 
 fn manifest_error(text: String, hcfg: String) -> String {
@@ -45,13 +111,13 @@ const HCFG: String = "pkg_v1.Package(\n    name: \"local/demo\",\n    version: \
 
 @test
 fn args_build_with_dir_and_flags() -> Result[(), String] {
-    let req = main.parse_args(words("build", "./examples/demo/", "--release"))?
+    let req = parsed(words("build", "./examples/demo/", "--release"))?
     assert(req.command == Build)
     assert(req.dir == "examples/demo")
     assert(req.release)
     assert(req.sign)
     assert(req.register)
-    let local = main.parse_args(words("build", "--no-register", "examples/demo"))?
+    let local = parsed(words("build", "--no-register", "examples/demo"))?
     assert(!local.register)
     assert(local.sign)
     Ok(())
@@ -59,11 +125,12 @@ fn args_build_with_dir_and_flags() -> Result[(), String] {
 
 @test
 fn args_default_to_help_and_refuse_the_unknown() -> Result[(), String] {
-    let req = main.parse_args(words("", "", ""))?
+    let req = parsed(words("", "", ""))?
     assert(req.command == Help)
-    assert(args_error(words("bundle", "", "")) == "unknown command `bundle`")
-    assert(args_error(words("run", "--fast", "")) == "unknown option `--fast`")
-    let unsigned = main.parse_args(words("run", ".", "--no-sign"))?
+    assert(refused(words("bundle", "", ""), "bundle"))
+    assert(refused(words("run", "--fast", ""), "--fast"))
+    assert(refused(words("build", "a", "b"), "b"))
+    let unsigned = parsed(words("run", ".", "--no-sign"))?
     assert(unsigned.command == Run)
     assert(unsigned.dir == "")
     assert(!unsigned.sign)
@@ -72,7 +139,11 @@ fn args_default_to_help_and_refuse_the_unknown() -> Result[(), String] {
 
 @test
 fn manifest_defaults_come_from_the_package() -> Result[(), String] {
-    let app = manifest.parse("[app]\nname = \"Demo App\"\nidentifier = \"dev.example.demo\"\n", "demo_darwin", HCFG)?
+    let app = manifest.parse(
+        "[app]\nname = \"Demo App\"\nidentifier = \"dev.example.demo\"\n",
+        "demo_darwin",
+        HCFG,
+    )?
     assert(app.name == "Demo App")
     assert(app.version == "0.3.1")
     assert(app.binary == "demo_darwin")
@@ -91,7 +162,7 @@ fn native_services_requires_an_explicit_boolean() -> Result[(), String] {
     let app = manifest.parse("\(base)true\n", "demo", HCFG)?
     assert(app.native_services)
     assert(app.min_system == "26.0")
-    assert(!std.string.contains(manifest.info_plist(app, ""), "native_services"))
+    assert(!std.string.contains(manifest.info_plist(app, "")?, "native_services"))
     assert(std.string.contains(manifest_error("\(base)\"true\"\n", HCFG), "must be true or false"))
     Ok(())
 }
@@ -101,7 +172,7 @@ fn provisioned_apps_use_a_package_relative_profile() -> Result[(), String] {
     let base = "[app]\nname = \"Demo\"\nidentifier = \"a.b\"\n[macos]\nprovisioning_profile = "
     let app = manifest.parse("\(base)\"profiles/Dev.provisionprofile\"\n", "demo", HCFG)?
     assert(app.provisioning_profile == "profiles/Dev.provisionprofile")
-    assert(!std.string.contains(manifest.info_plist(app, ""), "provisionprofile"))
+    assert(!std.string.contains(manifest.info_plist(app, "")?, "provisionprofile"))
     for bad in ["../bad", "sub/../bad", "a//b", "/tmp/file", "./test"] {
         assert(std.string.contains(manifest_error("\(base)\"\(bad)\"\n", HCFG), "relative"))
     }
@@ -117,36 +188,31 @@ fn manifest_reads_the_macos_table() -> Result[(), String] {
     assert(app.min_system == "13.0")
     assert(app.identity == "Developer ID Application: Example")
     assert(list.len(app.resources) == 2)
-    let info = manifest.info_plist(app, "demo.icns")
-    assert(std.string.contains(info, "<key>CFBundleIdentifier</key>\n    <string>dev.example.demo</string>"))
-    assert(std.string.contains(info, "<key>CFBundleIconFile</key>\n    <string>demo.icns</string>"))
-    assert(std.string.contains(info, "<key>LSMinimumSystemVersion</key>\n    <string>13.0</string>"))
-    // [macos.info] wins over the generated value and is escaped.
-    assert(std.string.contains(info, "<key>CFBundleVersion</key>\n    <string>77</string>"))
-    assert(!std.string.contains(info, "<key>CFBundleVersion</key>\n    <string>2.0.0</string>"))
-    assert(std.string.contains(info, "<string>(c) Example &amp; Co</string>"))
-    assert(std.string.contains(info, "<key>LSUIElement</key>\n    <true/>"))
+    let info = decoded(manifest.info_plist(app, "demo.icns")?)?
+    assert(text_of(info, "CFBundleIdentifier") == "dev.example.demo")
+    assert(text_of(info, "CFBundleIconFile") == "demo.icns")
+    assert(text_of(info, "LSMinimumSystemVersion") == "13.0")
+    // [macos.info] wins over the generated value and survives XML escaping.
+    assert(text_of(info, "CFBundleVersion") == "77")
+    assert(text_of(info, "NSHumanReadableCopyright") == "(c) Example & Co")
+    assert(is_true(info, "LSUIElement"))
     Ok(())
 }
 
 @test
 fn manifest_refuses_what_it_cannot_bundle() -> Result[(), String] {
     assert(manifest_error("name = \"x\"\n", HCFG) == "pyra.toml: no [app] table")
-    assert(manifest_error("[app]\nname = \"Demo\"\n", HCFG) == "pyra.toml: [app] needs `identifier`")
-    assert(std.string.contains(manifest_error("[app]\nname = \"../Demo\"\nidentifier = \"a.b\"\n", HCFG), "name may hold"))
-    assert(std.string.contains(manifest_error("[app]\nname = \"Demo\"\nidentifier = \"a.b\"\n", "pkg_v1.Package()"), "needs `version`"))
-    Ok(())
-}
-
-@test
-fn plist_set_replaces_in_place() -> Result[(), String] {
-    let mut entries: List[plist.Entry] = list.new()
-    plist.set_text(mut entries, "A", "1")
-    plist.set_text(mut entries, "B", "<2>")
-    plist.set(mut entries, "A", Int(-3))
-    assert(list.len(entries) == 2)
-    let xml = plist.render(entries)
-    assert(std.string.contains(xml, "<key>A</key>\n    <integer>-3</integer>\n    <key>B</key>\n    <string>&lt;2&gt;</string>"))
+    assert(
+        manifest_error("[app]\nname = \"Demo\"\n", HCFG) == "pyra.toml: [app] needs `identifier`",
+    )
+    assert(std.string.contains(
+        manifest_error("[app]\nname = \"../Demo\"\nidentifier = \"a.b\"\n", HCFG),
+        "name may hold",
+    ))
+    assert(std.string.contains(
+        manifest_error("[app]\nname = \"Demo\"\nidentifier = \"a.b\"\n", "pkg_v1.Package()"),
+        "needs `version`",
+    ))
     Ok(())
 }
 
@@ -171,27 +237,33 @@ fn dirs_are_made_with_their_parents(work: Dir) -> Result[(), String] waits {
 fn launch_services_registration_is_explicit_and_structured() -> Result[(), String] {
     let base = "[app]\nname = \"Demo\"\nidentifier = \"a.b\"\n[macos]\n"
     let plain = manifest.parse(base, "demo", HCFG)?
-    assert(!std.string.contains(manifest.info_plist(plain, ""), "CFBundleURLTypes"))
+    assert(!std.string.contains(manifest.info_plist(plain, "")?, "CFBundleURLTypes"))
     let text = "\(base)url_schemes = [\"demo+file\", \"demo-2\"]\ndocument_types = [\"public.plain-text\", \"public.png\"]\n"
     let app = manifest.parse(text, "demo", HCFG)?
-    let xml = manifest.info_plist(app, "")
-    assert(std.string.contains(xml, "<key>CFBundleURLTypes</key>\n    <array>\n        <dict>"))
-    assert(std.string.contains(xml, "<key>CFBundleURLSchemes</key>\n            <array>"))
-    assert(std.string.contains(xml, "<string>demo+file</string>"))
-    assert(std.string.contains(xml, "<string>demo-2</string>"))
-    assert(std.string.contains(xml, "<key>CFBundleDocumentTypes</key>"))
-    assert(std.string.contains(xml, "<key>LSItemContentTypes</key>"))
-    assert(std.string.contains(xml, "<string>public.plain-text</string>"))
-    assert(std.string.contains(xml, "<string>Alternate</string>"))
-    assert(std.string.contains(manifest_error("\(base)url_schemes = [\"bad://\"]\n", HCFG), "bare URL schemes"))
-    assert(std.string.contains(manifest_error("\(base)document_types = [\".txt\"]\n", HCFG), "uniform type"))
+    let info = decoded(manifest.info_plist(app, "")?)?
+    let url = only_dict(info, "CFBundleURLTypes")?
+    assert(text_of(url, "CFBundleURLName") == "a.b")
+    assert(strings_at(url, "CFBundleURLSchemes") == ["demo+file", "demo-2"])
+    let documents = only_dict(info, "CFBundleDocumentTypes")?
+    assert(text_of(documents, "CFBundleTypeRole") == "Viewer")
+    assert(text_of(documents, "LSHandlerRank") == "Alternate")
+    assert(strings_at(documents, "LSItemContentTypes") == ["public.plain-text", "public.png"])
+    assert(std.string.contains(
+        manifest_error("\(base)url_schemes = [\"bad://\"]\n", HCFG),
+        "bare URL schemes",
+    ))
+    assert(std.string.contains(
+        manifest_error("\(base)document_types = [\".txt\"]\n", HCFG),
+        "uniform type",
+    ))
     Ok(())
 }
+
 @test
 fn entitlements_are_opt_in_and_separate_from_the_info_plist() -> Result[(), String] {
     let base = "[app]\nname = \"Demo\"\nidentifier = \"a.b\"\n"
     let plain = manifest.parse(base, "demo", HCFG)?
-    assert(list.len(plain.entitlements) == 0)
+    assert(map.len(plain.entitlements) == 0)
     let extra =
         #|[macos.info]
         #|LSApplicationQueriesSchemes = ["demo"]
@@ -200,17 +272,20 @@ fn entitlements_are_opt_in_and_separate_from_the_info_plist() -> Result[(), Stri
         #|"com.apple.developer.associated-domains" = ["webcredentials:demo.test"]
         #|
     let app = manifest.parse("\(base)\(extra)", "demo", HCFG)?
-    let xml = plist.render(app.entitlements)
-    let info = manifest.info_plist(app, "")
-    assert(std.string.contains(xml, "<key>com.apple.security.app-sandbox</key>"))
-    assert(std.string.contains(xml, "<true/>"))
-    assert(std.string.contains(xml, "<string>webcredentials:demo.test</string>"))
+    let entitlements = decoded(manifest.entitlements_plist(app)?)?
+    assert(is_true(entitlements, "com.apple.security.app-sandbox"))
+    assert(
+        strings_at(entitlements, "com.apple.developer.associated-domains")
+            == ["webcredentials:demo.test"],
+    )
+    let info = manifest.info_plist(app, "")?
     assert(!std.string.contains(info, "com.apple.security"))
-    assert(std.string.contains(info, "<string>demo</string>"))
+    assert(strings_at(decoded(info)?, "LSApplicationQueriesSchemes") == ["demo"])
     let bad = "\(base)[macos.entitlements]\n\"test\" = [true, false]\n"
     assert(std.string.contains(manifest_error(bad, HCFG), "must hold strings"))
     Ok(())
 }
+
 @test
 fn swift_services_require_an_explicit_opt_in() -> Result[(), String] {
     let base = "[app]\nname = \"Demo\"\nidentifier = \"a.b\"\n[macos]\n"
@@ -218,9 +293,13 @@ fn swift_services_require_an_explicit_opt_in() -> Result[(), String] {
     assert(plain.native_services && !plain.swift_services)
     let app = manifest.parse("\(base)swift_services = true\n", "demo", HCFG)?
     assert(app.native_services && app.swift_services)
-    assert(std.string.contains(manifest_error("\(base)swift_services = 1\n", HCFG), "must be true or false"))
+    assert(std.string.contains(
+        manifest_error("\(base)swift_services = 1\n", HCFG),
+        "must be true or false",
+    ))
     Ok(())
 }
+
 @test
 fn google_sdk_is_separate_from_both_platform_profiles() -> Result[(), String] {
     let base = "[app]\nname = \"Demo\"\nidentifier = \"a.b\"\n[macos]\n"
@@ -228,9 +307,13 @@ fn google_sdk_is_separate_from_both_platform_profiles() -> Result[(), String] {
     assert(!plain.google_sign_in)
     let google = manifest.parse("\(base)google_sign_in = true\n", "demo", HCFG)?
     assert(google.google_sign_in && google.swift_services && google.native_services)
-    assert(std.string.contains(manifest_error("\(base)google_sign_in = 1\n", HCFG), "must be true or false"))
+    assert(std.string.contains(
+        manifest_error("\(base)google_sign_in = 1\n", HCFG),
+        "must be true or false",
+    ))
     Ok(())
 }
+
 @test
 fn resource_destinations_have_names_inside_resources() -> Result[(), String] {
     let base = "[app]\nname = \"Demo\"\nidentifier = \"a.b\"\n[macos]\n"
@@ -239,35 +322,48 @@ fn resource_destinations_have_names_inside_resources() -> Result[(), String] {
         assert(std.string.contains(manifest_error(config, HCFG), "resource"))
     }
     assert(std.string.contains(manifest_error("\(base)icon = \"art/..\"\n", HCFG), "icon"))
-    let ok = manifest.parse("\(base)resources = [\"../shared/fonts\", \"art/photo.png\"]\n", "demo", HCFG)?
+    let ok = manifest.parse(
+        "\(base)resources = [\"../shared/fonts\", \"art/photo.png\"]\n",
+        "demo",
+        HCFG,
+    )?
     assert(list.len(ok.resources) == 2)
     Ok(())
 }
+
 @test
 fn preview_and_archive_use_private_signed_stages() -> Result[(), String] {
-    let preview = main.parse_args(words("build", "--preview", "demo"))?
+    let preview = parsed(words("build", "--preview", "demo"))?
     assert(preview.stage == Preview && !preview.register && preview.sign && !preview.release)
-    let archive = main.parse_args(words("build", "demo", "--archive"))?
+    let archive = parsed(words("build", "demo", "--archive"))?
     assert(archive.stage == Distribution && !archive.register && archive.release && archive.sign)
-    assert(args_error(words("run", "--archive", "")) == "staging is only valid for build")
+    assert(refused(words("run", "--archive", ""), "--archive"))
     assert(args_error(words("build", "--preview", "--no-sign")) == "staged builds require signing")
-    assert(args_error(words("build", "--archive", "--preview")) == "only one staging directory can be selected")
-    let describe = main.parse_args(words("describe", ".", ""))?
+    assert(
+        args_error(words("build", "--archive", "--preview"))
+            == "only one staging directory can be selected",
+    )
+    let describe = parsed(words("describe", ".", ""))?
     assert(describe.command == Describe && describe.dir == "")
     Ok(())
 }
 
 @test
 fn plugin_requirements_choose_a_host_without_granting_location() -> Result[(), String] {
-    let base = "[app]\nname = \"Demo\"\nidentifier = \"dev.example.demo\"\npackage = \"app\"\n[macos]\n"
+    let base =
+        "[app]\nname = \"Demo\"\nidentifier = \"dev.example.demo\"\npackage = \"app\"\n[macos]\n"
     assert(manifest.package_dir(base)? == "app")
     assert(manifest.package_dir(full_manifest())? == "")
-    if let Ok(_) = manifest.package_dir("[app]\npackage = \"..\"\n") { assert(false) }
-    if let Ok(_) = manifest.package_dir("[app]\npackage = \"app/a\"\n") { assert(false) }
+    if let Ok(_) = manifest.package_dir("[app]\npackage = \"..\"\n") {
+        assert(false)
+    }
+    if let Ok(_) = manifest.package_dir("[app]\npackage = \"app/a\"\n") {
+        assert(false)
+    }
     let app = manifest.parse("\(base)plugins = [\"maps\", \"viewer\"]\n", "demo", HCFG)?
     assert(app.native_services && !app.swift_services && !app.google_sign_in)
-    let xml = manifest.describe(app, "app")
-    assert(std.string.contains(xml, "<string>maps</string>"))
+    let xml = manifest.describe(app, "app")?
+    assert(strings_at(decoded(xml)?, "plugins") == ["maps", "viewer"])
     assert(!std.string.contains(xml, "location") && !std.string.contains(xml, "NSLocation"))
     let local = manifest.parse("\(base)plugins = [\"documents\", \"preferences\"]\n", "demo", HCFG)?
     assert(!local.native_services && !local.swift_services)
@@ -275,11 +371,21 @@ fn plugin_requirements_choose_a_host_without_granting_location() -> Result[(), S
     assert(camera.native_services && camera.swift_services && !camera.google_sign_in)
     assert(!manifest.hardened_archive(camera))
     assert(manifest.hardened_archive(app))
-    let signed = manifest.parse("\(base)plugins = [\"camera\"]\nsigning_identity = \"Developer ID Application: Example\"\n", "demo", HCFG)?
+    let signed = manifest.parse(
+        "\(base)plugins = [\"camera\"]\nsigning_identity = \"Developer ID Application: Example\"\n",
+        "demo",
+        HCFG,
+    )?
     assert(manifest.hardened_archive(signed))
     let google = manifest.parse("\(base)plugins = [\"google\"]\n", "demo", HCFG)?
     assert(google.native_services && google.swift_services && google.google_sign_in)
-    assert(std.string.contains(manifest_error("\(base)plugins = [\"maps\", \"maps\"]\n", HCFG), "duplicate plugin"))
-    assert(std.string.contains(manifest_error("\(base)plugins = [\"unknown\"]\n", HCFG), "unknown macOS plugin"))
+    assert(std.string.contains(
+        manifest_error("\(base)plugins = [\"maps\", \"maps\"]\n", HCFG),
+        "duplicate plugin",
+    ))
+    assert(std.string.contains(
+        manifest_error("\(base)plugins = [\"unknown\"]\n", HCFG),
+        "unknown macOS plugin",
+    ))
     Ok(())
 }

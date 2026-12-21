@@ -59,13 +59,13 @@ PLIST
 mkdir "$stage/probe"
 cp -R ui_core ui_edit ui_text ui_host_darwin "$stage/"
 cp ui_host_darwin/native/standalone_test.hirsel "$stage/probe/main.hirsel"
-cat >"$stage/hirsel.hcfg" <<'HCFG'
+cat >"$stage/hirsel.hdata" <<'HCFG'
 pkg_v1.Workspace(
     members: ["ui_text", "ui_edit", "ui_core", "ui_host_darwin", "probe"],
     charge: Some(ChargeV1),
 )
 HCFG
-cat >"$stage/probe/hirsel.hcfg" <<'HCFG'
+cat >"$stage/probe/hirsel.hdata" <<'HCFG'
 pkg_v1.Package(
     name: "local/probe", version: "0.1.0", min_hirsel: "0.5.2", charge: WorkspaceCharge,
     sources: [("main.hirsel", "main"), ("fixture.hirsel", "fixture")],
@@ -104,7 +104,7 @@ printf '!<arch>\n' >"$stage/probe/libprobe.a"
     "$darwin_kit/foreign-archive.sh" --native "$stage/libprobe.a" "$stage/fixture.o"
     cp "$stage/libprobe.a" probe/libprobe.a
     digest=$(shasum -a 256 probe/libprobe.a | cut -d' ' -f1)
-    sed -E -i '' "s/0{64}/$digest/" probe/hirsel.hcfg
+    sed -E -i '' "s/0{64}/$digest/" probe/hirsel.hdata
     "$hirsel_bin" build probe -o standalone
 )
 "$stage/standalone" --raw

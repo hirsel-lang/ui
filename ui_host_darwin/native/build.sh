@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Builds the FFI-3 archives of ui_host_darwin with the toolchain's Darwin foreign kit
-# (pinned clang + pinned Zig Darwin headers; no Xcode SDK is read) and pins them in hirsel.hcfg.
+# (pinned clang + pinned Zig Darwin headers; no Xcode SDK is read) and pins them in hirsel.hdata.
 HIRSEL="${HIRSEL:-hirsel}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TRIPLE="aarch64-apple-darwin"

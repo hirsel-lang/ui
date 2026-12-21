@@ -12,6 +12,7 @@ fn io_text(e: IoError) -> String {
         Denied => "denied",
         Exists => "exists already",
         Closed => "closed",
+        NoSpace => "no space left",
         Other(n) => "error \(n)",
     }
 }
@@ -22,8 +23,12 @@ pub fn make_dirs(work: Dir, path: String) -> Result[(), String] waits {
     let mut at: u64 = 0
     while let Some((part, next)) = std.string.next_split(path, at, "/") {
         at = next
-        if string.byte_len(part) == 0 { continue }
-        if string.byte_len(so_far) > 0 { string.push(mut so_far, "/") }
+        if string.byte_len(part) == 0 {
+            continue
+        }
+        if string.byte_len(so_far) > 0 {
+            string.push(mut so_far, "/")
+        }
         string.push(mut so_far, part)
         match host.mkdir(work, so_far) {
             Ok(()) => (),
@@ -35,8 +40,12 @@ pub fn make_dirs(work: Dir, path: String) -> Result[(), String] waits {
 }
 
 pub fn join(base: String, rel: String) -> String {
-    if string.byte_len(rel) == 0 { return string.from(base) }
-    if string.byte_len(base) == 0 { return string.from(rel) }
+    if string.byte_len(rel) == 0 {
+        return string.from(base)
+    }
+    if string.byte_len(base) == 0 {
+        return string.from(rel)
+    }
     "\(base)/\(rel)"
 }
 
@@ -56,14 +65,34 @@ fn copy_into(t: tool.Tools, from: String, to: String) -> Result[(), String] wait
 // The Exec profile allows copying one fixed library from the install
 // directory. Its signing identifier pins the SHA-256 of those exact bytes.
 fn signing_options(mut args: List[Bytes], archive: bool, identity: String) {
-    if !archive { return }
+    if !archive {
+        return
+    }
     tool.arg(mut args, "--options")
     tool.arg(mut args, "runtime")
-    tool.arg(mut args, if identity == "-" { "--timestamp=none" } else { "--timestamp" })
+    tool.arg(
+        mut args,
+        if identity == "-" {
+            "--timestamp=none"
+        } else {
+            "--timestamp"
+        },
+    )
 }
 
-fn install_swift(t: tool.Tools, work: Dir, cwd: String, contents: String, app: manifest.App, archive: bool) -> Result[(), String] waits {
-    let name = if app.google_sign_in { "google" } else { "swift" }
+fn install_swift(
+    t: tool.Tools,
+    work: Dir,
+    cwd: String,
+    contents: String,
+    app: manifest.App,
+    archive: bool,
+) -> Result[(), String] waits {
+    let name = if app.google_sign_in {
+        "google"
+    } else {
+        "swift"
+    }
     let lib = "libHirselAppleServices.dylib"
     let path = "\(contents)/Frameworks/\(lib)"
     make_dirs(work, "\(contents)/Frameworks")?
@@ -89,7 +118,9 @@ fn install_swift(t: tool.Tools, work: Dir, cwd: String, contents: String, app: m
         list.push(mut hex, hi)
         list.push(mut hex, lo)
     }
-    let Ok(take digest) = string.from_utf8(take hex) else { return Error("invalid Swift host digest") }
+    let Ok(take digest) = string.from_utf8(take hex) else {
+        return Error("invalid Swift host digest")
+    }
     let mut args: List[Bytes] = list.new()
     tool.arg(mut args, "--force")
     tool.arg(mut args, "--sign")
@@ -104,8 +135,16 @@ fn install_swift(t: tool.Tools, work: Dir, cwd: String, contents: String, app: m
 // Build and sign in an empty directory. A missing resource, unavailable
 // identity or changed Swift host must leave the last successful app intact.
 fn assemble(
-    t: tool.Tools, work: Dir, cwd: String, pkg: String, binary: String, app: manifest.App,
-    sign: bool, bundle_rel: String, parent: String, archive: bool,
+    t: tool.Tools,
+    work: Dir,
+    cwd: String,
+    pkg: String,
+    binary: String,
+    app: manifest.App,
+    sign: bool,
+    bundle_rel: String,
+    parent: String,
+    archive: bool,
 ) -> Result[(), String] waits {
     let mut profile: Bytes = list.new()
     if string.byte_len(app.provisioning_profile) != 0 {
@@ -113,7 +152,9 @@ fn assemble(
         if let Error(_) = std.file.read_bounded(work, mut profile, path, 16777216) {
             return Error("cannot read provisioning profile \(path) (16 MiB limit)")
         }
-        if list.len(profile) == 0 { return Error("empty provisioning profile \(path)") }
+        if list.len(profile) == 0 {
+            return Error("empty provisioning profile \(path)")
+        }
     }
     let contents = "\(bundle_rel)/Contents"
     make_dirs(work, "\(contents)/MacOS")?
@@ -127,14 +168,22 @@ fn assemble(
     let mut icon_file = string.new()
     if string.byte_len(app.icon) > 0 {
         string.push(mut icon_file, std.path.name(app.icon))
-        copy_into(t, join(cwd, join(pkg, app.icon)), join(cwd, "\(contents)/Resources/\(icon_file)"))?
+        copy_into(
+            t,
+            join(cwd, join(pkg, app.icon)),
+            join(cwd, "\(contents)/Resources/\(icon_file)"),
+        )?
     }
     for r in app.resources {
-        copy_into(t, join(cwd, join(pkg, r)), join(cwd, "\(contents)/Resources/\(std.path.name(r))"))?
+        copy_into(
+            t,
+            join(cwd, join(pkg, r)),
+            join(cwd, "\(contents)/Resources/\(std.path.name(r))"),
+        )?
     }
     copy_into(t, join(cwd, binary), join(cwd, "\(contents)/MacOS/\(app.binary)"))?
 
-    let info = manifest.info_plist(app, icon_file)
+    let info = manifest.info_plist(app, icon_file)?
     match std.file.write(work, "\(contents)/Info.plist", string.as_bytes(info)) {
         Ok(()) => (),
         Error(e) => return Error("cannot write Info.plist: \(io_text(e))"),
@@ -143,16 +192,18 @@ fn assemble(
     let bundle_abs = join(cwd, bundle_rel)
     if sign {
         let harden = archive && manifest.hardened_archive(app)
-        if app.swift_services { install_swift(t, work, cwd, contents, app, harden)? }
+        if app.swift_services {
+            install_swift(t, work, cwd, contents, app, harden)?
+        }
         // The signature binds Info.plist, and with it the identifier, to the executable.
         let mut sign_args: List[Bytes] = list.new()
         tool.arg(mut sign_args, "--force")
         tool.arg(mut sign_args, "--sign")
         tool.arg(mut sign_args, app.identity)
         signing_options(mut sign_args, harden, app.identity)
-        if list.len(app.entitlements) > 0 {
+        if map.len(app.entitlements) > 0 {
             let path = "\(parent)/\(app.name).entitlements"
-            let xml = plist.render(app.entitlements)
+            let xml = manifest.entitlements_plist(app)?
             match std.file.write(work, path, string.as_bytes(xml)) {
                 Ok(()) => (),
                 Error(e) => return Error("cannot write \(path): \(io_text(e))"),
@@ -169,19 +220,31 @@ fn assemble(
 // Keep the previous app in the staging directory during the two renames.
 // rename_dir never overwrites an existing entry or follows symlinks.
 pub fn bundle(
-    t: tool.Tools, work: Dir, cwd: String, pkg: String, binary: String, app: manifest.App,
-    sign: bool, register: bool, output: String, archive: bool,
+    t: tool.Tools,
+    work: Dir,
+    cwd: String,
+    pkg: String,
+    binary: String,
+    app: manifest.App,
+    sign: bool,
+    register: bool,
+    output: String,
+    archive: bool,
 ) -> Result[String, String] waits {
     let parent = "\(output)/bundle/macos"
     make_dirs(work, parent)?
     let stage = "\(parent)/.\(app.name).pyra"
     if let Error(e) = host.mkdir(work, stage) {
-        return Error("cannot reserve \(stage): \(io_text(e)). Check for a concurrent or interrupted build.")
+        return Error(
+            "cannot reserve \(stage): \(io_text(e)). Check for a concurrent or interrupted build.",
+        )
     }
     let bundle_rel = bundle_path(app, output)
     let fresh = "\(stage)/\(app.name).app"
     let previous = "\(stage)/previous"
-    if let Error(take message) = assemble(t, work, cwd, pkg, binary, app, sign, fresh, parent, archive) {
+    if let Error(
+        take message,
+    ) = assemble(t, work, cwd, pkg, binary, app, sign, fresh, parent, archive) {
         let _ = host.remove_tree(work, stage)
         return Error(take message)
     }

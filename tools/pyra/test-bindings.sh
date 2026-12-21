@@ -12,13 +12,13 @@ generator="$root/tools/pyra/macos-bindings"
 cp -R ui_core ui_edit ui_text ui_host_darwin "$work/"
 cp -R tools/pyra/tests/bindings "$work/probe"
 cd "$work"
-cat >hirsel.hcfg <<'HCFG'
+cat >hirsel.hdata <<'HCFG'
 pkg_v1.Workspace(
     members: ["ui_text", "ui_edit", "ui_core", "ui_host_darwin", "probe"],
     charge: Some(ChargeV1),
 )
 HCFG
-cat >probe/hirsel.hcfg <<'HCFG'
+cat >probe/hirsel.hdata <<'HCFG'
 pkg_v1.Package(
     name: "local/probe", version: "0.1.0", min_hirsel: "0.5.2", charge: WorkspaceCharge,
     sources: [("main.hirsel", "main"), ("probe_api.hirsel", "probe_api"), ("fixture.hirsel", "fixture")],
@@ -74,7 +74,7 @@ grep -q 'out of date' invalid.log
     "$darwin_kit/foreign-archive.sh" --native "$stage/libprobe.a" "$stage/probe.o"
     cp "$stage/libprobe.a" probe/libprobe.a
     digest=$(shasum -a 256 probe/libprobe.a | cut -d' ' -f1)
-    sed -E -i '' "s/0{64}/$digest/" probe/hirsel.hcfg
+    sed -E -i '' "s/0{64}/$digest/" probe/hirsel.hdata
 )
 "$HIRSEL" build probe -o generated
 ./generated

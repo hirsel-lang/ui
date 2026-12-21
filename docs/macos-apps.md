@@ -40,7 +40,7 @@ plugins = ["maps", "viewer"]
 resources = ["PrivacyInfo.xcprivacy"]
 ```
 
-`sync` owns `app/main.hirsel`, `app/hirsel.hcfg` and `app/plugins.hirsel`. It checks for local edits, regenerates grants and registrations, and rolls those changes back if the new project fails to type-check. Remove references to a service before removing its grant. You own the app code, entitlements, usage descriptions and privacy manifest. Existing hand-written packages can keep explicit grants and register providers directly. See the [plugin guide](macos-plugins.md#choose-the-grants).
+`sync` owns `app/main.hirsel`, `app/hirsel.hdata` and `app/plugins.hirsel`. It checks for local edits, regenerates grants and registrations, and rolls those changes back if the new project fails to type-check. Remove references to a service before removing its grant. You own the app code, entitlements, usage descriptions and privacy manifest. Existing hand-written packages can keep explicit grants and register providers directly. See the [plugin guide](macos-plugins.md#choose-the-grants).
 
 For sandboxed apps, `pyra create --sandbox` includes common entitlements for the selected plugins. After a change, `pyra doctor` suggests any missing [network access](https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.security.network.client), [read access to user-selected files](https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.security.files.user-selected.read-only) or [app-scoped bookmarks](https://developer.apple.com/library/archive/documentation/Miscellaneous/Reference/EntitlementKeyReference/Chapters/EnablingAppSandbox.html). Choose what the app uses. A PDF viewer that only reads bundled resources can omit panel access. A map of fixed places needs no location grant.
 
@@ -117,5 +117,7 @@ pyra distribute --ad-hoc          # Local test archive
 ```
 
 `pyra preview` and `pyra run --watch` rebuild on changes and restart only their own child after a successful build and signature check. A failed edit leaves the previous preview running. This is a process restart. In-memory state resets. `preview --once` skips watching. The preview stage is separate from the normal bundle. For an app of your own, implement `--smoke` explicitly before relying on it to suppress windows or prompts.
+
+The Hirsel executable parses `build`, `run`, `describe`, `help` and `version` with hirsel.ai/cli. `--release`, `--no-sign` and `--no-register` go before or after the command. `--preview` and `--archive` belong to `build`. A flag given twice, an unknown flag or command, `--version` after a command, or a second directory is refused with clap-style usage.
 
 `pyra build --release` optimizes a local build. `pyra distribute` stages a release, verifies signatures, packages an archive and tests extraction. Apple distribution requires an appropriate signing identity. Notarization requires an explicit submission flag. See [signing and release verification](macos-verification.md#distribution).

@@ -1,10 +1,10 @@
-// pyra.toml: what pyra needs to know about an app beyond its hirsel.hcfg.
+// pyra.toml: what pyra needs to know about an app beyond its hirsel.hdata.
 //
 //     [app]
 //     name = "Hirsel Studio"                  # the bundle's name; required
 //     identifier = "dev.hirsel.workbench"     # reverse-DNS; required
 //     package = "app"                         # optional workspace member
-//     version = "0.1.0"                       # default: the version in hirsel.hcfg
+//     version = "0.1.0"                       # default: the version in hirsel.hdata
 //     binary = "workbench_darwin"             # default: the package directory's name
 //     release = false                         # default: a development build
 //
@@ -47,8 +47,8 @@ pub type App {
     resources: List[String],
     url_schemes: List[String],
     document_types: List[String],
-    info: List[plist.Entry],
-    entitlements: List[plist.Entry],
+    info: Map[String, plist.Value],
+    entitlements: Map[String, plist.Value],
 }
 
 fn text_at(doc: toml.Document, table: u64, key: String) -> Result[Option[String], String] {
@@ -61,7 +61,12 @@ fn text_at(doc: toml.Document, table: u64, key: String) -> Result[Option[String]
     }
 }
 
-fn text_or(doc: toml.Document, table: Option[u64], key: String, fallback: String) -> Result[String, String] {
+fn text_or(
+    doc: toml.Document,
+    table: Option[u64],
+    key: String,
+    fallback: String,
+) -> Result[String, String] {
     match table {
         None => Ok(string.from(fallback)),
         Some(t) => match text_at(doc, t, key)? {
@@ -74,14 +79,16 @@ fn text_or(doc: toml.Document, table: Option[u64], key: String, fallback: String
 fn required(doc: toml.Document, table: u64, key: String) -> Result[String, String] {
     match text_at(doc, table, key)? {
         Some(take s) => {
-            if string.byte_len(s) == 0 { return Error("pyra.toml: [app] `\(key)` is empty") }
+            if string.byte_len(s) == 0 {
+                return Error("pyra.toml: [app] `\(key)` is empty")
+            }
             Ok(take s)
         },
         None => Error("pyra.toml: [app] needs `\(key)`"),
     }
 }
 
-// The first `version: "..."` of a hirsel.hcfg.
+// The first `version: "..."` of a hirsel.hdata.
 pub fn hcfg_version(hcfg: String) -> Option[String] {
     let marker = "version: \""
     let at = std.string.find(hcfg, 0, marker)?
@@ -92,30 +99,40 @@ pub fn hcfg_version(hcfg: String) -> Option[String] {
 
 // Letters, digits, `.`, `-` and `_`, and no slash: safe as a file name and in a bundle id.
 fn plain_name(s: String, spaces: bool) -> bool {
-    if string.byte_len(s) == 0 { return false }
+    if string.byte_len(s) == 0 {
+        return false
+    }
     for c in string.as_bytes(s) {
         let letter = (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
         let digit = c >= 48 && c <= 57
         let mark = c == 46 || c == 45 || c == 95
-        if !(letter || digit || mark || (spaces && c == 32)) { return false }
+        if !(letter || digit || mark || (spaces && c == 32)) {
+            return false
+        }
     }
     !std.string.starts_with(s, ".")
 }
 
-fn plist_table(doc: toml.Document, table: u64, section: String) -> Result[List[plist.Entry], String] {
-    let mut out: List[plist.Entry] = list.new()
+fn plist_table(
+    doc: toml.Document,
+    table: u64,
+    section: String,
+) -> Result[Map[String, plist.Value], String] {
+    let mut out: Map[String, plist.Value] = map.new()
     match toml.value(doc, table) {
         Some(Table(entries)) => {
             for e in entries {
                 match toml.value(doc, e.child) {
-                    Some(Text(s)) => plist.set(mut out, e.key, Str(string.from(s))),
-                    Some(Boolean(b)) => plist.set(mut out, e.key, Bool(b)),
-                    Some(Integer(n)) => plist.set(mut out, e.key, Int(n)),
+                    Some(Text(s)) => put(mut out, e.key, text(s)),
+                    Some(Boolean(b)) => put(mut out, e.key, flag(b)),
+                    Some(Integer(n)) => put(mut out, e.key, integer(n)),
                     Some(Array(_)) => {
                         let values = text_list(doc, table, e.key)?
-                        plist.set(mut out, e.key, plist.strings(values))
+                        put(mut out, e.key, strings(values))
                     },
-                    _ => return Error("pyra.toml: [macos.\(section)] `\(e.key)` must be a string, boolean, integer or list of strings. Quote dotted keys"),
+                    _ => return Error(
+                        "pyra.toml: [macos.\(section)] `\(e.key)` must be a string, boolean, integer or list of strings. Quote dotted keys",
+                    ),
                 }
             }
         },
@@ -126,7 +143,9 @@ fn plist_table(doc: toml.Document, table: u64, section: String) -> Result[List[p
 
 fn text_list(doc: toml.Document, table: u64, key: String) -> Result[List[String], String] {
     let mut out: List[String] = list.new()
-    let Some(at) = toml.child(doc, table, key) else { return Ok(take out) }
+    let Some(at) = toml.child(doc, table, key) else {
+        return Ok(take out)
+    }
     match toml.value(doc, at) {
         Some(Array(items)) => {
             for i in items {
@@ -161,8 +180,12 @@ fn valid_scheme(s: String) -> bool noalloc {
 }
 
 fn feature(doc: toml.Document, macos: Option[u64], key: String) -> Result[bool, String] {
-    let Some(table) = macos else { return Ok(false) }
-    let Some(i) = toml.child(doc, table, key) else { return Ok(false) }
+    let Some(table) = macos else {
+        return Ok(false)
+    }
+    let Some(i) = toml.child(doc, table, key) else {
+        return Ok(false)
+    }
     match toml.value(doc, i) {
         Some(Boolean(b)) => Ok(b),
         _ => Error("pyra.toml: [macos] `\(key)` must be true or false"),
@@ -172,8 +195,12 @@ fn feature(doc: toml.Document, macos: Option[u64], key: String) -> Result[bool, 
 // Relative workspace member. Assets and provisioning profiles stay relative
 // to pyra.toml so they can be shared with other platform targets.
 pub fn package_dir(text: String) -> Result[String, String] {
-    let Ok(take doc) = toml.parse(string.as_bytes(text), toml.limits()) else { return Error("pyra.toml is not valid TOML") }
-    let Some(app) = toml.child(doc, 0, "app") else { return Error("pyra.toml: no [app] table") }
+    let Ok(take doc) = toml.parse(string.as_bytes(text), toml.limits()) else {
+        return Error("pyra.toml is not valid TOML")
+    }
+    let Some(app) = toml.child(doc, 0, "app") else {
+        return Error("pyra.toml: no [app] table")
+    }
     let package = text_or(doc, Some(app), "package", "")?
     if package != "" && !plain_name(package, false) {
         return Error("pyra.toml: [app] package must name a direct child directory")
@@ -181,13 +208,15 @@ pub fn package_dir(text: String) -> Result[String, String] {
     Ok(take package)
 }
 
-// `text` is pyra.toml, `dir_name` the package directory's name and `hcfg` its hirsel.hcfg.
+// `text` is pyra.toml, `dir_name` the package directory's name and `hcfg` its hirsel.hdata.
 pub fn parse(text: String, dir_name: String, hcfg: String) -> Result[App, String] {
     let doc = match toml.parse(string.as_bytes(text), toml.limits()) {
         Ok(take d) => take d,
         Error(_) => return Error("pyra.toml is not valid TOML"),
     }
-    let Some(app) = toml.child(doc, 0, "app") else { return Error("pyra.toml: no [app] table") }
+    let Some(app) = toml.child(doc, 0, "app") else {
+        return Error("pyra.toml: no [app] table")
+    }
     let name = required(doc, app, "name")?
     let identifier = required(doc, app, "identifier")?
     if !plain_name(name, true) {
@@ -200,7 +229,7 @@ pub fn parse(text: String, dir_name: String, hcfg: String) -> Result[App, String
         Some(take v) => take v,
         None => match hcfg_version(hcfg) {
             Some(take v) => take v,
-            None => return Error("pyra.toml: [app] needs `version`: hirsel.hcfg gives none"),
+            None => return Error("pyra.toml: [app] needs `version`: hirsel.hdata gives none"),
         },
     }
     let binary = text_or(doc, Some(app), "binary", dir_name)?
@@ -225,14 +254,41 @@ pub fn parse(text: String, dir_name: String, hcfg: String) -> Result[App, String
     for i in 0 .. list.len(plugins) {
         let name = plugins[i]
         for j in 0 .. i {
-            if plugins[j] == name { return Error("pyra.toml: duplicate plugin \(name)") }
+            if plugins[j] == name {
+                return Error("pyra.toml: duplicate plugin \(name)")
+            }
         }
         match name {
-            "maps" | "webview" | "video" | "viewer" | "auth" | "login" => { needs_host = true },
-            "preferences" | "documents" | "folders" | "bookmarks" | "images" | "storage" | "system" | "resources" => {},
-            "google" => { needs_google = true },
-            "keychain" | "store" | "photos" | "camera" | "microphone" | "audio" | "screen" | "location" |
-            "bluetooth" | "contacts" | "calendar" | "spotlight" | "icloud" | "hotkeys" => { needs_swift = true },
+            "maps" | "webview" | "video" | "viewer" | "auth" | "login" => {
+                needs_host = true
+            },
+            "preferences"
+                | "documents"
+                | "folders"
+                | "bookmarks"
+                | "images"
+                | "storage"
+                | "system"
+                | "resources" => {},
+            "google" => {
+                needs_google = true
+            },
+            "keychain"
+                | "store"
+                | "photos"
+                | "camera"
+                | "microphone"
+                | "audio"
+                | "screen"
+                | "location"
+                | "bluetooth"
+                | "contacts"
+                | "calendar"
+                | "spotlight"
+                | "icloud"
+                | "hotkeys" => {
+                needs_swift = true
+            },
             _ => return Error("pyra.toml: unknown macOS plugin \(name)"),
         }
     }
@@ -240,7 +296,16 @@ pub fn parse(text: String, dir_name: String, hcfg: String) -> Result[App, String
     let swift_services = feature(doc, macos, "swift_services")? || needs_swift
     let google_sign_in = feature(doc, macos, "google_sign_in")? || needs_google
     let full_host = native_services || swift_services || google_sign_in
-    let min_system = text_or(doc, macos, "minimum_system_version", if full_host { "26.0" } else { "11.0" })?
+    let min_system = text_or(
+        doc,
+        macos,
+        "minimum_system_version",
+        if full_host {
+            "26.0"
+        } else {
+            "11.0"
+        },
+    )?
     let category = text_or(doc, macos, "category", "")?
     let icon = text_or(doc, macos, "icon", "")?
     if string.byte_len(icon) != 0 && !resource_name(icon) {
@@ -252,7 +317,9 @@ pub fn parse(text: String, dir_name: String, hcfg: String) -> Result[App, String
         let mut at = 0u64
         while let Some((part, next)) = std.string.next_split(profile, at, "/") {
             if part == "" || part == "." || part == ".." {
-                return Error("pyra.toml: provisioning_profile must be relative to the app directory")
+                return Error(
+                    "pyra.toml: provisioning_profile must be relative to the app directory",
+                )
             }
             at = next
         }
@@ -260,8 +327,8 @@ pub fn parse(text: String, dir_name: String, hcfg: String) -> Result[App, String
     let mut resources: List[String] = list.new()
     let mut schemes: List[String] = list.new()
     let mut types: List[String] = list.new()
-    let mut info: List[plist.Entry] = list.new()
-    let mut entitlements: List[plist.Entry] = list.new()
+    let mut info: Map[String, plist.Value] = map.new()
+    let mut entitlements: Map[String, plist.Value] = map.new()
     if let Some(m) = macos {
         resources = text_list(doc, m, "resources")?
         for path in resources {
@@ -271,7 +338,9 @@ pub fn parse(text: String, dir_name: String, hcfg: String) -> Result[App, String
         }
         schemes = text_list(doc, m, "url_schemes")?
         for scheme in schemes {
-            if !valid_scheme(scheme) { return Error("pyra.toml: `url_schemes` must hold bare URL schemes") }
+            if !valid_scheme(scheme) {
+                return Error("pyra.toml: `url_schemes` must hold bare URL schemes")
+            }
         }
         types = text_list(doc, m, "document_types")?
         for uti in types {
@@ -310,40 +379,42 @@ pub fn parse(text: String, dir_name: String, hcfg: String) -> Result[App, String
 }
 
 // The Info.plist of the app's bundle. `icon_file` is the icon's name in Resources, or empty.
-pub fn info_plist(app: App, icon_file: String) -> String {
-    let mut entries: List[plist.Entry] = list.new()
-    plist.set_text(mut entries, "CFBundleDevelopmentRegion", "en")
-    plist.set_text(mut entries, "CFBundleDisplayName", app.name)
-    plist.set_text(mut entries, "CFBundleExecutable", app.binary)
-    plist.set_text(mut entries, "CFBundleIdentifier", app.identifier)
-    plist.set_text(mut entries, "CFBundleInfoDictionaryVersion", "6.0")
-    plist.set_text(mut entries, "CFBundleName", app.name)
-    plist.set_text(mut entries, "CFBundlePackageType", "APPL")
-    plist.set_text(mut entries, "CFBundleShortVersionString", app.version)
-    plist.set_text(mut entries, "CFBundleVersion", app.version)
-    plist.set_text(mut entries, "LSMinimumSystemVersion", app.min_system)
-    plist.set(mut entries, "NSHighResolutionCapable", Bool(true))
+pub fn info_plist(app: App, icon_file: String) -> Result[String, String] {
+    let mut entries: Map[String, plist.Value] = map.new()
+    put(mut entries, "CFBundleDevelopmentRegion", text("en"))
+    put(mut entries, "CFBundleDisplayName", text(app.name))
+    put(mut entries, "CFBundleExecutable", text(app.binary))
+    put(mut entries, "CFBundleIdentifier", text(app.identifier))
+    put(mut entries, "CFBundleInfoDictionaryVersion", text("6.0"))
+    put(mut entries, "CFBundleName", text(app.name))
+    put(mut entries, "CFBundlePackageType", text("APPL"))
+    put(mut entries, "CFBundleShortVersionString", text(app.version))
+    put(mut entries, "CFBundleVersion", text(app.version))
+    put(mut entries, "LSMinimumSystemVersion", text(app.min_system))
+    put(mut entries, "NSHighResolutionCapable", flag(true))
     if string.byte_len(app.category) > 0 {
-        plist.set_text(mut entries, "LSApplicationCategoryType", app.category)
+        put(mut entries, "LSApplicationCategoryType", text(app.category))
     }
     if string.byte_len(icon_file) > 0 {
-        plist.set_text(mut entries, "CFBundleIconFile", icon_file)
+        put(mut entries, "CFBundleIconFile", text(icon_file))
     }
     if list.len(app.url_schemes) > 0 {
-        let mut handler: List[plist.Entry] = list.new()
-        plist.set_text(mut handler, "CFBundleURLName", app.identifier)
-        plist.set(mut handler, "CFBundleURLSchemes", plist.strings(app.url_schemes))
-        plist.set(mut entries, "CFBundleURLTypes", Array([Dict(take handler)]))
+        let mut handler: Map[String, plist.Value] = map.new()
+        put(mut handler, "CFBundleURLName", text(app.identifier))
+        put(mut handler, "CFBundleURLSchemes", strings(app.url_schemes))
+        put(mut entries, "CFBundleURLTypes", one(dict(take handler)))
     }
     if list.len(app.document_types) > 0 {
-        let mut handler: List[plist.Entry] = list.new()
-        plist.set_text(mut handler, "CFBundleTypeRole", "Viewer")
-        plist.set_text(mut handler, "LSHandlerRank", "Alternate")
-        plist.set(mut handler, "LSItemContentTypes", plist.strings(app.document_types))
-        plist.set(mut entries, "CFBundleDocumentTypes", Array([Dict(take handler)]))
+        let mut handler: Map[String, plist.Value] = map.new()
+        put(mut handler, "CFBundleTypeRole", text("Viewer"))
+        put(mut handler, "LSHandlerRank", text("Alternate"))
+        put(mut handler, "LSItemContentTypes", strings(app.document_types))
+        put(mut entries, "CFBundleDocumentTypes", one(dict(take handler)))
     }
-    for e in app.info { plist.set(mut entries, e.key, plist.copy_item(e.item)) }
-    plist.render(entries)
+    for (key, value) in app.info {
+        put(mut entries, key, clone(value))
+    }
+    render(take entries)
 }
 
 // An ad hoc process has no Team ID to share with an embedded Swift
@@ -355,25 +426,71 @@ pub fn hardened_archive(app: App) -> bool {
 
 // The project tools consume this stable, structured description so every
 // command uses the same TOML parser, defaults, escaping and type checks.
-pub fn describe(app: App, member: String) -> String {
-    let mut result: List[plist.Entry] = list.new()
-    plist.set_text(mut result, "package", member)
-    plist.set_text(mut result, "name", app.name)
-    plist.set_text(mut result, "binary", app.binary)
-    plist.set_text(mut result, "identifier", app.identifier)
-    plist.set_text(mut result, "version", app.version)
-    plist.set_text(mut result, "minimum_system_version", app.min_system)
-    plist.set_text(mut result, "signing_identity", app.identity)
-    plist.set_text(mut result, "provisioning_profile", app.provisioning_profile)
-    plist.set_text(mut result, "icon", app.icon)
-    plist.set(mut result, "plugins", plist.strings(app.plugins))
-    plist.set(mut result, "resources", plist.strings(app.resources))
-    plist.set(mut result, "native_services", Bool(app.native_services))
-    plist.set(mut result, "swift_services", Bool(app.swift_services))
-    plist.set(mut result, "google_sign_in", Bool(app.google_sign_in))
-    plist.set(mut result, "release", Bool(app.release))
-    plist.set(mut result, "hardened_archive", Bool(hardened_archive(app)))
-    plist.set_text(mut result, "info_xml", info_plist(app, std.path.name(app.icon)))
-    plist.set_text(mut result, "entitlements_xml", plist.render(app.entitlements))
-    plist.render(result)
+pub fn describe(app: App, member: String) -> Result[String, String] {
+    let mut result: Map[String, plist.Value] = map.new()
+    put(mut result, "package", text(member))
+    put(mut result, "name", text(app.name))
+    put(mut result, "binary", text(app.binary))
+    put(mut result, "identifier", text(app.identifier))
+    put(mut result, "version", text(app.version))
+    put(mut result, "minimum_system_version", text(app.min_system))
+    put(mut result, "signing_identity", text(app.identity))
+    put(mut result, "provisioning_profile", text(app.provisioning_profile))
+    put(mut result, "icon", text(app.icon))
+    put(mut result, "plugins", strings(app.plugins))
+    put(mut result, "resources", strings(app.resources))
+    put(mut result, "native_services", flag(app.native_services))
+    put(mut result, "swift_services", flag(app.swift_services))
+    put(mut result, "google_sign_in", flag(app.google_sign_in))
+    put(mut result, "release", flag(app.release))
+    put(mut result, "hardened_archive", flag(hardened_archive(app)))
+    put(mut result, "info_xml", text(info_plist(app, std.path.name(app.icon))?))
+    put(mut result, "entitlements_xml", text(entitlements_plist(app)?))
+    render(take result)
+}
+
+pub fn entitlements_plist(app: App) -> Result[String, String] {
+    render(clone(app.entitlements))
+}
+
+fn put(mut m: Map[String, plist.Value], key: String, take value: plist.Value) {
+    map.insert(mut m, string.from(key), take value)
+}
+
+fn text(s: String) -> plist.Value {
+    plist.Text(string.from(s))
+}
+
+fn flag(b: bool) -> plist.Value {
+    plist.Boolean(b)
+}
+
+fn integer(n: i64) -> plist.Value {
+    plist.Integer(n)
+}
+
+fn dict(take m: Map[String, plist.Value]) -> plist.Value {
+    plist.Dict(take m)
+}
+
+fn one(take v: plist.Value) -> plist.Value {
+    plist.Array([take v])
+}
+
+fn strings(values: List[String]) -> plist.Value {
+    let mut items: List[plist.Value] = list.with_capacity(list.len(values))
+    for value in values {
+        list.push(mut items, text(value))
+    }
+    plist.Array(take items)
+}
+
+fn render(take m: Map[String, plist.Value]) -> Result[String, String] {
+    match plist.encode_xml(plist.Dict(take m)) {
+        Ok(take raw) => match string.from_utf8(take raw) {
+            Ok(take xml) => Ok(take xml),
+            Error(_) => Error("the property list is not UTF-8"),
+        },
+        Error(_) => Error("cannot write a property list: a value has no XML property-list form"),
+    }
 }

@@ -33,7 +33,7 @@ The host already provides native notifications, accessibility elements, emoji ra
 
 ## Wiring a window
 
-Use the [example package](../examples/desktop_darwin/hirsel.hcfg) for dependency and grant syntax. The snippets use its `mac` alias for `local/ui_host_darwin`. Apps using the dependency name `ui_host_darwin` can spell `mac.host` as `ui_host_darwin.host`.
+Use the [example package](../examples/desktop_darwin/hirsel.hdata) for dependency and grant syntax. The snippets use its `mac` alias for `local/ui_host_darwin`. Apps using the dependency name `ui_host_darwin` can spell `mac.host` as `ui_host_darwin.host`.
 
 | Grant under `program.grants` | Purpose |
 |---|---|

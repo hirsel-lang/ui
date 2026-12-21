@@ -17,7 +17,7 @@ cp -R examples/{native_darwin,notes_app,desktop_darwin,atlas_darwin} "$stage/wor
 cd "$stage/work"
 mkdir controls
 cp ui_host_darwin/native/control_test.hirsel controls/main.hirsel
-cat >controls/hirsel.hcfg <<'HCFG'
+cat >controls/hirsel.hdata <<'HCFG'
 pkg_v1.Package(
     name: "local/test_controls", version: "0.1.0", min_hirsel: "0.5.2", charge: WorkspaceCharge,
     sources: [("main.hirsel", "main")],
@@ -34,7 +34,7 @@ pkg_v1.Package(
     build: Some(Build(root_limit: Some(268435456))),
 )
 HCFG
-cat >hirsel.hcfg <<'HCFG'
+cat >hirsel.hdata <<'HCFG'
 pkg_v1.Workspace(
     members: ["controls", "ui_text", "ui_edit", "ui_core", "ui_widgets", "ui_host_darwin",
               "examples/native_darwin", "examples/notes_app", "examples/desktop_darwin", "examples/atlas_darwin"],

@@ -43,7 +43,7 @@ def validate_grants(installation, root, app):
     missing = set(app["plugins"]) - actual
     if missing:
         raise ProjectError("Missing entry point grants for " + ", ".join(sorted(missing)) +
-                           ". Check hirsel.hcfg and main.hirsel or run pyra sync.")
+                           ". Check hirsel.hdata and main.hirsel or run pyra sync.")
     return actual
 
 

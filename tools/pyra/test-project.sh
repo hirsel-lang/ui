@@ -35,7 +35,7 @@ test ! -e bogus
 reject "already exists" "$pyra" create local_app
 cd local_app
 "$pyra" doctor
-test "$(grep -c 'Foreign("' app/hirsel.hcfg)" -eq 3
+test "$(grep -c 'Foreign("' app/hirsel.hdata)" -eq 3
 "$pyra" build --no-register
 codesign --verify --strict "target/bundle/macos/Local App.app"
 "$pyra" doctor --signed-app "target/bundle/macos/Local App.app"
@@ -61,8 +61,8 @@ cmp app/main.hirsel "$stage/entry.hirsel"
 cp "$stage/user.hirsel" app/app.hirsel
 "$pyra" sync
 cmp app/app.hirsel "$stage/user.hirsel"
-grep -q 'DarwinMaps' app/hirsel.hcfg
-if grep -q 'DarwinLocation\|DarwinControls' app/hirsel.hcfg; then exit 1; fi
+grep -q 'DarwinMaps' app/hirsel.hdata
+if grep -q 'DarwinLocation\|DarwinControls' app/hirsel.hdata; then exit 1; fi
 if grep -q 'NSLocation' pyra.toml; then exit 1; fi
 "$pyra" doctor
 cp app/plugins.hirsel "$stage/plugins.hirsel"

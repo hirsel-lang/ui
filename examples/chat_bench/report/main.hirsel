@@ -1,0 +1,175 @@
+// Medians over the runs of a raw chat_bench log (../run.sh): one line per measure, in the
+// log's `key=value` form. `turns` and `count` name a measure; every other key is measured.
+
+type Pair {
+    key: String,
+    value: String,
+}
+
+type Measure {
+    ident: String,
+    keys: List[String],
+    values: List[List[u64]],
+}
+
+fn is_word(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+}
+
+fn is_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+fn names(key: String) -> bool {
+    key == "turns" || key == "count"
+}
+
+// The `word=digits` pairs of `rest` whose digits are followed by neither a digit nor `/`.
+fn pairs(rest: String) -> List[Pair] {
+    let b = string.as_bytes(rest)
+    let n = list.len(b)
+    let mut out: List[Pair] = list.new()
+    let mut p: u64 = 0
+    while p < n {
+        let mut k = p
+        while k < n && is_word(b[k]) {
+            k += 1
+        }
+        if k > p && k < n && b[k] == 61 {
+            let mut d = k + 1
+            while d < n && is_digit(b[d]) {
+                d += 1
+            }
+            if d > k + 1 && !(d < n && b[d] == 47) {
+                list.push(
+                    mut out,
+                    Pair(
+                        key: string.from(string.slice(rest, p, k)),
+                        value: string.from(string.slice(rest, k + 1, d)),
+                    ),
+                )
+                p = d
+                continue
+            }
+        }
+        p += 1
+    }
+    out
+}
+
+fn ascending(a: u64, b: u64) -> Order {
+    if a < b {
+        Less
+    } else if a > b {
+        Greater
+    } else {
+        Equal
+    }
+}
+
+// The median, the lower of two middles' mean rounded down.
+fn median(values: List[u64]) -> u64 {
+    let mut v = clone(values)
+    list.sort(mut v, ascending)
+    let n = list.len(v)
+    if n % 2 == 1 {
+        v[n / 2]
+    } else {
+        let a = v[n / 2 - 1]
+        let b = v[n / 2]
+        a / 2 + b / 2 + (a % 2 + b % 2) / 2
+    }
+}
+
+fn digits(text: String) -> u64 {
+    let mut n: u64 = 0
+    for b in string.as_bytes(text) {
+        n = n * 10 + int.widen(b - 48)
+    }
+    n
+}
+
+/// The report for the lines of a raw log: its `#` lines, then each measure with the number of
+/// runs and the median of each key.
+pub fn report(lines: List[String]) -> String {
+    let mut out = string.new()
+    let mut runs: List[Measure] = list.new()
+    for line in lines {
+        if string.starts_with(line, "#") {
+            string.push(mut out, line)
+            string.push(mut out, "\n")
+            continue
+        }
+        let len = string.byte_len(line)
+        let (name, rest) = match string.find(line, 0, " ") {
+            Some(k) => (string.slice(line, 0, k), string.slice(line, k + 1, len)),
+            None => (string.slice(line, 0, len), string.slice(line, len, len)),
+        }
+        let ps = pairs(string.from(rest))
+        let mut ident = string.from(name)
+        for p in ps {
+            if names(p.key) {
+                string.push(mut ident, " \(p.key)=\(p.value)")
+            }
+        }
+        let mut at = list.len(runs)
+        for i in 0 .. list.len(runs) {
+            if runs[i].ident == ident {
+                at = i
+            }
+        }
+        if at == list.len(runs) {
+            list.push(mut runs, Measure(ident: take ident, keys: list.new(), values: list.new()))
+        }
+        for p in ps {
+            if names(p.key) {
+                continue
+            }
+            let mut j = list.len(runs[at].keys)
+            for i in 0 .. list.len(runs[at].keys) {
+                if runs[at].keys[i] == p.key {
+                    j = i
+                }
+            }
+            if j == list.len(runs[at].keys) {
+                list.push(mut runs[at].keys, string.from(p.key))
+                list.push(mut runs[at].values, list.new())
+            }
+            list.push(mut runs[at].values[j], digits(p.value))
+        }
+    }
+    for m in runs {
+        let mut count: u64 = 0
+        for v in m.values {
+            if list.len(v) > count {
+                count = list.len(v)
+            }
+        }
+        string.push(mut out, "\(m.ident) runs=\(count) ")
+        for i in 0 .. list.len(m.keys) {
+            if i > 0 {
+                string.push(mut out, " ")
+            }
+            string.push(mut out, "\(m.keys[i])=\(median(m.values[i]))")
+        }
+        string.push(mut out, "\n")
+    }
+    out
+}
+
+pub fn main(input: Stdin, out: Stdout) -> Result[(), Exit] waits {
+    let mut l = std.io.lines(Stdin(input), 65536)
+    let mut lines: List[String] = list.new()
+    let mut line = string.new()
+    loop {
+        match std.io.read_line(mut l, mut line) {
+            Ok(true) => list.push(mut lines, string.from(line)),
+            Ok(false) => break,
+            Error(_) => return Error(Exit(status: 1)),
+        }
+    }
+    match stdout.write(out, report(lines)) {
+        Ok(()) => Ok(()),
+        Error(_) => Error(Exit(status: 1)),
+    }
+}

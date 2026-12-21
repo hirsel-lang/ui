@@ -4,10 +4,11 @@
 #   CORES=0-3 RUNS=5 examples/chat_bench/run.sh
 # Writes out/chat_bench_raw.txt (every line of every run) and out/chat_bench_report.txt.
 set -eu
-H="${HIRSEL:-$HOME/.local/share/hirsel-cargo/hirsel}"
+H="${HIRSEL:-hirsel}"
 CORES="${CORES:-0-3}"; RUNS="${RUNS:-5}"
 mkdir -p out
 "$H" build --release -o out/chat_bench examples/chat_bench >/dev/null
+"$H" build -o out/chat_bench_report examples/chat_bench/report >/dev/null
 RAW=out/chat_bench_raw.txt
 : > "$RAW"
 echo "# load average before: $(cut -d' ' -f1-3 /proc/loadavg)" >> "$RAW"
@@ -26,5 +27,5 @@ for i in $(seq 1 "$RUNS"); do
 done
 echo "# load average after: $(cut -d' ' -f1-3 /proc/loadavg)" >> "$RAW"
 echo "# binary bytes: $(stat -c %s out/chat_bench)" >> "$RAW"
-python3 "$(dirname "$0")/median.py" "$RAW" > out/chat_bench_report.txt
+./out/chat_bench_report < "$RAW" > out/chat_bench_report.txt
 cat out/chat_bench_report.txt
