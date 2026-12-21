@@ -118,4 +118,6 @@ pyra distribute --ad-hoc          # Local test archive
 
 `pyra preview` and `pyra run --watch` rebuild on changes and restart only their own child after a successful build and signature check. A failed edit leaves the previous preview running. This is a process restart. In-memory state resets. `preview --once` skips watching. The preview stage is separate from the normal bundle. For an app of your own, implement `--smoke` explicitly before relying on it to suppress windows or prompts.
 
+The Hirsel executable parses `build`, `run`, `describe`, `help` and `version` with hirsel.ai/cli. `--release`, `--no-sign` and `--no-register` go before or after the command. `--preview` and `--archive` belong to `build`. A flag given twice, an unknown flag or command, `--version` after a command, or a second directory is refused with clap-style usage.
+
 `pyra build --release` optimizes a local build. `pyra distribute` stages a release, verifies signatures, packages an archive and tests extraction. Apple distribution requires an appropriate signing identity. Notarization requires an explicit submission flag. See [signing and release verification](macos-verification.md#distribution).
