@@ -3,6 +3,7 @@
 // See ui_core.desktop.SurfaceEvent and SurfaceReply for delivery by key.
 
 pub type WebSource = Html(String) | WebUrl(String)
+
 pub type MovieSource = OpenSelection | Resource(String) | Https(String)
 
 fn text_data(value: String) -> Bytes {
@@ -14,35 +15,56 @@ fn text_data(value: String) -> Bytes {
 // Scripts disabled, private data store, no script bridge. Even local HTML
 // may refer to network resources. Use trusted content and an appropriate CSP.
 pub fn web[Msg](
-    key: u64, ops: List[ui_core.style.StyleOp], source: WebSource,
+    key: u64,
+    ops: List[ui_core.style.StyleOp],
+    source: WebSource,
 ) -> ui_core.vnode.View[Msg] {
     let (method, take data) = match source {
         Html(html) => (1u32, text_data(html)),
         WebUrl(url) => (2u32, text_data(url)),
     }
-    ui_core.vnode.surface(key, ops, ui_core.vnode.Surface(
-        provider: "hirsel.web", tab_stop: false, options: [0, 0, 0], method, data: take data,
-    ))
+    ui_core.vnode.surface(
+        key,
+        ops,
+        ui_core.vnode.Surface(
+            provider: "hirsel.web",
+            tab_stop: false,
+            options: [0, 0, 0],
+            method,
+            data: take data,
+        ),
+    )
 }
 
 // OpenSelection creates an empty player for a subsequent file-panel
 // selection. Same-key, same-source redraws preserve the playback position.
 pub fn movie[Msg](
-    key: u64, ops: List[ui_core.style.StyleOp], source: MovieSource,
+    key: u64,
+    ops: List[ui_core.style.StyleOp],
+    source: MovieSource,
 ) -> ui_core.vnode.View[Msg] {
     let (method, take data) = match source {
         Resource(name) => (13u32, text_data(name)),
         Https(url) => (1u32, text_data(url)),
         OpenSelection => (11u32, list.new()),
     }
-    ui_core.vnode.surface(key, ops, ui_core.vnode.Surface(
-        provider: "hirsel.video", tab_stop: false, options: [1], method, data: take data,
-    ))
+    ui_core.vnode.surface(
+        key,
+        ops,
+        ui_core.vnode.Surface(
+            provider: "hirsel.video",
+            tab_stop: false,
+            options: [1],
+            method,
+            data: take data,
+        ),
+    )
 }
 
 // Map views never ask for location. The center and pins come from app
 // state and the user may pan freely unless interaction is disabled.
 pub type Cartography: key = Streets | Satellite | Hybrid
+
 pub type Pin {
     id: u32,
     point: ui_core.desktop.Coordinate,
@@ -75,55 +97,107 @@ fn caption(mut out: Bytes, text: String) {
 }
 
 fn valid_caption(text: String) -> bool noalloc {
-    if string.byte_len(text) > 1024 { return false }
-    for ch in string.as_bytes(text) { if ch == 0 { return false } }
+    if string.byte_len(text) > 1024 {
+        return false
+    }
+    for ch in string.as_bytes(text) {
+        if ch == 0 {
+            return false
+        }
+    }
     true
 }
 
 fn pin_bytes(pins: List[Pin]) -> Option[u64] noalloc {
-    if list.len(pins) > 1024 { return None }
+    if list.len(pins) > 1024 {
+        return None
+    }
     let mut total = 44u64
     for i in 0 .. list.len(pins) {
         let p = pins[i]
-        if p.id == 0 || !ui_core.desktop.valid_coordinate(p.point) || p.title == "" ||
-            !valid_caption(p.title) || !valid_caption(p.subtitle) { return None }
-        for j in 0 .. i { if pins[j].id == p.id { return None } }
+        if p.id == 0
+            || !ui_core.desktop.valid_coordinate(p.point)
+            || p.title == ""
+            || !valid_caption(p.title)
+            || !valid_caption(p.subtitle) {
+            return None
+        }
+        for j in 0 .. i {
+            if pins[j].id == p.id {
+                return None
+            }
+        }
         total += 28 + string.byte_len(p.title) + string.byte_len(p.subtitle)
     }
-    if total > 1048576 { None } else { Some(total) }
+    if total > 1048576 {
+        None
+    } else {
+        Some(total)
+    }
 }
 
-pub fn valid_pins(pins: List[Pin]) -> bool noalloc { option.is_some(pin_bytes(pins)) }
+pub fn valid_pins(pins: List[Pin]) -> bool noalloc {
+    option.is_some(pin_bytes(pins))
+}
 
-fn component(v: f32, alpha: f32) -> bool noalloc { float.ge(v, 0.0) && float.le(v, alpha) }
+fn component(v: f32, alpha: f32) -> bool noalloc {
+    float.ge(v, 0.0) && float.le(v, alpha)
+}
 
 pub fn valid_map(pins: List[Pin], lines: List[Polyline]) -> bool noalloc {
-    let Some(base) = pin_bytes(pins) else { return false }
-    if list.len(lines) == 0 { return true }
-    if list.len(lines) > 64 { return false }
+    let Some(base) = pin_bytes(pins) else {
+        return false
+    }
+    if list.len(lines) == 0 {
+        return true
+    }
+    if list.len(lines) > 64 {
+        return false
+    }
     let mut total = 0u64
     for line in lines {
         let c = line.stroke
         let n = list.len(line.points)
-        if n < 2 || n > 16384 - total || !float.gt(line.width, 0.0) || !float.le(line.width, 64.0) ||
-            !float.gt(c.a, 0.0) || !float.le(c.a, 1.0) || !component(c.r, c.a) ||
-            !component(c.g, c.a) || !component(c.b, c.a) { return false }
-        for p in line.points { if !ui_core.desktop.valid_coordinate(p) { return false } }
+        if n < 2
+            || n > 16384 - total
+            || !float.gt(line.width, 0.0)
+            || !float.le(line.width, 64.0)
+            || !float.gt(c.a, 0.0)
+            || !float.le(c.a, 1.0)
+            || !component(c.r, c.a)
+            || !component(c.g, c.a)
+            || !component(c.b, c.a) {
+            return false
+        }
+        for p in line.points {
+            if !ui_core.desktop.valid_coordinate(p) {
+                return false
+            }
+        }
         total += n
     }
     base + 4 + 24 * list.len(lines) + 16 * total <= 1048576
 }
 
 pub fn map[Msg](
-    key: u64, ops: List[ui_core.style.StyleOp], area: ui_core.desktop.MapRegion,
-    style: Cartography, interactive: bool, pins: List[Pin],
+    key: u64,
+    ops: List[ui_core.style.StyleOp],
+    area: ui_core.desktop.MapRegion,
+    style: Cartography,
+    interactive: bool,
+    pins: List[Pin],
 ) -> ui_core.vnode.View[Msg] {
     map_with_lines(key, ops, area, style, interactive, pins, [])
 }
 
 pub fn map_with_lines[Msg](
-    key: u64, ops: List[ui_core.style.StyleOp], area: ui_core.desktop.MapRegion,
-    style: Cartography, interactive: bool, pins: List[Pin], lines: List[Polyline],
+    key: u64,
+    ops: List[ui_core.style.StyleOp],
+    area: ui_core.desktop.MapRegion,
+    style: Cartography,
+    interactive: bool,
+    pins: List[Pin],
+    lines: List[Polyline],
 ) -> ui_core.vnode.View[Msg] {
     let mut data: Bytes = list.new()
     // Invalid content has no valid wire representation. The host rejects
@@ -133,8 +207,22 @@ pub fn map_with_lines[Msg](
         angle(mut data, area.center.longitude)
         angle(mut data, area.latitude_delta)
         angle(mut data, area.longitude_delta)
-        word(mut data, match style { Streets => 0, Satellite => 1, Hybrid => 2 })
-        word(mut data, if interactive { 1u32 } else { 0u32 })
+        word(
+            mut data,
+            match style {
+                Streets => 0,
+                Satellite => 1,
+                Hybrid => 2
+            },
+        )
+        word(
+            mut data,
+            if interactive {
+                1u32
+            } else {
+                0u32
+            },
+        )
         word(mut data, int.narrow(list.len(pins)))
         for p in pins {
             word(mut data, p.id)
@@ -148,7 +236,9 @@ pub fn map_with_lines[Msg](
             for line in lines {
                 let c = line.stroke
                 word(mut data, int.narrow(list.len(line.points)))
-                for v in [c.r, c.g, c.b, c.a, line.width] { word(mut data, float.to_bits32(v)) }
+                for v in [c.r, c.g, c.b, c.a, line.width] {
+                    word(mut data, float.to_bits32(v))
+                }
                 for p in line.points {
                     angle(mut data, p.latitude)
                     angle(mut data, p.longitude)
@@ -156,30 +246,59 @@ pub fn map_with_lines[Msg](
             }
         }
     }
-    ui_core.vnode.surface(key, ops, ui_core.vnode.Surface(
-        provider: "hirsel.map", tab_stop: interactive, options: [],
-        method: if list.len(lines) == 0 { 1 } else { 4 }, data: take data,
-    ))
+    ui_core.vnode.surface(
+        key,
+        ops,
+        ui_core.vnode.Surface(
+            provider: "hirsel.map",
+            tab_stop: interactive,
+            options: [],
+            method: if list.len(lines) == 0 {
+                1
+            } else {
+                4
+            },
+            data: take data,
+        ),
+    )
 }
 
 pub type PdfSource = EmptyDocument | PdfData(Bytes) | BundlePdf(String)
 
 pub fn pdf[Msg](
-    key: u64, ops: List[ui_core.style.StyleOp], take source: PdfSource,
+    key: u64,
+    ops: List[ui_core.style.StyleOp],
+    take source: PdfSource,
 ) -> ui_core.vnode.View[Msg] {
     let (method, take data) = match take source {
         PdfData(take raw) => (1u32, take raw),
         BundlePdf(name) => (3u32, text_data(name)),
         EmptyDocument => (4u32, list.new()),
     }
-    ui_core.vnode.surface(key, ops, ui_core.vnode.Surface(
-        provider: "hirsel.pdf", tab_stop: true, options: [], method, data: take data,
-    ))
+    ui_core.vnode.surface(
+        key,
+        ops,
+        ui_core.vnode.Surface(
+            provider: "hirsel.pdf",
+            tab_stop: true,
+            options: [],
+            method,
+            data: take data,
+        ),
+    )
 }
 
 // Fill this view from an Open panel selection. No ambient file access.
 pub fn quick_look[Msg](key: u64, ops: List[ui_core.style.StyleOp]) -> ui_core.vnode.View[Msg] {
-    ui_core.vnode.surface(key, ops, ui_core.vnode.Surface(
-        provider: "hirsel.quicklook", tab_stop: true, options: [], method: 0, data: [],
-    ))
+    ui_core.vnode.surface(
+        key,
+        ops,
+        ui_core.vnode.Surface(
+            provider: "hirsel.quicklook",
+            tab_stop: true,
+            options: [],
+            method: 0,
+            data: [],
+        ),
+    )
 }

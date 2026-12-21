@@ -8,28 +8,47 @@ pub type Item: codec {
 }
 
 pub const MAX_BYTES: u32 = 67108864
+
 pub const MAX_CHUNK: u32 = 1048576
 
 fn valid(item: Item) -> bool noalloc {
-    item.revision != 0 && item.byte_count != 0 && item.byte_count <= MAX_BYTES &&
-        (item.type_identifier == "public.jpeg" || item.type_identifier == "com.apple.m4a-audio"
-            || item.type_identifier == "public.mpeg-4")
+    item.revision != 0
+        && item.byte_count != 0
+        && item.byte_count <= MAX_BYTES
+        && (
+            item.type_identifier == "public.jpeg"
+                || item.type_identifier == "com.apple.m4a-audio"
+                || item.type_identifier == "public.mpeg-4"
+        )
 }
 
 pub fn item(take result: ui_core.desktop.PlatformResult) -> Result[Item, service.Failure] {
     let media: Item = service.parse(service.payload(take result)?)?
-    if !valid(media) { return Error(InvalidReply) }
+    if !valid(media) {
+        return Error(InvalidReply)
+    }
     Ok(take media)
 }
 
 fn allowed(media: Item, offset: u32, count: u32) -> bool noalloc {
-    valid(media) && count != 0 && count <= MAX_CHUNK && offset <= media.byte_count && count <= media.byte_count - offset
+    valid(media)
+        && count != 0
+        && count <= MAX_CHUNK
+        && offset <= media.byte_count
+        && count <= media.byte_count - offset
 }
 
 pub fn read_chunk(
-    w: mac.host.DarwinWindow, channel: u32, id: u32, media: Item, offset: u32, count: u32,
+    w: mac.host.DarwinWindow,
+    channel: u32,
+    id: u32,
+    media: Item,
+    offset: u32,
+    count: u32,
 ) -> bool waits {
-    if !allowed(media, offset, count) { return false }
+    if !allowed(media, offset, count) {
+        return false
+    }
     let mut args: Bytes = list.new()
     mac.wire.put_u32(mut args, media.revision)
     mac.wire.put_u32(mut args, offset)
@@ -39,10 +58,16 @@ pub fn read_chunk(
 
 // Consume a chunk with service.payload for streaming, or append in order.
 pub fn append_chunk(
-    mut dst: Bytes, media: Item, offset: u32, count: u32, take result: ui_core.desktop.PlatformResult,
+    mut dst: Bytes,
+    media: Item,
+    offset: u32,
+    count: u32,
+    take result: ui_core.desktop.PlatformResult,
 ) -> Result[bool, service.Failure] {
     let data = service.payload(take result)?
-    if !allowed(media, offset, count) || int.widen(offset) != list.len(dst) || int.widen(count) != list.len(data) {
+    if !allowed(media, offset, count)
+        || int.widen(offset) != list.len(dst)
+        || int.widen(count) != list.len(data) {
         return Error(InvalidReply)
     }
     list.append(mut dst, data)
@@ -50,7 +75,9 @@ pub fn append_chunk(
 }
 
 pub fn release(w: mac.host.DarwinWindow, channel: u32, id: u32, media: Item) -> bool waits {
-    if !valid(media) { return false }
+    if !valid(media) {
+        return false
+    }
     let mut args: Bytes = list.new()
     mac.wire.put_u32(mut args, media.revision)
     mac.host.call_plugin(w, channel, id, 1002, args)

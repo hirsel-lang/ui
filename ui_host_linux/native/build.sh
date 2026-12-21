@@ -1,11 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-HIRSEL="${HIRSEL:-$HOME/.local/share/hirsel-cargo/hirsel}"
+HIRSEL="${HIRSEL:-hirsel}"
 if [ -z "${CC:-}" ]; then
-    if [ -x "/workspace/hirsel/tools/buck2/toolchains/llvm-files/bin/clang" ]; then
-        CC="/workspace/hirsel/tools/buck2/toolchains/llvm-files/bin/clang"
-    elif command -v clang >/dev/null 2>&1; then
+    if command -v clang >/dev/null 2>&1; then
         CC="clang"
     else
         CC="cc"

@@ -3,39 +3,57 @@
 // and submits ui_core.scene.Scene + ui_text.outline.OutlineStore zero-copy via FFI-5 loans.
 
 pub opaque type LinuxWin {}
+
 pub opaque type LinuxWinHandle {}
+
 pub opaque type LinuxBusHandle {}
+
 pub opaque type LinuxGpu {}
+
 pub opaque type LinuxGpuHandle {}
 
 // Event kind tags matching hosts/PROTOCOL.md
 pub const EV_POINTER_MOVE: u32 = 1
+
 pub const EV_POINTER_DOWN: u32 = 2
+
 pub const EV_POINTER_UP: u32 = 3
+
 pub const EV_POINTER_WHEEL: u32 = 4
+
 pub const EV_POINTER_LEAVE: u32 = 5
+
 pub const EV_KEY_DOWN: u32 = 6
+
 pub const EV_KEY_UP: u32 = 7
+
 pub const EV_RESIZE: u32 = 8
+
 pub const EV_SCALE: u32 = 9
+
 pub const EV_FRAME_TICK: u32 = 10
+
 pub const EV_CLOSE_REQ: u32 = 11
+
 pub const EV_FOCUS: u32 = 12
+
 pub const EV_IME_PREEDIT: u32 = 13
+
 pub const EV_IME_COMMIT: u32 = 14
+
 pub const EV_WINDOW_STATE: u32 = 15
+
 // Data is waiting on the descriptor given to `set_wake_source` (the session bus).
 pub const EV_WAKE_SOURCE: u32 = 16
 
 pub const EVENT_WORDS: u64 = 8
+
 // How much is read from the session bus at a time.
 const BUS_CHUNK: u64 = 8192
+
 pub const RING_CAP_EVENTS: u64 = 128
 
-pub type HostError =
-    WindowOpenFailed
-    | GpuInitFailed
-    | FrameSubmitFailed(i32)
+pub type HostError = WindowOpenFailed | GpuInitFailed | FrameSubmitFailed(i32)
 
 pub opaque resource type LinuxWindow {
     win_cap: Foreign[LinuxWin],
@@ -61,12 +79,11 @@ pub opaque resource type LinuxWindow {
     bus: foreign.Ptr[LinuxBusHandle],
     note: notify.Session,
     bus_buf: Bytes,
+} drop(w) {
+    gpu_native.destroy(w.gpu_cap, take w.gpu)
+    win_native.bus_close(w.win_cap, take w.bus)
+    win_native.close(w.win_cap, take w.win)
 }
-    drop(w) {
-        gpu_native.destroy(w.gpu_cap, take w.gpu)
-        win_native.bus_close(w.win_cap, take w.bus)
-        win_native.close(w.win_cap, take w.win)
-    }
 
 pub fn should_close(w: LinuxWindow) -> bool noalloc {
     w.should_close
@@ -106,10 +123,24 @@ pub fn open_window(
     let wl_display = meta[0]
     let wl_surface = meta[1]
     let wfd = meta[2]
-    let scale120: f32 = float.from_int(if meta[3] == 0 { 120u64 } else { meta[3] })
+    let scale120: f32 = float.from_int(
+        if meta[3] == 0 {
+            120u64
+        } else {
+            meta[3]
+        },
+    )
     let scale = scale120 / 120.0
 
-    let gpu_opt = gpu_native.create(gpu_cap, wl_display, wl_surface, width, height, vert_spv, frag_spv)
+    let gpu_opt = gpu_native.create(
+        gpu_cap,
+        wl_display,
+        wl_surface,
+        width,
+        height,
+        vert_spv,
+        frag_spv,
+    )
     let gpu = match gpu_opt {
         Some(g) => g,
         None => {
@@ -160,7 +191,12 @@ pub fn open_window(
         bus_buf: take bus_buf,
     ) {
         Ok(take w) => Ok(take w),
-        Error((_, (wc, gc, take wh, take gh, _, _, _, _, _, _, _, _, _, _, _, _, _, _, take bh, _, _))) => {
+        Error(
+            (
+                _,
+                (wc, gc, take wh, take gh, _, _, _, _, _, _, _, _, _, _, _, _, _, _, take bh, _, _),
+            ),
+        ) => {
             gpu_native.destroy(gc, take gh)
             win_native.bus_close(wc, take bh)
             win_native.close(wc, take wh)
@@ -199,14 +235,22 @@ pub fn toggle_maximize(w: LinuxWindow) waits {
 
 // hirsel-lint: allow DEAD-1 -- host window API over native code; no app in this repo calls it
 pub fn set_fullscreen(w: LinuxWindow, on: bool) waits {
-    let cmd = if on { ui_core.window.CMD_ENTER_FULLSCREEN } else { ui_core.window.CMD_EXIT_FULLSCREEN }
+    let cmd = if on {
+        ui_core.window.CMD_ENTER_FULLSCREEN
+    } else {
+        ui_core.window.CMD_EXIT_FULLSCREEN
+    }
     win_native.window_command(w.win_cap, w.win, cmd)
 }
 
 // Asks to draw the title bar in the app's own content (`chrome` reports what the compositor
 // granted). A compositor without xdg-decoration leaves the title bar to the app regardless.
 pub fn set_integrated_titlebar(w: LinuxWindow, on: bool) waits {
-    let cmd = if on { ui_core.window.CMD_INTEGRATED_TITLEBAR_ON } else { ui_core.window.CMD_INTEGRATED_TITLEBAR_OFF }
+    let cmd = if on {
+        ui_core.window.CMD_INTEGRATED_TITLEBAR_ON
+    } else {
+        ui_core.window.CMD_INTEGRATED_TITLEBAR_OFF
+    }
     win_native.window_command(w.win_cap, w.win, cmd)
 }
 
@@ -227,7 +271,15 @@ pub fn set_cursor(w: LinuxWindow, cursor_kind: u32) waits {
 }
 
 pub fn set_ime_active(w: LinuxWindow, active: bool) waits {
-    win_native.set_ime_active(w.win_cap, w.win, if active { 1 } else { 0 })
+    win_native.set_ime_active(
+        w.win_cap,
+        w.win,
+        if active {
+            1
+        } else {
+            0
+        },
+    )
 }
 
 pub fn clipboard_set(w: LinuxWindow, text: String) waits {
@@ -236,7 +288,11 @@ pub fn clipboard_set(w: LinuxWindow, text: String) waits {
 
 fn bytes_prefix_to_string(buf: Bytes, n_u32: u32) -> String {
     let n: u64 = int.widen(n_u32)
-    let lim = if n < list.len(buf) { n } else { list.len(buf) }
+    let lim = if n < list.len(buf) {
+        n
+    } else {
+        list.len(buf)
+    }
     let mut sub: Bytes = list.with_capacity(lim)
     for i in 0 .. lim {
         list.push(mut sub, buf[i])
@@ -254,12 +310,23 @@ pub fn clipboard_get(mut w: LinuxWindow) -> String waits {
 
 // The session bus socket for a process in or out of a Flatpak sandbox.
 fn bus_path(sandboxed: bool) -> String {
-    if sandboxed { "/run/flatpak/bus" } else { string.new() }
+    if sandboxed {
+        "/run/flatpak/bus"
+    } else {
+        string.new()
+    }
 }
 
 // Connects the notification client on its first use. With no bus it is dead from then on.
-fn bus_begin(cap: Foreign[LinuxWin], bus: foreign.Ptr[LinuxBusHandle], mut note: notify.Session, path: String) waits {
-    if notify.phase(note) != Idle { return }
+fn bus_begin(
+    cap: Foreign[LinuxWin],
+    bus: foreign.Ptr[LinuxBusHandle],
+    mut note: notify.Session,
+    path: String,
+) waits {
+    if notify.phase(note) != Idle {
+        return
+    }
     if win_native.bus_connect(cap, bus, string.as_bytes(path)) == 1 {
         notify.start(mut note)
     } else {
@@ -267,9 +334,15 @@ fn bus_begin(cap: Foreign[LinuxWin], bus: foreign.Ptr[LinuxBusHandle], mut note:
     }
 }
 
-fn bus_flush(cap: Foreign[LinuxWin], bus: foreign.Ptr[LinuxBusHandle], mut note: notify.Session) waits {
+fn bus_flush(
+    cap: Foreign[LinuxWin],
+    bus: foreign.Ptr[LinuxBusHandle],
+    mut note: notify.Session,
+) waits {
     let pending = notify.pending_out(note)
-    if list.len(pending) == 0 { return }
+    if list.len(pending) == 0 {
+        return
+    }
     let wrote = win_native.bus_send(cap, bus, pending)
     if wrote < 0 {
         notify.fail(mut note)
@@ -280,9 +353,16 @@ fn bus_flush(cap: Foreign[LinuxWin], bus: foreign.Ptr[LinuxBusHandle], mut note:
 
 // Moves bytes between the notification client and the bus: what it has to say, everything
 // the bus has sent, and what that made it say.
-fn bus_pump(cap: Foreign[LinuxWin], bus: foreign.Ptr[LinuxBusHandle], mut note: notify.Session, mut buf: Bytes) waits {
+fn bus_pump(
+    cap: Foreign[LinuxWin],
+    bus: foreign.Ptr[LinuxBusHandle],
+    mut note: notify.Session,
+    mut buf: Bytes,
+) waits {
     let ph = notify.phase(note)
-    if ph == Idle || ph == Dead { return }
+    if ph == Idle || ph == Dead {
+        return
+    }
     bus_flush(cap, bus, mut note)
     while notify.phase(note) != Dead {
         let got = win_native.bus_recv(cap, bus, mut buf)
@@ -309,7 +389,9 @@ pub fn notify_alone(
     n: ui_core.notify.Notification,
     wait_ms: u32,
 ) -> Option[List[ui_core.notify.Click]] waits {
-    let Some(bus) = win_native.bus_open(cap) else { return None }
+    let Some(bus) = win_native.bus_open(cap) else {
+        return None
+    }
     let sandboxed = win_native.in_flatpak(cap) != 0
     let mut note = notify.new(app_name, desktop_entry, sandboxed)
     let mut buf: Bytes = list.with_capacity(BUS_CHUNK)
@@ -322,16 +404,28 @@ pub fn notify_alone(
     while notify.phase(note) != Dead {
         bus_pump(cap, bus, mut note, mut buf)
         let got = notify.take_clicks(mut note)
-        for take c in take got { list.push(mut clicks, take c) }
+        for take c in take got {
+            list.push(mut clicks, take c)
+        }
         if notify.settled(note) {
             posted = true
-            if list.len(clicks) > 0 || notify.shown_count(note) == 0 { break }
+            if list.len(clicks) > 0 || notify.shown_count(note) == 0 {
+                break
+            }
         }
-        if quiet >= wait_ms { break }
-        if win_native.bus_wait(cap, bus, ALONE_STEP_MS) == 0 { quiet += ALONE_STEP_MS }
+        if quiet >= wait_ms {
+            break
+        }
+        if win_native.bus_wait(cap, bus, ALONE_STEP_MS) == 0 {
+            quiet += ALONE_STEP_MS
+        }
     }
     win_native.bus_close(cap, take bus)
-    if posted { Some(take clicks) } else { None }
+    if posted {
+        Some(take clicks)
+    } else {
+        None
+    }
 }
 
 // The name notifications carry and the desktop entry (`<id>.desktop`) the notification
@@ -339,12 +433,16 @@ pub fn notify_alone(
 // title and no entry otherwise.
 // hirsel-lint: allow DEAD-1 -- host window API over native code; no app in this repo calls it
 pub fn set_notify_identity(mut w: LinuxWindow, app_name: String, desktop_entry: String) waits {
-    if notify.phase(w.note) != Idle { return }
+    if notify.phase(w.note) != Idle {
+        return
+    }
     w.note = notify.new(app_name, desktop_entry, win_native.in_flatpak(w.win_cap) != 0)
 }
 
 fn notify_begin(mut w: LinuxWindow) waits {
-    if notify.phase(w.note) != Idle { return }
+    if notify.phase(w.note) != Idle {
+        return
+    }
     bus_begin(w.win_cap, w.bus, mut w.note, bus_path(win_native.in_flatpak(w.win_cap) != 0))
     win_native.set_wake_source(w.win_cap, w.win, win_native.bus_fd(w.win_cap, w.bus))
 }
@@ -365,7 +463,9 @@ fn notify_deliver[Msg](mut w: LinuxWindow, mut rr: ui_core.root.RenderRoot[Msg])
         },
         None => {},
     }
-    if notify.phase(w.note) == Dead { win_native.set_wake_source(w.win_cap, w.win, -1) }
+    if notify.phase(w.note) == Dead {
+        win_native.set_wake_source(w.win_cap, w.win, -1)
+    }
     any
 }
 
@@ -376,13 +476,27 @@ pub fn handle_host_signal[Msg](
     sig: ui_core.root.RenderRootSignal[Msg],
 ) waits {
     match sig {
-        SigSetTitle(t) => { set_title(w, t) },
-        SigSetCursor(k) => { set_cursor(w, k) },
-        SigStartIme => { set_ime_active(w, true) },
-        SigEndIme => { set_ime_active(w, false) },
-        SigImeMoved(r) => { set_ime_rect(w, r) },
+        SigSetTitle(t) => {
+            set_title(w, t)
+        },
+        SigSetCursor(k) => {
+            set_cursor(w, k)
+        },
+        SigStartIme => {
+            set_ime_active(w, true)
+        },
+        SigEndIme => {
+            set_ime_active(w, false)
+        },
+        SigImeMoved(r) => {
+            set_ime_rect(w, r)
+        },
         SigWindowDrag(double_click) => {
-            let cmd = if double_click { ui_core.window.CMD_TITLEBAR_DOUBLE_CLICK } else { ui_core.window.CMD_BEGIN_MOVE }
+            let cmd = if double_click {
+                ui_core.window.CMD_TITLEBAR_DOUBLE_CLICK
+            } else {
+                ui_core.window.CMD_BEGIN_MOVE
+            }
             win_native.window_command(w.win_cap, w.win, cmd)
         },
         SigNotifyPost(n) => {
@@ -400,8 +514,12 @@ pub fn handle_host_signal[Msg](
             notify.ask_permission(mut w.note)
             let _ = notify_deliver(mut w, mut rr)
         },
-        SigWindowActivate(token: token) => { win_native.activate(w.win_cap, w.win, string.as_bytes(token)) },
-        SigClipboardStore(text) => { clipboard_set(w, text) },
+        SigWindowActivate(token: token) => {
+            win_native.activate(w.win_cap, w.win, string.as_bytes(token))
+        },
+        SigClipboardStore(text) => {
+            clipboard_set(w, text)
+        },
         SigClipboardRequest => {
             let clip = clipboard_get(mut w)
             if string.byte_len(clip) > 0 {
@@ -417,10 +535,22 @@ pub fn set_ime_rect(w: LinuxWindow, r: ui_core.geom.Rect) waits {
     let y_res: Result[i32, FloatError] = float.to_int(float.round(r.y))
     let w_res: Result[i32, FloatError] = float.to_int(float.round(r.w))
     let h_res: Result[i32, FloatError] = float.to_int(float.round(r.h))
-    let ix = match x_res { Ok(v) => v, Error(_) => 0i32 }
-    let iy = match y_res { Ok(v) => v, Error(_) => 0i32 }
-    let iw = match w_res { Ok(v) => v, Error(_) => 0i32 }
-    let ih = match h_res { Ok(v) => v, Error(_) => 0i32 }
+    let ix = match x_res {
+        Ok(v) => v,
+        Error(_) => 0i32
+    }
+    let iy = match y_res {
+        Ok(v) => v,
+        Error(_) => 0i32
+    }
+    let iw = match w_res {
+        Ok(v) => v,
+        Error(_) => 0i32
+    }
+    let ih = match h_res {
+        Ok(v) => v,
+        Error(_) => 0i32
+    }
     win_native.set_ime_rect(w.win_cap, w.win, ix, iy, iw, ih)
 }
 
@@ -451,12 +581,18 @@ pub fn pump_into_root[Msg: plain](
         } else if kind == EV_POINTER_DOWN {
             let x = float.from_bits32(a0)
             let y = float.from_bits32(a1)
-            ui_core.root.handle_pointer_event(mut rr, PointerDown(x: x, y: y, button: a2, mods: a3 & 0xff, clicks: a3 >> 8u32))
+            ui_core.root.handle_pointer_event(
+                mut rr,
+                PointerDown(x: x, y: y, button: a2, mods: a3 & 0xff, clicks: a3 >> 8u32),
+            )
             needs_redraw = true
         } else if kind == EV_POINTER_UP {
             let x = float.from_bits32(a0)
             let y = float.from_bits32(a1)
-            ui_core.root.handle_pointer_event(mut rr, PointerUp(x: x, y: y, button: a2, mods: a3 & 0xff))
+            ui_core.root.handle_pointer_event(
+                mut rr,
+                PointerUp(x: x, y: y, button: a2, mods: a3 & 0xff),
+            )
             needs_redraw = true
         } else if kind == EV_POINTER_WHEEL {
             let x = float.from_bits32(a0)
@@ -501,7 +637,11 @@ pub fn pump_into_root[Msg: plain](
             let preedit = bytes_prefix_to_string(w.io_buf, n_bytes)
             ui_core.root.handle_ime_event(
                 mut rr,
-                ImePreedit(text: take preedit, cursor_start: int.widen(a1), cursor_end: int.widen(a2)),
+                ImePreedit(
+                    text: take preedit,
+                    cursor_start: int.widen(a1),
+                    cursor_end: int.widen(a2),
+                ),
             )
             needs_redraw = true
         } else if kind == EV_IME_COMMIT {
@@ -513,7 +653,8 @@ pub fn pump_into_root[Msg: plain](
             ui_core.root.handle_window_focus(mut rr, a0 != 0)
             needs_redraw = true
         } else if kind == EV_WINDOW_STATE {
-            w.chrome = ui_core.window.chrome_from_event(
+            w
+                .chrome = ui_core.window.chrome_from_event(
                 a0,
                 float.from_bits32(a1),
                 float.from_bits32(a2),
@@ -525,7 +666,9 @@ pub fn pump_into_root[Msg: plain](
         }
     }
     // The bus is read on every pass: EV_WAKE_SOURCE only ends the wait for it.
-    if notify_deliver(mut w, mut rr) { needs_redraw = true }
+    if notify_deliver(mut w, mut rr) {
+        needs_redraw = true
+    }
     needs_redraw
 }
 
@@ -537,7 +680,14 @@ pub fn sync_a11y_tree[Msg](mut w: LinuxWindow, mut rr: ui_core.root.RenderRoot[M
         return 0
     }
     let wire = ui_core.a11y.pack_wire(rr.a11y)
-    let cnt = win_native.sync_a11y(w.win_cap, w.win, wire.root_id, wire.focused_id, wire.words, wire.utf8)
+    let cnt = win_native.sync_a11y(
+        w.win_cap,
+        w.win,
+        wire.root_id,
+        wire.focused_id,
+        wire.words,
+        wire.utf8,
+    )
     w.uploaded_a11y_update = rr.a11y.update_count
     cnt
 }
@@ -586,14 +736,38 @@ pub fn present_root[Msg](
     }
     let _ = win_native.sync_sublayers(w.win_cap, w.win, w.sublayer_buf)
 
-    let r_res: Result[u32, FloatError] = float.to_int(float.round(std.float.clamp(bg.r, 0.0f32, 1.0f32) * 255.0))
-    let g_res: Result[u32, FloatError] = float.to_int(float.round(std.float.clamp(bg.g, 0.0f32, 1.0f32) * 255.0))
-    let b_res: Result[u32, FloatError] = float.to_int(float.round(std.float.clamp(bg.b, 0.0f32, 1.0f32) * 255.0))
-    let a_res: Result[u32, FloatError] = float.to_int(float.round(std.float.clamp(bg.a, 0.0f32, 1.0f32) * 255.0))
-    let r8 = match r_res { Ok(v) => v, Error(_) => 0u32 }
-    let g8 = match g_res { Ok(v) => v, Error(_) => 0u32 }
-    let b8 = match b_res { Ok(v) => v, Error(_) => 0u32 }
-    let a8 = match a_res { Ok(v) => v, Error(_) => 255u32 }
+    let r_res: Result[
+        u32,
+        FloatError,
+    ] = float.to_int(float.round(std.float.clamp(bg.r, 0.0f32, 1.0f32) * 255.0))
+    let g_res: Result[
+        u32,
+        FloatError,
+    ] = float.to_int(float.round(std.float.clamp(bg.g, 0.0f32, 1.0f32) * 255.0))
+    let b_res: Result[
+        u32,
+        FloatError,
+    ] = float.to_int(float.round(std.float.clamp(bg.b, 0.0f32, 1.0f32) * 255.0))
+    let a_res: Result[
+        u32,
+        FloatError,
+    ] = float.to_int(float.round(std.float.clamp(bg.a, 0.0f32, 1.0f32) * 255.0))
+    let r8 = match r_res {
+        Ok(v) => v,
+        Error(_) => 0u32
+    }
+    let g8 = match g_res {
+        Ok(v) => v,
+        Error(_) => 0u32
+    }
+    let b8 = match b_res {
+        Ok(v) => v,
+        Error(_) => 0u32
+    }
+    let a8 = match a_res {
+        Ok(v) => v,
+        Error(_) => 255u32
+    }
     let bg_rgba = (r8 << 24) | (g8 << 16) | (b8 << 8) | a8
 
     let rc = gpu_native.submit_frame(
@@ -628,17 +802,46 @@ pub fn render_offscreen_rgba[Msg](
         None => return Error(GpuInitFailed),
     }
     ui_core.root.redraw(mut rr)
-    let _ = gpu_native.upload_outlines(gpu_cap, gpu, rr.fonts.outlines.texels, rr.fonts.outlines.generation)
+    let _ = gpu_native.upload_outlines(
+        gpu_cap,
+        gpu,
+        rr.fonts.outlines.texels,
+        rr.fonts.outlines.generation,
+    )
     let _ = gpu_native.upload_images(gpu_cap, gpu, rr.images.pixels)
 
-    let r_res: Result[u32, FloatError] = float.to_int(float.round(std.float.clamp(bg.r, 0.0f32, 1.0f32) * 255.0))
-    let g_res: Result[u32, FloatError] = float.to_int(float.round(std.float.clamp(bg.g, 0.0f32, 1.0f32) * 255.0))
-    let b_res: Result[u32, FloatError] = float.to_int(float.round(std.float.clamp(bg.b, 0.0f32, 1.0f32) * 255.0))
-    let a_res: Result[u32, FloatError] = float.to_int(float.round(std.float.clamp(bg.a, 0.0f32, 1.0f32) * 255.0))
-    let r8 = match r_res { Ok(v) => v, Error(_) => 0u32 }
-    let g8 = match g_res { Ok(v) => v, Error(_) => 0u32 }
-    let b8 = match b_res { Ok(v) => v, Error(_) => 0u32 }
-    let a8 = match a_res { Ok(v) => v, Error(_) => 255u32 }
+    let r_res: Result[
+        u32,
+        FloatError,
+    ] = float.to_int(float.round(std.float.clamp(bg.r, 0.0f32, 1.0f32) * 255.0))
+    let g_res: Result[
+        u32,
+        FloatError,
+    ] = float.to_int(float.round(std.float.clamp(bg.g, 0.0f32, 1.0f32) * 255.0))
+    let b_res: Result[
+        u32,
+        FloatError,
+    ] = float.to_int(float.round(std.float.clamp(bg.b, 0.0f32, 1.0f32) * 255.0))
+    let a_res: Result[
+        u32,
+        FloatError,
+    ] = float.to_int(float.round(std.float.clamp(bg.a, 0.0f32, 1.0f32) * 255.0))
+    let r8 = match r_res {
+        Ok(v) => v,
+        Error(_) => 0u32
+    }
+    let g8 = match g_res {
+        Ok(v) => v,
+        Error(_) => 0u32
+    }
+    let b8 = match b_res {
+        Ok(v) => v,
+        Error(_) => 0u32
+    }
+    let a8 = match a_res {
+        Ok(v) => v,
+        Error(_) => 255u32
+    }
     let bg_rgba = (r8 << 24) | (g8 << 16) | (b8 << 8) | a8
 
     let w64: u64 = int.widen(width)

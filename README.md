@@ -98,7 +98,7 @@ export `HIRSEL="$(command -v hirsel)"` for the native and web build scripts.
 Run all deterministic workspace tests (100% cached on repeat runs):
 
 ```bash
-hirsel test --workspace .
+hirsel test --workspace . --all
 ```
 
 Compile SPIR-V shaders (requires `naga-cli` or `glslc`):

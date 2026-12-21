@@ -11,18 +11,35 @@ pub fn enable(cap: Foreign[DarwinVideo], mut w: host.DarwinWindow) -> bool {
 // an arbitrary string can never replace the panel's access grant.
 pub fn open_in(w: host.DarwinWindow, key: u64, dialog_id: u32, index: u32) -> bool waits {
     let mut data: Bytes = list.new()
-    if !host.is_surface(w, key, "hirsel.video") { return false }
+    if !host.is_surface(w, key, "hirsel.video") {
+        return false
+    }
     wire.put_u32(mut data, dialog_id)
     wire.put_u32(mut data, index)
     host.surface_command(w, key, 2, data)
 }
 
 pub fn set_playing(w: host.DarwinWindow, key: u64, play: bool) -> bool waits {
-    command_in(w, key, if play { Play } else { Pause })
+    command_in(
+        w,
+        key,
+        if play {
+            Play
+        } else {
+            Pause
+        },
+    )
 }
 
-pub type Controls: key = NoControls | InlineControls | FloatingControls | MinimalControls | FrameOutput
+pub type Controls: key =
+    NoControls
+    | InlineControls
+    | FloatingControls
+    | MinimalControls
+    | FrameOutput
+
 pub type State: key = NoMedia | Preparing | Ready | PlaybackFailed
+
 pub type Transport: key = Paused | Buffering | Playing
 
 pub type Playback {
@@ -39,14 +56,29 @@ pub type Playback {
 pub type Event = Changed(Playback) | Ended(Playback) | Failed(Playback)
 
 pub type Command =
-    Play | Pause | Seek(milliseconds: u32) | Volume(f32) | Rate(f32) | Mute(bool)
-    | Loop(bool) | QueryPlayback | Unload | RequestFrame
+    Play
+    | Pause
+    | Seek(milliseconds: u32)
+    | Volume(f32)
+    | Rate(f32)
+    | Mute(bool)
+    | Loop(bool)
+    | QueryPlayback
+    | Unload
+    | RequestFrame
 
 pub fn install(
-    cap: Foreign[DarwinVideo], w: host.DarwinWindow, channel: u32, controls: Controls,
+    cap: Foreign[DarwinVideo],
+    w: host.DarwinWindow,
+    channel: u32,
+    controls: Controls,
 ) -> bool waits {
     let kind: u8 = match controls {
-        NoControls => 0, InlineControls => 1, FloatingControls => 2, MinimalControls => 3, FrameOutput => 4,
+        NoControls => 0,
+        InlineControls => 1,
+        FloatingControls => 2,
+        MinimalControls => 3,
+        FrameOutput => 4,
     }
     host.install_plugin(w, video_native.register(cap), channel, [kind])
 }
@@ -66,7 +98,11 @@ pub fn load_resource(w: host.DarwinWindow, channel: u32, id: u32, name: String) 
 // Only an Open result delivered in the current event batch can be used.
 // The player keeps its own file access until unload, replacement or close.
 pub fn load_selected(
-    w: host.DarwinWindow, channel: u32, id: u32, dialog_id: u32, index: u32,
+    w: host.DarwinWindow,
+    channel: u32,
+    id: u32,
+    dialog_id: u32,
+    index: u32,
 ) -> bool waits {
     let mut data: Bytes = list.new()
     wire.put_u32(mut data, dialog_id)
@@ -80,7 +116,8 @@ pub fn load_selected(
 fn encode_command(cmd: Command) -> (u32, Bytes) {
     let mut data: Bytes = list.new()
     let method: u32 = match cmd {
-        Play => 3, Pause => 4,
+        Play => 3,
+        Pause => 4,
         Seek(milliseconds: ms) => {
             wire.put_u32(mut data, ms)
             5
@@ -94,21 +131,41 @@ fn encode_command(cmd: Command) -> (u32, Bytes) {
             7
         },
         Mute(value) => {
-            list.push(mut data, if value { 1 } else { 0 })
+            list.push(
+                mut data,
+                if value {
+                    1
+                } else {
+                    0
+                },
+            )
             8
         },
         Loop(value) => {
-            list.push(mut data, if value { 1 } else { 0 })
+            list.push(
+                mut data,
+                if value {
+                    1
+                } else {
+                    0
+                },
+            )
             9
         },
-        QueryPlayback => 10, Unload => 11, RequestFrame => 12,
+        QueryPlayback => 10,
+        Unload => 11,
+        RequestFrame => 12,
     }
     (method, take data)
 }
 
 pub fn command_in(w: host.DarwinWindow, key: u64, cmd: Command) -> bool waits {
-    if !host.is_surface(w, key, "hirsel.video") { return false }
-    if let RequestFrame = cmd { return false }
+    if !host.is_surface(w, key, "hirsel.video") {
+        return false
+    }
+    if let RequestFrame = cmd {
+        return false
+    }
     let (method, take data) = encode_command(cmd)
     host.surface_command(w, key, method, data)
 }
@@ -119,34 +176,59 @@ pub fn command(w: host.DarwinWindow, channel: u32, id: u32, cmd: Command) -> boo
 }
 
 fn decode(data: Bytes) -> Option[Playback] noalloc {
-    if list.len(data) != 28 { return None }
+    if list.len(data) != 28 {
+        return None
+    }
     let mut at = 0u64
     let state: State = match wire.get_u32(data, mut at)? {
-        0 => NoMedia, 1 => Preparing, 2 => Ready, 3 => PlaybackFailed, _ => return None,
+        0 => NoMedia,
+        1 => Preparing,
+        2 => Ready,
+        3 => PlaybackFailed,
+        _ => return None,
     }
     let transport: Transport = match wire.get_u32(data, mut at)? {
-        0 => Paused, 1 => Buffering, 2 => Playing, _ => return None,
+        0 => Paused,
+        1 => Buffering,
+        2 => Playing,
+        _ => return None,
     }
     let position_ms = wire.get_u32(data, mut at)?
     let duration = wire.get_u32(data, mut at)?
     let volume = float.from_bits32(wire.get_u32(data, mut at)?)
     let rate = float.from_bits32(wire.get_u32(data, mut at)?)
     let flags = wire.get_u32(data, mut at)?
-    if flags > 3 || !float.is_finite(float.widen(volume)) || !float.is_finite(float.widen(rate)) { return None }
+    if flags > 3 || !float.is_finite(float.widen(volume)) || !float.is_finite(float.widen(rate)) {
+        return None
+    }
     Some(Playback(
-        state, transport, position_ms, duration_ms: if duration == 4294967295 { None } else { Some(duration) },
-        volume, rate, muted: (flags & 1) != 0, looping: (flags & 2) != 0,
+        state,
+        transport,
+        position_ms,
+        duration_ms: if duration == 4294967295 {
+            None
+        } else {
+            Some(duration)
+        },
+        volume,
+        rate,
+        muted: (flags & 1) != 0,
+        looping: (flags & 2) != 0,
     ))
 }
 
 pub fn playback(result: ui_core.desktop.PlatformResult) -> Option[Playback] noalloc {
-    let PlatformSuccess(data) = result else { return None }
+    let PlatformSuccess(data) = result else {
+        return None
+    }
     decode(data)
 }
 
 pub fn event(topic: u32, data: Bytes) -> Option[Event] noalloc {
     match topic {
-        1 => Some(Changed(decode(data)?)), 2 => Some(Ended(decode(data)?)),
-        3 => Some(Failed(decode(data)?)), _ => None,
+        1 => Some(Changed(decode(data)?)),
+        2 => Some(Ended(decode(data)?)),
+        3 => Some(Failed(decode(data)?)),
+        _ => None,
     }
 }

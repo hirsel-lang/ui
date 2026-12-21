@@ -5,10 +5,7 @@ set -euo pipefail
 # the browser host and its shaders, and two fonts from this machine.
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 DIST="$ROOT/examples/card_field_web/dist"
-HIRSEL="${HIRSEL:-$HOME/.local/share/hirsel-cargo/hirsel}"
-if [ ! -x "$HIRSEL" ]; then
-  HIRSEL="$(command -v hirsel)"
-fi
+HIRSEL="${HIRSEL:-hirsel}"
 
 rm -rf "$DIST"
 mkdir -p "$DIST/web/shaders" "$DIST/fonts"

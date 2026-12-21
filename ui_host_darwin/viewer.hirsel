@@ -10,46 +10,75 @@ pub fn enable(cap: Foreign[DarwinViewer], mut w: host.DarwinWindow) -> bool {
 
 pub fn open_in(w: host.DarwinWindow, key: u64, dialog_id: u32, index: u32) -> bool waits {
     let mut data: Bytes = list.new()
-    if !host.is_surface(w, key, "hirsel.pdf") && !host.is_surface(w, key, "hirsel.quicklook") { return false }
+    if !host.is_surface(w, key, "hirsel.pdf") && !host.is_surface(w, key, "hirsel.quicklook") {
+        return false
+    }
     wire.put_u32(mut data, dialog_id)
     wire.put_u32(mut data, index)
     host.surface_command(w, key, 2, data)
 }
 
 pub type Command = Clear | Next | Previous | Page(u32) | ZoomIn | ZoomOut | Fit | Query
+
 pub fn command(w: host.DarwinWindow, key: u64, cmd: Command) -> bool waits {
     let mut data: Bytes = list.new()
     let method: u32 = match cmd {
-        Clear => 4, Next => 5, Previous => 6,
-        Page(index) => { wire.put_u32(mut data, index); 7 },
-        ZoomIn => 8, ZoomOut => 9, Fit => 10, Query => 11,
+        Clear => 4,
+        Next => 5,
+        Previous => 6,
+        Page(index) => {
+            wire.put_u32(mut data, index);
+            7
+        },
+        ZoomIn => 8,
+        ZoomOut => 9,
+        Fit => 10,
+        Query => 11,
     }
-    if !host.is_surface(w, key, "hirsel.pdf") &&
-        !(method == 4 && host.is_surface(w, key, "hirsel.quicklook")) { return false }
+    if !host.is_surface(w, key, "hirsel.pdf")
+        && !(method == 4 && host.is_surface(w, key, "hirsel.quicklook")) {
+        return false
+    }
     host.surface_command(w, key, method, data)
 }
 
-pub type Position { index: u32, count: u32 }
+pub type Position {
+    index: u32,
+    count: u32
+}
+
 pub type Event = PageChanged(Position) | LinkRequested(String) | PrintRequested
 
 fn position(data: Bytes) -> Option[Position] noalloc {
-    if list.len(data) != 8 { return None }
+    if list.len(data) != 8 {
+        return None
+    }
     let mut at = 0u64
     let index = wire.get_u32(data, mut at)?
     let count = wire.get_u32(data, mut at)?
-    if index >= count { return None }
+    if index >= count {
+        return None
+    }
     Some(Position(index, count))
 }
 
 pub fn page(result: ui_core.desktop.PlatformResult) -> Option[Position] noalloc {
-    let PlatformSuccess(data) = result else { return None }
+    let PlatformSuccess(data) = result else {
+        return None
+    }
     position(data)
 }
 
 pub fn event(topic: u32, take data: Bytes) -> Option[Event] {
-    if topic == 1 { return Some(PageChanged(position(data)?)) }
-    if topic == 2 { return Some(LinkRequested(wire.decode_text(take data)?)) }
-    if topic == 3 && list.len(data) == 0 { return Some(PrintRequested) }
+    if topic == 1 {
+        return Some(PageChanged(position(data)?))
+    }
+    if topic == 2 {
+        return Some(LinkRequested(wire.decode_text(take data)?))
+    }
+    if topic == 3 && list.len(data) == 0 {
+        return Some(PrintRequested)
+    }
     None
 }
 
@@ -59,19 +88,34 @@ pub fn event(topic: u32, take data: Bytes) -> Option[Event] {
 pub opaque type DarwinOpenDocuments {}
 
 pub fn open_copy(cap: Foreign[DarwinOpenDocuments], name: String, data: Bytes) -> bool waits {
-    if !document_name(name) { return false }
+    if !document_name(name) {
+        return false
+    }
     external_native.open_copy(cap, string.as_bytes(name), data) == 1
 }
 
 pub fn document_name(name: String) -> bool {
-    if string.byte_len(name) > 232 || string.starts_with(name, ".") || string.trim(name) != name { return false }
-    let Some((stem, ext)) = string.rsplit_once(name, ".") else { return false }
-    if stem == "" || ext == "" { return false }
+    if string.byte_len(name) > 232 || string.starts_with(name, ".") || string.trim(name) != name {
+        return false
+    }
+    let Some((stem, ext)) = string.rsplit_once(name, ".") else {
+        return false
+    }
+    if stem == "" || ext == "" {
+        return false
+    }
     let mut at = 0u64
     while let Some((ch, next)) = string.next_scalar(name, at) {
         let c = char.to_u32(ch)
-        if c < 32 || c == 127 || ch == '/' || ch == '\\' || ch == ':' ||
-            (c >= 8234 && c <= 8238) || (c >= 8294 && c <= 8297) { return false }
+        if c < 32
+            || c == 127
+            || ch == '/'
+            || ch == '\\'
+            || ch == ':'
+            || (c >= 8234 && c <= 8238)
+            || (c >= 8294 && c <= 8297) {
+            return false
+        }
         at = next
     }
     true
@@ -83,14 +127,26 @@ pub opaque type DarwinPDFText {}
 // open a window or follow URLs. Run this operation on a worker. Locked,
 // encrypted and copy-restricted documents produce no text. Byte limits
 // apply to input and output, independently of any page's reported size.
-pub fn pdf_text(cap:Foreign[DarwinPDFText],document:Bytes,max_bytes:u64) -> Option[String] waits {
-    if max_bytes==0 || max_bytes>1048576 || list.len(document)>8388608 ||
-        !list.starts_with_at(document,0,b"%PDF-") { return None }
-    let mut buffer:Bytes=[]
-    list.fill(mut buffer,max_bytes,0u8)
-    let n=pdf_native.pdf_text(cap,document,mut buffer)
-    if n<=0 || int.unsigned_abs(n)>max_bytes { return None }
-    list.truncate(mut buffer,int.unsigned_abs(n))
-    if let Ok(take text)=string.from_utf8(take buffer) { return Some(take text) }
+pub fn pdf_text(
+    cap: Foreign[DarwinPDFText],
+    document: Bytes,
+    max_bytes: u64,
+) -> Option[String] waits {
+    if max_bytes == 0
+        || max_bytes > 1048576
+        || list.len(document) > 8388608
+        || !list.starts_with_at(document, 0, b"%PDF-") {
+        return None
+    }
+    let mut buffer: Bytes = []
+    list.fill(mut buffer, max_bytes, 0u8)
+    let n = pdf_native.pdf_text(cap, document, mut buffer)
+    if n <= 0 || int.unsigned_abs(n) > max_bytes {
+        return None
+    }
+    list.truncate(mut buffer, int.unsigned_abs(n))
+    if let Ok(take text) = string.from_utf8(take buffer) {
+        return Some(take text)
+    }
     None
 }

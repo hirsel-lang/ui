@@ -3,6 +3,7 @@
 pub opaque type DarwinAuthentication {}
 
 pub type Policy: key = BiometricsOnly | DeviceOwner | CompanionOnly | BiometricsOrCompanion
+
 pub type Biometry: key = NoBiometry | TouchId | FaceId | OpticId | OtherBiometry
 
 pub type Capabilities {
@@ -14,33 +15,59 @@ pub type Capabilities {
 }
 
 pub type Outcome: key =
-    Authenticated | AuthFailed | AuthCancelled | AuthInterrupted | AuthFallback
-    | NoPasscode | AuthUnavailable | NotEnrolled | LockedOut | NotInteractive
-    | AuthBusy | InvalidReason
+    Authenticated
+    | AuthFailed
+    | AuthCancelled
+    | AuthInterrupted
+    | AuthFallback
+    | NoPasscode
+    | AuthUnavailable
+    | NotEnrolled
+    | LockedOut
+    | NotInteractive
+    | AuthBusy
+    | InvalidReason
 
 pub fn capabilities(cap: Foreign[DarwinAuthentication]) -> Capabilities waits {
     let code = auth_native.capabilities(cap)
     let kind: Biometry = match code >> 8u32 {
-        0 => NoBiometry, 1 => TouchId, 2 => FaceId, 4 => OpticId, _ => OtherBiometry,
+        0 => NoBiometry,
+        1 => TouchId,
+        2 => FaceId,
+        4 => OpticId,
+        _ => OtherBiometry,
     }
     Capabilities(
-        biometry: kind, biometrics_available: (code & 1) != 0,
-        device_owner_available: (code & 2) != 0, companion_available: (code & 4) != 0,
+        biometry: kind,
+        biometrics_available: (code & 1) != 0,
+        device_owner_available: (code & 2) != 0,
+        companion_available: (code & 4) != 0,
         biometrics_or_companion_available: (code & 8) != 0,
     )
 }
 
-pub fn install(cap: Foreign[DarwinAuthentication], w: host.DarwinWindow, channel: u32) -> bool waits {
+pub fn install(
+    cap: Foreign[DarwinAuthentication],
+    w: host.DarwinWindow,
+    channel: u32,
+) -> bool waits {
     host.install_plugin(w, auth_native.register(cap), channel, b"")
 }
 
 // Supply a localized reason following a user action. Handle PlatformReply
 // for this channel and id. To stop the prompt use host.cancel_plugin_call.
 pub fn authenticate(
-    w: host.DarwinWindow, channel: u32, id: u32, policy: Policy, reason: String,
+    w: host.DarwinWindow,
+    channel: u32,
+    id: u32,
+    policy: Policy,
+    reason: String,
 ) -> bool waits {
     let method: u32 = match policy {
-        BiometricsOnly => 1, DeviceOwner => 2, CompanionOnly => 3, BiometricsOrCompanion => 4,
+        BiometricsOnly => 1,
+        DeviceOwner => 2,
+        CompanionOnly => 3,
+        BiometricsOrCompanion => 4,
     }
     host.call_plugin(w, channel, id, method, string.as_bytes(reason))
 }
@@ -49,7 +76,11 @@ pub fn authenticate(
 // malformed reply is ever interpreted as an authentication success.
 pub fn outcome(result: ui_core.desktop.PlatformResult) -> Outcome noalloc {
     match result {
-        PlatformSuccess(data) => if list.len(data) == 1 && data[0] == 1 { Authenticated } else { AuthFailed },
+        PlatformSuccess(data) => if list.len(data) == 1 && data[0] == 1 {
+            Authenticated
+        } else {
+            AuthFailed
+        },
         PlatformCancelled => AuthCancelled,
         PlatformError(code, details: _) => match code {
             2 | 9 => AuthCancelled,

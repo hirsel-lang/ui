@@ -3,7 +3,7 @@
 # Sets darwin_kit and creates a fresh stage directory for the caller.
 HIRSEL_BIN="$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$(command -v "$HIRSEL")")"
 darwin_kit="${HIRSEL_DARWIN_KIT:-$(dirname "$HIRSEL_BIN")/libexec/hirsel/darwin-foreign}"
-# A cargo-built toolchain ships no kit; the standalone installation's kit carries the same pins.
+# A compiler outside an installation ships no kit; the standalone installation's kit carries the same pins.
 if [ ! -x "$darwin_kit/darwin-cc" ] && [ -x "$HOME/.hirsel/current/libexec/hirsel/darwin-foreign/darwin-cc" ]; then
     darwin_kit="$HOME/.hirsel/current/libexec/hirsel/darwin-foreign"
 fi

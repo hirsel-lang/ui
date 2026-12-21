@@ -21,34 +21,64 @@ pub type Window[Msg] {
 pub type Error = Host(host.HostError) | InvalidMenus | Unavailable
 
 pub fn runtime(
-    windows: Foreign[host.DarwinWin], gpu: Foreign[host.DarwinGpu], text: Foreign[host.DarwinText],
+    windows: Foreign[host.DarwinWin],
+    gpu: Foreign[host.DarwinGpu],
+    text: Foreign[host.DarwinText],
 ) -> Runtime noalloc {
     Runtime(windows, gpu, text)
 }
 
 pub fn open[Msg](
-    rt: Runtime, title: String, options: host.WindowOptions,
+    rt: Runtime,
+    title: String,
+    options: host.WindowOptions,
 ) -> Result[Window[Msg], Error] waits {
     let win = match host.open_window_with_options(rt.windows, rt.gpu, title, options, []) {
         Ok(take w) => take w,
         Error(e) => return Error(Host(e)),
     }
     host.set_frame_ticks(win, false)
-    let w: f32 = float.from_int(if options.width == 0 { 800u32 } else { options.width })
-    let h: f32 = float.from_int(if options.height == 0 { 600u32 } else { options.height })
+    let w: f32 = float.from_int(
+        if options.width == 0 {
+            800u32
+        } else {
+            options.width
+        },
+    )
+    let h: f32 = float.from_int(
+        if options.height == 0 {
+            600u32
+        } else {
+            options.height
+        },
+    )
     let mut rr: ui_core.root.RenderRoot[Msg] = ui_core.root.root_new(w, h, host.scale_factor(win))
     ui_core.root.set_mac_keys(mut rr, true)
-    if let Some(info) = host.window_info(win) { ui_core.root.handle_window_focus(mut rr, info.focused) }
+    if let Some(info) = host.window_info(win) {
+        ui_core.root.handle_window_focus(mut rr, info.focused)
+    }
     let fonts = host.register_ui_fonts(rt.text, mut rr.fonts)
     ui_text.text.enable_emoji(mut rr.fonts)
     let settings = host.system_settings(win)
-    Ok(Window(win: take win, root: take rr, fonts, settings: take settings, text: rt.text,
-        bindings: list.new(), menu_data: [], ticking: false))
+    Ok(Window(
+        win: take win,
+        root: take rr,
+        fonts,
+        settings: take settings,
+        text: rt.text,
+        bindings: list.new(),
+        menu_data: [],
+        ticking: false,
+    ))
 }
 
-pub fn closed[Msg](w: Window[Msg]) -> bool noalloc { host.should_close(w.win) }
+pub fn closed[Msg](w: Window[Msg]) -> bool noalloc {
+    host.should_close(w.win)
+}
 
-pub fn close[Msg](mut w: Window[Msg]) noalloc { host.request_close(mut w.win) }
+pub fn close[Msg](mut w: Window[Msg]) noalloc {
+    host.request_close(mut w.win)
+}
 
 pub fn frames[Msg](mut w: Window[Msg], on: bool) waits {
     if w.ticking != on {
@@ -60,13 +90,20 @@ pub fn frames[Msg](mut w: Window[Msg], on: bool) waits {
 // Renderers may derive menus from state on each render. Only changes
 // cross the native boundary. Replace bindings even when the titles match.
 pub fn menus[Msg](
-    mut w: Window[Msg], take models: List[ui_core.actions.Menu[Msg]],
+    mut w: Window[Msg],
+    take models: List[ui_core.actions.Menu[Msg]],
 ) -> Result[(), Error] waits {
-    let Some(take bar) = ui_core.actions.compile(take models) else { return Error(InvalidMenus) }
+    let Some(take bar) = ui_core.actions.compile(take models) else {
+        return Error(InvalidMenus)
+    }
     let ui_core.actions.Bar(menus: take items, bindings: take bindings) = take bar
-    let Some(take data) = wire.encode_menus(items) else { return Error(InvalidMenus) }
+    let Some(take data) = wire.encode_menus(items) else {
+        return Error(InvalidMenus)
+    }
     if data != w.menu_data {
-        if !host.set_menu(w.win, items) { return Error(InvalidMenus) }
+        if !host.set_menu(w.win, items) {
+            return Error(InvalidMenus)
+        }
         w.menu_data = take data
     }
     w.bindings = take bindings
@@ -81,14 +118,17 @@ pub fn present[Msg](mut w: Window[Msg], background: ui_core.geom.Color) -> Resul
 }
 
 pub fn draw[Msg](
-    mut w: Window[Msg], take tree: ui_core.vnode.View[Msg], background: ui_core.geom.Color,
+    mut w: Window[Msg],
+    take tree: ui_core.vnode.View[Msg],
+    background: ui_core.geom.Color,
 ) -> Result[(), Error] waits {
     ui_core.root.set_view(mut w.root, take tree)
     present(mut w, background)
 }
 
 fn route[Msg: plain](
-    mut w: Window[Msg], take events: List[ui_core.root.RenderRootSignal[Msg]],
+    mut w: Window[Msg],
+    take events: List[ui_core.root.RenderRootSignal[Msg]],
 ) -> List[ui_core.root.RenderRootSignal[Msg]] waits {
     let mut result: List[ui_core.root.RenderRootSignal[Msg]] = list.new()
     for take event in take events {
@@ -114,7 +154,8 @@ fn route[Msg: plain](
 // A window-specific action arrives as the same SigAction as its toolbar
 // button. Open/Save selections must be claimed before the next poll.
 pub fn events[Msg: plain](
-    mut w: Window[Msg], wait_ms: Option[u32],
+    mut w: Window[Msg],
+    wait_ms: Option[u32],
 ) -> (bool, List[ui_core.root.RenderRootSignal[Msg]]) waits {
     let (dirty, take batch) = match wait_ms {
         Some(ms) => host.pump_app(mut w.win, mut w.root, ms),
@@ -133,38 +174,69 @@ pub fn pending[Msg: plain](mut w: Window[Msg]) -> List[ui_core.root.RenderRootSi
 // Keep the unprocessed tail of an AppKit poll in the window's event buffer.
 // Present the new view between turns, before the next key is dispatched.
 // Use one cursor per window and do not interleave events() with input_turn().
-pub type InputCursor { next:u64, count:u64 }
-pub fn input_cursor() -> InputCursor noalloc { InputCursor(next:0,count:0) }
+pub type InputCursor {
+    next: u64,
+    count: u64
+}
 
-fn needs_view[Msg](events:List[ui_core.root.RenderRootSignal[Msg]]) -> bool {
+pub fn input_cursor() -> InputCursor noalloc {
+    InputCursor(next: 0, count: 0)
+}
+
+fn needs_view[Msg](events: List[ui_core.root.RenderRootSignal[Msg]]) -> bool {
     for event in events {
         match event {
-            SigAction(_) | SigKeyAction(_) | SigKey(..) | SigEscape | SigTextChanged(..) |
-            SigDesktop(MenuAction(_)) | SigDesktop(DialogFinished(..)) | SigNotifyClick(_) |
-            SigDesktop(OpenUrl(_)) | SigDesktop(OpenFiles(_)) | SigPointerDragEnd(..) =>return true,
-            _=>{},
+            SigAction(_)
+                | SigKeyAction(_)
+                | SigKey(..)
+                | SigEscape
+                | SigTextChanged(..)
+                | SigDesktop(MenuAction(_))
+                | SigDesktop(DialogFinished(..))
+                | SigNotifyClick(_)
+                | SigDesktop(OpenUrl(_))
+                | SigDesktop(OpenFiles(_))
+                | SigPointerDragEnd(..) => return true,
+            _ => {},
         }
     }
     false
 }
 
-pub fn input_turn[Msg:plain](
-    mut w:Window[Msg],mut cursor:InputCursor,wait_ms:u32,
-) -> (bool,List[ui_core.root.RenderRootSignal[Msg]]) waits {
-    let mut batch=host.drain_app_signals(mut w.win,mut w.root)
-    if needs_view(batch) { return (true,route(mut w,take batch)) }
-    if cursor.next>=cursor.count {
-        cursor.count=host.poll(mut w.win,if list.len(batch)==0 { wait_ms } else { 0u32 })
-        cursor.next=0
+pub fn input_turn[Msg: plain](
+    mut w: Window[Msg],
+    mut cursor: InputCursor,
+    wait_ms: u32,
+) -> (bool, List[ui_core.root.RenderRootSignal[Msg]]) waits {
+    let mut batch = host.drain_app_signals(mut w.win, mut w.root)
+    if needs_view(batch) {
+        return (true, route(mut w, take batch))
     }
-    let mut dirty=false
-    while cursor.next<cursor.count {
-        if host.dispatch(mut w.win,mut w.root,cursor.next) { dirty=true }
-        cursor.next+=1
-        let more=host.drain_app_signals(mut w.win,mut w.root)
-        let pause=needs_view(more)
-        for take event in take more { list.push(mut batch,take event) }
-        if pause { break }
+    if cursor.next >= cursor.count {
+        cursor.count = host.poll(
+            mut w.win,
+            if list.len(batch) == 0 {
+                wait_ms
+            } else {
+                0u32
+            },
+        )
+        cursor.next = 0
     }
-    (dirty,route(mut w,take batch))
+    let mut dirty = false
+    while cursor.next < cursor.count {
+        if host.dispatch(mut w.win, mut w.root, cursor.next) {
+            dirty = true
+        }
+        cursor.next += 1
+        let more = host.drain_app_signals(mut w.win, mut w.root)
+        let pause = needs_view(more)
+        for take event in take more {
+            list.push(mut batch, take event)
+        }
+        if pause {
+            break
+        }
+    }
+    (dirty, route(mut w, take batch))
 }

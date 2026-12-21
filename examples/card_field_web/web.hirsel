@@ -22,9 +22,9 @@ pub type WebCards {
 
 pub fn open(width: f32, height: f32, scale: f32) -> WebCards {
     let host = ui_host_web.protocol.host_new(width, height, scale, "Card Field")
-    let mut sess: ui_core.app.AppSession[cards.canvas.CanvasMsg] = ui_core.app.session_new(
-        host.width, host.height, host.scale,
-    )
+    let mut sess: ui_core.app.AppSession[
+        cards.canvas.CanvasMsg,
+    ] = ui_core.app.session_new(host.width, host.height, host.scale)
     // Painter's-order GPU rendering (WebGPU/WebGL2) uses instance_index depth directly.
     sess.root.scene.track_draw_order = false
     let mut canvas = cards.canvas.canvas_new(host.width, host.height, host.scale, 0.0f64)
@@ -104,7 +104,9 @@ pub fn step(
     app.dirty = false
 
     // dispatch_event has already applied a resize to the host and the root.
-    if float.to_bits32(app.host.width) != float.to_bits32(app.canvas.view_w) || float.to_bits32(app.host.height) != float.to_bits32(app.canvas.view_h) || float.to_bits32(app.host.scale) != float.to_bits32(app.canvas.scale) {
+    if float.to_bits32(app.host.width) != float.to_bits32(app.canvas.view_w)
+        || float.to_bits32(app.host.height) != float.to_bits32(app.canvas.view_h)
+        || float.to_bits32(app.host.scale) != float.to_bits32(app.canvas.scale) {
         cards.canvas.resize(mut app.canvas, app.host.width, app.host.height, app.host.scale)
         rebuild = true
     }
@@ -115,13 +117,23 @@ pub fn step(
     let sigs = ui_core.root.drain_signals(mut app.sess.root)
     for take s in take sigs {
         match take s {
-            SigWheel(turn) => { cards.canvas.on_wheel(mut app.canvas, turn.x, turn.y, turn.dy, at) },
-            SigPointerDrag(d) => { cards.canvas.on_drag(mut app.canvas, d.x, d.y, d.dx, d.dy, at) },
-            SigPointerDragEnd(key: _, cancelled: gone) => { cards.canvas.on_drag_end(mut app.canvas, gone, at) },
-            SigKeyAction(aid) => {
-                if ui_core.app.handle_builtin_key_action(mut app.sess, aid) { rebuild = true }
+            SigWheel(turn) => {
+                cards.canvas.on_wheel(mut app.canvas, turn.x, turn.y, turn.dy, at)
             },
-            take other => { ui_host_web.protocol.handle_host_signal(mut app.host, take other) },
+            SigPointerDrag(d) => {
+                cards.canvas.on_drag(mut app.canvas, d.x, d.y, d.dx, d.dy, at)
+            },
+            SigPointerDragEnd(key: _, cancelled: gone) => {
+                cards.canvas.on_drag_end(mut app.canvas, gone, at)
+            },
+            SigKeyAction(aid) => {
+                if ui_core.app.handle_builtin_key_action(mut app.sess, aid) {
+                    rebuild = true
+                }
+            },
+            take other => {
+                ui_host_web.protocol.handle_host_signal(mut app.host, take other)
+            },
         }
     }
 
@@ -130,18 +142,38 @@ pub fn step(
 
     let n_cards = cards.canvas.cards_in_view(app.canvas)
     let shared = cards.canvas.is_shared(app.canvas)
-    if n_cards != app.shown_cards || app.sess.meter.fps != app.shown_fps || shared != app.shown_shared { rebuild = true }
+    if n_cards != app.shown_cards
+        || app.sess.meter.fps != app.shown_fps
+        || shared != app.shown_shared {
+        rebuild = true
+    }
     if rebuild {
         app.shown_cards = n_cards
         app.shown_fps = app.sess.meter.fps
         app.shown_shared = shared
-        ui_core.app.set_view(mut app.sess, app.text_font, cards.canvas.overlay_view(app.canvas, app.text_font, app.shown_cards, app.shown_fps))
+        ui_core.app.set_view(
+            mut app.sess,
+            app.text_font,
+            cards.canvas.overlay_view(app.canvas, app.text_font, app.shown_cards, app.shown_fps),
+        )
     }
 
     // Every card moves all the time: each step renders, and asks for the next frame.
-    let mut frame = ui_host_web.protocol.build_frame(mut app.host, mut app.sess.root, ui_core.geom.hex(0x090B14), true, true)
+    let mut frame = ui_host_web.protocol.build_frame(
+        mut app.host,
+        mut app.sess.root,
+        ui_core.geom.hex(0x090B14),
+        true,
+        true,
+    )
     let now_ns_res: Result[u64, FloatError] = float.to_int(float.round(now_ms * 1000000.0))
-    let _ = ui_core.app.record_presented_frame(mut app.sess, match now_ns_res { Ok(v) => v, Error(_) => 0u64 })
+    let _ = ui_core.app.record_presented_frame(
+        mut app.sess,
+        match now_ns_res {
+            Ok(v) => v,
+            Error(_) => 0u64
+        },
+    )
 
     let pending = ui_core.root.drain_signals(mut app.sess.root)
     for take s in take pending {
@@ -187,7 +219,11 @@ fn the_page_carries_messages_between_the_module_and_the_store() -> Result[(), ()
     let _ = step(mut app, take none, 100.0)
     let mut store = cards.sync.fresh(0u64)
     sync_opened(mut app)
-    sync_in(mut app, cards.sync.encode_server(Welcome(you: 7, now_ms: 900000, state: clone(store))), 110.0)
+    sync_in(
+        mut app,
+        cards.sync.encode_server(Welcome(you: 7, now_ms: 900000, state: clone(store))),
+        110.0,
+    )
     assert(cards.canvas.is_shared(app.canvas))
 
     // A wheel turn here becomes one operation for the store.
@@ -202,7 +238,19 @@ fn the_page_carries_messages_between_the_module_and_the_store() -> Result[(), ()
         if let Some(Do(seq, op)) = cards.sync.decode_client(f) {
             ops += 1
             assert(cards.sync.apply(mut store, op, 900.0f64))
-            sync_in(mut app, cards.sync.encode_server(Applied(by: 7, seq: seq, revision: store.revision, op: op, now_s: 900.0f64)), 130.0)
+            sync_in(
+                mut app,
+                cards
+                    .sync
+                    .encode_server(Applied(
+                    by: 7,
+                    seq: seq,
+                    revision: store.revision,
+                    op: op,
+                    now_s: 900.0f64,
+                )),
+                130.0,
+            )
         }
     }
     assert(ops == 1)
@@ -210,7 +258,19 @@ fn the_page_carries_messages_between_the_module_and_the_store() -> Result[(), ()
     assert(list.len(app.canvas.link.pending) == 0)
 
     // A message that skips a revision is refused, and the page is told to reconnect.
-    sync_in(mut app, cards.sync.encode_server(Applied(by: 3, seq: 1, revision: store.revision + 5, op: Pan(dx: 1.0, dy: 0.0), now_s: 901.0f64)), 140.0)
+    sync_in(
+        mut app,
+        cards
+            .sync
+            .encode_server(Applied(
+            by: 3,
+            seq: 1,
+            revision: store.revision + 5,
+            op: Pan(dx: 1.0, dy: 0.0),
+            now_s: 901.0f64,
+        )),
+        140.0,
+    )
     let (broken_now, _) = sync_out(mut app)
     assert(broken_now && !cards.canvas.is_shared(app.canvas))
     Ok(())

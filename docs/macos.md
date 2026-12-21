@@ -206,7 +206,7 @@ Pyra writes `CFBundleURLTypes` and `CFBundleDocumentTypes` with an alternate vie
 See [macOS verification](macos-verification.md) for the combined run, image comparisons and opt-in signed tests.
 
 ```sh
-hirsel test --workspace . -j 1
+hirsel test --workspace . --all -j 1
 ./ui_host_darwin/native/test-desktop.sh
 ./ui_host_darwin/native/test-text.sh
 ./ui_host_darwin/native/test-services.sh

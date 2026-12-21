@@ -3,10 +3,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 DIST="$ROOT/examples/workbench_web/dist"
-HIRSEL="${HIRSEL:-/home/gm/.local/share/hirsel-cargo/hirsel}"
-if [ ! -x "$HIRSEL" ]; then
-  HIRSEL="$(command -v hirsel)"
-fi
+HIRSEL="${HIRSEL:-hirsel}"
 
 rm -rf "$DIST"
 mkdir -p "$DIST/web/shaders" "$DIST/fonts"

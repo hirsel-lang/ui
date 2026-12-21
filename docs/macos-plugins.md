@@ -316,7 +316,7 @@ python3 ui_host_darwin/native/pin-archives.py
 ./ui_login_darwin/native/build.sh
 ./ui_apple_darwin/native/build.sh
 
-hirsel test --workspace . -j 1
+hirsel test --workspace . --all -j 1
 ./ui_host_darwin/native/test-desktop.sh
 # Optional GPU resource validation, then instrument the C sources.
 MTL_DEBUG_LAYER=1 MTL_DEBUG_LAYER_ERROR_MODE=assert ./ui_host_darwin/native/test-desktop.sh

@@ -109,7 +109,7 @@ The C [adapter archives](../ui_apple_darwin/native) remain pinned, one per grant
 The Apple-only build rejects library constructors and Objective-C load hooks. The Google build links [locked Swift packages](../ui_apple_darwin/host/google/Package.resolved), includes their resource bundles and licenses, and checks their launch hooks. Two GTMSessionFetcher classes register background transfer handling when the app loads, before any Hirsel plugin call. Select the Google profile only in an app that accepts this SDK behavior. Review the SDK and its privacy manifests for your distribution.
 
 ```sh
-hirsel test ui_apple_darwin -j 1
+hirsel test ui_apple_darwin --all -j 1
 ./ui_apple_darwin/tests/test-services.sh
 ./ui_apple_darwin/tests/test-services.sh --with-photo-library
 # Fetches the pinned Google SDK and its dependencies.

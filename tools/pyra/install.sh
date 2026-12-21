@@ -33,7 +33,7 @@ if [ -n "$APPLE_SERVICES" ]; then
     apple_features "$APPLE_SERVICES"
 fi
 if { "$WITH_PHOTOS" || [ -n "$APPLE_SERVICES" ]; } && ! "$WITH_GOOGLE"; then WITH_SWIFT=true; fi
-HIRSEL="${HIRSEL:-$(command -v hirsel || echo "$HOME/.local/share/hirsel-cargo/hirsel")}"
+HIRSEL="${HIRSEL:-hirsel}"
 real() { python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$1"; }
 sha() { shasum -a 256 "$1" | awk '{print $1}'; }
 

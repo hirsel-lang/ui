@@ -2,49 +2,78 @@
 // the Hirsel subdirectory of its support or cache directory. macOS can
 // discard cache files. Use document for items chosen by the user.
 pub opaque type DarwinStorage {}
+
 pub type Area = Support | Cache
+
 pub type StorageError = InvalidName | Unavailable | TooLarge | Changed
 
 fn kind(area: Area) -> u32 noalloc {
-    match area { Support => 14, Cache => 13 }
+    match area {
+        Support => 14,
+        Cache => 13
+    }
 }
 
 fn failure(status: i64) -> StorageError noalloc {
-    if status == -2 { return InvalidName }
-    if status == -3 { return TooLarge }
-    if status == -4 { return Changed }
+    if status == -2 {
+        return InvalidName
+    }
+    if status == -3 {
+        return TooLarge
+    }
+    if status == -4 {
+        return Changed
+    }
     Unavailable
 }
 
 // Names are nonempty UTF-8 filenames up to 255 bytes without a leading
 // dot, slash, colon or NUL. The underlying filesystem's case rules apply.
 fn collect(
-    cap: Foreign[DarwinStorage], area: Area, name: String, limit: u64,
+    cap: Foreign[DarwinStorage],
+    area: Area,
+    name: String,
+    limit: u64,
 ) -> Result[Option[Bytes], StorageError] waits {
     let mut dst: Bytes = list.new()
     let size = storage_native.read(cap, kind(area), string.as_bytes(name), mut dst)
-    if size == -5 { return Ok(None) }
-    if size < 0 { return Error(failure(size)) }
-    if int.unsigned_abs(size) > limit { return Error(TooLarge) }
+    if size == -5 {
+        return Ok(None)
+    }
+    if size < 0 {
+        return Error(failure(size))
+    }
+    if int.unsigned_abs(size) > limit {
+        return Error(TooLarge)
+    }
     if size > 0 {
         list.fill(mut dst, int.unsigned_abs(size), 0u8)
         let actual = storage_native.read(cap, kind(area), string.as_bytes(name), mut dst)
-        if actual != size { return Error(Changed) }
+        if actual != size {
+            return Error(Changed)
+        }
     }
     Ok(Some(take dst))
 }
 
 // A missing file is Ok(None). Single reads and writes have a 64 MiB ceiling.
 pub fn read(
-    cap: Foreign[DarwinStorage], area: Area, name: String, max_bytes: u64,
+    cap: Foreign[DarwinStorage],
+    area: Area,
+    name: String,
+    max_bytes: u64,
 ) -> Result[Option[Bytes], StorageError] waits {
-    if name == "" { return Error(InvalidName) }
+    if name == "" {
+        return Error(InvalidName)
+    }
     collect(cap, area, name, max_bytes)
 }
 
 // Enumerate regular, single-link files in filesystem order.
 pub fn names(cap: Foreign[DarwinStorage], area: Area) -> Result[List[String], StorageError] waits {
-    let Some(take raw) = collect(cap, area, "", 1048576)? else { return Ok(list.new()) }
+    let Some(take raw) = collect(cap, area, "", 1048576)? else {
+        return Ok(list.new())
+    }
     match wire.decode_strings(raw) {
         Some(take items) => Ok(take items),
         None => Error(Unavailable),
@@ -54,17 +83,28 @@ pub fn names(cap: Foreign[DarwinStorage], area: Area) -> Result[List[String], St
 // Create the app directory as needed and atomically replace an existing
 // file. Completion means the rename succeeded, without a durability fence.
 pub fn write(
-    cap: Foreign[DarwinStorage], area: Area, name: String, data: Bytes,
+    cap: Foreign[DarwinStorage],
+    area: Area,
+    name: String,
+    data: Bytes,
 ) -> Result[(), StorageError] waits {
     let status = storage_native.write(cap, kind(area), string.as_bytes(name), data)
-    if status < 0 { return Error(failure(status)) }
+    if status < 0 {
+        return Error(failure(status))
+    }
     Ok(())
 }
 
 // Removing an absent item succeeds.
-pub fn remove(cap: Foreign[DarwinStorage], area: Area, name: String) -> Result[(), StorageError] waits {
+pub fn remove(
+    cap: Foreign[DarwinStorage],
+    area: Area,
+    name: String,
+) -> Result[(), StorageError] waits {
     let status = storage_native.remove(cap, kind(area), string.as_bytes(name))
-    if status < 0 && status != -5 { return Error(failure(status)) }
+    if status < 0 && status != -5 {
+        return Error(failure(status))
+    }
     Ok(())
 }
 
@@ -72,25 +112,38 @@ pub fn remove(cap: Foreign[DarwinStorage], area: Area, name: String) -> Result[(
 // directory afterwards. Changed means the directory sync failed after
 // the rename. Other errors leave the previous file in place.
 pub fn commit(
-    cap: Foreign[DarwinStorage], area: Area, name: String, data: Bytes,
+    cap: Foreign[DarwinStorage],
+    area: Area,
+    name: String,
+    data: Bytes,
 ) -> Result[(), StorageError] waits {
     let status = storage_native.commit(cap, kind(area), string.as_bytes(name), data)
-    if status < 0 { return Error(failure(status)) }
+    if status < 0 {
+        return Error(failure(status))
+    }
     Ok(())
 }
 
-pub opaque type Lease { number: i64 }
+pub opaque type Lease {
+    number: i64
+}
 
 // Non-blocking, advisory single-writer lease for an app-defined name (up
 // to 249 bytes). Cooperating processes use the same area and name. The
 // lease remains held until explicitly released or the process exits.
 // Ok(None) means another writer owns it. Replacing the data is safe.
 pub fn acquire(
-    cap: Foreign[DarwinStorage], area: Area, name: String,
+    cap: Foreign[DarwinStorage],
+    area: Area,
+    name: String,
 ) -> Result[Option[Lease], StorageError] waits {
     let number = storage_native.acquire(cap, kind(area), string.as_bytes(name))
-    if number < 0 { return Error(failure(number)) }
-    if number == 0 { return Ok(None) }
+    if number < 0 {
+        return Error(failure(number))
+    }
+    if number == 0 {
+        return Ok(None)
+    }
     Ok(Some(Lease(number)))
 }
 
@@ -102,32 +155,66 @@ pub fn release(cap: Foreign[DarwinStorage], take lease: Lease) waits {
 // snippets) separately from private app files. The collection and file
 // are both single components, subject to the same checks as read().
 fn folder_data(
-    cap: Foreign[DarwinStorage], area: Area, folder: String, name: String, limit: u64,
+    cap: Foreign[DarwinStorage],
+    area: Area,
+    folder: String,
+    name: String,
+    limit: u64,
 ) -> Result[Option[Bytes], StorageError] waits {
     let mut dst: Bytes = []
-    let size = storage_native.folder_read(cap, kind(area), string.as_bytes(folder), string.as_bytes(name), mut dst)
-    if size == -5 { return Ok(None) }
-    if size < 0 { return Error(failure(size)) }
-    if int.unsigned_abs(size) > limit { return Error(TooLarge) }
+    let size = storage_native.folder_read(
+        cap,
+        kind(area),
+        string.as_bytes(folder),
+        string.as_bytes(name),
+        mut dst,
+    )
+    if size == -5 {
+        return Ok(None)
+    }
+    if size < 0 {
+        return Error(failure(size))
+    }
+    if int.unsigned_abs(size) > limit {
+        return Error(TooLarge)
+    }
     if size > 0 {
         list.fill(mut dst, int.unsigned_abs(size), 0u8)
-        let actual = storage_native.folder_read(cap, kind(area), string.as_bytes(folder), string.as_bytes(name), mut dst)
-        if actual != size { return Error(Changed) }
+        let actual = storage_native.folder_read(
+            cap,
+            kind(area),
+            string.as_bytes(folder),
+            string.as_bytes(name),
+            mut dst,
+        )
+        if actual != size {
+            return Error(Changed)
+        }
     }
     Ok(Some(take dst))
 }
 
 pub fn read_in_folder(
-    cap: Foreign[DarwinStorage], area: Area, folder: String, name: String, max_bytes: u64,
+    cap: Foreign[DarwinStorage],
+    area: Area,
+    folder: String,
+    name: String,
+    max_bytes: u64,
 ) -> Result[Option[Bytes], StorageError] waits {
-    if name == "" { return Error(InvalidName) }
+    if name == "" {
+        return Error(InvalidName)
+    }
     folder_data(cap, area, folder, name, max_bytes)
 }
 
 pub fn folder_names(
-    cap: Foreign[DarwinStorage], area: Area, folder: String,
+    cap: Foreign[DarwinStorage],
+    area: Area,
+    folder: String,
 ) -> Result[List[String], StorageError] waits {
-    let Some(take raw) = folder_data(cap, area, folder, "", 1048576)? else { return Ok([]) }
+    let Some(take raw) = folder_data(cap, area, folder, "", 1048576)? else {
+        return Ok([])
+    }
     match wire.decode_strings(raw) {
         Some(take names) => Ok(take names),
         None => Error(Unavailable),
@@ -137,40 +224,71 @@ pub fn folder_names(
 // A cheap change hint for small collections. Re-read files after it
 // changes. Never use as a content hash or authorization decision.
 pub fn folder_revision(
-    cap: Foreign[DarwinStorage], area: Area, folder: String,
+    cap: Foreign[DarwinStorage],
+    area: Area,
+    folder: String,
 ) -> Result[u64, StorageError] waits {
     let stamp = storage_native.folder_revision(cap, kind(area), string.as_bytes(folder))
-    if stamp == -5 { return Ok(0) }
-    if stamp < 0 { return Error(failure(stamp)) }
+    if stamp == -5 {
+        return Ok(0)
+    }
+    if stamp < 0 {
+        return Error(failure(stamp))
+    }
     Ok(int.unsigned_abs(stamp))
 }
 
 pub fn ensure_folder(
-    cap: Foreign[DarwinStorage], area: Area, folder: String,
+    cap: Foreign[DarwinStorage],
+    area: Area,
+    folder: String,
 ) -> Result[(), StorageError] waits {
     let rc = storage_native.folder_create(cap, kind(area), string.as_bytes(folder), b"", b"")
-    if rc < 0 { return Error(failure(rc)) }
+    if rc < 0 {
+        return Error(failure(rc))
+    }
     Ok(())
 }
 
 // Publish a file atomically only if the name is free. Ok(false) means
 // the file already exists. The original is never replaced.
 pub fn create_in_folder(
-    cap: Foreign[DarwinStorage], area: Area, folder: String, name: String, data: Bytes,
+    cap: Foreign[DarwinStorage],
+    area: Area,
+    folder: String,
+    name: String,
+    data: Bytes,
 ) -> Result[bool, StorageError] waits {
-    if name == "" { return Error(InvalidName) }
-    let rc = storage_native.folder_create(cap, kind(area), string.as_bytes(folder), string.as_bytes(name), data)
-    if rc == -4 { return Ok(false) }
-    if rc < 0 { return Error(failure(rc)) }
+    if name == "" {
+        return Error(InvalidName)
+    }
+    let rc = storage_native.folder_create(
+        cap,
+        kind(area),
+        string.as_bytes(folder),
+        string.as_bytes(name),
+        data,
+    )
+    if rc == -4 {
+        return Ok(false)
+    }
+    if rc < 0 {
+        return Error(failure(rc))
+    }
     Ok(true)
 }
 
 // Reveal an existing collection in Finder, optionally with one file
 // selected. Requires the document handoff grant. Never opens a file.
 pub fn reveal(
-    cap: Foreign[viewer.DarwinOpenDocuments], area: Area, folder: String, name: String,
+    cap: Foreign[viewer.DarwinOpenDocuments],
+    area: Area,
+    folder: String,
+    name: String,
 ) -> Result[(), StorageError] waits {
     let rc = external_native.reveal(cap, kind(area), string.as_bytes(folder), string.as_bytes(name))
-    if rc < 0 { return Error(failure(rc)) }
+    if rc < 0 {
+        return Error(failure(rc))
+    }
     Ok(())
 }

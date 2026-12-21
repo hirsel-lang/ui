@@ -29,22 +29,15 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y clang llvm lld zstd libwayland-dev libxkbcommon-dev libvulkan-dev mesa-vulkan-drivers vulkan-tools fonts-liberation fonts-noto-mono
 
-      - name: Install pinned Hirsel Linux release
+      - uses: hirsel-lang/.github/.github/actions/setup-hirsel-direct@92df2e6c97a36c79b483ebb8fa65a60a5d415e88
+      - id: store
+        uses: hirsel-lang/.github/.github/actions/hirsel-package-store@92df2e6c97a36c79b483ebb8fa65a60a5d415e88
+      - name: Select the installed Hirsel executable
         env:
-          HIRSEL_TAG: v0.5.2-pre
-          HIRSEL_SHA256: 3bdfd6aced7f121c259199efb7ca9ed4bca1fdc0d4c52568e412e76272d48103
+          PACKAGE_STORE: ${{ steps.store.outputs.path }}
         run: |
-          cd "$RUNNER_TEMP"
-          archive="hirsel-$HIRSEL_TAG-x86_64-unknown-linux-gnu.tar.gz"
-          curl --fail --location --silent --show-error --retry 3 \
-            "https://github.com/hirsel-lang/hirsel/releases/download/$HIRSEL_TAG/$archive" -o "$archive"
-          echo "$HIRSEL_SHA256  $archive" | sha256sum --check -
-          mkdir hirsel
-          tar -xzf "$archive" -C hirsel
-          rm "$archive"
-          "$RUNNER_TEMP/hirsel/hirsel" --version
-          echo "$RUNNER_TEMP/hirsel" >> "$GITHUB_PATH"
-          echo "HIRSEL=$RUNNER_TEMP/hirsel/hirsel" >> "$GITHUB_ENV"
+          printf 'HIRSEL=%s\n' "$(command -v hirsel)" >> "$GITHUB_ENV"
+          printf 'PACKAGE_STORE=%s\n' "$PACKAGE_STORE" >> "$GITHUB_ENV"
 
       - name: Cache naga-cli
         uses: actions/cache@v4
@@ -67,12 +60,12 @@ jobs:
       - name: Rebuild Linux native host archives and check FFI-3 admission
         run: |
           ./ui_host_linux/native/build.sh
-          hirsel check ui_host_linux
+          hirsel check ui_host_linux --frozen --package-store "$PACKAGE_STORE"
 
       - name: Run workspace tests (fresh + cached reuse check)
         run: |
-          hirsel test --workspace .
-          hirsel test --workspace .
+          hirsel test --workspace . --all --frozen --package-store "$PACKAGE_STORE" --grant Fs --grant Tasks
+          hirsel test --workspace . --all --frozen --package-store "$PACKAGE_STORE" --grant Fs --grant Tasks
 
       - name: Run differential Vulkan (lavapipe) vs CPU golden test
         run: |
@@ -81,7 +74,7 @@ jobs:
           LVP_ICD=$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit 2>/dev/null || true)
           echo "Detected lavapipe ICD: ${LVP_ICD:-none}"
           vulkaninfo --summary || true
-          hirsel build --release -o out/gpu_diff examples/gpu_diff
+          hirsel build examples/gpu_diff --release --frozen --package-store "$PACKAGE_STORE" -o out/gpu_diff
           set +e
           if [ -n "$LVP_ICD" ]; then
             VK_LOADER_DEBUG=error,warn VK_DRIVER_FILES="$LVP_ICD" VK_ICD_FILENAMES="$LVP_ICD" ./out/gpu_diff
@@ -96,14 +89,14 @@ jobs:
 
       - name: Run performance stress benchmarks
         run: |
-          hirsel build --release -o out/bench examples/bench
+          hirsel build examples/bench --release --frozen --package-store "$PACKAGE_STORE" -o out/bench
           ./out/bench
           cat out/bench_report.txt
 
       - name: Build Linux desktop examples and run headless workbench smoke render
         run: |
-          hirsel build --release -o out/demo_linux examples/demo_linux
-          hirsel build --release -o out/workbench examples/workbench
+          hirsel build examples/demo_linux --release --frozen --package-store "$PACKAGE_STORE" -o out/demo_linux
+          hirsel build examples/workbench --release --frozen --package-store "$PACKAGE_STORE" -o out/workbench
           ./out/workbench
           test -s out/workbench.png
 
