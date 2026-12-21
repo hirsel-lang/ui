@@ -44,75 +44,155 @@ pub type Request {
     register: bool,
 }
 
+pub type ArgError = Refused(String) | Rule(String)
+
+type Line {
+    spec: cli.Spec,
+    build: cli.Cmd,
+    run: cli.Cmd,
+    describe: cli.Cmd,
+    help: cli.Cmd,
+    version: cli.Cmd,
+    build_dir: cli.Arg,
+    run_dir: cli.Arg,
+    describe_dir: cli.Arg,
+    release: cli.Switch,
+    no_sign: cli.Switch,
+    no_register: cli.Switch,
+    preview: cli.Switch,
+    archive: cli.Switch,
+}
+
+fn line() -> Line {
+    let mut s = cli.spec("pyra", "build and package apps of the Hirsel UI framework")
+    let top = cli.root(s)
+    let release = cli.switch(mut s, top, "release", None, "Build with optimizations")
+    cli.global(mut s)
+    let no_sign = cli.switch(mut s, top, "no-sign", None, "Leave the bundle unsigned")
+    cli.global(mut s)
+    let no_register = cli.switch(
+        mut s,
+        top,
+        "no-register",
+        None,
+        "Skip macOS Launch Services registration",
+    )
+    cli.global(mut s)
+    let build = cli.sub(mut s, top, "build", "Compile the package in DIR and bundle it")
+    let build_dir = cli.arg(
+        mut s,
+        build,
+        "DIR",
+        "The app package; the current directory by default",
+        false,
+    )
+    let preview = cli.switch(mut s, build, "preview", None, "Stage a private signed preview")
+    let archive = cli.switch(mut s, build, "archive", None, "Stage a signed release to distribute")
+    let run = cli.sub(mut s, top, "run", "Build, then open the bundle")
+    let run_dir = cli.arg(
+        mut s,
+        run,
+        "DIR",
+        "The app package; the current directory by default",
+        false,
+    )
+    let describe = cli.sub(mut s, top, "describe", "Print the parsed app configuration as a plist")
+    let describe_dir = cli.arg(
+        mut s,
+        describe,
+        "DIR",
+        "The app package; the current directory by default",
+        false,
+    )
+    let help = cli.sub(mut s, top, "help", "Show this text")
+    let version = cli.sub(mut s, top, "version", "Show pyra's version")
+    Line(
+        spec: take s,
+        build: build,
+        run: run,
+        describe: describe,
+        help: help,
+        version: version,
+        build_dir: build_dir,
+        run_dir: run_dir,
+        describe_dir: describe_dir,
+        release: release,
+        no_sign: no_sign,
+        no_register: no_register,
+        preview: preview,
+        archive: archive,
+    )
+}
+
+fn dir_of(m: cli.Matches, h: cli.Arg) -> String {
+    match cli.arg_of(m, h) {
+        Some(d) => clean_dir(d),
+        None => string.new(),
+    }
+}
+
 // `words` are the arguments after `pyra`.
-pub fn parse_args(words: List[String]) -> Result[Request, String] {
-    let mut req = Request(
-        command: Help,
+pub fn parse_args(words: List[String]) -> Result[Request, ArgError] {
+    let l = line()
+    let m = match cli.parse_words(l.spec, words, None, 1) {
+        Run(take m) => take m,
+        Help(_) => return Ok(request(Help)),
+        Version => return Ok(request(Version)),
+        Failed(f) => return Error(Refused(cli.report(l.spec, f))),
+    }
+    let mut req = match cli.command_of(m, cli.root(l.spec)) {
+        Some(c) if c == l.build => {
+            let mut r = request(Build)
+            r.dir = dir_of(m, l.build_dir)
+            take r
+        },
+        Some(c) if c == l.run => {
+            let mut r = request(Run)
+            r.dir = dir_of(m, l.run_dir)
+            take r
+        },
+        Some(c) if c == l.describe => {
+            let mut r = request(Describe)
+            r.dir = dir_of(m, l.describe_dir)
+            take r
+        },
+        Some(c) if c == l.version => request(Version),
+        _ => request(Help),
+    }
+    req.release = cli.is_on(m, l.release)
+    req.sign = !cli.is_on(m, l.no_sign)
+    req.register = !cli.is_on(m, l.no_register)
+    if req.command == Build {
+        let preview = cli.is_on(m, l.preview)
+        let archive = cli.is_on(m, l.archive)
+        if preview && archive {
+            return Error(Rule("only one staging directory can be selected"))
+        }
+        if preview || archive {
+            if !req.sign {
+                return Error(Rule("staged builds require signing"))
+            }
+            req.stage = if preview {
+                Preview
+            } else {
+                Distribution
+            }
+            req.register = false
+            req.release = req.release || archive
+        }
+    }
+    Ok(take req)
+}
+
+fn request(command: Command) -> Request {
+    Request(
+        command: command,
         stage: Normal,
         dir: string.new(),
         release: false,
         sign: true,
         register: true,
     )
-    let mut have_command = false
-    let mut have_dir = false
-    for w in words {
-        if w == "--preview" || w == "--archive" {
-            if req.stage != Normal {
-                return Error("only one staging directory can be selected")
-            }
-            req.stage = if w == "--preview" {
-                Preview
-            } else {
-                Distribution
-            }
-            req.register = false
-            if req.stage == Distribution {
-                req.release = true
-            }
-        } else if w == "--release" {
-            req.release = true
-        } else if w == "--no-sign" {
-            req.sign = false
-        } else if w == "--no-register" {
-            req.register = false
-        } else if w == "--help" || w == "-h" {
-            req.command = Help
-            return Ok(take req)
-        } else if w == "--version" {
-            req.command = Version
-            return Ok(take req)
-        } else if std.string.starts_with(w, "-") {
-            return Error("unknown option `\(w)`")
-        } else if !have_command {
-            have_command = true
-            if w == "build" {
-                req.command = Build
-            } else if w == "describe" {
-                req.command = Describe
-            } else if w == "run" {
-                req.command = Run
-            } else if w == "help" {
-                req.command = Help
-            } else if w == "version" {
-                req.command = Version
-            } else {
-                return Error("unknown command `\(w)`")
-            }
-        } else if !have_dir {
-            have_dir = true
-            req.dir = clean_dir(w)
-        } else {
-            return Error("unexpected argument `\(w)`")
-        }
-    }
-    if req.stage != Normal && req.command != Build {
-        return Error("staging is only valid for build")
-    }
-    if req.stage != Normal && !req.sign {
-        return Error("staged builds require signing")
-    }
-    Ok(take req)
 }
 
 // `dir` without `./` in front or `/` behind; the current directory is empty.
@@ -271,7 +351,11 @@ pub fn main(
     }
     let req = match parse_args(words) {
         Ok(take r) => take r,
-        Error(take message) => {
+        Error(Refused(take report)) => {
+            let _ = stderr.write(err, "\(report)\n")
+            return Error(Exit(status: 2))
+        },
+        Error(Rule(take message)) => {
             let _ = stderr.write(err, "pyra: \(message)\n\n\(usage())")
             return Error(Exit(status: 2))
         },

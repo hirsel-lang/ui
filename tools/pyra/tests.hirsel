@@ -12,10 +12,25 @@ fn words(take a: String, take b: String, take c: String) -> List[String] {
     out
 }
 
+fn parsed(take ws: List[String]) -> Result[main.Request, String] {
+    match main.parse_args(ws) {
+        Ok(take r) => Ok(take r),
+        Error(Rule(take e)) => Error(take e),
+        Error(Refused(take e)) => Error(take e),
+    }
+}
+
 fn args_error(take ws: List[String]) -> String {
     match main.parse_args(ws) {
-        Ok(_) => string.new(),
-        Error(take e) => take e,
+        Error(Rule(take e)) => take e,
+        _ => string.new(),
+    }
+}
+
+fn refused(take ws: List[String], word: String) -> bool {
+    match main.parse_args(ws) {
+        Error(Refused(take report)) => std.string.contains(report, word),
+        _ => false,
     }
 }
 
@@ -96,13 +111,13 @@ const HCFG: String = "pkg_v1.Package(\n    name: \"local/demo\",\n    version: \
 
 @test
 fn args_build_with_dir_and_flags() -> Result[(), String] {
-    let req = main.parse_args(words("build", "./examples/demo/", "--release"))?
+    let req = parsed(words("build", "./examples/demo/", "--release"))?
     assert(req.command == Build)
     assert(req.dir == "examples/demo")
     assert(req.release)
     assert(req.sign)
     assert(req.register)
-    let local = main.parse_args(words("build", "--no-register", "examples/demo"))?
+    let local = parsed(words("build", "--no-register", "examples/demo"))?
     assert(!local.register)
     assert(local.sign)
     Ok(())
@@ -110,11 +125,12 @@ fn args_build_with_dir_and_flags() -> Result[(), String] {
 
 @test
 fn args_default_to_help_and_refuse_the_unknown() -> Result[(), String] {
-    let req = main.parse_args(words("", "", ""))?
+    let req = parsed(words("", "", ""))?
     assert(req.command == Help)
-    assert(args_error(words("bundle", "", "")) == "unknown command `bundle`")
-    assert(args_error(words("run", "--fast", "")) == "unknown option `--fast`")
-    let unsigned = main.parse_args(words("run", ".", "--no-sign"))?
+    assert(refused(words("bundle", "", ""), "bundle"))
+    assert(refused(words("run", "--fast", ""), "--fast"))
+    assert(refused(words("build", "a", "b"), "b"))
+    let unsigned = parsed(words("run", ".", "--no-sign"))?
     assert(unsigned.command == Run)
     assert(unsigned.dir == "")
     assert(!unsigned.sign)
@@ -317,17 +333,17 @@ fn resource_destinations_have_names_inside_resources() -> Result[(), String] {
 
 @test
 fn preview_and_archive_use_private_signed_stages() -> Result[(), String] {
-    let preview = main.parse_args(words("build", "--preview", "demo"))?
+    let preview = parsed(words("build", "--preview", "demo"))?
     assert(preview.stage == Preview && !preview.register && preview.sign && !preview.release)
-    let archive = main.parse_args(words("build", "demo", "--archive"))?
+    let archive = parsed(words("build", "demo", "--archive"))?
     assert(archive.stage == Distribution && !archive.register && archive.release && archive.sign)
-    assert(args_error(words("run", "--archive", "")) == "staging is only valid for build")
+    assert(refused(words("run", "--archive", ""), "--archive"))
     assert(args_error(words("build", "--preview", "--no-sign")) == "staged builds require signing")
     assert(
         args_error(words("build", "--archive", "--preview"))
             == "only one staging directory can be selected",
     )
-    let describe = main.parse_args(words("describe", ".", ""))?
+    let describe = parsed(words("describe", ".", ""))?
     assert(describe.command == Describe && describe.dir == "")
     Ok(())
 }
