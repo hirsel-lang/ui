@@ -4,11 +4,10 @@ set -euo pipefail
 # Builds pyra and installs it as `pyra` in $PREFIX/bin (default ~/.local/bin).
 #
 # pyra starts other programs: the Hirsel compiler, cp, codesign, lsregister and open. A
-# Hirsel program may only start what an Exec grant names, and the grant pins each program
-# by its SHA-256. So this script writes that grant ($PREFIX/share/pyra/exec.hcfg) for the
-# programs as they are on this machine, builds pyra against it, and installs a launcher
-# that approves it. Run it again after the compiler or macOS is updated: pyra refuses to
-# start a program whose bytes have changed.
+# Hirsel program may only start what an Exec grant names, and the grant binds each program
+# by its absolute path. So this script writes that grant ($PREFIX/share/pyra/exec.hdata)
+# for this machine, builds pyra against it, and installs a launcher that approves it. Run
+# it again after the compiler moves.
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 PREFIX="${PREFIX:-$HOME/.local}"
 WITH_SWIFT=false
@@ -46,7 +45,7 @@ LSREGISTER="$(real /System/Library/Frameworks/CoreServices.framework/Frameworks/
 
 PREFIX="$(real "$PREFIX")"
 SHARE="$PREFIX/share/pyra"
-POLICY="$SHARE/exec.hcfg"
+POLICY="$SHARE/exec.hdata"
 NAMES="hirsel,cp,codesign,lsregister,open"
 mkdir -p "$SHARE" "$PREFIX/bin"
 STAGE="$(mktemp -d "$SHARE/.macos.XXXXXX")"
@@ -133,7 +132,6 @@ profile() { # name image argv0 forms [working directory]
     cat <<POLICY_EOF
     ("$1", Profile(
         image: "$2",
-        sha256: "$(sha "$2")",
         argv0: "$3",
         args: $4,
         env: [("HOME", Fixed("$HOME")), ("PATH", Fixed("$(dirname "$HIRSEL_BIN"):/usr/bin:/bin:/usr/sbin:/sbin"))$compiler_env],

@@ -79,8 +79,8 @@ fn only_dict(m: Map[String, plist.Value], key: String) -> Result[Map[String, pli
     Error("\(key) is not an array of one dictionary")
 }
 
-fn manifest_error(text: String, hcfg: String) -> String {
-    match manifest.parse(text, "d", hcfg) {
+fn manifest_error(text: String, hdata: String) -> String {
+    match manifest.parse(text, "d", hdata) {
         Ok(_) => string.new(),
         Error(take e) => take e,
     }
@@ -107,7 +107,7 @@ fn full_manifest() -> String {
     #|
 }
 
-const HCFG: String = "pkg_v1.Package(\n    name: \"local/demo\",\n    version: \"0.3.1\",\n)"
+const HDATA: String = "pkg_v1.Package(\n    name: \"local/demo\",\n    version: \"0.3.1\",\n)"
 
 @test
 fn args_build_with_dir_and_flags() -> Result[(), String] {
@@ -142,7 +142,7 @@ fn manifest_defaults_come_from_the_package() -> Result[(), String] {
     let app = manifest.parse(
         "[app]\nname = \"Demo App\"\nidentifier = \"dev.example.demo\"\n",
         "demo_darwin",
-        HCFG,
+        HDATA,
     )?
     assert(app.name == "Demo App")
     assert(app.version == "0.3.1")
@@ -159,29 +159,29 @@ fn manifest_defaults_come_from_the_package() -> Result[(), String] {
 @test
 fn native_services_requires_an_explicit_boolean() -> Result[(), String] {
     let base = "[app]\nname = \"Demo\"\nidentifier = \"a.b\"\n[macos]\nnative_services = "
-    let app = manifest.parse("\(base)true\n", "demo", HCFG)?
+    let app = manifest.parse("\(base)true\n", "demo", HDATA)?
     assert(app.native_services)
     assert(app.min_system == "26.0")
     assert(!std.string.contains(manifest.info_plist(app, "")?, "native_services"))
-    assert(std.string.contains(manifest_error("\(base)\"true\"\n", HCFG), "must be true or false"))
+    assert(std.string.contains(manifest_error("\(base)\"true\"\n", HDATA), "must be true or false"))
     Ok(())
 }
 
 @test
 fn provisioned_apps_use_a_package_relative_profile() -> Result[(), String] {
     let base = "[app]\nname = \"Demo\"\nidentifier = \"a.b\"\n[macos]\nprovisioning_profile = "
-    let app = manifest.parse("\(base)\"profiles/Dev.provisionprofile\"\n", "demo", HCFG)?
+    let app = manifest.parse("\(base)\"profiles/Dev.provisionprofile\"\n", "demo", HDATA)?
     assert(app.provisioning_profile == "profiles/Dev.provisionprofile")
     assert(!std.string.contains(manifest.info_plist(app, "")?, "provisionprofile"))
     for bad in ["../bad", "sub/../bad", "a//b", "/tmp/file", "./test"] {
-        assert(std.string.contains(manifest_error("\(base)\"\(bad)\"\n", HCFG), "relative"))
+        assert(std.string.contains(manifest_error("\(base)\"\(bad)\"\n", HDATA), "relative"))
     }
     Ok(())
 }
 
 @test
 fn manifest_reads_the_macos_table() -> Result[(), String] {
-    let app = manifest.parse(full_manifest(), "ignored", HCFG)?
+    let app = manifest.parse(full_manifest(), "ignored", HDATA)?
     assert(app.version == "2.0.0")
     assert(app.binary == "demo")
     assert(app.release)
@@ -201,12 +201,12 @@ fn manifest_reads_the_macos_table() -> Result[(), String] {
 
 @test
 fn manifest_refuses_what_it_cannot_bundle() -> Result[(), String] {
-    assert(manifest_error("name = \"x\"\n", HCFG) == "pyra.toml: no [app] table")
+    assert(manifest_error("name = \"x\"\n", HDATA) == "pyra.toml: no [app] table")
     assert(
-        manifest_error("[app]\nname = \"Demo\"\n", HCFG) == "pyra.toml: [app] needs `identifier`",
+        manifest_error("[app]\nname = \"Demo\"\n", HDATA) == "pyra.toml: [app] needs `identifier`",
     )
     assert(std.string.contains(
-        manifest_error("[app]\nname = \"../Demo\"\nidentifier = \"a.b\"\n", HCFG),
+        manifest_error("[app]\nname = \"../Demo\"\nidentifier = \"a.b\"\n", HDATA),
         "name may hold",
     ))
     assert(std.string.contains(
@@ -236,10 +236,10 @@ fn dirs_are_made_with_their_parents(work: Dir) -> Result[(), String] waits {
 @test
 fn launch_services_registration_is_explicit_and_structured() -> Result[(), String] {
     let base = "[app]\nname = \"Demo\"\nidentifier = \"a.b\"\n[macos]\n"
-    let plain = manifest.parse(base, "demo", HCFG)?
+    let plain = manifest.parse(base, "demo", HDATA)?
     assert(!std.string.contains(manifest.info_plist(plain, "")?, "CFBundleURLTypes"))
     let text = "\(base)url_schemes = [\"demo+file\", \"demo-2\"]\ndocument_types = [\"public.plain-text\", \"public.png\"]\n"
-    let app = manifest.parse(text, "demo", HCFG)?
+    let app = manifest.parse(text, "demo", HDATA)?
     let info = decoded(manifest.info_plist(app, "")?)?
     let url = only_dict(info, "CFBundleURLTypes")?
     assert(text_of(url, "CFBundleURLName") == "a.b")
@@ -249,11 +249,11 @@ fn launch_services_registration_is_explicit_and_structured() -> Result[(), Strin
     assert(text_of(documents, "LSHandlerRank") == "Alternate")
     assert(strings_at(documents, "LSItemContentTypes") == ["public.plain-text", "public.png"])
     assert(std.string.contains(
-        manifest_error("\(base)url_schemes = [\"bad://\"]\n", HCFG),
+        manifest_error("\(base)url_schemes = [\"bad://\"]\n", HDATA),
         "bare URL schemes",
     ))
     assert(std.string.contains(
-        manifest_error("\(base)document_types = [\".txt\"]\n", HCFG),
+        manifest_error("\(base)document_types = [\".txt\"]\n", HDATA),
         "uniform type",
     ))
     Ok(())
@@ -262,7 +262,7 @@ fn launch_services_registration_is_explicit_and_structured() -> Result[(), Strin
 @test
 fn entitlements_are_opt_in_and_separate_from_the_info_plist() -> Result[(), String] {
     let base = "[app]\nname = \"Demo\"\nidentifier = \"a.b\"\n"
-    let plain = manifest.parse(base, "demo", HCFG)?
+    let plain = manifest.parse(base, "demo", HDATA)?
     assert(map.len(plain.entitlements) == 0)
     let extra =
         #|[macos.info]
@@ -271,7 +271,7 @@ fn entitlements_are_opt_in_and_separate_from_the_info_plist() -> Result[(), Stri
         #|"com.apple.security.app-sandbox" = true
         #|"com.apple.developer.associated-domains" = ["webcredentials:demo.test"]
         #|
-    let app = manifest.parse("\(base)\(extra)", "demo", HCFG)?
+    let app = manifest.parse("\(base)\(extra)", "demo", HDATA)?
     let entitlements = decoded(manifest.entitlements_plist(app)?)?
     assert(is_true(entitlements, "com.apple.security.app-sandbox"))
     assert(
@@ -282,19 +282,19 @@ fn entitlements_are_opt_in_and_separate_from_the_info_plist() -> Result[(), Stri
     assert(!std.string.contains(info, "com.apple.security"))
     assert(strings_at(decoded(info)?, "LSApplicationQueriesSchemes") == ["demo"])
     let bad = "\(base)[macos.entitlements]\n\"test\" = [true, false]\n"
-    assert(std.string.contains(manifest_error(bad, HCFG), "must hold strings"))
+    assert(std.string.contains(manifest_error(bad, HDATA), "must hold strings"))
     Ok(())
 }
 
 @test
 fn swift_services_require_an_explicit_opt_in() -> Result[(), String] {
     let base = "[app]\nname = \"Demo\"\nidentifier = \"a.b\"\n[macos]\n"
-    let plain = manifest.parse("\(base)native_services = true\n", "demo", HCFG)?
+    let plain = manifest.parse("\(base)native_services = true\n", "demo", HDATA)?
     assert(plain.native_services && !plain.swift_services)
-    let app = manifest.parse("\(base)swift_services = true\n", "demo", HCFG)?
+    let app = manifest.parse("\(base)swift_services = true\n", "demo", HDATA)?
     assert(app.native_services && app.swift_services)
     assert(std.string.contains(
-        manifest_error("\(base)swift_services = 1\n", HCFG),
+        manifest_error("\(base)swift_services = 1\n", HDATA),
         "must be true or false",
     ))
     Ok(())
@@ -303,12 +303,12 @@ fn swift_services_require_an_explicit_opt_in() -> Result[(), String] {
 @test
 fn google_sdk_is_separate_from_both_platform_profiles() -> Result[(), String] {
     let base = "[app]\nname = \"Demo\"\nidentifier = \"a.b\"\n[macos]\n"
-    let plain = manifest.parse("\(base)swift_services = true\n", "demo", HCFG)?
+    let plain = manifest.parse("\(base)swift_services = true\n", "demo", HDATA)?
     assert(!plain.google_sign_in)
-    let google = manifest.parse("\(base)google_sign_in = true\n", "demo", HCFG)?
+    let google = manifest.parse("\(base)google_sign_in = true\n", "demo", HDATA)?
     assert(google.google_sign_in && google.swift_services && google.native_services)
     assert(std.string.contains(
-        manifest_error("\(base)google_sign_in = 1\n", HCFG),
+        manifest_error("\(base)google_sign_in = 1\n", HDATA),
         "must be true or false",
     ))
     Ok(())
@@ -319,13 +319,13 @@ fn resource_destinations_have_names_inside_resources() -> Result[(), String] {
     let base = "[app]\nname = \"Demo\"\nidentifier = \"a.b\"\n[macos]\n"
     for path in ["", ".", "..", "fonts/", "art/.", "art/.."] {
         let config = "\(base)resources = [\"\(path)\"]\n"
-        assert(std.string.contains(manifest_error(config, HCFG), "resource"))
+        assert(std.string.contains(manifest_error(config, HDATA), "resource"))
     }
-    assert(std.string.contains(manifest_error("\(base)icon = \"art/..\"\n", HCFG), "icon"))
+    assert(std.string.contains(manifest_error("\(base)icon = \"art/..\"\n", HDATA), "icon"))
     let ok = manifest.parse(
         "\(base)resources = [\"../shared/fonts\", \"art/photo.png\"]\n",
         "demo",
-        HCFG,
+        HDATA,
     )?
     assert(list.len(ok.resources) == 2)
     Ok(())
@@ -360,31 +360,35 @@ fn plugin_requirements_choose_a_host_without_granting_location() -> Result[(), S
     if let Ok(_) = manifest.package_dir("[app]\npackage = \"app/a\"\n") {
         assert(false)
     }
-    let app = manifest.parse("\(base)plugins = [\"maps\", \"viewer\"]\n", "demo", HCFG)?
+    let app = manifest.parse("\(base)plugins = [\"maps\", \"viewer\"]\n", "demo", HDATA)?
     assert(app.native_services && !app.swift_services && !app.google_sign_in)
     let xml = manifest.describe(app, "app")?
     assert(strings_at(decoded(xml)?, "plugins") == ["maps", "viewer"])
     assert(!std.string.contains(xml, "location") && !std.string.contains(xml, "NSLocation"))
-    let local = manifest.parse("\(base)plugins = [\"documents\", \"preferences\"]\n", "demo", HCFG)?
+    let local = manifest.parse(
+        "\(base)plugins = [\"documents\", \"preferences\"]\n",
+        "demo",
+        HDATA,
+    )?
     assert(!local.native_services && !local.swift_services)
-    let camera = manifest.parse("\(base)plugins = [\"camera\"]\n", "demo", HCFG)?
+    let camera = manifest.parse("\(base)plugins = [\"camera\"]\n", "demo", HDATA)?
     assert(camera.native_services && camera.swift_services && !camera.google_sign_in)
     assert(!manifest.hardened_archive(camera))
     assert(manifest.hardened_archive(app))
     let signed = manifest.parse(
         "\(base)plugins = [\"camera\"]\nsigning_identity = \"Developer ID Application: Example\"\n",
         "demo",
-        HCFG,
+        HDATA,
     )?
     assert(manifest.hardened_archive(signed))
-    let google = manifest.parse("\(base)plugins = [\"google\"]\n", "demo", HCFG)?
+    let google = manifest.parse("\(base)plugins = [\"google\"]\n", "demo", HDATA)?
     assert(google.native_services && google.swift_services && google.google_sign_in)
     assert(std.string.contains(
-        manifest_error("\(base)plugins = [\"maps\", \"maps\"]\n", HCFG),
+        manifest_error("\(base)plugins = [\"maps\", \"maps\"]\n", HDATA),
         "duplicate plugin",
     ))
     assert(std.string.contains(
-        manifest_error("\(base)plugins = [\"unknown\"]\n", HCFG),
+        manifest_error("\(base)plugins = [\"unknown\"]\n", HDATA),
         "unknown macOS plugin",
     ))
     Ok(())

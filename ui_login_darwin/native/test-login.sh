@@ -18,13 +18,13 @@ xcrun clang -Wall -Werror -fblocks -I"$stage" ui_login_darwin/native/test-login.
 # absent channel so the OS cannot open a browser during the test.
 cp -R ui_core ui_edit ui_text ui_host_darwin ui_login_darwin "$stage/"
 mkdir "$stage/client"
-cat >"$stage/hirsel.hdata" <<'HCFG'
+cat >"$stage/hirsel.hdata" <<'HDATA'
 pkg_v1.Workspace(
     members: ["ui_text", "ui_edit", "ui_core", "ui_host_darwin", "ui_login_darwin", "client"],
     charge: Some(ChargeV1),
 )
-HCFG
-cat >"$stage/client/hirsel.hdata" <<'HCFG'
+HDATA
+cat >"$stage/client/hirsel.hdata" <<'HDATA'
 pkg_v1.Package(
     name: "local/login_test", version: "0.1.0", min_hirsel: "0.5.2", charge: WorkspaceCharge,
     sources: [("main.hirsel", "main")],
@@ -39,7 +39,7 @@ pkg_v1.Package(
         Random,
     ]))),
 )
-HCFG
+HDATA
 cat >"$stage/client/main.hirsel" <<'HIRSEL'
 pub fn main(
     windows: Foreign[mac.host.DarwinWin], gpu: Foreign[mac.host.DarwinGpu],

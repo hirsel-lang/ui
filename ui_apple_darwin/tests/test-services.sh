@@ -50,14 +50,14 @@ xcrun swiftc "${swift_args[@]}" \
 mkdir -p "$stage/work/consumer"
 cp -R ui_core ui_edit ui_text ui_host_darwin ui_apple_darwin "$stage/work/"
 cd "$stage/work"
-cat >hirsel.hdata <<'HCFG'
+cat >hirsel.hdata <<'HDATA'
 pkg_v1.Workspace(
     members: ["ui_text", "ui_edit", "ui_core", "ui_host_darwin", "ui_apple_darwin", "consumer"],
     charge: Some(ChargeV1),
 )
-HCFG
+HDATA
 cp ui_apple_darwin/tests/consumer.hirsel consumer/main.hirsel
-cat >consumer/hirsel.hdata <<'HCFG'
+cat >consumer/hirsel.hdata <<'HDATA'
 pkg_v1.Package(
     name: "local/apple_test", version: "0.1.0", min_hirsel: "0.5.2", charge: WorkspaceCharge,
     sources: [("main.hirsel", "main")],
@@ -89,7 +89,7 @@ pkg_v1.Package(
         Foreign("local/ui_apple_darwin@0/resolver/DarwinResolver"),
     ]))),
 )
-HCFG
+HDATA
 cat >consumer/pyra.toml <<TOML
 [app]
 name = "Swift Fixture"

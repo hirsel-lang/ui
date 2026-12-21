@@ -47,7 +47,7 @@ def setup(root: Path, share: Path, compiler: Path, names: str, features: str, ph
             sdk.rename(installed)
         if installed.is_symlink() or file_hashes(installed) != hashes:
             raise ProjectError(f"Framework snapshot changed at {installed}")
-    tools = {**TOOLS, "compiler": str(compiler), "engine": str(share / "pyra-bin"), "policy": str(share / "exec.hcfg")}
+    tools = {**TOOLS, "compiler": str(compiler), "engine": str(share / "pyra-bin"), "policy": str(share / "exec.hdata")}
     pins = {k: [v, digest(Path(v))] for k, v in tools.items()}
     config = {
         "pins": pins, "profiles": names.split(","), "sdk": installed.name, "hashes": hashes,
@@ -103,7 +103,7 @@ if "$project"; then
     check /usr/bin/python3 {pins['python3'][1]}
     exec /usr/bin/python3 -I -S {quote(str(script))} "$@"
 fi
-exec {quote(str(share / 'pyra-bin'))} {quote('--hirsel-exec=' + str(share / 'exec.hcfg') + ' ' + names)} "$@"
+exec {quote(str(share / 'pyra-bin'))} {quote('--hirsel-exec=' + str(share / 'exec.hdata') + ' ' + names)} "$@"
 """
     atomic(share.parent.parent / "bin/pyra", launcher.encode(), 0o755)
 

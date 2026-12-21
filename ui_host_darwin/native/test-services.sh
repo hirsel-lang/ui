@@ -59,13 +59,13 @@ PLIST
 mkdir "$stage/probe"
 cp -R ui_core ui_edit ui_text ui_host_darwin "$stage/"
 cp ui_host_darwin/native/standalone_test.hirsel "$stage/probe/main.hirsel"
-cat >"$stage/hirsel.hdata" <<'HCFG'
+cat >"$stage/hirsel.hdata" <<'HDATA'
 pkg_v1.Workspace(
     members: ["ui_text", "ui_edit", "ui_core", "ui_host_darwin", "probe"],
     charge: Some(ChargeV1),
 )
-HCFG
-cat >"$stage/probe/hirsel.hdata" <<'HCFG'
+HDATA
+cat >"$stage/probe/hirsel.hdata" <<'HDATA'
 pkg_v1.Package(
     name: "local/probe", version: "0.1.0", min_hirsel: "0.5.2", charge: WorkspaceCharge,
     sources: [("main.hirsel", "main"), ("fixture.hirsel", "fixture")],
@@ -89,7 +89,7 @@ pkg_v1.Package(
         Foreign("local/ui_host_darwin@0/document/DarwinFolders"),
     ]))),
 )
-HCFG
+HDATA
 echo 'pub fn seed(cap: Foreign[main.TestFixture]) -> u32 waits' >"$stage/probe/fixture.hirsel"
 printf '!<arch>\n' >"$stage/probe/libprobe.a"
 (

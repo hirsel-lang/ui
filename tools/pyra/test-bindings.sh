@@ -12,13 +12,13 @@ generator="$root/tools/pyra/macos-bindings"
 cp -R ui_core ui_edit ui_text ui_host_darwin "$work/"
 cp -R tools/pyra/tests/bindings "$work/probe"
 cd "$work"
-cat >hirsel.hdata <<'HCFG'
+cat >hirsel.hdata <<'HDATA'
 pkg_v1.Workspace(
     members: ["ui_text", "ui_edit", "ui_core", "ui_host_darwin", "probe"],
     charge: Some(ChargeV1),
 )
-HCFG
-cat >probe/hirsel.hdata <<'HCFG'
+HDATA
+cat >probe/hirsel.hdata <<'HDATA'
 pkg_v1.Package(
     name: "local/probe", version: "0.1.0", min_hirsel: "0.5.2", charge: WorkspaceCharge,
     sources: [("main.hirsel", "main"), ("probe_api.hirsel", "probe_api"), ("fixture.hirsel", "fixture")],
@@ -39,7 +39,7 @@ pkg_v1.Package(
         Foreign("local/ui_host_darwin@0/host/DarwinGpu"),
     ]))),
 )
-HCFG
+HDATA
 echo 'pub fn register(cap: Foreign[main.Probe]) -> u32' >probe/fixture.hirsel
 printf '!<arch>\n' >probe/libprobe.a
 reject_binding() {

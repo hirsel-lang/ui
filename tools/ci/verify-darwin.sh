@@ -11,12 +11,12 @@ trap 'rm -rf "$stage"' EXIT
 cp -R ui_text ui_edit ui_core ui_host_darwin ui_login_darwin ui_apple_darwin shaders "$stage/"
 mkdir -p "$stage/tools/pyra"
 cp tools/pyra/macos-bindings "$stage/tools/pyra/"
-cat >"$stage/hirsel.hdata" <<'HCFG'
+cat >"$stage/hirsel.hdata" <<'HDATA'
 pkg_v1.Workspace(
     members: ["ui_text", "ui_edit", "ui_core", "ui_host_darwin", "ui_login_darwin", "ui_apple_darwin"],
     charge: Some(ChargeV1),
 )
-HCFG
+HDATA
 cd "$stage"
 for package in ui_host_darwin ui_login_darwin ui_apple_darwin; do
     "./$package/native/build.sh"

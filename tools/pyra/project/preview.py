@@ -28,7 +28,7 @@ def watch_inputs(root: Path, app):
     for base, directories, names in os.walk(workspace):
         directories[:] = [d for d in directories if d not in excluded]
         for name in names:
-            if name.endswith((".hirsel", ".hcfg", ".a")) or name in ("hirsel.lock", "pyra.toml", RECORD):
+            if name.endswith((".hirsel", ".hdata", ".a")) or name in ("hirsel.lock", "pyra.toml", RECORD):
                 include(Path(base) / name)
     for name in [*app.get("resources", []), app.get("icon"), app.get("provisioning_profile")]:
         if not name:
