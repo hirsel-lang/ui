@@ -32,6 +32,7 @@ fn usage() -> String {
 const VERSION: String = "pyra 0.2.0\n"
 
 pub type Command: key = Build | Run | Describe | Help | Version
+
 pub type Stage: key = Normal | Preview | Distribution
 
 pub type Request {
@@ -45,15 +46,30 @@ pub type Request {
 
 // `words` are the arguments after `pyra`.
 pub fn parse_args(words: List[String]) -> Result[Request, String] {
-    let mut req = Request(command: Help, stage: Normal, dir: string.new(), release: false, sign: true, register: true)
+    let mut req = Request(
+        command: Help,
+        stage: Normal,
+        dir: string.new(),
+        release: false,
+        sign: true,
+        register: true,
+    )
     let mut have_command = false
     let mut have_dir = false
     for w in words {
         if w == "--preview" || w == "--archive" {
-            if req.stage != Normal { return Error("only one staging directory can be selected") }
-            req.stage = if w == "--preview" { Preview } else { Distribution }
+            if req.stage != Normal {
+                return Error("only one staging directory can be selected")
+            }
+            req.stage = if w == "--preview" {
+                Preview
+            } else {
+                Distribution
+            }
             req.register = false
-            if req.stage == Distribution { req.release = true }
+            if req.stage == Distribution {
+                req.release = true
+            }
         } else if w == "--release" {
             req.release = true
         } else if w == "--no-sign" {
@@ -90,8 +106,12 @@ pub fn parse_args(words: List[String]) -> Result[Request, String] {
             return Error("unexpected argument `\(w)`")
         }
     }
-    if req.stage != Normal && req.command != Build { return Error("staging is only valid for build") }
-    if req.stage != Normal && !req.sign { return Error("staged builds require signing") }
+    if req.stage != Normal && req.command != Build {
+        return Error("staging is only valid for build")
+    }
+    if req.stage != Normal && !req.sign {
+        return Error("staged builds require signing")
+    }
     Ok(take req)
 }
 
@@ -99,9 +119,15 @@ pub fn parse_args(words: List[String]) -> Result[Request, String] {
 pub fn clean_dir(dir: String) -> String {
     let mut lo: u64 = 0
     let mut hi = string.byte_len(dir)
-    while std.string.starts_with(string.slice(dir, lo, hi), "./") { lo += 2 }
-    while hi > lo && std.string.ends_with(string.slice(dir, lo, hi), "/") { hi -= 1 }
-    if string.slice(dir, lo, hi) == "." { return string.new() }
+    while std.string.starts_with(string.slice(dir, lo, hi), "./") {
+        lo += 2
+    }
+    while hi > lo && std.string.ends_with(string.slice(dir, lo, hi), "/") {
+        hi -= 1
+    }
+    if string.slice(dir, lo, hi) == "." {
+        return string.new()
+    }
     string.from(string.slice(dir, lo, hi))
 }
 
@@ -123,15 +149,21 @@ fn build(t: tool.Tools, work: Dir, cwd: String, req: Request) -> Result[String, 
     }
     let toml_text = match read_text(work, macos.join(req.dir, "pyra.toml")) {
         Ok(take s) => take s,
-        Error(take e) => return Error("\(e): a package needs a pyra.toml with an [app] table to be bundled"),
+        Error(
+            take e,
+        ) => return Error("\(e): a package needs a pyra.toml with an [app] table to be bundled"),
     }
     let member = manifest.package_dir(toml_text)?
     let package = macos.join(req.dir, member)
     let hcfg = read_text(work, macos.join(package, "hirsel.hdata"))?
-    let dir_name = if string.byte_len(req.dir) > 0 { string.from(std.path.name(req.dir)) } else { string.from(std.path.name(cwd)) }
+    let dir_name = if string.byte_len(req.dir) > 0 {
+        string.from(std.path.name(req.dir))
+    } else {
+        string.from(std.path.name(cwd))
+    }
     let app = manifest.parse(toml_text, dir_name, hcfg)?
     if req.command == Describe {
-        say(t, manifest.describe(app, member))
+        say(t, manifest.describe(app, member)?)
         return Ok("")
     }
     if target.os == Macos && app.swift_services && !req.sign {
@@ -139,19 +171,31 @@ fn build(t: tool.Tools, work: Dir, cwd: String, req: Request) -> Result[String, 
     }
     let release = req.release || app.release
 
-    let output = match req.stage { Normal => "target", Preview => "target/preview", Distribution => "target/distribution" }
+    let output = match req.stage {
+        Normal => "target",
+        Preview => "target/preview",
+        Distribution => "target/distribution"
+    }
     let binary = "\(output)/\(app.binary)"
     macos.make_dirs(work, output)?
     say(t, "Compiling \(macos.join(cwd, package))\(if release { " (release)" } else { "" })\n")
     let mut args: List[Bytes] = list.new()
     tool.arg(mut args, "build")
     tool.arg(mut args, macos.join(cwd, package))
-    if release { tool.arg(mut args, "--release") }
+    if release {
+        tool.arg(mut args, "--release")
+    }
     tool.arg(mut args, "-o")
     tool.arg(mut args, macos.join(cwd, binary))
-    let compiler = if target.os == Macos && app.google_sign_in { "hirsel-google" }
-        else if target.os == Macos && app.swift_services { "hirsel-swift" }
-        else if target.os == Macos && app.native_services { "hirsel-macos" } else { "hirsel" }
+    let compiler = if target.os == Macos && app.google_sign_in {
+        "hirsel-google"
+    } else if target.os == Macos && app.swift_services {
+        "hirsel-swift"
+    } else if target.os == Macos && app.native_services {
+        "hirsel-macos"
+    } else {
+        "hirsel"
+    }
     tool.run(t, compiler, take args, true)?
 
     if target.os != Macos {
@@ -159,13 +203,26 @@ fn build(t: tool.Tools, work: Dir, cwd: String, req: Request) -> Result[String, 
         return Ok(take binary)
     }
     say(t, "Bundling \(app.name).app (\(app.identifier) \(app.version))\n")
-    let bundle = macos.bundle(t, work, cwd, req.dir, binary, app, req.sign, req.register, output, req.stage == Distribution)?
+    let bundle = macos.bundle(
+        t,
+        work,
+        cwd,
+        req.dir,
+        binary,
+        app,
+        req.sign,
+        req.register,
+        output,
+        req.stage == Distribution,
+    )?
     say(t, "Built \(bundle)\n")
     Ok(take bundle)
 }
 
 fn open(t: tool.Tools, cwd: String, bundle: String) -> Result[(), String] waits {
-    if target.os != Macos { return Error("`pyra run` opens a macOS bundle; start \(bundle) yourself here") }
+    if target.os != Macos {
+        return Error("`pyra run` opens a macOS bundle; start \(bundle) yourself here")
+    }
     let mut args: List[Bytes] = list.new()
     tool.arg(mut args, macos.join(cwd, bundle))
     tool.run(t, "open", take args, false)
@@ -173,13 +230,21 @@ fn open(t: tool.Tools, cwd: String, bundle: String) -> Result[(), String] waits 
 
 fn go(t: tool.Tools, work: Dir, vars: Env, req: Request) -> Result[(), String] waits {
     match req.command {
-        Help => { say(t, usage()); return Ok(()) },
-        Version => { say(t, VERSION); return Ok(()) },
+        Help => {
+            say(t, usage());
+            return Ok(())
+        },
+        Version => {
+            say(t, VERSION);
+            return Ok(())
+        },
         _ => (),
     }
     let cwd = match env.get(vars, "PWD") {
         Ok(Some(p)) => string.from(p),
-        _ => return Error("PWD is not set: pyra needs the absolute path of the directory it runs in"),
+        _ => return Error(
+            "PWD is not set: pyra needs the absolute path of the directory it runs in",
+        ),
     }
     let bundle = build(t, work, cwd, req)?
     match req.command {
@@ -188,7 +253,15 @@ fn go(t: tool.Tools, work: Dir, vars: Env, req: Request) -> Result[(), String] w
     }
 }
 
-pub fn main(argv: Args, work: Dir, out: Stdout, err: Stderr, e: Exec, tasks: Tasks, vars: Env) -> Result[(), Exit] waits {
+pub fn main(
+    argv: Args,
+    work: Dir,
+    out: Stdout,
+    err: Stderr,
+    e: Exec,
+    tasks: Tasks,
+    vars: Env,
+) -> Result[(), Exit] waits {
     let t = tool.Tools(exec: e, tasks: tasks, out: out, err: err)
     let mut words: List[String] = list.new()
     let mut i: u64 = 0
