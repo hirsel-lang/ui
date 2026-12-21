@@ -14,7 +14,7 @@ PIN = re.compile(
 
 
 def check(package, stage=None, *, quiet=False):
-    config = package / "hirsel.hcfg"
+    config = package / "hirsel.hdata"
     output = package / NATIVE
     source = stage or output
     pending = {}

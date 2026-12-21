@@ -29,7 +29,7 @@ def setup(root: Path, share: Path, compiler: Path, names: str, features: str, ph
         sdk = Path(temp) / "sdk"
         for package in PACKAGES:
             directory = root / package
-            files = [directory / "hirsel.hcfg", *directory.glob("*.hirsel"),
+            files = [directory / "hirsel.hdata", *directory.glob("*.hirsel"),
                      *directory.glob("native/aarch64-apple-darwin/*.a")]
             for src in files:
                 if src.is_symlink() or not src.is_file():

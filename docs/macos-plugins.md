@@ -32,7 +32,7 @@ Pyra assembles and signs the app in a staging directory. A missing resource, unr
 
 ## Choose the grants
 
-Use `mac` as a dependency alias for `local/ui_host_darwin` with `authority: [Foreign]`. The [example package](../examples/native_darwin/hirsel.hcfg) and [entry point](../examples/native_darwin/main.hirsel) show the syntax. For each required row below, add `Foreign("local/ui_host_darwin@0/MODULE/TYPE")` to the program grants and a corresponding `Foreign[mac.MODULE.TYPE]` parameter to `main`. Keep the grants specific to your app.
+Use `mac` as a dependency alias for `local/ui_host_darwin` with `authority: [Foreign]`. The [example package](../examples/native_darwin/hirsel.hdata) and [entry point](../examples/native_darwin/main.hirsel) show the syntax. For each required row below, add `Foreign("local/ui_host_darwin@0/MODULE/TYPE")` to the program grants and a corresponding `Foreign[mac.MODULE.TYPE]` parameter to `main`. Keep the grants specific to your app.
 
 | Module and type | What it provides |
 | --- | --- |
@@ -210,7 +210,7 @@ Review Apple's [required reason APIs](https://developer.apple.com/documentation/
 
 ## Write a native plugin
 
-Use [hirsel_plugin.h](../ui_host_darwin/native/hirsel_plugin.h) as the public C interface. [ui_login_darwin](../ui_login_darwin) is a separate package using only the public plugin interface. Its [manifest](../ui_login_darwin/hirsel.hcfg), [archive build](../ui_login_darwin/native/build.sh), [factory](../ui_login_darwin/native/darwin_login.c) and [Hirsel wrapper](../ui_login_darwin/login.hirsel) show the complete pattern.
+Use [hirsel_plugin.h](../ui_host_darwin/native/hirsel_plugin.h) as the public C interface. [ui_login_darwin](../ui_login_darwin) is a separate package using only the public plugin interface. Its [manifest](../ui_login_darwin/hirsel.hdata), [archive build](../ui_login_darwin/native/build.sh), [factory](../ui_login_darwin/native/darwin_login.c) and [Hirsel wrapper](../ui_login_darwin/login.hirsel) show the complete pattern.
 
 The window archive owns the sole `Initial` lane. An optional `Any` archive exposes a grant-gated registration function. It registers a static factory and returns an integer handle. `host.install_plugin` calls that factory on the initial thread with the window id, channel and borrowed options. Only the native host handles AppKit pointers.
 

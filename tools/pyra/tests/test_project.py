@@ -18,9 +18,9 @@ from tooling import ProjectError, file_hashes
 class Permissions(unittest.TestCase):
     def test_features_grant_only_selected_services(self):
         full = bindings("sample", "Sample", list(FEATURES))
-        self.assertIn(b"DarwinLocation", full["app/hirsel.hcfg"])
+        self.assertIn(b"DarwinLocation", full["app/hirsel.hdata"])
         selected = bindings("sample", "Sample", ["maps", "video"])
-        manifest = selected["app/hirsel.hcfg"]
+        manifest = selected["app/hirsel.hdata"]
         self.assertEqual(manifest.count(b'Foreign("'), 5)
         for word in (b"DarwinControls", b"DarwinLocation", b"DarwinCamera", b"ui_apple_darwin"):
             self.assertNotIn(word, manifest)

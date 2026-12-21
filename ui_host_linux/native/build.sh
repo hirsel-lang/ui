@@ -54,7 +54,7 @@ GPU_SHA=$(sha256sum "$OUT_DIR/libhirsel_linux_gpu.a" | awk '{print $1}')
 echo "win_native sha256: $WIN_SHA"
 echo "gpu_native sha256: $GPU_SHA"
 
-python3 - "$ROOT/hirsel.hcfg" "$WIN_SHA" "$GPU_SHA" <<'PY'
+python3 - "$ROOT/hirsel.hdata" "$WIN_SHA" "$GPU_SHA" <<'PY'
 import pathlib, re, sys
 p = pathlib.Path(sys.argv[1])
 win_sha, gpu_sha = sys.argv[2], sys.argv[3]
@@ -71,4 +71,4 @@ s = re.sub(
 )
 p.write_text(s)
 PY
-echo "Updated $ROOT/hirsel.hcfg pins."
+echo "Updated $ROOT/hirsel.hdata pins."
