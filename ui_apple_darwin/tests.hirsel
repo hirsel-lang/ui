@@ -139,6 +139,10 @@ fn device_replies_parse_coordinates_and_short_lived_ble_tokens() -> Result[(), (
 
 @test
 fn personal_data_uses_typed_bounded_fields() -> Result[(), ()] {
+    let Ok(Some(photo)) = contacts.photo(PlatformSuccess(b"fixture")) else { return Error(()) }
+    assert(photo == b"fixture")
+    let Ok(None) = contacts.photo(PlatformSuccess([])) else { return Error(()) }
+    let Error(Denied) = contacts.photo(PlatformError(code: 8, details: [])) else { return Error(()) }
     let contacts_json =
         #|[{"identifier":"sample","given_name":"Zoë","family_name":"A","organization":"","email":["a@example.com"],"phone":[]}]
     let Ok(people) = contacts.matches(PlatformSuccess(data(contacts_json))) else { return Error(()) }
@@ -166,5 +170,59 @@ fn cloud_change_tags_and_hotkey_conflicts_are_explicit() -> Result[(), ()] {
     assert(hotkeys.valid(8, ui_core.root.MOD_META | ui_core.root.MOD_ALT))
     assert(!hotkeys.valid(8, 0) && !hotkeys.valid(8, ui_core.root.MOD_SHIFT) && !hotkeys.valid(55, 8))
     let Ok(true) = spotlight.available(PlatformSuccess([1u8])) else { return Error(()) }
+    Ok(())
+}
+
+@test
+fn app_registration_has_closed_status_and_scheme_validation() -> Result[(), ()] {
+    assert(registration.scheme_valid("mailto"))
+    assert(registration.scheme_valid("custom-v1.2+demo"))
+    for value in ["", "mailTo", "mailto:", "mailto:user@example", "1a", "file://", "app name"] {
+        assert(!registration.scheme_valid(value))
+    }
+    let s =
+        #|{"login":"NeedsApproval","can_choose":true,"selected":false,"handler":"Mail"}
+    let Ok(result) = registration.reply(PlatformSuccess(data(s))) else { return Error(()) }
+    assert(result.login == NeedsApproval && !result.selected && result.handler == "Mail")
+    let invalid =
+        #|{"login":"On","can_choose":false,"selected":true,"handler":"Example"}
+    let Error(InvalidReply) = registration.reply(PlatformSuccess(data(invalid))) else { return Error(()) }
+    let Error(NotAllowed) = registration.reply(PlatformError(code: 7, details: b"")) else { return Error(()) }
+    Ok(())
+}
+
+@test
+fn resolver_requests_only_take_domains_and_checked_record_types() -> Result[(), ()] {
+    assert(resolver.domain("MAIL.example") && resolver.domain("mail-1.example.org"))
+    for name in ["localhost", "person@example.org", "127.0.0.1", ".com", "a..b", "a_.b", "a-.b", "a.-b", "a.b."] {
+        assert(!resolver.domain(name))
+    }
+    assert(resolver.service_name("_imaps._tcp") && resolver.service_name("_example._udp"))
+    for kind in ["", "_smtp", "imap._tcp", "_smtp._tcp.example", "_-bad._udp", "_name._txt"] {
+        assert(!resolver.service_name(kind))
+    }
+    let raw =
+        #|[{"target":"mail.example.org","priority":0,"weight":10,"port":993}]
+    let Ok(result) = resolver.reply(PlatformSuccess(data(raw)), Service) else { return Error(()) }
+    assert(list.len(result) == 1 && result[0].target == "mail.example.org" && result[0].port == 993)
+    let Error(InvalidReply) = resolver.reply(PlatformSuccess(data(raw)), Mail) else { return Error(()) }
+    let bad =
+        #|[{"target":"https://bad.example","priority":1,"weight":0,"port":0}]
+    let Error(InvalidReply) = resolver.reply(PlatformSuccess(data(bad)), Mail) else { return Error(()) }
+    Ok(())
+}
+
+@test
+fn contact_exchange_pages_reject_replays_and_invalid_offsets() -> Result[(), ()] {
+    let line =
+        #|{"next":1,"cards":[{"identifier":"abc","name":"Zoë","email":"work@example.org","phone":"","organization":"Studio"}]}
+    let Ok(p) = contact_exchange.page(PlatformSuccess(data(line)), 0) else { return Error(()) }
+    assert(p.next == 1 && list.len(p.cards) == 1 && p.cards[0].name == "Zoë")
+    let Error(InvalidReply) = contact_exchange.page(PlatformSuccess(data(line)), 1) else { return Error(()) }
+    let Error(InvalidReply) = contact_exchange.page(PlatformSuccess(b"{\"next\":1,\"cards\":[]}"), 0) else { return Error(()) }
+    let Ok(Added) = contact_exchange.saved(PlatformSuccess([1])) else { return Error(()) }
+    let Ok(Updated) = contact_exchange.saved(PlatformSuccess([2])) else { return Error(()) }
+    let Error(Conflict) = contact_exchange.saved(PlatformError(code: 10, details: b"")) else { return Error(()) }
+    let Error(InvalidReply) = contact_exchange.saved(PlatformSuccess([0])) else { return Error(()) }
     Ok(())
 }

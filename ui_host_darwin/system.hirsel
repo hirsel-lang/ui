@@ -107,3 +107,34 @@ pub fn resolve_resource(cap: Foreign[DarwinResources], name: String, scale: f32)
     if at != n || !float.is_finite(float.widen(density)) || !float.gt(density, 0.0) { return None }
     Some(ResourceVariant(name: take path, scale: density))
 }
+
+// Resolve a batch against one snapshot of the user's local zone. Dates on
+// opposite sides of a daylight saving transition can have different offsets.
+// The result is seconds east of UTC in input order. Invalid dates or a batch
+// larger than 65,536 entries return None.
+pub fn local_offsets(cap: Foreign[DarwinSystem], unix_ms: List[u64]) -> Option[List[i32]] waits {
+    let count = list.len(unix_ms)
+    if count > 65536 { return None }
+    let mut seconds: List[i32] = list.new()
+    if count > 0 {
+        list.fill(mut seconds, count, 0i32)
+        if foundation_native.utc_offsets(cap, unix_ms, mut seconds) == 0 { return None }
+    }
+    Some(take seconds)
+}
+
+// Resolve an IANA time-zone identifier using the installed system database.
+// A missing zone is reported separately from a zero offset (UTC).
+pub fn zone_offsets(cap: Foreign[DarwinSystem], name: String, unix_ms: List[u64]) -> Option[List[i32]] waits {
+    let count = list.len(unix_ms)
+    if count > 65536 || string.byte_len(name) > 255 || name == "" { return None }
+    let mut seconds: List[i32] = list.new()
+    if count > 0 {
+        list.fill(mut seconds, count, 0i32)
+        if foundation_native.zone_offsets(cap, string.as_bytes(name), unix_ms, mut seconds) == 0 { return None }
+    } else {
+        let mut probe: List[i32] = [0]
+        if foundation_native.zone_offsets(cap, string.as_bytes(name), [0], mut probe) == 0 { return None }
+    }
+    Some(take seconds)
+}

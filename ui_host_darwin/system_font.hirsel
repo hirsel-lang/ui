@@ -1,0 +1,171 @@
+// Resolve the installed, variable-weight macOS system face as vector
+// outlines. Layout, hit testing, and rendering then use the same metrics.
+// No font file or native object escapes the host.
+type Point {
+    x: f32,
+    y: f32
+}
+
+type Stream {
+    words: List[u32],
+    at: u64
+}
+
+type Curve = ui_text.outline.QuadCurve
+
+fn word(mut input: Stream) -> Option[u32] {
+    if input.at >= list.len(input.words) {
+        return None
+    }
+    let value = input.words[input.at]
+    input.at += 1
+    Some(value)
+}
+
+fn number(mut input: Stream) -> Option[f32] {
+    let v = float.from_bits32(word(mut input)?)
+    if float.lt(float.abs(v), 32.0) {
+        Some(v)
+    } else {
+        None
+    }
+}
+
+fn point(mut input: Stream) -> Option[Point] {
+    let x = number(mut input)?
+    let y = number(mut input)?
+    Some(Point(x, y))
+}
+
+fn mid(a: Point, b: Point) -> Point noalloc {
+    Point(x: (a.x + b.x) * 0.5, y: (a.y + b.y) * 0.5)
+}
+
+fn line(mut out: List[Curve], a: Point, b: Point) {
+    if float.gt(float.abs(a.x - b.x) + float.abs(a.y - b.y), 0.000001) {
+        ui_text.outline.push_line_curve(mut out, a.x, a.y, b.x, b.y)
+    }
+}
+
+fn curve(mut out: List[Curve], a: Point, b: Point, c: Point) {
+    list.push(
+        mut out,
+        ui_text.outline.QuadCurve(p0x: a.x, p0y: a.y, p1x: b.x, p1y: b.y, p2x: c.x, p2y: c.y),
+    )
+}
+
+// Some versions of AppKit elevate quadratic segments to cubics. Recover
+// the original control point exactly in this case. When given a true cubic,
+// split it at t=1/2 until the difference is below 1/1000 of an em.
+fn cubic(mut out: List[Curve], a: Point, b: Point, c: Point, d: Point, depth: u32) {
+    let left = Point(x: (3.0 * b.x - a.x) * 0.5, y: (3.0 * b.y - a.y) * 0.5)
+    let right = Point(x: (3.0 * c.x - d.x) * 0.5, y: (3.0 * c.y - d.y) * 0.5)
+    if depth == 0 || float.lt(float.abs(left.x - right.x) + float.abs(left.y - right.y), 0.001) {
+        curve(mut out, a, mid(left, right), d)
+        return
+    }
+    let ab = mid(a, b)
+    let bc = mid(b, c)
+    let cd = mid(c, d)
+    let l = mid(ab, bc)
+    let r = mid(bc, cd)
+    let center = mid(l, r)
+    cubic(mut out, a, ab, l, center, depth - 1)
+    cubic(mut out, center, r, cd, d, depth - 1)
+}
+
+fn glyph(mut input: Stream) -> Option[ui_text.text.VectorGlyph] {
+    let advance = number(mut input)?
+    let n = word(mut input)?
+    if n > 16384 {
+        return None
+    }
+    let mut start = Point(x: 0.0, y: 0.0)
+    let mut pen = start
+    let mut curves: List[Curve] = []
+    for _ in 0u32 .. n {
+        let kind = word(mut input)?
+        if kind == 0 {
+            start = point(mut input)?
+            pen = start
+        } else if kind == 1 || kind == 3 {
+            let next = if kind == 3 {
+                start
+            } else {
+                point(mut input)?
+            }
+            line(mut curves, pen, next)
+            pen = next
+        } else if kind == 2 || kind == 4 {
+            let b = point(mut input)?
+            let c = point(mut input)?
+            if kind == 2 {
+                let d = point(mut input)?
+                cubic(mut curves, pen, b, c, d, 4)
+                pen = d
+            } else {
+                curve(mut curves, pen, b, c)
+                pen = c
+            }
+        } else {
+            return None
+        }
+    }
+    Some(ui_text.text.VectorGlyph(advance, curves: take curves))
+}
+
+fn decode(mut fonts: ui_text.text.FontRegistry, take words: List[u32]) -> Option[u32] {
+    let mut input = Stream(words: take words, at: 0)
+    let asc = number(mut input)?
+    let desc = number(mut input)?
+    let gap = number(mut input)?
+    let n = word(mut input)?
+    let smooth = word(mut input)? != 0
+    if n == 0 || n > 1024 || !float.gt(asc, desc) {
+        return None
+    }
+    let mut glyphs: Map[u32, ui_text.text.VectorGlyph] = map.new()
+    let mut pairs: Map[u64, f32] = map.new()
+    for _ in 0u32 .. n {
+        let cp = word(mut input)?
+        let g = glyph(mut input)?
+        map.insert(mut glyphs, cp, take g)
+    }
+    while input.at < list.len(input.words) {
+        let left: u64 = int.widen(word(mut input)?)
+        let right: u64 = int.widen(word(mut input)?)
+        let adjust = number(mut input)?
+        map.insert(mut pairs, (left << 32u64) | right, adjust)
+    }
+    let id = ui_text.text.register_vectors(mut fonts, asc, desc, gap, take glyphs, take pairs)
+    ui_text.text.set_smoothing(mut fonts, id, smooth)
+    Some(id)
+}
+
+// Provide up to 1024 BMP scalars. A character not covered by the system
+// face will follow the registry's normal fallback chain. The size is in
+// points and chooses optical spacing. Weight uses the OpenType wght scale.
+pub fn register(
+    cap: Foreign[host.DarwinText],
+    mut fonts: ui_text.text.FontRegistry,
+    size: f32,
+    weight: u32,
+    characters: List[u32],
+) -> Option[u32] waits {
+    let mut raw: List[u32] = []
+    list.fill(mut raw, 131072, 0u32)
+    let n: u64 = int.widen(text_native.system_face(cap, weight, size, characters, mut raw))
+    if n == 0 || n > 2097152 {
+        return None
+    }
+    if n > list.len(raw) {
+        list.clear(mut raw)
+        list.fill(mut raw, n, 0u32)
+        let read: u64 = int.widen(text_native.system_face(cap, weight, size, characters, mut raw))
+        if read != n {
+            return None
+        }
+    }
+    list.truncate(mut raw, n)
+    decode(mut fonts, take raw)
+}

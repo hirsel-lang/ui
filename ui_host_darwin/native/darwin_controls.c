@@ -10,9 +10,9 @@
 
 HIRSEL_ABI_TEXT
 
-enum { BUTTON = 1, CHECK, SWITCH, SEARCH, FIELD, SLIDER, POPUP, SEGMENTS, DATE, FORM };
+enum { BUTTON = 1, CHECK, SWITCH, SEARCH, FIELD, SLIDER, POPUP, SEGMENTS, DATE, FORM, CODE };
 enum { CLICK = 1, CHECKED, TEXT, NUMBER, INDEX, SECONDS };
-static const uint32_t values[] = {0, CLICK, CHECKED, CHECKED, TEXT, TEXT, NUMBER, INDEX, INDEX, SECONDS, TEXT};
+static const uint32_t values[] = {0, CLICK, CHECKED, CHECKED, TEXT, TEXT, NUMBER, INDEX, INDEX, SECONDS, TEXT, TEXT};
 
 extern id const NSTextContentTypeUsername, NSTextContentTypePassword, NSTextContentTypeNewPassword;
 extern id const NSTextContentTypeOneTimeCode, NSTextContentTypeEmailAddress, NSTextContentTypeName;
@@ -34,7 +34,7 @@ static void emit(Control *c, uint32_t topic, uint64_t ticket) {
     out_u32(&out, values[c->kind]);
     switch (c->kind) {
         case CHECK: case SWITCH: out_u32(&out, SEND0(int64_t, v, "state") == 1); break;
-        case SEARCH: case FIELD: case FORM: out_nsstring(&out, SEND0(id, v, "stringValue")); break;
+        case SEARCH: case FIELD: case FORM: case CODE: out_nsstring(&out, SEND0(id, v, "stringValue")); break;
         case SLIDER: {
             float value = SEND0(float, v, "floatValue");
             out_bytes(&out, &value, sizeof value);
@@ -61,12 +61,50 @@ static void action(id self, SEL sel, id sender) {
     id view = editing ? SEND0(id, sender, "object") : sender;
     for (Control *c = controls; c; c = c->next) {
         if (c->view != view) continue;
-        if (c->kind == FORM) {
+        if (c->kind == FORM || c->kind == CODE) {
             if (!editing) hdarw_plugin_event(c->token, 3, NULL, 0);
+            else if (c->kind == CODE) {
+                // Opt-in progress for a grouped code. Avoid copying code
+                // characters to the plugin's event queue or calling UTF8String.
+                id text = SEND0(id, view, "stringValue");
+                uint64_t len = SEND0(uint64_t, text, "length");
+                uint32_t count = len > 4096 ? 4097 : 0;
+                if (len <= 4096) {
+                    for (uint64_t i = 0; i < len; ++i) {
+                        if (SEND1(uint16_t, text, "characterAtIndex:", uint64_t, i) != ' ') ++count;
+                    }
+                }
+                hdarw_plugin_event(c->token, 5, (const uint8_t *)&count, sizeof count);
+            }
             return;
         }
         emit(c, editing ? 2 : 1, 0);
         return;
+    }
+}
+
+// Escape in an AppKit field is handled by its field editor. Let the
+// host dismiss a form without reading or echoing its contents.
+static BOOL field_command(id self, SEL sel, id field, id editor, SEL command) {
+    (void)self; (void)sel; (void)editor;
+    if (command != sel_registerName("cancelOperation:")) return 0;
+    for (Control *c = controls; c; c = c->next) {
+        if (c->view != field || (c->kind != FORM && c->kind != CODE)) continue;
+        hdarw_plugin_event(c->token, 4, NULL, 0);
+        return 1;
+    }
+    return 0;
+}
+
+static void code_focus(id self, SEL sel, id note) {
+    (void)self;
+    id view = SEND0(id, note, "object");
+    for (Control *c = controls; c; c = c->next) {
+        if (c->view == view && c->kind == CODE) {
+            uint32_t topic = sel == sel_registerName("controlTextDidBeginEditing:") ? 6 : 7;
+            hdarw_plugin_event(c->token, topic, NULL, 0);
+            return;
+        }
     }
 }
 
@@ -75,7 +113,10 @@ static id action_target(void) {
         Class cls = objc_allocateClassPair(objc_getClass("NSObject"), "hdarc_HirselControlTarget", 0);
         if (!cls) return NULL;
         class_addMethod(cls, sel_registerName("changed:"), (IMP)action, "v@:@");
+        class_addMethod(cls, sel_registerName("controlTextDidBeginEditing:"), (IMP)code_focus, "v@:@");
+        class_addMethod(cls, sel_registerName("controlTextDidEndEditing:"), (IMP)code_focus, "v@:@");
         class_addMethod(cls, sel_registerName("controlTextDidChange:"), (IMP)action, "v@:@");
+        class_addMethod(cls, sel_registerName("control:textView:doCommandBySelector:"), (IMP)field_command, "B@:@@:");
         objc_registerClassPair(cls);
         target = SEND0(id, cls, "new");
     }
@@ -116,6 +157,26 @@ static BOOL update(Control *c, uint32_t method, WireIn *in) {
         SEND1(void, v, "setAccessibilityLabel:", id, label);
         return 1;
     }
+    if (method == 5) {
+        uint32_t mode = wire_u32(in);
+        if (!complete(in) || mode > 2) return 0;
+        id appearance = NULL;
+        if (mode) {
+            id name = ns(mode == 2 ? "NSAppearanceNameDarkAqua" : "NSAppearanceNameAqua");
+            appearance = SEND1(id, objc_getClass("NSAppearance"), "appearanceNamed:", id, name);
+            if (!appearance) return 0;
+        }
+        SEND1(void, v, "setAppearance:", id, appearance);
+        if (c->kind == CODE) {
+            // The unbordered field sits on the application's own fill.
+            // A field editor can otherwise inherit the window's ink.
+            id color = mode == 2 ? SEND0(id, objc_getClass("NSColor"), "whiteColor") :
+                       mode == 1 ? SEND0(id, objc_getClass("NSColor"), "blackColor") :
+                                   SEND0(id, objc_getClass("NSColor"), "controlTextColor");
+            SEND1(void, v, "setTextColor:", id, color);
+        }
+        return 1;
+    }
     if (wire_u32(in) != values[c->kind]) return 0;
     switch (c->kind) {
         case CHECK: case SWITCH: {
@@ -124,7 +185,7 @@ static BOOL update(Control *c, uint32_t method, WireIn *in) {
             SEND1(void, v, "setState:", int64_t, checked);
             break;
         }
-        case SEARCH: case FIELD: case FORM: {
+        case SEARCH: case FIELD: case FORM: case CODE: {
             id text = wire_text(in);
             if (!complete(in)) return 0;
             SEND1(void, v, "setStringValue:", id, text);
@@ -158,7 +219,7 @@ static void control_call(void *user, uint64_t ticket, uint32_t method, const uin
     Control *c = user;
     if (method == 4 && !len) { emit(c, 0, ticket); return; }
     WireIn in = {data, 0, len, 1};
-    uint32_t status = method < 1 || method > 4 ? HIRSEL_PLUGIN_UNSUPPORTED :
+    uint32_t status = method < 1 || method > 5 ? HIRSEL_PLUGIN_UNSUPPORTED :
                       method == 4 || !update(c, method, &in) ? 1 : 0;
     hdarw_plugin_reply(ticket, status, NULL, 0);
 }
@@ -170,8 +231,8 @@ static void control_dispose(void *user) {
     if (*ptr) *ptr = c->next;
     SEND1(void, c->view, "setTarget:", id, NULL);
     SEND1(void, c->view, "setAction:", SEL, NULL);
-    if (c->kind == FIELD || c->kind == SEARCH) SEND1(void, c->view, "setDelegate:", id, NULL);
-    if (c->kind == FORM) SEND1(void, c->view, "setStringValue:", id, ns(""));
+    if (c->kind == FIELD || c->kind == SEARCH || c->kind == FORM || c->kind == CODE) SEND1(void, c->view, "setDelegate:", id, NULL);
+    if (c->kind == FORM || c->kind == CODE) SEND1(void, c->view, "setStringValue:", id, ns(""));
     SEND0(void, c->view, "release");
     free(c);
 }
@@ -192,6 +253,19 @@ static id build(uint32_t kind, WireIn *in) {
             if (kind != BUTTON) SEND1(void, view, "setState:", int64_t, checked);
             break;
         }
+        case CODE: {
+            if (!complete(in)) return NULL;
+            view = SEND0(id, objc_getClass("NSSecureTextField"), "new");
+            SEND1(void, view, "setContentType:", id, NSTextContentTypePassword);
+            SEND1(void, view, "setBezeled:", BOOL, 0);
+            SEND1(void, view, "setBordered:", BOOL, 0);
+            SEND1(void, view, "setDrawsBackground:", BOOL, 0);
+            SEND1(void, view, "setFocusRingType:", uint64_t, 1); // NSFocusRingTypeNone
+            id font = SEND1(id, objc_getClass("NSFont"), "systemFontOfSize:", double, 14.0);
+            SEND1(void, view, "setFont:", id, font);
+            SEND1(void, view, "setDelegate:", id, target);
+            break;
+        }
         case FORM: {
             uint32_t hint = wire_u32(in);
             id placeholder = wire_text(in);
@@ -205,6 +279,7 @@ static id build(uint32_t kind, WireIn *in) {
             view = SEND0(id, objc_getClass(name), "new");
             SEND1(void, view, "setPlaceholderString:", id, placeholder);
             SEND1(void, view, "setContentType:", id, types[hint]);
+            SEND1(void, view, "setDelegate:", id, target);
             break;
         }
         case SEARCH: case FIELD: {

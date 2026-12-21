@@ -1,0 +1,104 @@
+// Adapted for quadratic Windfoil paths from Rune's macOS font smoothing
+// (text/macos/smoothing.rs, copyright 2026 Anomaly, see Rune-LICENSE.txt).
+// The adjustment affects paint only. Layout, wrapping and caret positions
+// use the original advances.
+
+fn linear(v: f32) -> f32 noalloc {
+    if float.le(v, 0.04045) {
+        v / 12.92
+    } else {
+        std.float.pow_f32((v + 0.055) / 1.055, 2.4)
+    }
+}
+
+// Return units of 1/10000 em. Bucket and quantize the ink once so that
+// translucent text and changing zoom retain a bounded set of outlines.
+pub fn radius(r: f32, g: f32, b: f32, ppem: f32) -> u32 noalloc {
+    let light = linear(r) * 0.2126 + linear(g) * 0.7152 + linear(b) * 0.0722
+    let bucket = float.round(std.float.clamp(light, 0.0f32, 1.0f32) * 4.0)
+    let em = 58.0 + bucket * 25.0
+    let capped = std.float.min_f32(em, 3000.0 / std.float.max_f32(1.0, ppem))
+    match float.to_int::[f32, u32](float.round(capped)) {
+        Ok(n) => n,
+        Error(_) => 0
+    }
+}
+
+fn sign(v: f32) -> f32 noalloc {
+    if float.gt(v, 0.0) {
+        1.0
+    } else if float.lt(v, 0.0) {
+        -1.0
+    } else {
+        0.0
+    }
+}
+
+// Three times the signed area integral of the quadratic path. Reverse the
+// *offset* for fonts with clockwise exteriors, preserving holes in either case.
+fn winding(curves: List[outline.QuadCurve]) -> f32 noalloc {
+    let mut area = 0.0f32
+    for q in curves {
+        area += q.p0x * q.p2y -
+            q.p2x * q.p0y
+            + 2.0 * (q.p0x * q.p1y - q.p1x * q.p0y + q.p1x * q.p2y - q.p2x * q.p1y)
+    }
+    if float.lt(area, 0.0) {
+        -1.0
+    } else {
+        1.0
+    }
+}
+
+fn join(mut out: List[outline.QuadCurve], x: f32, y: f32, tx: f32, ty: f32) {
+    if !float.eq(x, tx) || !float.eq(y, ty) {
+        outline.push_line_curve(mut out, x, y, tx, ty)
+    }
+}
+
+// Translate each x/y monotone piece outward by the signs of its tangent.
+// The extra upward shift keeps the bottom of a stem at the baseline.
+pub fn dilate(curves: List[outline.QuadCurve], units: u32) -> List[outline.QuadCurve] {
+    let amount: f32 = float.from_int(units)
+    let d = amount * 0.0001
+    let radius_em = d * winding(curves)
+    let mut parts: List[outline.QuadCurve] = []
+    for q in curves {
+        outline.push_xy_monotone(mut parts, q)
+    }
+    let mut out: List[outline.QuadCurve] = []
+    let mut begin = true
+    let mut first_x = 0.0f32
+    let mut first_y = 0.0f32
+    let mut prev_x = 0.0f32
+    let mut prev_y = 0.0f32
+    for i in 0 .. list.len(parts) {
+        let q = parts[i]
+        let dx = sign(q.p2y - q.p0y) * radius_em
+        let dy = d - sign(q.p2x - q.p0x) * radius_em
+        let a = outline.QuadCurve(
+            p0x: q.p0x + dx,
+            p0y: q.p0y + dy,
+            p1x: q.p1x + dx,
+            p1y: q.p1y + dy,
+            p2x: q.p2x + dx,
+            p2y: q.p2y + dy,
+        )
+        if begin {
+            first_x = a.p0x
+            first_y = a.p0y
+        } else {
+            join(mut out, prev_x, prev_y, a.p0x, a.p0y)
+        }
+        list.push(mut out, a)
+        prev_x = a.p2x
+        prev_y = a.p2y
+        begin = i + 1 == list.len(parts)
+            || !float.eq(q.p2x, parts[i + 1].p0x)
+            || !float.eq(q.p2y, parts[i + 1].p0y)
+        if begin {
+            join(mut out, prev_x, prev_y, first_x, first_y)
+        }
+    }
+    take out
+}

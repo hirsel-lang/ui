@@ -18,17 +18,25 @@ pub type Control =
     | Segments(items: List[String], selected: u32)
     | DatePicker(unix_seconds: f64, include_time: bool)
     | FormField(placeholder: String, content: ContentType)
+    // Borderless secure field for a grouped, fixed-length ASCII password.
+    // The host paints the surrounding field and its optional progress label.
+    | SecureCode
 
 pub type Value =
     Clicked | Checked(bool) | Text(String) | Number(f32) | Selected(u32) | Date(f64)
 
+// A native overlay can follow its window, or match the app’s light or dark theme.
+pub type Appearance:key = Inherit | Light | Dark
+
 pub type Command =
-    SetEnabled(bool) | SetAccessibilityLabel(String) | SetValue(Value) | ReadValue
+    SetEnabled(bool) | SetAccessibilityLabel(String) | SetValue(Value) | ReadValue | SetAppearance(Appearance)
 
 // Action is a click, a value change, or committing a text field.
-// FormField emits only Submitted, without the entered text. Use ReadValue
+// FormField emits only Submitted or Dismissed, without the entered text. Use ReadValue
 // explicitly when needed. Never log the result or store it in preferences.
-pub type Event = Action(Value) | Editing(String) | Submitted
+// SecureCode also reports focus and length, excluding ASCII spaces. Length
+// is in UTF-16 code units and capped at 4097 for an oversized paste.
+pub type Event = Action(Value) | Editing(String) | Submitted | Dismissed | CodeLength(u32) | CodeFocus(bool)
 
 fn encode(control: Control) -> Bytes {
     let mut out: Bytes = list.new()
@@ -67,6 +75,7 @@ fn encode(control: Control) -> Bytes {
             wire.put_u64(mut out, float.to_bits64(unix_seconds))
             wire.put_bool(mut out, include_time)
         },
+        SecureCode => wire.put_u32(mut out, 11),
         FormField(placeholder, content) => {
             wire.put_u32(mut out, 10)
             wire.put_u32(mut out, match content {
@@ -124,6 +133,11 @@ pub fn command(w: host.DarwinWindow, channel: u32, id: u32, cmd: Command) -> boo
             3
         },
         ReadValue => 4,
+        SetAppearance(mode) => {
+            let code = match mode { Inherit => 0u32, Light => 1u32, Dark => 2u32 }
+            wire.put_u32(mut data, code)
+            5
+        },
     }
     host.call_plugin(w, channel, id, method, data)
 }
@@ -162,6 +176,12 @@ pub fn value(result: ui_core.desktop.PlatformResult) -> Option[Value] {
 }
 
 pub fn event(topic: u32, data: Bytes) -> Option[Event] {
+    if topic == 5 && list.len(data) == 4 {
+        let n: u32 = list.word_le(data, 0)
+        if n <= 4097 { return Some(CodeLength(n)) }
+    }
+    if (topic == 6 || topic == 7) && list.len(data) == 0 { return Some(CodeFocus(topic == 6)) }
+    if topic == 4 && list.len(data) == 0 { return Some(Dismissed) }
     if topic == 3 && list.len(data) == 0 { return Some(Submitted) }
     if topic == 1 { return Some(Action(decode(data)?)) }
     if topic == 2 {

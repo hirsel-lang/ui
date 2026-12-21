@@ -95,3 +95,45 @@ void hdari_release_png(void *data) {
     SEND0(void, data, "release");
     objc_autoreleasePoolPop(pool);
 }
+
+// Return modules, without the generator's own white margin. In
+// particular, no reusable image or cached texture needs to own an
+// expiring code. The largest QR symbol has 177 squares on a side.
+uint32_t hdari_qr(const uint8_t *src, uint64_t len, uint8_t *dst, uint64_t cap) {
+    if (!src || !len || len > 2048 || !dst || cap < 441) return 0;
+    void *pool = objc_autoreleasePoolPush();
+    void *bitmap = NULL;
+    uint32_t *pixels = NULL, side = 0;
+    id filter = SEND1(id, objc_getClass("CIFilter"), "filterWithName:", id, ns("CIQRCodeGenerator"));
+    if (!filter) goto done;
+    SEND2(void, filter, "setValue:forKey:", id, data_of(src, len), id, ns("inputMessage"));
+    SEND2(void, filter, "setValue:forKey:", id, ns("M"), id, ns("inputCorrectionLevel"));
+    id image = SEND0(id, filter, "outputImage");
+    if (!image) goto done;
+    CGRect extent = SEND0(CGRect, image, "extent");
+    if (!(extent.size.width >= 21 && extent.size.width <= 193 &&
+          extent.size.width == extent.size.height)) goto done;
+    bitmap = SEND2(void *, shared_context(), "createCGImage:fromRect:", id, image, CGRect, extent);
+    if (!bitmap) goto done;
+    size_t width = CGImageGetWidth(bitmap);
+    if (width < 21 || width > 193 || CGImageGetHeight(bitmap) != width) goto done;
+    pixels = calloc(width * width, sizeof(*pixels));
+    if (!pixels || !copy_cg_pixels(bitmap, 0, pixels, width * width)) goto done;
+    // The top left finder pattern begins with a black corner.
+    size_t pad = 0;
+    while (pad <= 8 && (pixels[pad * width + pad] & 255) >= 128) pad++;
+    if (pad > 8) goto done;
+    size_t n = width - 2 * pad;
+    if (n < 21 || n > 177 || n % 4 != 1 || n * n > cap) goto done;
+    for (size_t y = 0; y < n; y++) {
+        for (size_t x = 0; x < n; x++) {
+            dst[y * n + x] = (pixels[(y + pad) * width + x + pad] & 255) < 128;
+        }
+    }
+    side = (uint32_t)n;
+done:
+    free(pixels);
+    if (bitmap) CGImageRelease(bitmap);
+    objc_autoreleasePoolPop(pool);
+    return side;
+}

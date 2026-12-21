@@ -4,7 +4,7 @@
 #include "hdarw_abi.h"
 
 enum { MouseMove = 1, MouseDown = 2, MouseUp = 3, MouseLeave = 5, EventWords = 8, IntegratedTitlebar = 7 };
-enum { WindowState = 15, BeginMove = 5, SystemTitlebar = 8, CompactTitlebar = 10 };
+enum { WindowState = 15, BeginMove = 5, SystemTitlebar = 8, CompactTitlebar = 10, UnifiedTitlebar = 11 };
 
 static NSInteger front(NSWindow *window, NSPoint location) {
     return [NSWindow windowNumberAtPoint:[window convertPointToScreen:location]
@@ -188,6 +188,12 @@ static bool compactTitlebar(void *host, NSWindow *window) {
     [window setFrame:NSInsetRect(original, -45, -12) display:YES];
     if (window.toolbar != toolbar || !alignedButtons(window, height, leading)) return false;
     [window setFrame:original display:YES];
+    hdarw_window_command(host, UnifiedTitlebar);
+    if (!window.toolbar || window.toolbarStyle != NSWindowToolbarStyleUnified ||
+        !window.titlebarAppearsTransparent || window.movable) return false;
+    NSToolbar *unified = window.toolbar;
+    hdarw_window_command(host, UnifiedTitlebar);
+    if (window.toolbar != unified) return false;
     hdarw_window_command(host, IntegratedTitlebar);
     if (window.toolbar || !window.titlebarAppearsTransparent || window.movable) return false;
     hdarw_window_command(host, CompactTitlebar);

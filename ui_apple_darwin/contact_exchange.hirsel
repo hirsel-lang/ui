@@ -1,0 +1,109 @@
+// A separate grant from name search and thumbnails. Installing it never
+// reads a contact. The client must explicitly request access, then choose
+// to take a snapshot or save a single card.
+pub opaque type DarwinContactExchange {}
+
+pub fn install(
+    cap: Foreign[DarwinContactExchange],
+    win: mac.host.DarwinWindow,
+    channel: u32,
+) -> bool waits {
+    mac.host.install_plugin(win, contact_exchange_native.register(cap), channel, b"")
+}
+
+pub fn request_access(win: mac.host.DarwinWindow, channel: u32, id: u32) -> bool waits {
+    mac.host.call_plugin(win, channel, id, 1, b"")
+}
+
+pub type Card: codec {
+    identifier: String,
+    name: String,
+    email: String,
+    phone: String,
+    organization: String,
+}
+
+pub type Page: codec {
+    next: u32,
+    cards: List[Card],
+}
+
+// Start at zero. Request exactly the offset returned by the previous page.
+// A zero next value ends the snapshot. No photos or notes are included.
+pub fn read(win: mac.host.DarwinWindow, channel: u32, id: u32, offset: u32) -> bool waits {
+    if offset >= 10000 {
+        return false
+    }
+    let mut args: Bytes = []
+    mac.wire.put_u32(mut args, offset)
+    mac.host.call_plugin(win, channel, id, 2, args)
+}
+
+fn valid(name: String, email: String, phone: String, organization: String) -> bool noalloc {
+    (name != "" || email != "" || phone != "")
+        && service.text_valid(name, 512, true)
+        && service.text_valid(email, 320, true)
+        && service.text_valid(phone, 128, true)
+        && service.text_valid(organization, 512, true)
+}
+
+pub fn page(
+    take result: ui_core.desktop.PlatformResult,
+    offset: u32,
+) -> Result[Page, service.Failure] {
+    let reply: Page = service.parse(service.payload(take result)?)?
+    let count = list.len(reply.cards)
+    let end = int.widen::[u32, u64](offset) + count
+    if offset >= 10000
+        || count > 64
+        || end > 10000
+        || (
+            reply.next != 0
+                && (count == 0 || reply.next >= 10000 || int.widen::[u32, u64](reply.next) != end)
+        ) {
+        return Error(InvalidReply)
+    }
+    for card in reply.cards {
+        if !service.text_valid(card.identifier, 256, false)
+            || !valid(card.name, card.email, card.phone, card.organization) {
+            return Error(InvalidReply)
+        }
+    }
+    Ok(take reply)
+}
+
+// The OS must grant full access before saving. Existing nonempty names
+// and organizations are preserved. Ambiguous matches return Conflict.
+pub fn save(
+    win: mac.host.DarwinWindow,
+    channel: u32,
+    id: u32,
+    name: String,
+    email: String,
+    phone: String,
+    organization: String,
+) -> bool waits {
+    if !valid(name, email, phone, organization) {
+        return false
+    }
+    let mut args: Bytes = []
+    mac.wire.put_text(mut args, name)
+    mac.wire.put_text(mut args, email)
+    mac.wire.put_text(mut args, phone)
+    mac.wire.put_text(mut args, organization)
+    mac.host.call_plugin(win, channel, id, 3, args)
+}
+
+pub type Saved: key = Added | Updated
+
+pub fn saved(take result: ui_core.desktop.PlatformResult) -> Result[Saved, service.Failure] {
+    let code = service.payload(take result)?
+    if list.len(code) != 1 {
+        return Error(InvalidReply)
+    }
+    match code[0] {
+        1 => Ok(Added),
+        2 => Ok(Updated),
+        _ => Error(InvalidReply)
+    }
+}

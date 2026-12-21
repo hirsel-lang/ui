@@ -2,6 +2,7 @@
 // screen, camera, microphone, contacts, calendar or BLE access.
 #if HIRSEL_ALL_TESTS
 import AppKit
+import Contacts
 import CoreLocation
 import CoreSpotlight
 
@@ -15,6 +16,95 @@ private func field(_ s: String) -> Data { word(s.utf8.count) + Data(s.utf8) }
     } catch let error as Failure {
         precondition(error == failure, "Expected \(failure), got \(error)")
     }
+}
+
+// Feed raw record bodies to the same parser as the system callback.
+// No lookup is made by this test, even when the network is available.
+@MainActor private final class ResolverFixture: ServiceResolver {
+    var calls: [String] = []
+    func records(_ owner: String, mx: Bool) async throws -> [ServiceRecord] {
+        calls.append(owner)
+        let header = mx ? Data([0, 7]) : Data([0, 1, 0, 40, 3, 225])
+        let target = Data([4]) + Data("MAIL".utf8) + Data([7]) + Data("example".utf8) + Data([0])
+        return [ServiceRecord.parse(header + target, mx: mx)!]
+    }
+}
+
+@MainActor private func checkResolver(_ w: NSWindow) async throws {
+    let mock = ResolverFixture()
+    let service = ResolverService(provider: mock)
+    let name = field("EXAMPLE.org")
+    let mx = try await service.perform(1, data: name + field(""), window: w)
+    let srv = try await service.perform(2, data: name + field("_imaps._tcp"), window: w)
+    let first = try JSONDecoder().decode([ServiceRecord].self, from: mx)
+    let second = try JSONDecoder().decode([ServiceRecord].self, from: srv)
+    precondition(first == [ServiceRecord(target: "mail.example", priority: 7, weight: 0, port: 0)])
+    precondition(second == [ServiceRecord(target: "mail.example", priority: 1, weight: 40, port: 993)])
+    for malformed in [Data(), Data([0,1,0]), Data([0,1,192,0]), Data([0,1,9,65]), Data([0,0,1,65,0,1]),
+                      Data([0,1,1,97,3,98,46,99,0]), Data([0,0,1,97,1,98,0,0])] {
+        precondition(ServiceRecord.parse(malformed, mx: true) == nil)
+        precondition(ServiceRecord.parse(malformed, mx: false) == nil)
+    }
+    for domain in ["localhost", "person@example.org", ".com", "a..b", "127.0.0.1", "http://example.org"] {
+        try await rejects(.invalid) { _ = try await service.perform(1, data: field(domain) + field(""), window: w) }
+    }
+    for serviceName in ["", "http", "_smtp._tcp.other", "_smtp._http", "_-bad._udp"] {
+        try await rejects(.invalid) { _ = try await service.perform(2, data: name + field(serviceName), window: w) }
+    }
+    precondition(mock.calls == ["example.org.", "_imaps._tcp.example.org."])
+}
+
+// Use a stand-in for every change. The test binary never registers as
+// a login item and never changes the user's handler for any URL scheme.
+@MainActor
+private final class SettingsFixture: ApplicationRegistration {
+    var login: RegistrationStatus.Login = .off
+    var actions = [String]()
+    var selected = false
+    var cancelled = false
+    func status(for scheme: String) -> RegistrationStatus {
+        RegistrationStatus(login: login, can_choose: scheme == "mailto", selected: selected && scheme == "mailto",
+                           handler: selected ? "Example" : "Mail")
+    }
+    func setLogin(_ enabled: Bool) async throws {
+        actions.append(enabled ? "enable" : "disable")
+        login = enabled ? .needsApproval : .off
+    }
+    func makeDefault(for scheme: String) async throws {
+        if cancelled { throw Failure.cancelled }
+        actions.append(scheme)
+        selected = true
+    }
+    func manageLoginItems() { actions.append("settings") }
+}
+
+@MainActor
+private func checkRegistration(_ w: NSWindow) async throws {
+    let mock = SettingsFixture()
+    let service = RegistrationService(provider: mock)
+    func perform(_ method: UInt32, _ scheme: String) async throws -> RegistrationStatus {
+        let data = try await service.perform(method, data: field(scheme), window: w)
+        return try JSONDecoder().decode(RegistrationStatus.self, from: data)
+    }
+    let status = try await perform(1, "mailto")
+    precondition(status.login == .off && status.handler == "Mail" && !status.selected && mock.actions.isEmpty)
+    try await rejects(.invalid) { _ = try await perform(4, "mailto:") }
+    try await rejects(.invalid) { _ = try await perform(4, "") }
+    try await rejects(.notAllowed) { _ = try await perform(4, "https") }
+    try await rejects(.invalid) { _ = try await service.perform(2, data: field("mailto") + word(1), window: w) }
+    mock.cancelled = true
+    try await rejects(.cancelled) { _ = try await perform(4, "mailto") }
+    precondition(!mock.selected && mock.actions.isEmpty)
+    mock.cancelled = false
+    let answer = try await perform(4, "mailto")
+    precondition(answer.selected && mock.actions == ["mailto"])
+    _ = try await perform(4, "mailto")
+    let approval = try await perform(2, "")
+    precondition(approval.login == .needsApproval)
+    _ = try await perform(2, "")
+    _ = try await perform(5, "")
+    let off = try await perform(3, "")
+    precondition(off.login == .off && mock.actions == ["mailto", "enable", "settings", "disable"])
 }
 
 @MainActor
@@ -101,8 +191,45 @@ private func checkMedia(_ w: NSWindow) async throws {
     try await rejects(.invalid) { _ = try await audio.perform(8, data: word(2) + body, window: w) }
 }
 
+// Use synthetic cards and an unprovisioned test app. No Contacts store
+// access or permission prompts are needed to exercise the protocol.
+@MainActor private func checkContactExchange(_ w: NSWindow) async throws {
+    precondition(!AppAccess.description("NSContactsUsageDescription"))
+    let service = ContactExchangeService()
+    let card = field("Zoë Watanabe") + field("work@example.org") + field("+31 20") + field("Studio")
+    let record = try ExchangeCard.input(card)
+    let person = CNMutableContact()
+    record.fill(person)
+    precondition(person.givenName == "Zoë" && person.familyName == "Watanabe")
+    person.givenName = "Zoey"
+    person.organizationName = "Art school"
+    let revised = try ExchangeCard.input(field("Zoe") + field("WORK@example.org") + field("+3-120") + field("New"))
+    revised.fill(person)
+    precondition(person.phoneNumbers.count == 1 && person.emailAddresses.count == 1)
+    precondition(person.givenName == "Zoey" && person.organizationName == "Art school")
+    precondition(ExchangeCard.read(person)?.name == "Zoey Watanabe")
+    var queue = ExchangeQueue()
+    try queue.load(Array(repeating: record, count: 66))
+    let first = try queue.page(0)
+    precondition(first.cards.count == 64 && first.next == 64)
+    let last = try queue.page(64)
+    precondition(last.next == 0 && last.cards.count == 2)
+    try await rejects(.invalid) { _ = try queue.page(64) }
+    try await rejects(.overflow) { try queue.load(Array(repeating: record, count: 10001)) }
+    try await rejects(.invalid) { _ = try ExchangeCard.input(field("A") + field("a@@b") + word(0) + word(0)) }
+    try await rejects(.invalid) { _ = try await service.perform(1, data: word(0), window: w) }
+    try await rejects(.invalid) { _ = try await service.perform(2, data: word(10000), window: w) }
+    try await rejects(.invalid) { _ = try await service.perform(3, data: card + word(1), window: w) }
+    try await rejects(.notAllowed) { _ = try await service.perform(2, data: word(0), window: w) }
+    try await rejects(.notAllowed) { _ = try await service.perform(3, data: card, window: w) }
+    service.invalidate()
+}
+
 @MainActor
 func checkDevices(_ w: NSWindow) async throws {
+    try await checkRegistration(w)
+    try await checkResolver(w)
+    try await checkContactExchange(w)
     let protected: [(Service, String)] = [
         (CameraService(), "NSCameraUsageDescription"), (MicrophoneService(), "NSMicrophoneUsageDescription"),
         (LocationService(), "NSLocationUsageDescription"), (ContactsService(), "NSContactsUsageDescription"),

@@ -128,3 +128,43 @@ pub fn pending[Msg: plain](mut w: Window[Msg]) -> List[ui_core.root.RenderRootSi
     let batch = host.drain_app_signals(mut w.win, mut w.root)
     route(mut w, take batch)
 }
+
+// For apps that change focus or open an editor in response to an action.
+// Keep the unprocessed tail of an AppKit poll in the window's event buffer.
+// Present the new view between turns, before the next key is dispatched.
+// Use one cursor per window and do not interleave events() with input_turn().
+pub type InputCursor { next:u64, count:u64 }
+pub fn input_cursor() -> InputCursor noalloc { InputCursor(next:0,count:0) }
+
+fn needs_view[Msg](events:List[ui_core.root.RenderRootSignal[Msg]]) -> bool {
+    for event in events {
+        match event {
+            SigAction(_) | SigKeyAction(_) | SigKey(..) | SigEscape | SigTextChanged(..) |
+            SigDesktop(MenuAction(_)) | SigDesktop(DialogFinished(..)) | SigNotifyClick(_) |
+            SigDesktop(OpenUrl(_)) | SigDesktop(OpenFiles(_)) | SigPointerDragEnd(..) =>return true,
+            _=>{},
+        }
+    }
+    false
+}
+
+pub fn input_turn[Msg:plain](
+    mut w:Window[Msg],mut cursor:InputCursor,wait_ms:u32,
+) -> (bool,List[ui_core.root.RenderRootSignal[Msg]]) waits {
+    let mut batch=host.drain_app_signals(mut w.win,mut w.root)
+    if needs_view(batch) { return (true,route(mut w,take batch)) }
+    if cursor.next>=cursor.count {
+        cursor.count=host.poll(mut w.win,if list.len(batch)==0 { wait_ms } else { 0u32 })
+        cursor.next=0
+    }
+    let mut dirty=false
+    while cursor.next<cursor.count {
+        if host.dispatch(mut w.win,mut w.root,cursor.next) { dirty=true }
+        cursor.next+=1
+        let more=host.drain_app_signals(mut w.win,mut w.root)
+        let pause=needs_view(more)
+        for take event in take more { list.push(mut batch,take event) }
+        if pause { break }
+    }
+    (dirty,route(mut w,take batch))
+}

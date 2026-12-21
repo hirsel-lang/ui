@@ -1,0 +1,126 @@
+// Optional, one-shot queries using the macOS resolver. The caller grants
+// this service separately from window creation. No DNS server selection,
+// address literals, URL opening or arbitrary record types.
+pub opaque type DarwinResolver {}
+
+pub type Query: key = Mail | Service
+
+pub type Record: codec {
+    target: String,
+    priority: u16,
+    weight: u16,
+    port: u16
+}
+
+pub fn install(
+    cap: Foreign[DarwinResolver],
+    win: mac.host.DarwinWindow,
+    channel: u32,
+) -> bool waits {
+    mac.host.install_plugin(win, resolver_native.register(cap), channel, b"")
+}
+
+pub fn domain(name: String) -> bool {
+    if name == "" || string.byte_len(name) > 253 || !string.contains(name, ".") {
+        return false
+    }
+    let mut length = 0u64
+    let mut dash = false
+    let mut letters = false
+    for ch in string.as_bytes(name) {
+        if ch == 46 {
+            if length == 0 || dash {
+                return false
+            }
+            length = 0
+            letters = false
+            continue
+        }
+        dash = ch == 45
+        if dash && length == 0 {
+            return false
+        }
+        if (ch >= 97 && ch <= 122) || (ch >= 65 && ch <= 90) {
+            letters = true
+        } else if !dash && (ch < 48 || ch > 57) {
+            return false
+        }
+        length += 1
+        if length > 63 {
+            return false
+        }
+    }
+    length > 0 && !dash && letters
+}
+
+pub fn service_name(name: String) -> bool {
+    if !string.starts_with(name, "_") || string.byte_len(name) > 21 {
+        return false
+    }
+    let Some((head, tail)) = string.split_once(name, ".") else {
+        return false
+    }
+    if tail != "_tcp" && tail != "_udp" {
+        return false
+    }
+    if string.byte_len(head) < 2 || string.starts_with(head, "_-") || string.ends_with(head, "-") {
+        return false
+    }
+    for ch in string.as_bytes(string.slice(head, 1, string.byte_len(head))) {
+        if (ch < 97 || ch > 122) && (ch < 48 || ch > 57) && ch != 45 {
+            return false
+        }
+    }
+    true
+}
+
+// Pass an empty service for Mail, or a label such as "_imaps._tcp" for
+// Service. The reply never contains a password, arbitrary TXT or URLs.
+pub fn request(
+    win: mac.host.DarwinWindow,
+    channel: u32,
+    id: u32,
+    kind: Query,
+    name: String,
+    label: String,
+) -> bool waits {
+    if !domain(name) || (kind == Mail && label != "") {
+        return false
+    }
+    if kind == Service
+        && (!service_name(label) || string.byte_len(name) + 1 + string.byte_len(label) > 253) {
+        return false
+    }
+    let mut args: Bytes = []
+    mac.wire.put_text(mut args, name)
+    mac.wire.put_text(mut args, label)
+    mac.host.call_plugin(
+        win,
+        channel,
+        id,
+        if kind == Mail {
+            1
+        } else {
+            2
+        },
+        args,
+    )
+}
+
+pub fn reply(
+    take result: ui_core.desktop.PlatformResult,
+    kind: Query,
+) -> Result[List[Record], service.Failure] {
+    let rows: List[Record] = service.parse(service.payload(take result)?)?
+    if list.len(rows) > 32 {
+        return Error(InvalidReply)
+    }
+    for row in rows {
+        if !domain(row.target)
+            || (kind == Mail && (row.port != 0 || row.weight != 0))
+            || (kind == Service && row.port == 0) {
+            return Error(InvalidReply)
+        }
+    }
+    Ok(take rows)
+}

@@ -63,6 +63,61 @@ static void check_cluster(const char *text, BOOL expect_colour) {
     if (expect_colour) assert(colour > 40);
 }
 
+static float word_float(uint32_t word) {
+    float x;
+    memcpy(&x, &word, sizeof x);
+    return x;
+}
+
+static double check_system_face(uint32_t weight) {
+    const uint32_t chars[] = {32, 'A', 'V', 'e', 0x00e9, 0x2026};
+    const uint32_t invalid[] = {0xd800};
+    assert(!hdart_system_face(0, 13.5, chars, 6, NULL, 0));
+    assert(!hdart_system_face(weight, 0, chars, 6, NULL, 0));
+    assert(!hdart_system_face(weight, 13.5, chars, 1025, NULL, 0));
+    assert(!hdart_system_face(weight, 13.5, invalid, 1, NULL, 0));
+    uint32_t n = hdart_system_face(weight, 13.5f, chars, 6, NULL, 0);
+    assert(n > 32 && n < 4096);
+    uint32_t *p = calloc(n + 2, sizeof *p);
+    p[0] = p[n] = p[n+1] = guard;
+    assert(hdart_system_face(weight, 13.5f, chars, 6, p+1, n-1) == n);
+    assert(p[0] == guard && p[n] == guard && p[n+1] == guard);
+    assert(hdart_system_face(weight, 13.5f, chars, 6, p+1, n) == n);
+    assert(p[0] == guard && p[n+1] == guard);
+    const uint32_t *words = p+1;
+    assert(word_float(words[0]) > 0 && word_float(words[1]) < 0);
+    assert(words[3] == 6);
+    double width = 0;
+    assert(words[4] <= 1);
+    uint32_t pos = 5;
+    for (uint32_t i = 0; i < 6; ++i) {
+        assert(pos + 3 <= n && words[pos] == chars[i]);
+        float advance = word_float(words[pos + 1]);
+        assert(advance > 0);
+        if (chars[i] == 'A' || chars[i] == 'V') width += advance;
+        uint32_t elements = words[pos + 2];
+        if (i) assert(elements > 2);
+        pos += 3;
+        for (uint32_t j = 0; j < elements; ++j) {
+            assert(pos < n && words[pos] <= 4);
+            unsigned k = words[pos++];
+            pos += k == 3 ? 0 : k == 2 ? 6 : k == 4 ? 4 : 2;
+        }
+    }
+    assert(pos <= n && (n - pos) % 3 == 0);
+    for (; pos < n; pos += 3) {
+        if (words[pos] == 'A' && words[pos+1] == 'V') width += word_float(words[pos+2]);
+    }
+    NSFont *base = [NSFont systemFontOfSize:13.5];
+    NSFontDescriptor *desc = [base.fontDescriptor fontDescriptorByAddingAttributes:
+        @{NSFontVariationAttribute:@{@(0x77676874):@(weight)}}];
+    NSFont *font = [NSFont fontWithDescriptor:desc size:13.5];
+    CGFloat expected = [@"AV" sizeWithAttributes:@{NSFontAttributeName:font}].width;
+    assert(fabs(width * 13.5 - expected) < 0.001);
+    free(p);
+    return width;
+}
+
 int main(void) {
     @autoreleasepool {
         check_face(@"Menlo-Regular"); // a specific face in a collection
@@ -73,6 +128,8 @@ int main(void) {
         assert(!hdart_font_tables((const uint8_t *)"/tmp/Arial.ttf", 14, NULL, 0));
         assert(!hdart_font_tables((const uint8_t *)"\xff", 1, NULL, 0));
         puts("Named TrueType font tables passed");
+        assert(check_system_face(400) < check_system_face(650));
+        puts("System font outlines, kerning and variation weights passed");
         check_cluster("🗝️", NO);
         check_cluster("🇳🇱", YES);
         check_cluster("👩🏽‍💻", YES);

@@ -63,6 +63,8 @@ pub type FragmentRange {
 }
 
 pub type ScrollState {
+    // Only scroll_free owns its offsets across layouts. Virtual rows supply estimates.
+    retained: bool,
     offset_x: f32,
     offset_y: f32,
     content_w: f32,
@@ -86,6 +88,14 @@ pub type NodeFlags {
 
 // Parallel SoA fields: distinct fields never alias under OWN-9, so layout can read
 // `links` + `styles` while writing `mut rects` + `mut measure_caches` with zero UnsafeCell.
+// Temporary diagnostics belong to one revision of a mounted text field.
+// Keep them out of the editor's undo history and rich-text document.
+pub type EditorUnderlines {
+    revision: u64,
+    ranges: List[(u64, u64)],
+    color: geom.Color,
+}
+
 pub type RetainedTree[Msg] {
     root: u32,
     // Sparse so pure UI trees pay no per-node storage cost. Retained
@@ -107,6 +117,7 @@ pub type RetainedTree[Msg] {
     labels: List[String],
     values: List[String],
     edits: List[Option[ui_edit.edit.TextEdit]],
+    underlines: Map[u32, EditorUnderlines],
     text_layouts: List[Option[ui_text.text.TextLayout]],
     // The pass and the wrap width `text_layouts` was made in (`layout.text_fits`).
     text_wraps: List[TextWrap],
@@ -224,6 +235,7 @@ pub fn tree_new[Msg]() -> RetainedTree[Msg] {
         labels: take labels,
         values: take values,
         edits: take edits,
+        underlines: map.new(),
         text_layouts: take text_layouts,
         text_wraps: take text_wraps,
         clicks: take clicks,
@@ -307,7 +319,7 @@ pub fn alloc_node[Msg](mut t: RetainedTree[Msg], kind: NodeKind, key: u64, paren
         t.image_ids[idx] = 0
         t.icon_ids[idx] = 0
         t.icon_sizes[idx] = 16.0
-        t.scrolls[idx] = ScrollState(offset_x: 0.0, offset_y: 0.0, content_w: 0.0, content_h: 0.0)
+        t.scrolls[idx] = ScrollState(retained: false, offset_x: 0.0, offset_y: 0.0, content_w: 0.0, content_h: 0.0)
         t.overlays[idx] = None
         t.dismisses[idx] = None
         t.overlay_limits[idx] = geom.size(0.0, 0.0)
@@ -357,7 +369,7 @@ pub fn alloc_node[Msg](mut t: RetainedTree[Msg], kind: NodeKind, key: u64, paren
     list.push(mut t.image_ids, 0u32)
     list.push(mut t.icon_ids, 0u32)
     list.push(mut t.icon_sizes, 16.0f32)
-    list.push(mut t.scrolls, ScrollState(offset_x: 0.0, offset_y: 0.0, content_w: 0.0, content_h: 0.0))
+    list.push(mut t.scrolls, ScrollState(retained: false, offset_x: 0.0, offset_y: 0.0, content_w: 0.0, content_h: 0.0))
     list.push(mut t.overlays, None)
     list.push(mut t.dismisses, None)
     list.push(mut t.overlay_limits, geom.size(0.0, 0.0))
@@ -404,6 +416,7 @@ pub fn free_subtree[Msg](mut t: RetainedTree[Msg], id: u32) {
     t.dismisses[idx] = None
     t.submits[idx] = None
     t.edits[idx] = None
+    let _ = map.remove(mut t.underlines, id)
     t.text_layouts[idx] = None
     let cleared_spans: List[vnode.RichSpan] = list.new()
     t.rich_spans[idx] = take cleared_spans
@@ -627,6 +640,9 @@ fn visual_style_eq(a: style.VisualStyle, b: style.VisualStyle) -> bool noalloc {
     }
     color_eq(a.bg, b.bg)
         && grad_eq
+        && float.to_bits32(a.scroll_fade) == float.to_bits32(b.scroll_fade)
+        && color_eq(a.scroll_surface, b.scroll_surface)
+        && float.to_bits32(a.scroll_margin) == float.to_bits32(b.scroll_margin)
         && color_eq(a.border_color, b.border_color)
         && float.to_bits32(a.border_width) == float.to_bits32(b.border_width)
         && float.to_bits32(a.border_dash) == float.to_bits32(b.border_dash)
@@ -861,6 +877,7 @@ fn reconcile_node[Msg](mut t: RetainedTree[Msg], existing: u32, parent: u32, tak
             }
             if value_changed {
                 t.edits[idx] = Some(ui_edit.edit.new(take value))
+                let _ = map.remove(mut t.underlines, id)
             }
             let ph_changed = t.placeholders[idx] != placeholder
             if ph_changed {
@@ -950,6 +967,10 @@ fn reconcile_node[Msg](mut t: RetainedTree[Msg], existing: u32, parent: u32, tak
             }
             // `vnode.scroll_free` leaves the offsets to the wheel.
             let kept = float.to_bits32(scroll_x) == float.to_bits32(vnode.SCROLL_KEEP)
+            if kept != t.scrolls[idx].retained {
+                t.scrolls[idx].retained = kept
+                mark_dirty_compose_only(mut t, id)
+            }
             let scroll_changed = float.to_bits32(t.scrolls[idx].offset_x) != float.to_bits32(scroll_x)
                 || float.to_bits32(t.scrolls[idx].offset_y) != float.to_bits32(scroll_y)
             if scroll_changed && !kept {

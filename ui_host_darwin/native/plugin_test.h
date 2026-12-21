@@ -643,7 +643,44 @@ static void nativeControls(void) {
     put32(answer, 3);
     putString(answer, @"fixture");
     assert([payload(&b, record(&b, Reply)) isEqual:answer]);
-    assert(hdarw_plugin_remove(b.host, 6) && field.stringValue.length == 0);
+    NSTextView *editor = [NSTextView new];
+    assert(![field.delegate control:field textView:editor doCommandBySelector:@selector(insertTab:)]);
+    assert([field.delegate control:field textView:editor doCommandBySelector:@selector(cancelOperation:)]);
+    drain(&b);
+    r = record(&b, PlatformEvent);
+    assert(r && r[2] == 4 && !hdarw_event_payload(b.host, (uint32_t)(r - b.events) / Words, NULL, 0));
+    assert(hdarw_plugin_remove(b.host, 6) && !field.delegate && field.stringValue.length == 0);
+    NSMutableData *code = [NSMutableData data];
+    put32(code, 11);
+    NSSecureTextField *grouped = (NSSecureTextField *)mount(&b, wb, 7, code);
+    assert([grouped isKindOfClass:NSSecureTextField.class] && !grouped.isBezeled);
+    for (uint32_t mode = 1; mode <= 3; mode++) {
+        uint32_t value = mode % 3;
+        assert(hdarw_plugin_call(b.host, 7, 100 + mode, 5, (const uint8_t *)&value, sizeof value));
+        drain(&b);
+        assert(record(&b, Reply)[3] == 0);
+        if (!value) assert(!grouped.appearance);
+        else {
+            assert([grouped.appearance.name isEqual:value == 1 ? NSAppearanceNameAqua : NSAppearanceNameDarkAqua]);
+            assert([grouped.textColor isEqual:value == 1 ? NSColor.blackColor : NSColor.whiteColor]);
+        }
+    }
+    grouped.stringValue = @"abcd ef gh";
+    [NSNotificationCenter.defaultCenter postNotificationName:NSControlTextDidBeginEditingNotification object:grouped];
+    drain(&b);
+    r = record(&b, PlatformEvent);
+    assert(r && r[2] == 6);
+    [NSNotificationCenter.defaultCenter postNotificationName:NSControlTextDidChangeNotification object:grouped];
+    drain(&b);
+    r = record(&b, PlatformEvent);
+    NSMutableData *length = [NSMutableData data];
+    put32(length, 8);
+    assert(r && r[2] == 5 && [payload(&b, r) isEqual:length]);
+    [NSNotificationCenter.defaultCenter postNotificationName:NSControlTextDidEndEditingNotification object:grouped];
+    drain(&b);
+    r = record(&b, PlatformEvent);
+    assert(r && r[2] == 7);
+    assert(hdarw_plugin_remove(b.host, 7) && !grouped.delegate && grouped.stringValue.length == 0);
     hdarw_close(a.host);
     hdarw_close(b.host);
     assert(!button.target && !button.action);

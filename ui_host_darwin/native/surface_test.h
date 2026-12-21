@@ -5,6 +5,12 @@
 #import "hdarm_abi.h"
 #undef HIRSEL_ABI_TEXT
 #import "hdarvi_abi.h"
+#undef HIRSEL_ABI_TEXT
+#import "hdarpd_abi.h"
+#undef HIRSEL_ABI_TEXT
+#import "hdare_abi.h"
+#include <sys/xattr.h>
+#include <sys/stat.h>
 
 static id childView(Fixture *f, NSWindow *window, uint32_t factory, uint32_t channel) {
     assert(hdarw_install_plugin(f->host, factory, channel, NULL, 0));
@@ -61,7 +67,42 @@ static void checkRetiredTile(PDFView *pdf) {
     CGContextRelease(ctx);
 }
 
+// Intercept just the system handoff inside this test. Never open an
+// external app, and verify the actual document handed to Launch Services.
+static NSURL *handedOff;
+static BOOL retainDocument(id target, SEL command, NSURL *url) {
+    (void)target; (void)command;
+    handedOff = url;
+    return YES;
+}
+
+static void handoffTests(void) {
+    const uint8_t payload[] = "A local document";
+    const uint8_t valid[] = "R\303\251sum\303\251.txt";
+    Method method = class_getInstanceMethod(NSWorkspace.class, @selector(openURL:));
+    IMP old = method_setImplementation(method, (IMP)retainDocument);
+    for (NSString *invalid in @[@"../test.txt", @".hidden.txt", @"a:b.txt", @"a\\b.txt",
+                                 @"app.command", @"test.app", @"test.webloc", @"test.html", @"t.sh"]) {
+        NSData *bytes = [invalid dataUsingEncoding:NSUTF8StringEncoding];
+        assert(!hdare_open_copy(bytes.bytes, bytes.length, payload, sizeof payload - 1));
+    }
+    assert(!handedOff);
+    assert(hdare_open_copy(valid, sizeof valid - 1, payload, sizeof payload - 1));
+    method_setImplementation(method, old);
+    assert(handedOff.fileURL && [handedOff.lastPathComponent.precomposedStringWithCanonicalMapping isEqualToString:@"Résumé.txt"]);
+    assert([[NSData dataWithContentsOfURL:handedOff] isEqualToData:[NSData dataWithBytes:payload length:sizeof payload - 1]]);
+    struct stat mode;
+    const char *path = handedOff.fileSystemRepresentation;
+    assert(!lstat(path, &mode) && S_ISREG(mode.st_mode) && (mode.st_mode & 0777) == 0400);
+    assert(getxattr(path, "com.apple.quarantine", NULL, 0, 0, 0) > 0);
+    NSURL *parent = handedOff.URLByDeletingLastPathComponent;
+    assert(!lstat(parent.fileSystemRepresentation, &mode) && S_ISDIR(mode.st_mode) && (mode.st_mode & 0777) == 0700);
+    assert(!unlink(path) && !rmdir(parent.fileSystemRepresentation));
+    handedOff = nil;
+}
+
 static void viewerTests(NSString *scratch) {
+    handoffTests();
     Fixture f = {0};
     NSWindow *w = create(&f, @"PDF and Quick Look", 0);
     PDFView *pdf = childView(&f, w, hdarvi_pdf(), 12);
@@ -71,6 +112,17 @@ static void viewerTests(NSString *scratch) {
     [page sizeToFit];
     NSData *sample = [page dataWithPDFInsideRect:page.bounds];
     assert(sample.length);
+    // Exercise text extraction independently of any registered view.
+    dispatch_sync(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        uint8_t buf[256] = {0};
+        int64_t n = hdarpd_pdf_text(sample.bytes, sample.length, buf, sizeof(buf));
+        assert(n > 0 && n < (int64_t)sizeof(buf));
+        NSString *body = [[NSString alloc] initWithBytes:buf length:n encoding:NSUTF8StringEncoding];
+        assert([body containsString:@"offline"] && [body containsString:@"fixture"]);
+        assert(hdarpd_pdf_text(sample.bytes, sample.length, buf, 2) == 2);
+        assert(hdarpd_pdf_text(sample.bytes, sample.length, buf, 0) < 0);
+        assert(hdarpd_pdf_text((const uint8_t *)"photo", 5, buf, sizeof(buf)) < 0);
+    });
     surfaceCommand(&f, 12, 1, sample, 0);
     assert(pdf.document.pageCount == 1 && pdf.autoScales);
     surfaceCommand(&f, 12, 1, [NSData data], 1);

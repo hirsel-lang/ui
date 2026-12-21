@@ -160,3 +160,5 @@ done:
     objc_autoreleasePoolPop(pool);
     return result;
 }
+
+#include "darwin_system_font.h"

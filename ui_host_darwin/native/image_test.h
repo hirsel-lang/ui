@@ -4,7 +4,46 @@
 #undef HIRSEL_ABI_TEXT
 #include "hdari_abi.h"
 
+#import <CoreImage/CoreImage.h>
+
+// Read the emitted module matrix back with the platform's independent
+// scanner. The test image has the four-square margin the UI must add.
+static void qrTests(void) {
+    NSData *message = [@"https://example.test/temporary/demo" dataUsingEncoding:NSUTF8StringEncoding];
+    uint8_t modules[177 * 177];
+    assert(hdari_qr(NULL, 1, modules, sizeof(modules)) == 0);
+    assert(hdari_qr(message.bytes, 2049, modules, sizeof(modules)) == 0);
+    assert(hdari_qr(message.bytes, message.length, modules, 441) == 0);
+    uint32_t side = hdari_qr(message.bytes, message.length, modules, sizeof(modules));
+    assert(side >= 21 && side <= 177 && side % 4 == 1);
+    assert(modules[0] && modules[side - 1] && modules[(side - 1) * side]);
+    size_t width = (side + 8) * 8;
+    CGColorSpaceRef space = CGColorSpaceCreateDeviceGray();
+    CGContextRef ctx = CGBitmapContextCreate(NULL, width, width, 8, 0, space, (CGBitmapInfo)kCGImageAlphaNone);
+    CGColorSpaceRelease(space);
+    assert(ctx);
+    uint8_t *pixels = CGBitmapContextGetData(ctx);
+    size_t stride = CGBitmapContextGetBytesPerRow(ctx);
+    memset(pixels, 255, stride * width);
+    for (size_t y = 0; y < side * 8; ++y) {
+        for (size_t x = 0; x < side * 8; ++x) {
+            pixels[(y + 32) * stride + x + 32] = modules[(y / 8) * side + x / 8] ? 0 : 255;
+        }
+    }
+    CGImageRef qr = CGBitmapContextCreateImage(ctx);
+    CGContextRelease(ctx);
+    assert(qr);
+    CIDetector *scanner = [CIDetector detectorOfType:CIDetectorTypeQRCode context:nil
+                                            options:@{ CIDetectorAccuracy: CIDetectorAccuracyHigh }];
+    NSArray *found = [scanner featuresInImage:[CIImage imageWithCGImage:qr]];
+    CGImageRelease(qr);
+    assert(found.count == 1);
+    CIQRCodeFeature *code = found.firstObject;
+    assert([code.messageString isEqualToString:@"https://example.test/temporary/demo"]);
+}
+
 static void imageTests(void) {
+    qrTests();
     CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
     CGContextRef ctx = CGBitmapContextCreate(NULL, 40, 24, 8, 160, space, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
     CGColorSpaceRelease(space);

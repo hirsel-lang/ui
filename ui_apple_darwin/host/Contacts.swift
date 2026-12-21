@@ -14,6 +14,30 @@ struct ContactMatch: Codable, Sendable {
 // CNContactStore can do synchronous work. Keep enumeration off the main
 // actor and fetch only fields used by the typed result.
 private actor ContactReader {
+    // A thumbnail lookup is independent of name search. Return no other
+    // contact fields and never pick a person from ambiguous matches.
+    func thumbnail(address: String) throws -> Data {
+        try Task.checkCancellation()
+        try ContactsService.status().require(allowLimited: true)
+        let fields = [CNContactEmailAddressesKey, CNContactThumbnailImageDataKey]
+        let request = CNContactFetchRequest(keysToFetch: fields as [CNKeyDescriptor])
+        request.predicate = CNContact.predicateForContacts(matchingEmailAddress: address)
+        var matched = false
+        var image = Data()
+        try CNContactStore().enumerateContacts(with: request) { contact, stop in
+            if Task.isCancelled { stop.pointee = true; return }
+            guard contact.emailAddresses.contains(where: {
+                ($0.value as String).caseInsensitiveCompare(address) == .orderedSame
+            }) else { return }
+            if matched { image = Data(); stop.pointee = true; return }
+            matched = true
+            if let data = contact.thumbnailImageData, data.count <= 262144 { image = data }
+        }
+        try Task.checkCancellation()
+        try ContactsService.status().require(allowLimited: true)
+        return image
+    }
+
     func search(name: String, limit: Int) throws -> [ContactMatch] {
         try Task.checkCancellation()
         try ContactsService.status().require(allowLimited: true)
@@ -68,6 +92,13 @@ final class ContactsService: Service {
             try input.end()
             guard !name.isEmpty, (1...50).contains(limit) else { throw Failure.invalid }
             return try encoded(await reader.search(name: name, limit: limit))
+        case 4:
+            let address = try input.string(limit: 255)
+            try input.end()
+            guard address.split(separator: "@", omittingEmptySubsequences: false).count == 2,
+                  !address.hasPrefix("@"), !address.hasSuffix("@"),
+                  !address.contains(where: { $0.isWhitespace || $0.isNewline }) else { throw Failure.invalid }
+            return try await reader.thumbnail(address: address)
         default: throw Failure.unsupported
         }
     }

@@ -358,10 +358,16 @@ static BOOL perform_drop(id self, SEL cmd, id info) {
     uint32_t format = drag_format(st, info);
     if (!format) return 0;
     CGPoint p = content_point(st, MSG0(CGPoint, info, sel_registerName("draggingLocation")));
-    id data = pb_data(MSG0(id, info, sel_registerName("draggingPasteboard")), format);
+    id board = SEND0(id, info, "draggingPasteboard");
+    id urls = format == PB_FILES ? SEND2(id, board, "readObjectsForClasses:options:",
+                                         id, array_of(objc_getClass("NSURL")), id, NULL) : NULL;
+    id data = format == PB_FILES ? encode_paths(urls, 0) : pb_data(board, format);
     if (data && push_bytes(st, EV_DROP, f32_bits(p.x), f32_bits(p.y), format,
                            MSG0(const void *, data, sel_registerName("bytes")),
-                           MSG0(uint64_t, data, sel_registerName("length")))) return 1;
+                           MSG0(uint64_t, data, sel_registerName("length")))) {
+        if (urls) st->queued[ring_slot(st, st->ring_count - 1)].selection = transfer_selection(st->window_id, urls);
+        return 1;
+    }
     drag_exited(self, cmd, info);
     return 0;
 }
@@ -426,8 +432,7 @@ static void add_transfer_methods(Class cls) {
 static void app_open_urls(id self, SEL cmd, id app, id urls) {
     (void)self; (void)cmd; (void)app;
     id files = encode_paths(urls, 0);
-    if (files) app_payload(EV_OPEN, PB_FILES, MSG0(const void *, files, sel_registerName("bytes")),
-                           MSG0(uint64_t, files, sel_registerName("length")));
+    if (files) app_data(EV_OPEN, PB_FILES, SEND0(const void *, files, "bytes"), SEND0(uint64_t, files, "length"), urls);
     uint64_t n = MSG0(uint64_t, urls, sel_registerName("count"));
     for (uint64_t i = 0; i < n; ++i) {
         id url = array_at(urls, i);

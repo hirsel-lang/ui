@@ -378,6 +378,42 @@ static void routingAndTeardown(Fixture *a, NSWindow *wa, Fixture *b, NSWindow *w
     assert(NSProcessInfo.processInfo.systemUptime - start < 1.5);
 }
 
+// Make this independent of the installed language and learned words.
+static NSRange spellingRange(id self, SEL selector, NSString *text, NSInteger start) {
+    assert([text isEqualToString:@"🍁 café wrod"]);
+    return start == 0 ? NSMakeRange(8, 4) : NSMakeRange(NSNotFound, 0);
+}
+
+static NSArray *spellingOptions(id self, SEL selector, NSRange range, NSString *text,
+                                NSString *language, NSInteger tag) {
+    assert(!language && tag == 0 && [text isEqualToString:@"wrod"]);
+    assert(NSEqualRanges(range, NSMakeRange(0, text.length)));
+    return @[@"word", @"wood", @"café", @"row", @"wrote", @"rode"];
+}
+
+static void spelling(Fixture *f) {
+    Class cls = object_getClass([NSSpellChecker sharedSpellChecker]);
+    Method find = class_getInstanceMethod(cls, @selector(checkSpellingOfString:startingAt:));
+    Method suggest = class_getInstanceMethod(cls, @selector(guessesForWordRange:inString:language:inSpellDocumentWithTag:));
+    assert(find && suggest);
+    IMP oldFind = method_setImplementation(find, (IMP)spellingRange);
+    IMP oldSuggest = method_setImplementation(suggest, (IMP)spellingOptions);
+    const uint8_t sample[] = "🍁 café wrod";
+    uint32_t pairs[4] = {0, 0, 0, 0};
+    assert(hdarw_check_spelling(f->host, sample, sizeof(sample) - 1, pairs, 4) == 1);
+    assert(pairs[0] == 11 && pairs[1] == 15);
+    assert(hdarw_check_spelling(f->host, sample, sizeof(sample) - 1, pairs, 1) == UINT32_MAX);
+    assert(hdarw_check_spelling(f->host, sample, 32769, pairs, 4) == UINT32_MAX);
+    assert(hdarw_check_spelling(f->host, sample, 1, pairs, 4) == UINT32_MAX);
+    uint8_t data[512] = {0};
+    assert(hdarw_spelling_guesses(f->host, sample + 11, 4, data, 4) == 0);
+    uint32_t n = hdarw_spelling_guesses(f->host, sample + 11, 4, data, sizeof(data));
+    assert(n == 45 && data[0] == 5 && data[4] == 4 && !memcmp(data + 8, "word", 4));
+    assert(data[20] == 5 && !memcmp(data + 24, "café", 5));
+    method_setImplementation(suggest, oldSuggest);
+    method_setImplementation(find, oldFind);
+}
+
 static void surroundingText(Fixture *a, NSWindow *wa, NSWindow *wb) {
     id<NSTextInputClient> left = (id)wa.contentView, right = (id)wb.contentView;
     // UTF-16 indices 3..7 are UTF-8 bytes 5..10.
@@ -1288,6 +1324,41 @@ static void documents(NSString *scratch) {
     temporaryURL = [NSURL fileURLWithPath:name];
     NSData *initial = utf8(@"hello 💚");
     assert([initial writeToURL:temporaryURL atomically:YES]);
+
+    // A name by itself (including one on the clipboard) grants nothing.
+    // The exact URL from a completed drop or Open survives for one batch.
+    NSData *path = utf8(temporaryURL.path);
+    assert(writeBoard(&c, Files, strings(@[temporaryURL.path]), nil));
+    assert(!hdard_transferred(window, path.bytes, path.length));
+    LocalDrag *drag = [LocalDrag new];
+    drag.draggingSourceOperationMask = NSDragOperationCopy;
+    id<NSDraggingDestination> receiver = (id)wc.contentView;
+    hdarw_set_drop_types(c.host, Files);
+    assert([receiver draggingEntered:(id)drag] == NSDragOperationCopy);
+    drain(&c);
+    assert(!hdard_transferred(window, path.bytes, path.length));
+    assert([receiver performDragOperation:(id)drag]);
+    assert(!hdard_transferred(window, path.bytes, path.length));
+    drain(&c);
+    assert(record(&c, Drop) && !hdard_selected(window, 0, 0));
+    assert(!hdard_transferred(window - 1, path.bytes, path.length));
+    assert(!hdard_transferred(window, path.bytes, path.length - 1));
+    void *dropped = hdard_transferred(window, path.bytes, path.length);
+    assert(dropped && !hdard_writable(dropped));
+    drain(&c);
+    assert(!hdard_transferred(window, path.bytes, path.length));
+    uint8_t sample[32];
+    assert(hdard_read(dropped, sample, sizeof sample) == initial.length);
+    assert(!memcmp(sample, initial.bytes, initial.length));
+    hdard_release(dropped);
+    [NSApp.delegate application:NSApp openURLs:@[[NSURL URLWithString:@"hirsel-demo://test"], temporaryURL]];
+    drain(&c);
+    assert(record(&c, Open));
+    void *opened = hdard_transferred(window, path.bytes, path.length);
+    assert(opened && !hdard_writable(opened));
+    hdard_release(opened);
+    drain(&c);
+    assert(!hdard_transferred(window, path.bytes, path.length));
     selectFile(&c, wc, 101, 1);
     assert(!hdard_selected(window, 100, 0));
     assert(!hdard_selected(window - 1, 101, 0));
@@ -1541,6 +1612,7 @@ int main(int argc, char **argv) {
         isolatedWindows(&a, wa, &b, wb);
         routingAndTeardown(&a, wa, &b, wb);
         surroundingText(&a, wa, wb);
+        spelling(&a);
         if (testMetal()) resizeTransactions(&a, &b);
         clipboard(&a, &b);
         windowAndSettings(&a, wa, &b, wb);

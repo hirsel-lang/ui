@@ -547,3 +547,61 @@ fn oversized_joined_emoji_keep_one_glyph_and_a_complete_source_range() -> Result
     assert(reg.emoji_text[0] == "👩" && lay.glyphs[1].byte_index == string.byte_len(s) - 1)
     Ok(())
 }
+
+@test
+fn resolved_vector_font_kern_coverage_and_fallback() -> Result[(), ()] {
+    let mut reg = text.registry_new()
+    let mut glyphs: Map[u32, text.VectorGlyph] = map.new()
+    let mut pairs: Map[u64, f32] = map.new()
+    let mut edges: List[outline.QuadCurve] = []
+    outline.push_line_curve(mut edges, 0.1, 0.0, 0.45, 0.7)
+    outline.push_line_curve(mut edges, 0.45, 0.7, 0.8, 0.0)
+    outline.push_line_curve(mut edges, 0.8, 0.0, 0.1, 0.0)
+    map.insert(mut glyphs, 65, text.VectorGlyph(advance: 0.9, curves: take edges))
+    map.insert(mut glyphs, 233, text.VectorGlyph(advance: 0.5, curves: []))
+    map.insert(mut pairs, (65u64 << 32u64) | 65, -0.05)
+    let id = text.register_vectors(mut reg, 0.9, -0.25, 0.0, take glyphs, take pairs)
+    text.register_fallback(mut reg, 0)
+    assert(option.is_none(outline.store_lookup(reg.outlines, id, 65)))
+    let lay = text.layout_text(mut reg, "AAéBπ", id, 20.0, 0, None)
+    assert(list.len(lay.glyphs) == 5)
+    assert(float.lt(float.abs(lay.glyphs[2].x - 35.0), 0.01f32))
+    assert(lay.glyphs[2].font_id == id && lay.glyphs[2].glyph_id == 233)
+    assert(lay.glyphs[3].font_id == 0 && lay.glyphs[4].font_id == 0)
+    let Some(rec) = outline.store_lookup(reg.outlines, id, 65) else { return Error(()) }
+    assert(rec.band_count == outline.OUTLINE_BANDS)
+    Ok(())
+}
+
+@test
+fn smoothing_preserves_advances_baseline_and_holes() -> Result[(), ()] {
+    assert(smoothing.radius(0.0, 0.0, 0.0, 27.0) == 58)
+    assert(smoothing.radius(1.0, 1.0, 1.0, 30.0) == 100)
+    let mut reg = text.registry_new()
+    let mut glyphs: Map[u32, text.VectorGlyph] = map.new()
+    let mut edges: List[outline.QuadCurve] = []
+    // The clockwise outer contour grows outward, the counter shrinks.
+    outline.push_line_curve(mut edges, 0.0, 0.0, 0.0, 1.0)
+    outline.push_line_curve(mut edges, 0.0, 1.0, 1.0, 1.0)
+    outline.push_line_curve(mut edges, 1.0, 1.0, 1.0, 0.0)
+    outline.push_line_curve(mut edges, 1.0, 0.0, 0.0, 0.0)
+    outline.push_line_curve(mut edges, 0.2, 0.2, 0.8, 0.2)
+    outline.push_line_curve(mut edges, 0.8, 0.2, 0.8, 0.8)
+    outline.push_line_curve(mut edges, 0.8, 0.8, 0.2, 0.8)
+    outline.push_line_curve(mut edges, 0.2, 0.8, 0.2, 0.2)
+    map.insert(mut glyphs, 79, text.VectorGlyph(advance: 1.2, curves: take edges))
+    let id = text.register_vectors(mut reg, 1.1, -0.2, 0.0, take glyphs, map.new())
+    let (_, original) = text.ensure_glyph(mut reg, id, 79)
+    text.set_smoothing(mut reg, id, true)
+    let Some(a) = text.paint_outline(mut reg, id, 79, 27.0, 0.0, 0.0, 0.0) else { return Error(()) }
+    let Some(b) = text.paint_outline(mut reg, id, 79, 30.0, 1.0, 1.0, 1.0) else { return Error(()) }
+    assert(float.eq(a.advance_em, original.advance_em) && float.eq(b.advance_em, a.advance_em))
+    assert(float.eq(a.y_min, original.y_min) && float.lt(b.x_min, a.x_min))
+    assert(float.gt(a.y_max, original.y_max) && float.gt(b.y_max, a.y_max))
+    let inside = outline.eval_outline_coverage(reg.outlines.texels, b.band_texel_base, b.band_count, b.y_min, b.y_max, 0.205, 0.5, 0.002)
+    let hole = outline.eval_outline_coverage(reg.outlines.texels, b.band_texel_base, b.band_count, b.y_min, b.y_max, 0.5, 0.5, 0.002)
+    assert(float.gt(inside, 0.99f32) && float.lt(hole, 0.01f32))
+    let Some(c) = text.paint_outline(mut reg, id, 79, 28.0, 0.0, 0.0, 0.0) else { return Error(()) }
+    assert(c.band_texel_base == a.band_texel_base)
+    Ok(())
+}

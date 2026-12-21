@@ -113,6 +113,9 @@ cp "$stage/standalone" "$contents/MacOS/native"
 test "$(stat -f %Lp "$support/Hirsel/entry")" = 600
 printf 'original' > "$support/other"
 ln -s ../other "$support/Hirsel/link"
+test "$(stat -f %Lp "$support/Hirsel/colors/entry")" = 600
+ln -s ../../other "$support/Hirsel/colors/link"
+ln -s colors "$support/Hirsel/alias"
 ln "$support/other" "$support/Hirsel/hard"
 mkdir "$support/Hirsel/folder"
 "$contents/MacOS/native"

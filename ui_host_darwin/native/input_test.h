@@ -267,6 +267,16 @@ static void gesturesAndKeys(void) {
     secure.enabled = YES;
     assert(hdarw_plugin_focus(f.host, 41));
     assert(hdarw_focused_plugin(f.host) == 41);
+    // Querying an accessibility action must leave the field editor alone.
+    // Performing the click transfers subsequent keys back to the surface.
+    id<NSAccessibility> button = accessibleElement(&f, w, 2, 1u << 17);
+    assert([button isAccessibilitySelectorAllowed:@selector(accessibilityPerformPress)]);
+    assert(hdarw_focused_plugin(f.host) == 41);
+    assert([button accessibilityPerformPress]);
+    assert(hdarw_focused_plugin(f.host) == 0 && w.firstResponder == w.contentView);
+    drain(&f);
+    assert(record(&f, 2) && record(&f, 3));
+    assert(hdarw_plugin_focus(f.host, 41));
     event.keyCode = 48;
     event.characters = event.charactersIgnoringModifiers = @"\t";
     event.modifierFlags = 0;

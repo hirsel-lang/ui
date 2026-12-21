@@ -8,20 +8,44 @@ fn create_files(files: Foreign[mac.storage.DarwinStorage]) -> Result[(), Failure
     let bad = ["", "a/b", "/absolute", "a:b", ".hidden", ".", "..", "../escape"]
     for name in bad {
         let Error(InvalidName) = mac.storage.write(files, Support, name, b"value") else { return Error(FileIsolation) }
+        let Error(InvalidName) = mac.storage.acquire(files, Support, name) else { return Error(FileIsolation) }
         let Error(InvalidName) = mac.storage.read(files, Cache, name, 5) else { return Error(FileIsolation) }
         let Error(InvalidName) = mac.storage.remove(files, Cache, name) else { return Error(FileIsolation) }
+        let Error(InvalidName) = mac.storage.ensure_folder(files, Support, name) else { return Error(FileIsolation) }
+        let Error(InvalidName) = mac.storage.read_in_folder(files, Support, "colors", name, 5) else { return Error(FileIsolation) }
+        let Error(InvalidName) = mac.storage.create_in_folder(files, Support, "colors", name, b"value") else { return Error(FileIsolation) }
     }
     let Ok(items) = mac.storage.names(files, Support) else { return Error(AppFiles) }
     if list.len(items) != 0 { return Error(FileIsolation) }
+    let Ok(0) = mac.storage.folder_revision(files, Support, "colors") else { return Error(AppFiles) }
+    let Ok(()) = mac.storage.ensure_folder(files, Support, "colors") else { return Error(AppFiles) }
+    let Ok(first) = mac.storage.folder_revision(files, Support, "colors") else { return Error(AppFiles) }
+    let Ok(true) = mac.storage.create_in_folder(files, Support, "colors", "entry", b"shown") else { return Error(AppFiles) }
+    let Ok(next) = mac.storage.folder_revision(files, Support, "colors") else { return Error(AppFiles) }
+    if first==0 || first==next { return Error(AppFiles) }
+    let Ok(false) = mac.storage.create_in_folder(files, Support, "colors", "entry", b"replaced") else { return Error(AppFiles) }
+    let Error(TooLarge) = mac.storage.read_in_folder(files, Support, "colors", "entry", 4) else { return Error(FileIsolation) }
     let Ok(None) = mac.storage.read(files, Support, "entry", 5) else { return Error(AppFiles) }
+    let Ok(Some(take guard)) = mac.storage.acquire(files, Support, "entry") else { return Error(AppFiles) }
+    let Ok(None) = mac.storage.acquire(files, Support, "entry") else { return Error(AppFiles) }
     if let Error(_) = mac.storage.write(files, Support, "entry", b"first") { return Error(AppFiles) }
-    if let Error(_) = mac.storage.write(files, Support, "entry", b"last") { return Error(AppFiles) }
+    if let Error(_) = mac.storage.commit(files, Support, "entry", b"last") { return Error(AppFiles) }
+    let Ok(None) = mac.storage.acquire(files, Support, "entry") else { return Error(AppFiles) }
+    mac.storage.release(files, take guard)
+    let Ok(Some(_)) = mac.storage.acquire(files, Support, "entry") else { return Error(AppFiles) }
     if let Error(_) = mac.storage.write(files, Cache, "entry", b"") { return Error(AppFiles) }
     let Error(TooLarge) = mac.storage.read(files, Support, "entry", 3) else { return Error(AppFiles) }
     Ok(())
 }
 
 fn check_files(files: Foreign[mac.storage.DarwinStorage]) -> Result[(), Failure] waits {
+    let Ok(Some(_)) = mac.storage.acquire(files, Support, "entry") else { return Error(FileRestart) }
+    let Ok(names) = mac.storage.folder_names(files, Support, "colors") else { return Error(FileRestart) }
+    let Ok(Some(saved)) = mac.storage.read_in_folder(files, Support, "colors", "entry", 5) else { return Error(FileRestart) }
+    if names != ["entry"] || saved != b"shown" { return Error(FileIsolation) }
+    let Error(Unavailable) = mac.storage.read_in_folder(files, Support, "colors", "link", 64) else { return Error(FileIsolation) }
+    let Error(Unavailable) = mac.storage.create_in_folder(files, Support, "colors", "link", b"changed") else { return Error(FileIsolation) }
+    let Error(Unavailable) = mac.storage.folder_names(files, Support, "alias") else { return Error(FileIsolation) }
     let Ok(Some(value)) = mac.storage.read(files, Support, "entry", 4) else { return Error(FileRestart) }
     let Ok(Some(blank)) = mac.storage.read(files, Cache, "entry", 0) else { return Error(FileRestart) }
     if value != b"last" || blank != b"" { return Error(FileRestart) }
@@ -30,6 +54,7 @@ fn check_files(files: Foreign[mac.storage.DarwinStorage]) -> Result[(), Failure]
     for name in ["link", "hard", "folder"] {
         let Error(Unavailable) = mac.storage.read(files, Support, name, 64) else { return Error(FileIsolation) }
         let Error(Unavailable) = mac.storage.write(files, Support, name, b"change") else { return Error(FileIsolation) }
+        let Error(Unavailable) = mac.storage.commit(files, Support, name, b"change") else { return Error(FileIsolation) }
         let Error(Unavailable) = mac.storage.remove(files, Support, name) else { return Error(FileIsolation) }
     }
     let areas: List[mac.storage.Area] = [Support, Cache]

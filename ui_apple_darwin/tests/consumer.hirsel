@@ -13,6 +13,9 @@ pub fn main(
     location_cap: Foreign[apple.location.DarwinLocation],
     bluetooth_cap: Foreign[apple.bluetooth.DarwinBluetooth],
     contacts_cap: Foreign[apple.contacts.DarwinContacts],
+    exchange_cap: Foreign[apple.contact_exchange.DarwinContactExchange],
+    registration_cap: Foreign[apple.registration.DarwinRegistration],
+    resolver_cap: Foreign[apple.resolver.DarwinResolver],
     calendar_cap: Foreign[apple.calendar.DarwinCalendar],
     spotlight_cap: Foreign[apple.spotlight.DarwinSpotlight],
     icloud_cap: Foreign[apple.icloud.DarwinICloud],
@@ -49,10 +52,15 @@ pub fn main(
     if apple.location.install(location_cap, w, 14) != devices { return Error(Install) }
     if apple.bluetooth.install(bluetooth_cap, w, 15) != devices { return Error(Install) }
     if apple.contacts.install(contacts_cap, w, 16) != devices { return Error(Install) }
+    if apple.contact_exchange.install(exchange_cap, w, 23) != devices { return Error(Install) }
+    if apple.contact_exchange.read(w, 23, 1, 10000) || apple.contact_exchange.save(w, 23, 1, "", "", "", "Org") { return Error(Install) }
     if apple.calendar.install(calendar_cap, w, 17) != devices { return Error(Install) }
     if apple.spotlight.install(spotlight_cap, w, 18) != devices { return Error(Install) }
     if apple.icloud.install(icloud_cap, w, 19) != devices { return Error(Install) }
     if apple.hotkeys.install(hotkeys_cap, w, 20) != devices { return Error(Install) }
+    if apple.registration.install(registration_cap, w, 21) != devices { return Error(Install) }
+    if apple.resolver.install(resolver_cap, w, 22) != devices { return Error(Install) }
+    if apple.resolver.request(w, 22, 1, Mail, "user@example.org", "") { return Error(Install) }
     if !bundled { return Ok(()) }
     if devices && (
         !apple.camera.check_access(w, 10, 1) || !apple.microphone.check_access(w, 11, 1)
@@ -60,9 +68,12 @@ pub fn main(
         || !apple.location.check_access(w, 14, 1) || !apple.bluetooth.check_access(w, 15, 1)
         || !apple.contacts.check_access(w, 16, 1) || !apple.calendar.check_access(w, 17, 1)
         || !apple.spotlight.check(w, 18, 1) || !apple.icloud.check_store(w, 19, 1)
+        || !apple.registration.request(w, 21, 1, Read, "") || apple.registration.request(w, 21, 2, MakeDefault, "")
         || !apple.hotkeys.clear(w, 20, 1) || apple.hotkeys.register(w, 20, 2, 1, 1, 0)
         || apple.microphone.start(w, 11, 2, 601) || apple.screen.start(w, 13, 2, 0)
         || apple.bluetooth.nearby(w, 15, 2, "!", 1) || apple.contacts.search(w, 16, 2, "", 2)
+        || apple.contacts.thumbnail(w, 16, 3, "not-an-address")
+        || apple.contacts.thumbnail(w, 16, 4, "name@one@two")
         || apple.calendar.query(w, 17, 2, 12, 2, 1) || apple.icloud.fetch(w, 19, 2, "", "test")
     ) { return Error(Call) }
     if !apple.photos.check_access(w, 5, 1) || !apple.photos.pick(w, 5, 2, Images, 1024) ||
@@ -101,6 +112,9 @@ pub fn main(
                     if let Error(_) = apple.spotlight.available(take result) { return Error(BadReply) }
                 } else if channel == 19 {
                     let Ok(false) = apple.icloud.store_configured(take result) else { return Error(BadReply) }
+                } else if channel == 21 {
+                    let Ok(status) = apple.registration.reply(take result) else { return Error(BadReply) }
+                    if status.selected || status.can_choose || status.handler != "" { return Error(BadReply) }
                 } else if channel == 20 {
                     if let Error(_) = apple.service.complete(take result) { return Error(BadReply) }
                 } else if channel >= 10 {
@@ -133,9 +147,9 @@ pub fn main(
                 received += 1
             }
         }
-        if received == (if sdk { 9u32 } else { 8u32 }) + (if devices { 11u32 } else { 0u32 }) {
+        if received == (if sdk { 9u32 } else { 8u32 }) + (if devices { 12u32 } else { 0u32 }) {
             if devices {
-                for ch in 10u32 .. 21 { if !mac.host.remove_plugin(mut w, ch) { return Error(Install) } }
+                for ch in 10u32 .. 22 { if !mac.host.remove_plugin(mut w, ch) { return Error(Install) } }
             }
             if !mac.host.remove_plugin(mut w, 1) || !mac.host.remove_plugin(mut w, 2) { return Error(Install) }
             if !mac.host.remove_plugin(mut w, 5) { return Error(Install) }

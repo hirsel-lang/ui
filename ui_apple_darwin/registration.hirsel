@@ -1,0 +1,79 @@
+// Optional application registration for macOS. Reading never prompts.
+// Call SetLogin, MakeDefault and ManageLoginItems only in direct response
+// to the corresponding user choice. Only this app can be registered.
+pub opaque type DarwinRegistration {}
+
+pub type Login: key + codec = Off | On | NeedsApproval | Unavailable
+
+pub type Status: codec {
+    login: Login,
+    can_choose: bool,
+    selected: bool,
+    handler: String,
+}
+
+pub type Action: key = Read | SetLogin(bool) | MakeDefault | ManageLoginItems
+
+pub fn install(
+    cap: Foreign[DarwinRegistration],
+    win: mac.host.DarwinWindow,
+    channel: u32,
+) -> bool waits {
+    mac.host.install_plugin(win, registration_native.register(cap), channel, b"")
+}
+
+pub fn scheme_valid(name: String) -> bool noalloc {
+    if name == "" || string.byte_len(name) > 63 {
+        return false
+    }
+    let mut first = true
+    for ch in string.as_bytes(name) {
+        if ch < 97 || ch > 122 {
+            if first || ((ch < 48 || ch > 57) && ch != 43 && ch != 45 && ch != 46) {
+                return false
+            }
+        }
+        first = false
+    }
+    true
+}
+
+// Pass an empty scheme for login item status alone. URL handlers are
+// limited to the URL schemes declared by the application's Info.plist.
+pub fn request(
+    win: mac.host.DarwinWindow,
+    channel: u32,
+    id: u32,
+    action: Action,
+    scheme: String,
+) -> bool waits {
+    if (scheme != "" || action == MakeDefault) && !scheme_valid(scheme) {
+        return false
+    }
+    let method: u32 = match action {
+        Read => 1,
+        SetLogin(true) => 2,
+        SetLogin(false) => 3,
+        MakeDefault => 4,
+        ManageLoginItems => 5,
+    }
+    let mut args: Bytes = []
+    mac.wire.put_text(mut args, scheme)
+    mac.host.call_plugin(win, channel, id, method, args)
+}
+
+pub fn reply(take result: ui_core.desktop.PlatformResult) -> Result[Status, service.Failure] {
+    let status: Status = service.parse(service.payload(take result)?)?
+    if status.selected && !status.can_choose {
+        return Error(InvalidReply)
+    }
+    if string.byte_len(status.handler) > 1024 {
+        return Error(InvalidReply)
+    }
+    for ch in string.as_bytes(status.handler) {
+        if ch < 32 || ch == 127 {
+            return Error(InvalidReply)
+        }
+    }
+    Ok(take status)
+}

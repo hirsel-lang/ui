@@ -172,6 +172,12 @@ pub type PassStats {
     rewrite_rounds: u64,
 }
 
+// A bounded replay of a previous frame. Only draw commands are retained:
+// the incoming tree owns input, focus and accessibility from its first frame.
+pub type Transition {
+    words: List[u32], area: geom.Rect, opacity: f32, dx: f32, dy: f32,
+}
+
 pub type RenderRoot[Msg] {
     tree: arena.RetainedTree[Msg],
     lookup_scope: u64,
@@ -180,6 +186,7 @@ pub type RenderRoot[Msg] {
     a11y: a11y.A11yTree,
     springs: List[SpringTrack],
     scene: scene.Scene,
+    transition: Option[Transition],
     // Drawn under the whole view when set (`set_card_field`).
     card_field: Option[scene.CardField],
     // The colours of focus and of text editing, from the app's theme (`set_focus_look`).
@@ -286,6 +293,7 @@ pub fn root_new[Msg](width: f32, height: f32, scale_factor: f32) -> RenderRoot[M
         a11y: a11y.tree_new(),
         springs: take springs,
         scene: scene.scene_new(geom.rect(0.0, 0.0, width, height)),
+        transition: None,
         card_field: None,
         focus_look: focus_look_default(),
         pending_ring: None,
@@ -452,6 +460,9 @@ pub fn set_focus_look[Msg](mut rr: RenderRoot[Msg], look: FocusLook) -> bool {
 }
 
 pub fn set_viewport[Msg](mut rr: RenderRoot[Msg], width: f32, height: f32, scale_factor: f32) {
+    if !float.eq(width, rr.viewport.w) || !float.eq(height, rr.viewport.h) || !float.eq(scale_factor, rr.scale_factor) {
+        rr.transition = None
+    }
     rr.viewport = geom.size(width, height)
     rr.scale_factor = scale_factor
     if rr.tree.root != arena.NONE_NODE {
@@ -527,6 +538,14 @@ fn reveal_item[Msg](mut rr: RenderRoot[Msg], sid: u32, iid: u32) -> bool {
     if content != arena.NONE_NODE && content != iid {
         pad_top += rr.tree.styles[int.widen(content)].pad.top
         pad_bottom += rr.tree.styles[int.widen(content)].pad.bottom
+    }
+    let margin = rr.tree.visuals[int.widen(sid)].scroll_margin
+    if float.gt(margin, 0.0f32) {
+        // A row larger than the viewport must not oscillate between its ends.
+        if float.le(r.y, v.y) && float.ge(r.y + r.h, v.y + v.h) { return false }
+        let room = std.float.max_f32(0.0f32, (v.h - r.h) * 0.5)
+        pad_top = std.float.min_f32(room, std.float.max_f32(pad_top, margin))
+        pad_bottom = std.float.min_f32(room, std.float.max_f32(pad_bottom, margin))
     }
     let top = r.y - pad_top
     let bottom = r.y + r.h + pad_bottom
@@ -686,6 +705,15 @@ fn compose_pass[Msg](
     }
 
     let (scroll_dx, scroll_dy) = if t.links[idx].kind == KindScroll {
+        // Reconcile retained offsets after resizing or shrinking content.
+        // Leave explicit offsets alone. A virtual list corrects its own
+        // estimates once it measures the rows in this pass.
+        if t.scrolls[idx].retained {
+            let max_x = std.float.max_f32(0.0f32, t.scrolls[idx].content_w - wr.w)
+            let max_y = std.float.max_f32(0.0f32, t.scrolls[idx].content_h - wr.h)
+            t.scrolls[idx].offset_x = std.float.clamp(t.scrolls[idx].offset_x, 0.0f32, max_x)
+            t.scrolls[idx].offset_y = std.float.clamp(t.scrolls[idx].offset_y, 0.0f32, max_y)
+        }
         (-t.scrolls[idx].offset_x, -t.scrolls[idx].offset_y)
     } else {
         (0.0f32, 0.0f32)
@@ -1564,6 +1592,76 @@ pub fn text_key_at[Msg](rr: RenderRoot[Msg], within: u64, x: f32, y: f32) -> u64
     best
 }
 
+// Mounted keyed text nodes, in document order. Editors and native controls
+// own their selections and are not part of this read-only text stream.
+pub fn text_parts[Msg](rr: RenderRoot[Msg], within: u64) -> List[(u64, String)] {
+    let top = node_of_key(rr, within)
+    let mut parts: List[(u64, String)] = []
+    let mut id = top
+    while id != arena.NONE_NODE {
+        let i: u64 = int.widen(id)
+        let node = rr.tree.links[i]
+        if node.key != 0 {
+            if let Some(take words) = read_only_text(rr, i) {
+                list.push(mut parts, (node.key, take words))
+            }
+        }
+        if node.first_child != arena.NONE_NODE {
+            id = node.first_child
+            continue
+        }
+        while id != top && rr.tree.links[int.widen(id)].next_sibling == arena.NONE_NODE {
+            id = rr.tree.links[int.widen(id)].parent
+        }
+        if id == top { break }
+        id = rr.tree.links[int.widen(id)].next_sibling
+    }
+    take parts
+}
+
+// The bytes that text_hit and TextSel address. A rich node joins spans
+// without inserting separators. Passwords and other inputs are excluded.
+pub fn text_value[Msg](rr: RenderRoot[Msg], key: u64) -> Option[String] {
+    let id = node_of_key(rr, key)
+    if id == arena.NONE_NODE { return None }
+    read_only_text(rr, int.widen(id))
+}
+
+fn read_only_text[Msg](rr: RenderRoot[Msg], i: u64) -> Option[String] {
+    match rr.tree.links[i].kind {
+        KindRichText => Some(rich_text_of(rr.tree.rich_spans[i])),
+        KindText => Some(string.from(rr.tree.texts[i])),
+        _ => None,
+    }
+}
+
+// Which rich span actually covers the window point. Unlike a caret hit,
+// empty line tails and padding must not activate a nearby link.
+pub fn span_at_point[Msg](rr: RenderRoot[Msg], key: u64, x: f32, y: f32) -> Option[u64] {
+    let id = rich_text_under(rr, key)
+    if id == arena.NONE_NODE { return None }
+    let i: u64 = int.widen(id)
+    let wr = rr.tree.window_rects[i]
+    let pad = rr.tree.styles[i].pad
+    let px = x - wr.x - pad.left
+    let py = y - wr.y - pad.top
+    if float.lt(px, 0.0f32) || float.lt(py, 0.0f32) || float.ge(x, wr.x + wr.w) || float.ge(y, wr.y + wr.h) { return None }
+    let Some(lay) = rr.tree.text_layouts[i] else { return None }
+    let mut lower = 0.0f32
+    for line in lay.lines {
+        lower += line.height
+        if float.ge(py, lower) { continue }
+        let base: u64 = int.widen(line.glyph_start)
+        let count: u64 = int.widen(line.glyph_count)
+        for k in base .. base + count {
+            let g = lay.glyphs[k]
+            if float.ge(px, g.x) && float.lt(px, g.x + g.advance) { return Some(int.widen(g.brush_index)) }
+        }
+        break
+    }
+    None
+}
+
 // The byte of the text of the text or rich text node with `key` nearest the window point
 // (`x`, `y`): a point above the node is in its first line, one below in its last. None for
 // a key that is not mounted, is no text, or has not been laid out yet. With `TextSel` this
@@ -2044,6 +2142,7 @@ fn end_drag[Msg](mut rr: RenderRoot[Msg], cancelled: bool) -> bool {
     rr.drag_key = 0
     rr.drag_node = arena.NONE_NODE
     if cancelled {
+        rr.button_armed = false
         rr.captured_node = arena.NONE_NODE
         sync_pressed(mut rr)
     }
@@ -2661,14 +2760,15 @@ pub fn handle_key_event[Msg: plain](mut rr: RenderRoot[Msg], ev: KeyEvent) {
                 }
             }
 
+            // A release-inside button can also be the drag origin. Cancel
+            // both captures together, before Escape can dismiss an overlay.
+            if !consumed && key_code == KEY_ESCAPE && end_drag(mut rr, true) {
+                consumed = true
+            }
             if !consumed && key_code == KEY_ESCAPE && rr.button_armed {
                 rr.button_armed = false
                 rr.captured_node = arena.NONE_NODE
                 sync_pressed(mut rr)
-                consumed = true
-            }
-            // Escape during a drag cancels the drag and nothing else.
-            if !consumed && key_code == KEY_ESCAPE && end_drag(mut rr, true) {
                 consumed = true
             }
 
@@ -2855,7 +2955,8 @@ fn line_box_at(lay: ui_text.text.TextLayout, y: f32) -> (f32, f32) noalloc {
 
 fn paint_glyph(
     mut sc: scene.Scene,
-    fonts: ui_text.text.FontRegistry,
+    mut fonts: ui_text.text.FontRegistry,
+    scale: f32,
     mut images: image.ImageStore,
     g: ui_text.text.ShapedGlyph,
     ox: f32, oy: f32, col: geom.Color, id: u32,
@@ -2865,14 +2966,21 @@ fn paint_glyph(
         let bounds = geom.rect(ox + g.x, oy + g.y - g.size_px * 0.9, g.advance, g.advance)
         let tint = geom.rgba(1.0, 1.0, 1.0, col.a)
         scene.scene_push_image(mut sc, bounds, geom.corners_zero(), false, tint, rec, id)
-    } else if let Some(rec) = ui_text.outline.store_lookup(fonts.outlines, g.font_id, g.glyph_id) {
-        scene.scene_push_glyph(mut sc, ox + g.x, oy + g.y, g.size_px, rec, col, id)
+    } else if let Some(rec) = ui_text.text.paint_outline(
+        mut fonts, g.font_id, g.glyph_id, g.size_px * scale, col.r, col.g, col.b,
+    ) {
+        let idx: u64 = int.widen(g.font_id)
+        let baseline = if idx < list.len(fonts.faces) && fonts.faces[idx].smooth && float.gt(scale, 0.0) {
+            float.round((oy + g.y) * scale) / scale
+        } else { oy + g.y }
+        scene.scene_push_glyph(mut sc, ox + g.x, baseline, g.size_px, rec, col, id)
     }
 }
 
 fn paint_node_into_fragment[Msg](
     mut t: arena.RetainedTree[Msg],
-    fonts: ui_text.text.FontRegistry,
+    mut fonts: ui_text.text.FontRegistry,
+    scale: f32,
     mut images: image.ImageStore,
     look: FocusLook,
     id: u32,
@@ -3009,7 +3117,7 @@ fn paint_node_into_fragment[Msg](
                 paint_text_sel(mut scratch, lay, string.byte_len(t.texts[idx]), vis, ox, oy, eff_opacity, id)
             }
             for g in lay.glyphs {
-                paint_glyph(mut scratch, fonts, mut images, g, ox, oy, col, id)
+                paint_glyph(mut scratch, mut fonts, scale, mut images, g, ox, oy, col, id)
             }
         }
     } else if kind == KindRichText {
@@ -3032,7 +3140,7 @@ fn paint_node_into_fragment[Msg](
                 let bi: u64 = int.widen(g.brush_index)
                 let base_col = if bi < span_n { t.rich_spans[idx][bi].color } else { vis.text_color }
                 let col = geom.color_scale_alpha(base_col, eff_opacity)
-                paint_glyph(mut scratch, fonts, mut images, g, ox, oy, col, id)
+                paint_glyph(mut scratch, mut fonts, scale, mut images, g, ox, oy, col, id)
             }
             for u in lay.underlines {
                 let bi: u64 = int.widen(u.brush_index)
@@ -3135,7 +3243,31 @@ fn paint_node_into_fragment[Msg](
                 geom.color_scale_alpha(vis.text_color, eff_opacity)
             }
             for g in lay.glyphs {
-                paint_glyph(mut scratch, fonts, mut images, g, ox, oy, col, id)
+                paint_glyph(mut scratch, mut fonts, scale, mut images, g, ox, oy, col, id)
+            }
+
+            // Diagnostic underlines use the same prepared lines as selection,
+            // so wrapping, input padding and scroll offsets stay aligned.
+            if let Some(lines) = map.get(t.underlines, id) {
+                if let Some(ed) = t.edits[idx] {
+                    if !ui_edit.edit.is_composing(ed) && ed.revision == lines.revision {
+                        let ink = geom.color_scale_alpha(lines.color, eff_opacity)
+                        for (a, b) in lines.ranges {
+                            for row in ui_text.text.selection_rects(lay, ed_text, a, b) {
+                                let y = oy + row.y + row.h - 2.0f32
+                                if float.lt(y, wr.y) || float.ge(y, wr.y + wr.h) { continue }
+                                let mut x = std.float.max_f32(wr.x, ox + row.x)
+                                let right = std.float.min_f32(wr.x + wr.w, ox + row.x + row.w)
+                                while float.lt(x, right) {
+                                    let dot = geom.rect(x, y, std.float.min_f32(2.0f32, right - x), 1.6f32)
+                                    scene.scene_push_rect(mut scratch, dot, geom.corners_all(0.8), false,
+                                        ink, geom.transparent(), 0.0, id)
+                                    x += 3.5f32
+                                }
+                            }
+                        }
+                    }
+                }
             }
 
             // 3. Crisp text caret when focused (2D for multiline text areas).
@@ -3231,6 +3363,54 @@ fn paint_node_into_fragment[Msg](
     std.bitset.clear(mut t.dirty_paint, idx)
 }
 
+// Rune's scroll edges reach full strength once 15pt of content is hidden.
+// Sample its smoothstep curve with aligned linear gradients. This works on
+// every renderer and does not add a hit target or change the scroll extent.
+fn smooth_edge(t: f32) -> f32 noalloc {
+    t * t * (3.0f32 - 2.0f32 * t)
+}
+
+fn edge_limit(strength: f32) -> f32 noalloc {
+    if float.ge(strength, 1.0f32) { return 1.0 }
+    let mut lo = 0.0f32
+    let mut hi = 1.0f32
+    for _ in 0u64 .. 10 {
+        let middle = (lo + hi) * 0.5
+        if float.lt(smooth_edge(middle), strength) { lo = middle } else { hi = middle }
+    }
+    (lo + hi) * 0.5
+}
+
+fn scroll_edge(
+    mut canvas: scene.Scene,
+    bounds: geom.Rect,
+    surface: geom.Color,
+    extent: f32,
+    hidden: f32,
+    bottom: bool,
+    id: u32,
+) {
+    if !float.gt(hidden, 0.0f32) { return }
+    let distance = std.float.min_f32(extent, bounds.h * 0.5)
+    if !float.ge(distance, 1.0f32) { return }
+    let limit = edge_limit(hidden / 15.0)
+    let mut start = 0.0f32
+    let mut outer = geom.color_scale_alpha(surface, smooth_edge(limit))
+    for k in 1u64 .. 7 {
+        let step: f32 = float.from_int(k)
+        let end = if k == 6 { distance } else { float.round(step * distance / 6.0) }
+        if !float.gt(end, start) { continue }
+        let inner = geom.color_scale_alpha(surface, smooth_edge(limit * (1.0 - end / distance)))
+        let y = if bottom { bounds.y + bounds.h - end } else { bounds.y + start }
+        scene.scene_push_gradient(
+            mut canvas, geom.rect(bounds.x, y, bounds.w, end - start), geom.corners_zero(), false,
+            if bottom { inner } else { outer }, if bottom { outer } else { inner }, id,
+        )
+        outer = inner
+        start = end
+    }
+}
+
 fn stitch_paint_tree[Msg](mut rr: RenderRoot[Msg], id: u32) {
     if id == arena.NONE_NODE {
         return
@@ -3243,7 +3423,7 @@ fn stitch_paint_tree[Msg](mut rr: RenderRoot[Msg], id: u32) {
     std.bitset.clear(mut rr.tree.needs_paint, idx)
 
     if !rr.tree.frag_ranges[idx].valid || std.bitset.get(rr.tree.dirty_paint, idx) {
-        paint_node_into_fragment(mut rr.tree, rr.fonts, mut rr.images, rr.focus_look, id)
+        paint_node_into_fragment(mut rr.tree, mut rr.fonts, rr.scale_factor, mut rr.images, rr.focus_look, id)
         rr.stats.painted_nodes += 1
     } else {
         rr.stats.reused_fragments += 1
@@ -3309,6 +3489,14 @@ fn stitch_paint_tree[Msg](mut rr: RenderRoot[Msg], id: u32) {
     }
 
     if clips {
+        if st.overflow_y == OverflowScroll && float.gt(vis.scroll_fade, 0.0f32)
+            && geom.color_is_visible(vis.scroll_surface) {
+            // Derive from the live offset on every stitch. Scrolling reuses
+            // child fragments, including the first frame after a resize.
+            let sc = rr.tree.scrolls[idx]
+            scroll_edge(mut rr.scene, wr, vis.scroll_surface, vis.scroll_fade, sc.offset_y, false, id)
+            scroll_edge(mut rr.scene, wr, vis.scroll_surface, vis.scroll_fade, sc.content_h - wr.h - sc.offset_y, true, id)
+        }
         flush_focus_ring(mut rr)
         scene.scene_pop_clip(mut rr.scene)
     }
@@ -3412,6 +3600,43 @@ fn compact_fragments[Msg](mut t: arena.RetainedTree[Msg]) {
     }
 }
 
+// Capture the last drawn region before replacing the view. As for cached
+// fragments, keep the same image and glyph stores throughout a transition.
+// Leave a very large frame or a nested transition as an immediate cut.
+pub fn begin_transition[Msg](mut rr: RenderRoot[Msg], area_to_fade: geom.Rect) -> bool {
+    let area = geom.rect_intersect(area_to_fade, geom.rect(0.0, 0.0, rr.viewport.w, rr.viewport.h))
+    if option.is_some(rr.transition) || geom.rect_is_empty(area) ||
+        list.len(rr.scene.words) == 0 || list.len(rr.scene.words) > 2097152 {
+        rr.transition = None
+        return false
+    }
+    rr.transition = Some(Transition(words: clone(rr.scene.words), area, opacity: 1.0, dx: 0.0, dy: 0.0))
+    true
+}
+
+// Paint the outgoing region at an offset over the new view. Zero opacity
+// ends the transition. Resizing the viewport always drops a stale frame.
+pub fn transition_frame[Msg](mut rr: RenderRoot[Msg], opacity: f32, dx: f32, dy: f32) {
+    let Some(take previous) = replace(mut rr.transition, None) else { return }
+    if float.gt(opacity, 0.0) {
+        let mut frame = take previous
+        frame.opacity = std.float.min_f32(1.0f32, opacity)
+        frame.dx = dx
+        frame.dy = dy
+        rr.transition = Some(take frame)
+    }
+    rr.needs_redraw = true
+}
+
+fn replay_frame(mut sc: scene.Scene, frame: Transition) {
+    let n: u32 = int.narrow(list.len(frame.words) / scene.INSTANCE_WORDS)
+    scene.scene_push_clip(mut sc, frame.area)
+    scene.scene_push_layer_begin(mut sc, frame.area, frame.opacity, arena.NONE_NODE)
+    scene.scene_append_translated(mut sc, frame.words, 0, n, frame.dx, frame.dy)
+    scene.scene_push_layer_end(mut sc, frame.area, arena.NONE_NODE)
+    scene.scene_pop_clip(mut sc)
+}
+
 pub fn redraw[Msg](mut rr: RenderRoot[Msg]) {
     let vp = geom.rect(0.0, 0.0, rr.viewport.w, rr.viewport.h)
     // The slab holds roughly one scene's worth of live fragments; well past that it is mostly
@@ -3427,6 +3652,7 @@ pub fn redraw[Msg](mut rr: RenderRoot[Msg]) {
     if rr.tree.root != arena.NONE_NODE {
         stitch_paint_tree(mut rr, rr.tree.root)
         flush_focus_ring(mut rr)
+        if let Some(frame) = rr.transition { replay_frame(mut rr.scene, frame) }
         let n_top = list.len(rr.top_layers)
         for i in 0 .. n_top {
             let top_id = rr.top_layers[i].node_id
@@ -3456,6 +3682,74 @@ fn editor_target[Msg](rr: RenderRoot[Msg], key: u64) -> Option[u32] {
     let Some(editor) = rr.tree.edits[i] else { return None }
     if ui_edit.edit.is_composing(editor) { return None }
     Some(id)
+}
+
+// Hit-test a text input using the exact offsets and layout of a primary
+// click. Does not move the selection, change focus or interrupt composition.
+pub fn editor_hit[Msg](rr: RenderRoot[Msg], key: u64, x: f32, y: f32) -> Option[u64] {
+    let id = editor_target(rr, key)?
+    let i: u64 = int.widen(id)
+    let wr = rr.tree.window_rects[i]
+    let st = rr.tree.styles[i]
+    let sc = rr.tree.scrolls[i]
+    let local_x = x - (wr.x + st.pad.left) + sc.offset_x
+    let local_y = y - (wr.y + st.pad.top) + sc.offset_y
+    let Some(ed) = rr.tree.edits[i] else { return None }
+    let Some(lay) = rr.tree.text_layouts[i] else { return None }
+    if st.multiline { return Some(ui_text.text.hit_test_point(lay, ed.text, local_x, local_y)) }
+    Some(ui_text.text.hit_test_byte_index(lay, string.byte_len(ed.text), local_x))
+}
+
+// Underline a set of ordered, non-overlapping UTF-8 ranges. Reject stale
+// results and partial graphemes. An edit, a replaced field, or an empty
+// list clears the markings. Do not underline uncommitted IME text.
+pub fn underline_editor[Msg](
+    mut rr: RenderRoot[Msg], key: u64, expected: String, take ranges: List[(u64, u64)], color: geom.Color,
+) -> bool {
+    let Some(id) = editor_target(rr, key) else { return false }
+    let i: u64 = int.widen(id)
+    let mut revision = 0u64
+    {
+        let Some(ed) = rr.tree.edits[i] else { return false }
+        if ed.text != expected { return false }
+        revision = ed.revision
+        let mut last = 0u64
+        for (start, end) in ranges {
+            if start < last || start >= end || end > string.byte_len(expected)
+                || ui_edit.edit.snap(ed, start) != start || ui_edit.edit.snap(ed, end) != end { return false }
+            last = end
+        }
+    }
+    if list.len(ranges) == 0 {
+        if option.is_none(map.remove(mut rr.tree.underlines, id)) { return true }
+    } else {
+        map.insert(mut rr.tree.underlines, id, arena.EditorUnderlines(revision, ranges: take ranges, color))
+    }
+    arena.mark_dirty_paint_only(mut rr.tree, id)
+    run_rewrite_passes(mut rr)
+    true
+}
+
+// Select UTF-8 bytes in a mounted editor without changing the text, focus,
+// or undo history. Useful when inserting a completion or expanding a snippet.
+// A stale range, partial grapheme, or active IME preedit must remain untouched.
+pub fn select_in_editor[Msg](mut rr: RenderRoot[Msg], key: u64, anchor: u64, focus: u64) -> bool {
+    let Some(id) = editor_target(rr, key) else { return false }
+    let i: u64 = int.widen(id)
+    match rr.tree.edits[i] {
+        Some(ed) => {
+            if ui_edit.edit.snap(ed, anchor) != anchor || ui_edit.edit.snap(ed, focus) != focus { return false }
+        },
+        None => return false,
+    }
+    let Some(take old) = replace(mut rr.tree.edits[i], None) else { return false }
+    let mut ed = take old
+    ui_edit.edit.set_selection(mut ed, anchor, focus)
+    rr.tree.edits[i] = Some(take ed)
+    arena.mark_dirty_a11y(mut rr.tree, id)
+    relayout_text_input(mut rr, id)
+    run_rewrite_passes(mut rr)
+    true
 }
 
 pub fn can_edit[Msg](rr: RenderRoot[Msg], key: u64, action: EditorAction) -> bool {

@@ -1,5 +1,5 @@
 // Optional DarwinDocuments authority. A Document comes from an Open or
-// Save selection, or from the private read-only bookmark store.
+// Save selection, a received Drop/OpenFiles, or a read-only bookmark.
 #include "hdard_abi.h"
 #include "darwin_scope.h"
 
@@ -13,6 +13,19 @@ void *hdard_selected(uint32_t window_id, uint32_t request, uint32_t index) {
     const DarwinServicesV1 *host = window_services();
     id url = host ? host->copy_selection(window_id, request, index, &writable) : NULL;
     Document *doc = open_item(url, writable, 0, 0);
+    objc_autoreleasePoolPop(pool);
+    return doc;
+}
+
+void *hdard_transferred(uint32_t window_id, const uint8_t *name, uint64_t len) {
+    if (!name || !len || len > 65536 || memchr(name, 0, len)) return NULL;
+    void *pool = objc_autoreleasePoolPush();
+    Class host = objc_getClass("hdarw_HirselView");
+    SEL lookup = sel_registerName("hdarwCopyTransferredURL:matching:");
+    id url = NULL;
+    if (SEND1(BOOL, host, "respondsToSelector:", SEL, lookup))
+        url = MSG2(id, host, lookup, uint32_t, window_id, id, auto_nsstring(name, len));
+    Document *doc = open_item(url, 0, 0, 0);
     objc_autoreleasePoolPop(pool);
     return doc;
 }

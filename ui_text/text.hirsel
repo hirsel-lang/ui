@@ -2,7 +2,16 @@
 // geometric glyph fallback for hermetic tests), caret and selection geometry, and the
 // input method's events. Editing lives in `ui_edit`.
 
+// A resolved outline from a platform font. Kept in font units normalized
+// to one em until the first time a glyph is actually painted.
+pub type VectorGlyph {
+    advance: f32,
+    curves: List[outline.QuadCurve],
+}
+
 pub type FontFace {
+    vectors: Map[u32, VectorGlyph],
+    smooth: bool,
     id: u32,
     ttf: Option[ttf.TtfFont],
     ascent_em: f32,
@@ -44,6 +53,7 @@ pub fn registry_new() -> FontRegistry {
     // Font 0 is always the built-in hermetic geometric fallback font (deterministic across OSes).
     list.push(mut faces, FontFace(
         id: 0,
+        vectors: map.new(), smooth: false,
         ttf: None,
         ascent_em: 0.8f32,
         descent_em: -0.2f32,
@@ -98,6 +108,7 @@ pub fn register_ttf(mut reg: FontRegistry, take raw: Bytes) -> Result[u32, ttf.T
     let id: u32 = int.narrow(list.len(reg.faces))
     list.push(mut reg.faces, FontFace(
         id: id,
+        vectors: map.new(), smooth: false,
         ttf: Some(take parsed),
         ascent_em: ascent_em,
         descent_em: descent_em,
@@ -110,6 +121,54 @@ pub fn register_ttf(mut reg: FontRegistry, take raw: Bytes) -> Result[u32, ttf.T
         kern_cache: take kern_cache,
     ))
     Ok(id)
+}
+
+// Register the host's resolved character outlines. Use the character scalar
+// for the glyph ID. Pair adjustments are keyed by (left << 32) | right.
+pub fn register_vectors(
+    mut reg: FontRegistry, ascent: f32, descent: f32, gap: f32,
+    take glyphs: Map[u32, VectorGlyph], take pairs: Map[u64, f32],
+) -> u32 {
+    let mut ascii_gids: Inline[u32, 128] = [0u32; 128]
+    for i in 0u64 .. 128 {
+        let cp: u32 = int.narrow(i)
+        if let Some(_) = map.get(glyphs, cp) { ascii_gids[i] = cp }
+    }
+    let id: u32 = int.narrow(list.len(reg.faces))
+    let has_kern = !map.is_empty(pairs)
+    list.push(mut reg.faces, FontFace(
+        id, ttf: None, vectors: take glyphs, smooth: false,
+        ascent_em: ascent, descent_em: descent, line_gap_em: gap,
+        default_advance_em: 0.6, ascii_gids, has_liga: false, liga_starts: map.new(),
+        has_kern, kern_cache: take pairs,
+    ))
+    id
+}
+
+// Vector faces opt into macOS-style grayscale smoothing before layout.
+pub fn set_smoothing(mut reg: FontRegistry, id: u32, enabled: bool) noalloc {
+    let idx: u64 = int.widen(id)
+    if idx < list.len(reg.faces) && !map.is_empty(reg.faces[idx].vectors) {
+        reg.faces[idx].smooth = enabled
+    }
+}
+
+// The scalar fits the low 21 bits of a vector glyph ID. Key variants by
+// their actual radius so light/dark inks and display scales can coexist.
+pub fn paint_outline(
+    mut reg: FontRegistry, id: u32, gid: u32, ppem: f32, r: f32, g: f32, b: f32,
+) -> Option[outline.GlyphRecord] {
+    let idx: u64 = int.widen(id)
+    if idx < list.len(reg.faces) && reg.faces[idx].smooth && gid > 0 && gid <= 0x10ffff {
+        let units = smoothing.radius(r, g, b, ppem)
+        let key = gid | (units << 21)
+        if let Some(rec) = outline.store_lookup(reg.outlines, id, key) { return Some(rec) }
+        if let Some(v) = map.get(reg.faces[idx].vectors, gid) {
+            let curves = smoothing.dilate(v.curves, units)
+            return Some(outline.store_insert_glyph(mut reg.outlines, id, key, curves, v.advance))
+        }
+    }
+    outline.store_lookup(reg.outlines, id, gid)
 }
 
 pub fn line_height_px(reg: FontRegistry, font_id: u32, size_px: f32) -> f32 noalloc {
@@ -170,6 +229,9 @@ pub fn ensure_glyph_by_id(mut reg: FontRegistry, font_id: u32, gid: u32) -> outl
         return cached
     }
 
+    if let Some(g) = map.get(reg.faces[use_idx].vectors, gid) {
+        return outline.store_insert_glyph(mut reg.outlines, use_id, gid, g.curves, g.advance)
+    }
     let adv_em = match reg.faces[use_idx].ttf {
         Some(f) => match ttf.glyph_advance_em(f, gid) {
             Ok(v) => v,
@@ -194,15 +256,7 @@ pub fn ensure_glyph_by_id(mut reg: FontRegistry, font_id: u32, gid: u32) -> outl
 pub fn ensure_glyph(mut reg: FontRegistry, font_id: u32, codepoint: u32) -> (u32, outline.GlyphRecord) {
     let idx: u64 = int.widen(font_id)
     let use_id: u32 = if idx < list.len(reg.faces) { font_id } else { 0 }
-    let use_idx: u64 = int.widen(use_id)
-
-    let gid = match reg.faces[use_idx].ttf {
-        Some(f) => match ttf.glyph_index(f, codepoint) {
-            Ok(v) => v,
-            Error(_) => 0u32,
-        },
-        None => codepoint,
-    }
+    let gid = cmap_glyph_id(reg, use_id, codepoint)
     let rec = ensure_glyph_by_id(mut reg, use_id, gid)
     (gid, rec)
 }
@@ -244,7 +298,7 @@ fn cmap_glyph_id(reg: FontRegistry, font_id: u32, cp: u32) -> u32 noalloc {
             Ok(g) => g,
             Error(_) => 0,
         },
-        None => cp,
+        None => if use_idx == 0 || option.is_some(map.get(reg.faces[use_idx].vectors, cp)) { cp } else { 0 },
     }
 }
 
@@ -324,7 +378,7 @@ fn pair_kern_em(mut reg: FontRegistry, font_id: u32, left_gid: u32, right_gid: u
             Ok(k) => k,
             Error(_) => 0.0f32,
         },
-        None => 0.0f32,
+        None => return 0.0f32,
     }
     let _ = map.insert(mut reg.faces[idx].kern_cache, key, computed)
     computed

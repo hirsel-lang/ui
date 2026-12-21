@@ -3,7 +3,7 @@
 # and Google hosts and the host test compiler. No flag starts a service.
 apple_features() {
     local list="$1" feature seen=","
-    local names=(camera microphone audio screen location bluetooth contacts calendar spotlight icloud hotkeys)
+    local names=(camera microphone audio screen location bluetooth contacts calendar spotlight icloud hotkeys registration resolver)
     local chosen=()
     APPLE_FLAGS=()
     if [ "${HIRSEL_PHOTO_LIBRARY:-false}" = true ]; then APPLE_FLAGS+=(-DHIRSEL_PHOTO_LIBRARY); fi

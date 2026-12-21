@@ -95,6 +95,7 @@ enum {
     CMD_INTEGRATED_TITLEBAR_OFF = 8,
     CMD_TITLEBAR_DOUBLE_CLICK = 9,
     CMD_COMPACT_TITLEBAR = 10,
+    CMD_UNIFIED_TITLEBAR = 11,
 };
 
 // ui_core.root modifier bits.
@@ -204,7 +205,7 @@ typedef struct DarwinWinState {
     // Title bar drawn by the app in a full-size content view, and the window state last sent
     // as EV_WINDOW_STATE.
     BOOL integrated_titlebar;
-    BOOL compact_titlebar;
+    int64_t toolbar_style;
     // AppKit's own title bar already zoomed or miniaturized the window on the last press.
     BOOL titlebar_acted;
     BOOL state_sent;
@@ -905,6 +906,7 @@ static uint32_t sample_clipboard(uint32_t timeout_ms);
 static void app_open_urls(id self, SEL cmd, id app, id urls);
 static BOOL app_continue_activity(id self, SEL cmd, id app, id activity, id restore);
 static void app_payload(uint32_t kind, uint32_t arg, const void *bytes, uint64_t len);
+static void app_data(uint32_t kind, uint32_t arg, const void *bytes, uint64_t len, id files);
 static id file_url(id path);
 #include "darwin_desktop.h"
 
@@ -915,6 +917,7 @@ static void ensure_view_class(void) {
     Class cls = objc_allocateClassPair(ns_view, "hdarw_HirselView", 0);
     if (!cls) return;
     class_addMethod(object_getClass(cls), sel_registerName("hdarwServicesV1"), (IMP)host_services, "^v@:");
+    class_addMethod(object_getClass(cls), sel_registerName("hdarwCopyTransferredURL:matching:"), (IMP)copy_transfer, "@@:I@");
     class_addMethod(cls, sel_registerName("acceptsFirstResponder"), (IMP)view_accepts_first_responder, "B@:");
     class_addMethod(cls, sel_registerName("isFlipped"), (IMP)view_is_flipped, "B@:");
     class_addMethod(cls, sel_registerName("mouseDownCanMoveWindow"), (IMP)view_mouse_down_can_move_window, "B@:");
@@ -1877,20 +1880,20 @@ uint64_t hdarw_trace_refresh(void *win, uint64_t events) {
     return ((uint64_t)st->nominal_us << 32) | (fresh ? st->interval_us : 0);
 }
 
-// Reserve the compact toolbar's height but leave it empty and transparent. AppKit
+// Reserve the toolbar's height but leave it empty and transparent. AppKit
 // owns the buttons' frames and hit targets, including through live resize and zoom.
-static void set_compact_toolbar(id window, BOOL compact) {
+static void set_integrated_toolbar(id window, int64_t toolbar_style) {
     id toolbar = NULL;
-    if (compact) {
+    if (toolbar_style) {
         static const uint8_t name[] = "HirselTitlebar";
         id identifier = make_nsstring(name, sizeof(name) - 1u);
         id alloc = MSG0(id, (id)objc_getClass("NSToolbar"), sel_registerName("alloc"));
         toolbar = MSG1(id, alloc, sel_registerName("initWithIdentifier:"), id, identifier);
         MSG0(void, identifier, sel_registerName("release"));
     }
-    // NSWindowToolbarStyleUnifiedCompact / Automatic, NSTitlebarSeparatorStyleNone / Automatic.
-    MSG1(void, window, sel_registerName("setToolbarStyle:"), int64_t, compact ? 4 : 0);
-    MSG1(void, window, sel_registerName("setTitlebarSeparatorStyle:"), int64_t, compact ? 1 : 0);
+    // NSWindowToolbarStyleUnifiedCompact / Unified / Automatic, NSTitlebarSeparatorStyleNone / Automatic.
+    MSG1(void, window, sel_registerName("setToolbarStyle:"), int64_t, toolbar_style);
+    MSG1(void, window, sel_registerName("setTitlebarSeparatorStyle:"), int64_t, toolbar_style ? 1 : 0);
     MSG1(void, window, sel_registerName("setToolbar:"), id, toolbar);
     if (toolbar) MSG0(void, toolbar, sel_registerName("release"));
 }
@@ -1921,19 +1924,20 @@ void hdarw_window_command(void *win, uint32_t command) {
             break;
         case CMD_INTEGRATED_TITLEBAR_ON:
         case CMD_COMPACT_TITLEBAR:
+        case CMD_UNIFIED_TITLEBAR:
         case CMD_INTEGRATED_TITLEBAR_OFF: {
             BOOL on = command != CMD_INTEGRATED_TITLEBAR_OFF;
-            BOOL compact = command == CMD_COMPACT_TITLEBAR;
-            if (on == st->integrated_titlebar && compact == st->compact_titlebar) break;
+            int64_t toolbar_style = command == CMD_COMPACT_TITLEBAR ? 4 : command == CMD_UNIFIED_TITLEBAR ? 3 : 0;
+            if (on == st->integrated_titlebar && toolbar_style == st->toolbar_style) break;
             st->integrated_titlebar = on;
             uint64_t next = on ? (style | NS_STYLE_FULL_SIZE_CONTENT) : (style & ~NS_STYLE_FULL_SIZE_CONTENT);
             MSG1(void, st->window, sel_registerName("setStyleMask:"), uint64_t, next);
             MSG1(void, st->window, sel_registerName("setTitlebarAppearsTransparent:"), BOOL, on);
             // NSWindowTitleVisible = 0, NSWindowTitleHidden = 1.
             MSG1(void, st->window, sel_registerName("setTitleVisibility:"), int64_t, on ? 1 : 0);
-            if (compact != st->compact_titlebar) {
-                st->compact_titlebar = compact;
-                set_compact_toolbar(st->window, compact);
+            if (toolbar_style != st->toolbar_style) {
+                st->toolbar_style = toolbar_style;
+                set_integrated_toolbar(st->window, toolbar_style);
             }
             // WindowServer can start moving the native titlebar before our event
             // pump gets the press. Reserve it for the app while tabs occupy it.
@@ -2170,6 +2174,12 @@ static BOOL a11y_activate(id self, uint32_t action, BOOL perform) {
                            (uint32_t)st->a11y_version, (uint32_t)(st->a11y_version >> 32));
                 if (g_waiting) notify_wake();
                 return 1;
+            }
+            // Match a physical click outside a native child. Release its field
+            // editor before the next key or paste can reach the old responder.
+            if (focused_plugin(st)) {
+                if (!SEND1(BOOL, st->window, "makeFirstResponder:", id, st->view)) return 0;
+                sync_native_focus(st);
             }
             // Press and Show Menu use the control's ordinary click.
             uint32_t x = f32_bits((float)cx), y = f32_bits((float)cy);
@@ -2519,6 +2529,7 @@ uint32_t hdarw_ime_take_text(void *win, uint8_t *out_ptr, uint64_t out_len) {
 #include "darwin_transfer.h"
 #include "darwin_panels.h"
 #include "darwin_print.h"
+#include "darwin_spelling.h"
 
 // ============================================================================
 // System notifications (UNUserNotificationCenter), ported from Rune's rune-notify
@@ -2563,22 +2574,29 @@ static uint32_t g_launch_count;
 static uint32_t g_launch_bytes;
 
 static void app_payload(uint32_t kind, uint32_t arg, const void *bytes, uint64_t len) {
+    app_data(kind, arg, bytes, len, NULL);
+}
+
+static void app_data(uint32_t kind, uint32_t arg, const void *bytes, uint64_t len, id files) {
     DarwinWinState *st = front_window();
     if (st) {
-        push_bytes(st, kind, arg, 0, 0, bytes, len);
+        if (push_bytes(st, kind, arg, 0, 0, bytes, len) && files)
+            st->queued[ring_slot(st, st->ring_count - 1)].selection = transfer_selection(st->window_id, files);
         return;
     }
     if (g_launch_count == NOTIFY_CLICKS_MAX || !len || len > PAYLOAD_LIMIT - g_launch_bytes) return;
     uint8_t *copy = malloc((size_t)len);
     if (!copy) return;
     memcpy(copy, bytes, (size_t)len);
-    g_launch[g_launch_count++] = (LaunchEvent){arg, {copy, (uint32_t)len, kind, NULL}};
+    Selection *selection = files ? transfer_selection(0, files) : NULL;
+    g_launch[g_launch_count++] = (LaunchEvent){arg, {copy, (uint32_t)len, kind, selection}};
     g_launch_bytes += (uint32_t)len;
 }
 
 static void deliver_launch_events(DarwinWinState *st) {
     for (uint32_t i = 0; i < g_launch_count; ++i) {
         LaunchEvent e = g_launch[i];
+        if (e.payload.selection) e.payload.selection->window_id = st->window_id;
         push_record(st, e.payload.kind, e.arg, 0, 0, 0, e.payload);
         g_launch[i] = (LaunchEvent){0};
     }

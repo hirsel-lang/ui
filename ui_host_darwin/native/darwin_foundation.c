@@ -80,3 +80,42 @@ uint32_t hdarf_query(uint32_t kind, uint8_t *dst, uint64_t cap) {
     objc_autoreleasePoolPop(pool);
     return n;
 }
+
+// Resolve the offset at each instant, not the offset in effect today.
+// Bound temporary objects independently of the size of the batch.
+static uint32_t offsets(const char *identifier, const uint64_t *ms, uint64_t count, int32_t *seconds, uint64_t capacity) {
+    if (!ms || !seconds || count > capacity || count > 65536) return 0;
+    void *pool = objc_autoreleasePoolPush();
+    id cls = objc_getClass("NSTimeZone");
+    id zone = identifier ? SEND1(id, cls, "timeZoneWithName:", id, ns(identifier)) : SEND0(id, cls, "systemTimeZone");
+    id dates = objc_getClass("NSDate");
+    uint32_t ok = zone && dates;
+    for (uint64_t i = 0; i < count && ok; ++i) {
+        if (ms[i] > 253402300799999ULL) { ok = 0; break; }
+        void *inner = objc_autoreleasePoolPush();
+        id date = SEND1(id, dates, "dateWithTimeIntervalSince1970:", double, (double)ms[i] / 1000.0);
+        if (!date) ok = 0;
+        else seconds[i] = (int32_t)SEND1(long, zone, "secondsFromGMTForDate:", id, date);
+        objc_autoreleasePoolPop(inner);
+    }
+    objc_autoreleasePoolPop(pool);
+    return ok;
+}
+
+uint32_t hdarf_utc_offsets(const uint64_t *ms, uint64_t count, int32_t *seconds, uint64_t capacity) {
+    return offsets(NULL, ms, count, seconds, capacity);
+}
+
+uint32_t hdarf_zone_offsets(const uint8_t *name, uint64_t size, const uint64_t *ms, uint64_t count,
+                            int32_t *seconds, uint64_t capacity) {
+    if (!name || !size || size > 255 || name[0] == '/' || name[size-1] == '/') return 0;
+    char identifier[256];
+    for (uint64_t i = 0; i < size; i++) {
+        unsigned char c = name[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+              c == '/' || c == '-' || c == '+' || c == '_')) return 0;
+        identifier[i] = (char)c;
+    }
+    identifier[size] = '\0';
+    return offsets(identifier, ms, count, seconds, capacity);
+}

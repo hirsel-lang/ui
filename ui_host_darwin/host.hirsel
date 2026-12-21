@@ -272,6 +272,14 @@ pub fn set_compact_titlebar(w: DarwinWindow, on: bool) waits {
     win_native.window_command(w.win_cap, w.win, cmd)
 }
 
+// The standard-height variant of set_compact_titlebar for a toolbar with
+// larger controls. AppKit owns the buttons and their placement on resize.
+// hirsel-lint: allow DEAD-1 -- used by applications outside this workspace
+pub fn set_unified_titlebar(w: DarwinWindow, on: bool) waits {
+    let cmd = if on { ui_core.window.CMD_UNIFIED_TITLEBAR } else { ui_core.window.CMD_INTEGRATED_TITLEBAR_OFF }
+    win_native.window_command(w.win_cap, w.win, cmd)
+}
+
 // Smallest content size the window may be resized to, in points.
 // hirsel-lint: allow DEAD-1 -- host window API over native code; no app in this repo calls it
 pub fn set_min_size(w: DarwinWindow, width: u32, height: u32) waits {
@@ -1579,4 +1587,39 @@ pub fn render_offscreen_rgba[Msg](
         return Error(FrameSubmitFailed(rc))
     }
     Ok(take rgba)
+}
+
+// Use AppKit's preferred spell-checker language. Check only a bounded
+// piece of writable, non-secret text. Each pair is a half-open UTF-8 range.
+pub fn check_spelling(w: DarwinWindow, text: String) -> Option[List[(u64, u64)]] waits {
+    let n = string.byte_len(text)
+    if n > 32768 { return None }
+    let mut ranges: List[(u64, u64)] = []
+    if n == 0 { return Some(take ranges) }
+    let mut out: List[u32] = []
+    list.fill(mut out, 256, 0u32)
+    let count: u64 = int.widen(win_native.check_spelling(w.win_cap, w.win, string.as_bytes(text), mut out))
+    if count > 128 { return None }
+    let mut last = 0u64
+    for i in 0 .. count {
+        let start: u64 = int.widen(out[2 * i])
+        let end: u64 = int.widen(out[2 * i + 1])
+        if start < last || start >= end || end > n ||
+            !string.is_boundary(text, start) || !string.is_boundary(text, end) { return None }
+        list.push(mut ranges, (start, end))
+        last = end
+    }
+    Some(take ranges)
+}
+
+// At most five suggestions, in the order offered by NSSpellChecker.
+pub fn spelling_guesses(w: DarwinWindow, word: String) -> List[String] waits {
+    if word == "" || string.byte_len(word) > 256 { return [] }
+    let mut out: Bytes = []
+    list.fill(mut out, 4096, 0u8)
+    let n: u64 = int.widen(win_native.spelling_guesses(w.win_cap, w.win, string.as_bytes(word), mut out))
+    if n < 4 || n > list.len(out) { return [] }
+    list.truncate(mut out, n)
+    if let Some(take guesses) = wire.decode_strings(out) { return take guesses }
+    []
 }

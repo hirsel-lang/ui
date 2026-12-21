@@ -183,15 +183,14 @@ fn word_bounds(text: String, at: u64) -> (u64, u64) noalloc {
     (a, b)
 }
 
-// The unit of `grain` around `p` in `doc`: the place itself, its word, or its text.
-fn unit_at(doc: markdown.Doc, p: Pos, grain: Grain) -> (Pos, Pos) {
-    if grain == GrainChar { return (p, p) }
-    let ls = markdown.leaves(doc)
-    if p.leaf >= list.len(ls) { return (p, p) }
+// The unit around p, as drawn in this leaf. Callers with plain or
+// styled text can use the same word and paragraph selection as Markdown.
+fn unit_at(text: String, p: Pos, grain: Grain) -> (Pos, Pos) {
+    if grain == GrainChar || text == "" { return (p, p) }
     if grain == GrainText {
-        return (Pos(doc: p.doc, leaf: p.leaf, byte: 0u64), Pos(doc: p.doc, leaf: p.leaf, byte: string.byte_len(ls[p.leaf].text)))
+        return (Pos(doc: p.doc, leaf: p.leaf, byte: 0u64), Pos(doc: p.doc, leaf: p.leaf, byte: string.byte_len(text)))
     }
-    let (a, b) = word_bounds(ls[p.leaf].text, p.byte)
+    let (a, b) = word_bounds(text, p.byte)
     (Pos(doc: p.doc, leaf: p.leaf, byte: a), Pos(doc: p.doc, leaf: p.leaf, byte: b))
 }
 
@@ -199,6 +198,14 @@ fn unit_at(doc: markdown.Doc, p: Pos, grain: Grain) -> (Pos, Pos) {
 // was (`ui_core.root.press_clicks`): two select the word, three the text. With `shift` the
 // selection keeps where it began and ends at `p`.
 pub fn press(mut s: Selection, doc: markdown.Doc, p: Pos, clicks: u32, shift: bool) {
+    let ls = markdown.leaves(doc)
+    if p.leaf < list.len(ls) { press_text(mut s, ls[p.leaf].text, p, clicks, shift) }
+    else { press_text(mut s, "", p, clicks, shift) }
+}
+
+// Start at a point in a standalone text leaf. The caller supplies its
+// visible UTF-8 string and chooses the document and leaf order in p.
+pub fn press_text(mut s: Selection, text: String, p: Pos, clicks: u32, shift: bool) {
     s.dragging = true
     s.moved = false
     if shift && s.on {
@@ -209,7 +216,7 @@ pub fn press(mut s: Selection, doc: markdown.Doc, p: Pos, clicks: u32, shift: bo
     }
     s.on = true
     s.grain = if clicks >= 3 { GrainText } else if clicks == 2 { GrainWord } else { GrainChar }
-    let (a, b) = unit_at(doc, p, s.grain)
+    let (a, b) = unit_at(text, p, s.grain)
     s.unit_lo = a
     s.unit_hi = b
     s.anchor = a
@@ -219,6 +226,13 @@ pub fn press(mut s: Selection, doc: markdown.Doc, p: Pos, clicks: u32, shift: bo
 
 // The held pointer moved to `p`, a place of `doc`.
 pub fn drag(mut s: Selection, doc: markdown.Doc, p: Pos) {
+    let ls = markdown.leaves(doc)
+    if p.leaf < list.len(ls) { drag_text(mut s, ls[p.leaf].text, p) }
+    else { drag_text(mut s, "", p) }
+}
+
+// Continue a selection to a point in the same or another UTF-8 text leaf.
+pub fn drag_text(mut s: Selection, text: String, p: Pos) {
     if !s.dragging || !s.on { return }
     if s.grain == GrainChar {
         if p != s.head { s.moved = true }
@@ -226,7 +240,7 @@ pub fn drag(mut s: Selection, doc: markdown.Doc, p: Pos) {
         return
     }
     // By words or texts: from the unit first pressed to the unit now under the pointer.
-    let (a, b) = unit_at(doc, p, s.grain)
+    let (a, b) = unit_at(text, p, s.grain)
     if before(a, s.unit_lo) {
         s.anchor = s.unit_hi
         s.head = a

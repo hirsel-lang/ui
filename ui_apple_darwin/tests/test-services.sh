@@ -80,10 +80,13 @@ pkg_v1.Package(
         Foreign("local/ui_apple_darwin@0/location/DarwinLocation"),
         Foreign("local/ui_apple_darwin@0/bluetooth/DarwinBluetooth"),
         Foreign("local/ui_apple_darwin@0/contacts/DarwinContacts"),
+        Foreign("local/ui_apple_darwin@0/contact_exchange/DarwinContactExchange"),
         Foreign("local/ui_apple_darwin@0/calendar/DarwinCalendar"),
         Foreign("local/ui_apple_darwin@0/spotlight/DarwinSpotlight"),
         Foreign("local/ui_apple_darwin@0/icloud/DarwinICloud"),
         Foreign("local/ui_apple_darwin@0/hotkeys/DarwinHotKeys"),
+        Foreign("local/ui_apple_darwin@0/registration/DarwinRegistration"),
+        Foreign("local/ui_apple_darwin@0/resolver/DarwinResolver"),
     ]))),
 )
 HCFG
