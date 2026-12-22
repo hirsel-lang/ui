@@ -17,6 +17,7 @@ precision highp int;
 precision highp usampler2D;
 
 uniform vec2 u_viewport;
+uniform float u_scale;
 uniform float u_depth_scale;
 uniform int u_opaque_pass;
 uniform uint u_inst_base;
@@ -30,24 +31,35 @@ uvec4 load_inst_vec(uint iid, uint slot) {
   return texelFetch(u_instances, ivec2(int(idx & 1023u), int(idx >> 10u)), 0);
 }
 
+// How far off a device pixel, in pixels, an edge still counts as on it: rounding, and less than
+// an 8-bit colour can show.
+const float EDGE_SLACK = 1.0 / 512.0;
+
+// A solid fill whose edges, already placed, are on device pixels has no pixel it only partly
+// covers. Any other one is blended.
+bool opaque_quad(vec4 rect, uint flags) {
+  if ((flags & 1u) == 0u) return false;
+  vec4 edges = vec4(rect.xy, rect.xy + rect.zw) * u_scale;
+  return all(lessThan(abs(edges - round(edges)), vec4(EDGE_SLACK)));
+}
+
 void main() {
   // WebGL2 has no base instance: a range of instances starts at u_inst_base.
   uint iid = uint(gl_InstanceID) + u_inst_base;
-  uvec4 rect_u = load_inst_vec(iid, 0u);
-  uvec4 aux_u = load_inst_vec(iid, 7u);
-  bool is_opaque = (aux_u.z & 1u) != 0u;
-  if ((u_opaque_pass != 0) != is_opaque) {
+  vec4 rect = uintBitsToFloat(load_inst_vec(iid, 0u));
+  // It stands in the space its params name (Space in ui_core/scene.hirsel).
+  uint space = load_inst_vec(iid, 4u).w;
+  if (space != 0u) rect.xy += uintBitsToFloat(load_inst_vec(space - 1u, 0u)).xy;
+  if ((u_opaque_pass != 0) != opaque_quad(rect, load_inst_vec(iid, 7u).z)) {
     gl_Position = vec4(-2.0, -2.0, 0.0, 1.0);
     v_local_pos = vec2(0.0);
     v_inst_id = iid;
     return;
   }
-  vec4 rect = uintBitsToFloat(rect_u);
-  // It stands in the space its params name (Space in ui_core/scene.hirsel).
-  uint space = load_inst_vec(iid, 4u).w;
-  if (space != 0u) rect.xy += uintBitsToFloat(load_inst_vec(space - 1u, 0u)).xy;
   vec2 corner = vec2(float(gl_VertexID & 1), float((gl_VertexID >> 1) & 1));
-  vec2 pos = rect.xy + corner * rect.zw;
+  // Every pixel the rect touches is shaded, for the fragment to say how much of it is covered.
+  vec2 pixels = (rect.xy + corner * rect.zw) * u_scale;
+  vec2 pos = mix(floor(pixels + EDGE_SLACK), ceil(pixels - EDGE_SLACK), corner) / u_scale;
   vec2 ndc = vec2(
     (pos.x / u_viewport.x) * 2.0 - 1.0,
     1.0 - (pos.y / u_viewport.y) * 2.0

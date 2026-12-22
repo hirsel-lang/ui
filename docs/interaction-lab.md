@@ -53,11 +53,14 @@ node tools/studio/lab.mjs record --sdk "$SDK" --scenarios "$SUITE" --output /tmp
 node tools/studio/lab.mjs report --run /tmp/after/run.json --baseline /tmp/before/run.json --output /tmp/compare.html
 npm test --prefix tools/studio
 npm run test:viewer --prefix tools/studio
+npm run test:web --prefix tools/studio -- "$PWD/out"
 ```
 
 The check command needs no browser. Record uses Playwright Core and local
 Chrome to render the retained draw lists at each checkpoint. Set
-`STUDIO_CHROME` to another installed Playwright Chromium channel if needed.
+`STUDIO_CHROME` to another installed Playwright Chromium channel, or to the
+path of a Chromium, if needed. `test:web` draws the scenes `examples/gpu_diff`
+left in `out/` with both web renderers and compares them with its CPU images.
 A failed assertion still produces a run and a nonzero exit code. Compare
 runs with the same scene IDs and ordered actions. The playback rate controls
 review speed. The screenshots and accessible values come from the fixture

@@ -8,33 +8,14 @@ pub fn main(
     out_dir: Dir,
     shaders_dir: Dir,
 ) -> Result[(), ui_host_linux.host.HostError] waits {
-    let mut rr = gpu_scene.scene.build_golden_root()
-    let bg = ui_core.geom.hex(0x11111B)
-    let cpu_fb = ui_test.raster.render_scene_with_images(
-        rr.scene,
-        rr.fonts.outlines,
-        rr.images,
-        256,
-        192,
-        1.0,
-        bg,
-    )
-    let _ = std.file.write(out_dir, "gpu_diff_cpu.png", ui_test.png.encode_rgba(cpu_fb))
-
     let mut vert_spv: Bytes = list.new()
     let mut frag_spv: Bytes = list.new()
     let _ = std.file.read(shaders_dir, mut vert_spv, "uber.vert.spv")
     let _ = std.file.read(shaders_dir, mut frag_spv, "uber.frag.spv")
 
-    match ui_host_linux.host.render_offscreen_rgba(
-        gpu_cap,
-        mut rr,
-        256u32,
-        192u32,
-        bg,
-        vert_spv,
-        frag_spv,
-    ) {
+    let mut golden = gpu_scene.scene.build_golden_root()
+    let off = match compare(gpu_cap, out_dir, "gpu_diff", mut golden, vert_spv, frag_spv) {
+        Ok(n) => n,
         Error(GpuInitFailed) => {
             // No Vulkan 1.3 ICD installed on this machine; CPU reference still verified.
             let _ = std.file.write(
@@ -42,19 +23,55 @@ pub fn main(
                 "gpu_diff_status.txt",
                 string.as_bytes("SKIP: no Vulkan 1.3 ICD available\n"),
             )
-            Ok(())
+            return Ok(())
         },
-        Error(e) => Error(e),
-        Ok(take gpu_pixels) => {
-            let total: u64 = 256u64 * 192
-            let mismatched = gpu_scene.scene.write_report(out_dir, cpu_fb, take gpu_pixels)
-            // Allow <= 5% edge/blur-kernel variance between 2-pass CPU box blur and 1-pass GPU separable blur.
-            if mismatched > (total / 20) {
-                return Error(FrameSubmitFailed(-99i32))
-            }
-            Ok(())
-        },
+        Error(e) => return Error(e),
     }
+    let mut edges_off: u64 = 0
+    for scale in gpu_scene.scene.EDGE_SCALES {
+        let mut rr = gpu_scene.scene.build_edges_root(scale)
+        let name = "gpu_diff_edges_\(float.round(scale * 100.0))"
+        edges_off += compare(gpu_cap, out_dir, name, mut rr, vert_spv, frag_spv)?
+    }
+    // The CPU blurs a backdrop in two box passes and the GPU in one separable one. Edges are the
+    // same sum on both.
+    if off > gpu_scene.scene.PIXELS / 20 || edges_off > 0 {
+        return Error(FrameSubmitFailed(-99i32))
+    }
+    Ok(())
+}
+
+// How many pixels the two renderers disagree on.
+fn compare(
+    gpu_cap: Foreign[ui_host_linux.host.LinuxGpu],
+    out_dir: Dir,
+    name: String,
+    mut rr: ui_core.root.RenderRoot[gpu_scene.scene.DiffMsg],
+    vert_spv: Bytes,
+    frag_spv: Bytes,
+) -> Result[u64, ui_host_linux.host.HostError] waits {
+    let bg = ui_core.geom.hex(0x11111B)
+    let (width, height) = gpu_scene.scene.size_at(rr.scale_factor)
+    let cpu_fb = ui_test.raster.render_scene_with_images(
+        rr.scene,
+        rr.fonts.outlines,
+        rr.images,
+        width,
+        height,
+        rr.scale_factor,
+        bg,
+    )
+    gpu_scene.scene.write_scene(out_dir, name, rr, bg)
+    let gpu_pixels = ui_host_linux.host.render_offscreen_rgba(
+        gpu_cap,
+        mut rr,
+        width,
+        height,
+        bg,
+        vert_spv,
+        frag_spv,
+    )?
+    Ok(gpu_scene.scene.write_report(out_dir, name, cpu_fb, take gpu_pixels))
 }
 
 @test

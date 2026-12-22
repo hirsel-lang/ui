@@ -168,39 +168,180 @@ pub fn build_golden_root() -> ui_core.root.RenderRoot[DiffMsg] {
     rr
 }
 
+// Layout puts boxes on device pixels. This is what stands between them all the same: the lines,
+// fills and carets of text, what follows a scroll view, and what a border or a padding of part
+// of a pixel holds.
+pub fn build_edges_root(scale: f32) -> ui_core.root.RenderRoot[DiffMsg] {
+    let mut rr: ui_core.root.RenderRoot[DiffMsg] = ui_core.root.root_new(256.0f32, 192.0f32, scale)
+    let ink = ui_core.geom.hex(0xCDD6F4)
+    let red = ui_core.geom.hex(0xF38BA8)
+    let green = ui_core.geom.hex(0xA6E3A1)
+    let blue = ui_core.geom.hex(0x89B4FA)
+    let faint = ui_core.geom.rgba_u8(166, 227, 161, 150)
+    let plain = ui_test.raster.fb_new(8, 8, ui_core.geom.hex(0xFAB387))
+    let image = match ui_core.image.register_png(mut rr.images, ui_test.png.encode_rgba(plain)) {
+        Ok(id) => id,
+        Error(_) => 0u32,
+    }
+    let list_key = ui_core.vnode.key_str("list")
+
+    let mut lines: List[ui_core.vnode.Element[DiffMsg]] = list.new()
+    let mut held: List[ui_core.vnode.Element[DiffMsg]] = list.new()
+    let mut thumbs: List[
+        ui_core.vnode.Element[DiffMsg],
+    ] = [
+        ui_core.vnode.scroll_free(
+            list_key,
+            [W(20.0), H(60.0), Bg(blue)],
+            ui_core.vnode.box_v([W(20.0), H(301.0), Bg(red)], []),
+        ),
+    ]
+    for i in 0u32 .. 6 {
+        let step: f32 = float.from_int(i)
+        let size = 9.1 + step * 0.73
+        list.push(
+            mut lines,
+            ui_core.vnode.rich_text(
+                [
+                    ui_core.vnode.span("under ", 0, size, ink, true),
+                    ui_core.vnode.span_struck("struck ", 0, size, red),
+                    ui_core.vnode.span_on("found ", 0, size, ink, blue),
+                    ui_core.vnode.span("chosen", 0, size, ink, false),
+                ],
+                [
+                    TextSel(lo: 19, hi: 25, color: faint),
+                    TextCaret(at: 13, affinity: Downstream, color: green),
+                ],
+            ),
+        )
+        let mut look: List[ui_core.style.StyleOp] = match i {
+            0 => [Bg(red)],
+            1 => [Bg(faint)],
+            2 => [Bg(blue), Radius(3.0), Border(width: 1.0, color: green)],
+            3 => [BgGradient(top: red, bottom: blue)],
+            4 => [InsetShadow(blur: 3.0, color: ink)],
+            _ => [Bg(blue), Radius(3.0), Clip],
+        }
+        list.push(mut look, ThumbOf(scroll: list_key, horizontal: false))
+        list.push(mut look, W(16.0))
+        list.push(mut look, H(11.0 + step))
+        list.push(
+            mut thumbs,
+            ui_core.vnode.box_v(take look, [ui_core.vnode.box_v([W(9.0), H(4.0), Bg(ink)], [])]),
+        )
+        list.push(
+            mut held,
+            ui_core.vnode.box_v(
+                [
+                    W(30.0),
+                    H(20.0),
+                    Clip,
+                    Radius(step * 1.83),
+                    Border(width: 0.3 + step * 0.37, color: green),
+                ],
+                [ui_core.vnode.box_v([W(40.0), H(40.0), Shrink(0.0), Bg(red)], [])],
+            ),
+        )
+        list.push(
+            mut held,
+            ui_core.vnode.image(0, image, [W(9.0), H(20.0), Pad(0.35 + step * 0.3)]),
+        )
+    }
+    ui_core.root.set_view(
+        mut rr,
+        ui_core.vnode.col(
+            [W(256.0), H(192.0), Pad(5.0), Gap(4.0), Bg(ui_core.geom.hex(0x11111B))],
+            [
+                ui_core.vnode.col([], take lines),
+                ui_core.vnode.row([H(60.0), Gap(4.0)], take thumbs),
+                ui_core.vnode.row([Gap(1.0)], take held),
+            ],
+        ),
+    )
+    ui_core.root.set_scroll(mut rr, ui_core.root.node_of_key(rr, list_key), 0.0f32, 73.0f32)
+    ui_core.root.redraw(mut rr)
+    rr
+}
+
 pub const WIDTH: u32 = 256
 
 pub const HEIGHT: u32 = 192
 
-// Compares a GPU readback (RGBA8, WIDTH x HEIGHT) with the CPU reference, writes
-// gpu_diff_gpu.png, gpu_diff_heatmap.png and gpu_diff_status.txt into `out_dir`, and returns
-// the number of pixels that differ by more than 14 in any channel.
+pub const PIXELS: u64 = 49152
+
+// A scene's size in device pixels.
+pub fn size_at(scale: f32) -> (u32, u32) noalloc {
+    (device_px(256.0f32, scale), device_px(192.0f32, scale))
+}
+
+fn device_px(points: f32, scale: f32) -> u32 noalloc {
+    let res: Result[u32, FloatError] = float.to_int(float.round(points * scale))
+    match res {
+        Ok(n) => n,
+        Error(_) => 0,
+    }
+}
+
+// The edges have to agree at each of these.
+pub const EDGE_SCALES: Inline[f32, 4] = [1.0, 1.25, 1.5, 2.0]
+
+// Writes `name`_scene.json: what tools/studio/check-web.mjs hands the web renderers.
+pub fn write_scene(
+    out_dir: Dir,
+    name: String,
+    rr: ui_core.root.RenderRoot[DiffMsg],
+    bg: ui_core.geom.Color,
+) waits {
+    let mut json = "{\"frame\":{\"width\":\(WIDTH),\"height\":\(HEIGHT),\"scale\":\(rr.scale_factor),\"bg_r\":\(bg.r),\"bg_g\":\(bg.g),\"bg_b\":\(bg.b)}"
+    push_words(mut json, "instances", rr.scene.words)
+    push_words(mut json, "outlines", rr.fonts.outlines.texels)
+    push_words(mut json, "images", rr.images.pixels)
+    string.push(mut json, "}")
+    let _ = std.file.write(out_dir, "\(name)_scene.json", string.as_bytes(json))
+}
+
+fn push_words(mut json: String, name: String, words: List[u32]) {
+    string.push(mut json, ",\"\(name)\":[")
+    for i in 0 .. list.len(words) {
+        if i > 0 {
+            string.push(mut json, ",")
+        }
+        string.push(mut json, "\(words[i])")
+    }
+    string.push(mut json, "]")
+}
+
+// Compares a GPU readback (RGBA8, as large as the CPU reference) with it, writes `name`_cpu.png,
+// `name`_gpu.png, `name`_heatmap.png and `name`_status.txt into `out_dir`, and returns the
+// number of pixels that differ by more than 14 in any channel.
 pub fn write_report(
     out_dir: Dir,
+    name: String,
     cpu_fb: ui_test.raster.FrameBuffer,
     take gpu_pixels: Bytes,
 ) -> u64 waits {
-    let total: u64 = 256u64 * 192
+    let total: u64 = int.widen(cpu_fb.width * cpu_fb.height)
     let mut owners: List[u32] = list.with_capacity(total)
     list.fill(mut owners, total, ui_core.arena.NONE_NODE)
     let gpu_fb = ui_test.raster.FrameBuffer(
-        width: 256u32,
-        height: 192u32,
+        width: cpu_fb.width,
+        height: cpu_fb.height,
         pixels: take gpu_pixels,
         owners: take owners,
     )
-    let _ = std.file.write(out_dir, "gpu_diff_gpu.png", ui_test.png.encode_rgba(gpu_fb))
+    let _ = std.file.write(out_dir, "\(name)_cpu.png", ui_test.png.encode_rgba(cpu_fb))
+    let _ = std.file.write(out_dir, "\(name)_gpu.png", ui_test.png.encode_rgba(gpu_fb))
     let diff = ui_test.raster.diff_framebuffers(cpu_fb, gpu_fb, 14)
     let hm = ui_test.raster.diff_heatmap(cpu_fb, gpu_fb, 14)
-    let _ = std.file.write(out_dir, "gpu_diff_heatmap.png", ui_test.png.encode_rgba(hm))
+    let _ = std.file.write(out_dir, "\(name)_heatmap.png", ui_test.png.encode_rgba(hm))
 
-    let mut summary = "OK: mismatched=\(diff.mismatched_pixels)/\(total) max_delta=\(diff.max_channel_delta)\n"
+    let mut summary = "\(name): mismatched=\(diff.mismatched_pixels)/\(total) max_delta=\(diff.max_channel_delta)\n"
     let mut logged: u32 = 0
-    for py in 0u32 .. 192 {
+    for py in 0u32 .. cpu_fb.height {
         if logged >= 6 {
             break
         }
-        for px in 0u32 .. 256 {
+        for px in 0u32 .. cpu_fb.width {
             if logged >= 6 {
                 break
             }
@@ -234,6 +375,6 @@ pub fn write_report(
             }
         }
     }
-    let _ = std.file.write(out_dir, "gpu_diff_status.txt", string.as_bytes(summary))
+    let _ = std.file.write(out_dir, "\(name)_status.txt", string.as_bytes(summary))
     diff.mismatched_pixels
 }

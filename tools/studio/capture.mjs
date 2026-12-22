@@ -1,40 +1,66 @@
-// PNG output uses the project's own WebGL renderer on an isolated canvas.
+// PNG output uses the project's own web renderers on an isolated canvas.
 // Test code never talks to a real application, OS clipboard or HTTP server.
 import { readFile } from 'node:fs/promises';
 
-export async function createCapture() {
+const WEB = new URL('../../ui_host_web/web/', import.meta.url);
+const TYPES = { js: 'text/javascript', wgsl: 'text/plain' };
+
+// A Playwright channel, or the path of a Chromium.
+const chrome = process.env.STUDIO_CHROME || 'chrome';
+
+export async function createCapture({ backend = 'webgl2' } = {}) {
   const { chromium } = await import('playwright-core');
   const browser = await chromium.launch({
-    channel: process.env.STUDIO_CHROME || 'chrome',
+    ...(chrome.includes('/') ? { executablePath: chrome } : { channel: chrome }),
     headless: true,
-    args: ['--disable-background-networking', '--enable-gpu', '--no-first-run']
+    chromiumSandbox: true,
+    args: [
+      '--disable-background-networking', '--enable-gpu', '--no-first-run',
+      // Without Vulkan under the compositor too, a software WebGPU canvas reads back empty.
+      ...(backend === 'webgpu' ? [
+        '--enable-unsafe-webgpu', '--use-webgpu-adapter=swiftshader', '--enable-features=Vulkan',
+        '--use-vulkan=swiftshader', '--use-angle=swiftshader'
+      ] : [])
+    ]
   });
   try {
-    const page = await browser.newPage({ offline: true });
-    const module = await readFile(new URL('../../ui_host_web/web/renderer_webgl2.js', import.meta.url), 'utf8');
-    await page.evaluate(async code => {
-      const url = URL.createObjectURL(new Blob([code], { type: 'text/javascript' }));
-      const { createWebGl2Renderer } = await import(url);
-      URL.revokeObjectURL(url);
+    const page = await browser.newPage();
+    // The page is these files and nothing else: no request leaves the browser.
+    await page.route('**/*', async route => {
+      const path = new URL(route.request().url()).pathname.slice(1);
+      if (!path) return route.fulfill({ contentType: 'text/html', body: '<!doctype html>' });
+      if (!/^(shaders\/)?\w+\.(js|wgsl)$/.test(path)) return route.abort();
+      return route.fulfill({
+        contentType: TYPES[path.split('.')[1]],
+        body: await readFile(new URL(path, WEB), 'utf8')
+      });
+    });
+    await page.goto('http://localhost/');
+    await page.evaluate(async backend => {
+      const { Scene } = await import('/presenter.js');
       const canvas = document.createElement('canvas');
-      const renderer = createWebGl2Renderer(canvas);
-      function bytes(s) { return Uint8Array.from(atob(s), c => c.charCodeAt(0)); }
-      window.render = ({ meta, instances, outlines, images }) => {
-        canvas.width = Math.round(meta.width * meta.scale);
-        canvas.height = Math.round(meta.height * meta.scale);
-        renderer.uploadOutlines(bytes(outlines));
-        renderer.uploadImages(bytes(images));
-        renderer.render({ ...meta, instances_le: bytes(instances) }, canvas.width, canvas.height);
+      const renderer = backend === 'webgpu'
+        ? await (await import('/renderer_webgpu.js')).createWebGpuRenderer(canvas, '/shaders')
+        : (await import('/renderer_webgl2.js')).createWebGl2Renderer(canvas);
+      const bytes = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+      window.render = ({ view, words }) => {
+        canvas.width = Math.round(view.width * view.scale);
+        canvas.height = Math.round(view.height * view.scale);
+        const scene = new Scene();
+        for (const name of ['instances', 'outlines', 'images']) scene[name].write(0, bytes(words[name]));
+        scene.view = view;
+        renderer.render(scene, canvas.width, canvas.height);
         return canvas.toDataURL('image/png');
       };
-    }, module);
+    }, backend);
     const encode = bytes => Buffer.from(bytes).toString('base64');
     return {
+      page,
       async render({ frame, outlines, images }) {
-        const { width, height, scale, bg_r, bg_g, bg_b, instance_count } = frame;
+        const { width, height, scale, bg_r, bg_g, bg_b } = frame;
         const png = await page.evaluate(p => window.render(p), {
-          meta: { width, height, scale, bg_r, bg_g, bg_b, instance_count },
-          instances: encode(frame.instances_le), outlines: encode(outlines), images: encode(images),
+          view: { width, height, scale, bg: [bg_r, bg_g, bg_b] },
+          words: { instances: encode(frame.instances_le), outlines: encode(outlines), images: encode(images) },
         });
         if (!png.startsWith('data:image/png;base64,') || png.length < 1024) throw Error('Empty frame capture');
         return png;

@@ -195,12 +195,16 @@ static bool cut_away(device const Instance* insts, Instance inst, float2 p) {
         || (inst.params.w != 0u && outside(insts[inst.params.w - 1u].clip, p));
 }
 
-// A solid fill can still have partially covered device pixels. Leave
-// fractional edges to the blended SDF pass, including text underlines.
+// How far off a device pixel, in pixels, an edge still counts as on it: rounding, and less than
+// an 8-bit colour can show.
+constant float EDGE_SLACK = 1.0f / 512.0f;
+
+// A solid fill whose edges, already placed, are on device pixels has no pixel it only partly
+// covers. Any other one is blended.
 static bool opaque_quad(Instance inst, constant Globals& g) {
     if ((inst.aux.z & FLAG_OPAQUE) == 0u) return false;
     float4 edges = float4(inst.rect.xy, inst.rect.xy + inst.rect.zw) * g.scale_factor;
-    return all(edges == round(edges));
+    return all(abs(edges - round(edges)) < float4(EDGE_SLACK));
 }
 
 // Early-Z opaque pre-pass vertex shader (GPUI pattern; culls non-opaque instances).
@@ -257,11 +261,9 @@ vertex VertexOut vs_main(
         return out;
     }
     float2 corner = float2(float(vid & 1u), float((vid >> 1u) & 1u));
-    float2 pos = inst.rect.xy + corner * inst.rect.zw;
-    if (inst.params.y == KIND_RECT) {
-        float2 pixels = pos * g.scale_factor;
-        pos = mix(floor(pixels), ceil(pixels), corner) / g.scale_factor;
-    }
+    // Every pixel the rect touches is shaded, for the fragment to say how much of it is covered.
+    float2 pixels = (inst.rect.xy + corner * inst.rect.zw) * g.scale_factor;
+    float2 pos = mix(floor(pixels + EDGE_SLACK), ceil(pixels - EDGE_SLACK), corner) / g.scale_factor;
     float2 ndc = (pos / g.viewport_size) * float2(2.0f, -2.0f) + float2(-1.0f, 1.0f);
     // Strict painter's order: overlapping opaque rects of one draw order must not share a depth.
     float z = 1.0f - float(iid + 1u) * g.depth_scale;

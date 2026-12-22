@@ -48,6 +48,18 @@ struct VsOut {
     @location(1) @interpolate(flat) inst_id: u32,
 }
 
+// How far off a device pixel, in pixels, an edge still counts as on it: rounding, and less than
+// an 8-bit colour can show.
+const EDGE_SLACK: f32 = 1.0 / 512.0;
+
+// A solid fill whose edges, already placed, are on device pixels has no pixel it only partly
+// covers. Any other one is blended.
+fn opaque_quad(rect: vec4<f32>, flags: u32) -> bool {
+    if ((flags & 1u) == 0u) { return false; }
+    let edges = vec4<f32>(rect.xy, rect.xy + rect.zw) * g.scale_factor;
+    return all(abs(edges - round(edges)) < vec4<f32>(EDGE_SLACK));
+}
+
 @vertex
 fn vs_main(
     @builtin(vertex_index) vid: u32,
@@ -60,16 +72,17 @@ fn vs_main(
         let shift = insts[inst.params.w - 1u].rect;
         inst.rect = inst.rect + vec4<f32>(shift.xy, 0.0, 0.0);
     }
-    let is_opaque = (inst.aux.z & 1u) != 0u;
     var out: VsOut;
-    if ((g.opaque_pass != 0u) != is_opaque) {
+    if ((g.opaque_pass != 0u) != opaque_quad(inst.rect, inst.aux.z)) {
         out.pos = vec4<f32>(-2.0, -2.0, 0.0, 1.0);
         out.local_pos = vec2<f32>(0.0, 0.0);
         out.inst_id = iid;
         return out;
     }
     let corner = vec2<f32>(f32(vid & 1u), f32((vid >> 1u) & 1u));
-    let pos = inst.rect.xy + corner * inst.rect.zw;
+    // Every pixel the rect touches is shaded, for the fragment to say how much of it is covered.
+    let pixels = (inst.rect.xy + corner * inst.rect.zw) * g.scale_factor;
+    let pos = mix(floor(pixels + EDGE_SLACK), ceil(pixels - EDGE_SLACK), corner) / g.scale_factor;
     // WebGPU NDC: x in [-1, 1] left->right, y in [-1, 1] bottom->top, z in [0, 1].
     let ndc = vec2<f32>(
         (pos.x / g.viewport_size.x) * 2.0 - 1.0,

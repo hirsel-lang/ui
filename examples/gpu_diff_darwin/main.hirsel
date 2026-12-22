@@ -1,8 +1,9 @@
-// Differential CPU-vs-Metal golden verification: renders the golden scene of examples/gpu_scene
+// Differential CPU-vs-Metal golden verification: renders the scenes of examples/gpu_scene
 // through ui_test.raster and through ui_host_darwin.host.render_offscreen_rgba, and writes the
-// same PNGs and status file as the Vulkan harness into out/.
+// same PNGs and status files as the Vulkan harness into out/.
 //
-// Fails when fewer than 99% of the pixels agree (within 14 per channel).
+// Fails when fewer than 99% of the golden scene's pixels agree (within 14 per channel), or any
+// pixel of the scenes with edges between device pixels differs.
 
 pub fn main(
     gpu_cap: Foreign[ui_host_darwin.host.DarwinGpu],
@@ -18,35 +19,48 @@ pub fn main(
             return notes.compare(gpu_cap, text_cap, out_dir, true)
         }
     }
-    let mut rr = gpu_scene.scene.build_golden_root()
+    let mut golden = gpu_scene.scene.build_golden_root()
+    let off = compare(gpu_cap, out_dir, "gpu_diff", mut golden)?
+    let mut edges_off: u64 = 0
+    for scale in gpu_scene.scene.EDGE_SCALES {
+        let mut rr = gpu_scene.scene.build_edges_root(scale)
+        let name = "gpu_diff_edges_\(float.round(scale * 100.0))"
+        edges_off += compare(gpu_cap, out_dir, name, mut rr)?
+    }
+    if off > gpu_scene.scene.PIXELS / 100 || edges_off > 0 {
+        return Error(FrameSubmitFailed(-99i32))
+    }
+    Ok(())
+}
+
+// How many pixels the two renderers disagree on.
+fn compare(
+    gpu_cap: Foreign[ui_host_darwin.host.DarwinGpu],
+    out_dir: Dir,
+    name: String,
+    mut rr: ui_core.root.RenderRoot[gpu_scene.scene.DiffMsg],
+) -> Result[u64, ui_host_darwin.host.HostError] waits {
     let bg = ui_core.geom.hex(0x11111B)
+    let (width, height) = gpu_scene.scene.size_at(rr.scale_factor)
     let cpu_fb = ui_test.raster.render_scene_with_images(
         rr.scene,
         rr.fonts.outlines,
         rr.images,
-        gpu_scene.scene.WIDTH,
-        gpu_scene.scene.HEIGHT,
-        1.0,
+        width,
+        height,
+        rr.scale_factor,
         bg,
     )
-    let _ = std.file.write(out_dir, "gpu_diff_cpu.png", ui_test.png.encode_rgba(cpu_fb))
-
     // No metallib: the GPU archive compiles its embedded copy of shaders/uber.metal.
-    let no_metallib: Bytes = list.new()
     let gpu_pixels = ui_host_darwin.host.render_offscreen_rgba(
         gpu_cap,
         mut rr,
-        gpu_scene.scene.WIDTH,
-        gpu_scene.scene.HEIGHT,
+        width,
+        height,
         bg,
-        no_metallib,
+        [],
     )?
-    let total: u64 = 256u64 * 192
-    let mismatched = gpu_scene.scene.write_report(out_dir, cpu_fb, take gpu_pixels)
-    if mismatched > (total / 100) {
-        return Error(FrameSubmitFailed(-99i32))
-    }
-    Ok(())
+    Ok(gpu_scene.scene.write_report(out_dir, name, cpu_fb, take gpu_pixels))
 }
 
 @test
