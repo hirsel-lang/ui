@@ -603,7 +603,11 @@ pub fn visible_rows(t: Table) -> vlist.VirtualRange noalloc {
             total_height: w.total_height,
         )
     }
-    vlist.visible_range(t.total, t.row_h, std.float.max_f32(t.view_h, t.row_h), t.scroll_y, 2)
+    vlist.visible_range(t.total, t.row_h, rows_port(t), t.scroll_y, 2)
+}
+
+fn rows_port(t: Table) -> f32 noalloc {
+    std.float.max_f32(t.view_h, t.row_h)
 }
 
 // Scrolls just far enough to show row `i` whole.
@@ -1871,7 +1875,7 @@ pub fn on_key(mut t: Table, key: u64, focus_key: u64, key_code: u32, mods: u32) 
 // the bars, whether the rows hold the keyboard focus, and the time, for headers on their
 // springs. Call it after every layout and on every frame while `animating`. True when the
 // view must be rebuilt.
-pub fn sync[Msg](mut t: Table, rr: ui_core.root.RenderRoot[Msg], key: u64, now: f64) -> bool {
+pub fn sync[Msg](mut t: Table, mut rr: ui_core.root.RenderRoot[Msg], key: u64, now: f64) -> bool {
     let sid = ui_core.root.node_of_key(rr, body_key(key))
     if sid == ui_core.arena.NONE_NODE {
         return false
@@ -1924,7 +1928,9 @@ pub fn sync[Msg](mut t: Table, rr: ui_core.root.RenderRoot[Msg], key: u64, now: 
     let sc = rr.tree.scrolls[idx]
     if float.gt(float.abs(sc.offset_x - t.seen_x), 0.01f32)
         && float.gt(float.abs(sc.offset_x - t.scroll_x), 0.01f32) {
+        // The header is outside the scroll view and moves with the view.
         t.scroll_x = sc.offset_x
+        changed = true
     }
     t.seen_x = sc.offset_x
     // Narrowing a column can leave the offset past the new end.
@@ -1938,7 +1944,11 @@ pub fn sync[Msg](mut t: Table, rr: ui_core.root.RenderRoot[Msg], key: u64, now: 
     } else {
         if float.gt(float.abs(sc.offset_y - t.seen_y), 0.01f32)
             && float.gt(float.abs(sc.offset_y - t.scroll_y), 0.01f32) {
-            t.scroll_y = sc.offset_y
+            let to = sc.offset_y
+            if vlist.turned(t.total, t.row_h, rows_port(t), t.scroll_y, to, 2) {
+                changed = true
+            }
+            t.scroll_y = to
         }
         t.scroll_y = std.float.clamp(t.scroll_y, 0.0f32, max_scroll_y(t))
     }
@@ -1948,7 +1958,7 @@ pub fn sync[Msg](mut t: Table, rr: ui_core.root.RenderRoot[Msg], key: u64, now: 
         changed = true
     }
     let hat = hpos(t)
-    let hs = scrollbar.sync_h(mut t.hbar, rr, hbar_key(key), hat, now)
+    let hs = scrollbar.sync_h(mut t.hbar, mut rr, hbar_key(key), hat, now)
     match hs.scroll_to {
         Some(x) => {
             t.scroll_x = x;
@@ -1957,7 +1967,7 @@ pub fn sync[Msg](mut t: Table, rr: ui_core.root.RenderRoot[Msg], key: u64, now: 
         None => {},
     }
     let vat = vpos(t)
-    let vs = scrollbar.sync(mut t.vbar, rr, vbar_key(key), vat, now)
+    let vs = scrollbar.sync(mut t.vbar, mut rr, vbar_key(key), vat, now)
     match vs.scroll_to {
         Some(y) => {
             scroll_to(mut t, y);
@@ -2674,7 +2684,7 @@ pub fn table_view[Msg](
                 ui_core.vnode.key_indexed("table_vbar_at", key),
                 ui_core.vnode.spec_inline(AnchorTopRight, AnchorTopRight, 0.0, 0.0),
                 [SemHidden],
-                scrollbar.scrollbar_v(th, vbar_key(key), t.vbar, vpos(t), t.view_h),
+                scrollbar.scrollbar_v(th, vbar_key(key), body_key(key), t.vbar, vpos(t), t.view_h),
             ),
         )
         list.push(
@@ -2683,7 +2693,7 @@ pub fn table_view[Msg](
                 ui_core.vnode.key_indexed("table_hbar_at", key),
                 ui_core.vnode.spec_inline(AnchorBottomLeft, AnchorBottomLeft, 0.0, 0.0),
                 [SemHidden],
-                scrollbar.scrollbar_h(th, hbar_key(key), t.hbar, hpos(t), t.view_w),
+                scrollbar.scrollbar_h(th, hbar_key(key), body_key(key), t.hbar, hpos(t), t.view_w),
             ),
         )
     }

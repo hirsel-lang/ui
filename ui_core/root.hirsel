@@ -686,6 +686,23 @@ pub fn set_scroll[Msg](mut rr: RenderRoot[Msg], node_id: u32, offset_x: f32, off
     }
 }
 
+// Sets how opaque the node with `key` is until the next view says otherwise: a value sampled
+// on each frame of a fade, which costs one node's paint and no view. The view that follows
+// must be built with the same value.
+pub fn set_opacity[Msg](mut rr: RenderRoot[Msg], key: u64, opacity: f32) {
+    let id = node_of_key(rr, key)
+    if id == arena.NONE_NODE {
+        return
+    }
+    let to = std.float.clamp(opacity, 0.0f32, 1.0f32)
+    let idx: u64 = int.widen(id)
+    if float.to_bits32(rr.tree.visuals[idx].opacity) != float.to_bits32(to) {
+        rr.tree.visuals[idx].opacity = to
+        arena.mark_dirty_paint_only(mut rr.tree, id)
+        rr.needs_redraw = true
+    }
+}
+
 // Scrolls the scroll node with `scroll_key` just far enough that the node with `item_key`
 // inside it shows whole, with the padding that the scroll node and its content keep around
 // what they hold: the first and the last row sit the same way. True when it scrolled.
@@ -873,6 +890,36 @@ fn sticky_shift[Msg](
     std.float.min_f32(want, std.float.max_f32(0.0f32, oy + end - lr.h - top))
 }
 
+// How far along its parent a thumb stands: (x, y).
+fn thumb_shift[Msg](t: arena.RetainedTree[Msg], id: u32) -> (f32, f32) noalloc {
+    let idx: u64 = int.widen(id)
+    let st = t.styles[idx]
+    let of = arena.first_of_key(t, st.thumb_of)
+    let parent = t.links[idx].parent
+    if of == arena.NONE_NODE || parent == arena.NONE_NODE {
+        return (0.0f32, 0.0f32)
+    }
+    let sc = t.scrolls[int.widen(of)]
+    let port = t.local_rects[int.widen(of)]
+    let track = t.local_rects[int.widen(parent)]
+    let pad = t.styles[int.widen(parent)].pad
+    let own = t.local_rects[idx]
+    let (at, far, room) = if st.thumb_x {
+        (sc.offset_x, sc.content_w - port.w, track.w - pad.left - pad.right - own.w)
+    } else {
+        (sc.offset_y, sc.content_h - port.h, track.h - pad.top - pad.bottom - own.h)
+    }
+    if float.le(far, 0.0f32) || float.le(room, 0.0f32) {
+        return (0.0f32, 0.0f32)
+    }
+    let gone = room * std.float.clamp(at / far, 0.0f32, 1.0f32)
+    if st.thumb_x {
+        (gone, 0.0f32)
+    } else {
+        (0.0f32, gone)
+    }
+}
+
 // Compose pass: recomputes window_rects, clipped BVH bounding_boxes, and collects hitboxes
 // WITHOUT marking dirty_paint (so scrolling/transform animation skips widget repaint!).
 fn compose_pass[Msg](
@@ -899,7 +946,17 @@ fn compose_pass[Msg](
 
     let lr = t.local_rects[idx]
     let st = t.styles[idx]
-    let wr = geom.rect(parent_ox + lr.x + st.offset_x, parent_oy + lr.y + st.offset_y, lr.w, lr.h)
+    let (slid_x, slid_y) = if st.thumb_of != 0 {
+        thumb_shift(t, id)
+    } else {
+        (0.0f32, 0.0f32)
+    }
+    let wr = geom.rect(
+        parent_ox + lr.x + st.offset_x + slid_x,
+        parent_oy + lr.y + st.offset_y + slid_y,
+        lr.w,
+        lr.h,
+    )
     t.window_rects[idx] = wr
     std.bitset.clear(mut t.dirty_compose, idx)
     std.bitset.clear(mut t.needs_compose, idx)

@@ -98,6 +98,72 @@ fn rows_of_mixed_heights_are_found_by_offset_exactly_among_a_hundred_thousand() 
     Ok(())
 }
 
+// The log with an overlay bar at its right edge, 200 high.
+fn log_with_bar(r: vrows.Rows, bar: scrollbar.Bar) -> ui_core.vnode.Element[DataMsg] {
+    let at = scrollbar.scroll_pos(200.0, vrows.total_height(r), vrows.scroll_y(r))
+    let strip: ui_core.vnode.Element[
+        DataMsg,
+    ] = scrollbar.scrollbar_v(theme.theme_dark(), 71, log_key(), bar, at, 200.0f32)
+    ui_core.vnode.row([W(320.0), H(200.0)], [log_view(r), take strip])
+}
+
+@test
+fn a_scroll_over_rows_already_built_needs_no_view_and_the_bar_still_follows() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[DataMsg] = ui_core.root.root_new(320.0f32, 200.0f32, 1.0f32)
+    let mut r = vrows.rows_new(300, 24.0, 8)
+    let mut bar = scrollbar.bar_new(true, 0.0)
+    let mut views: u64 = 0
+    let mut still: u64 = 0
+    for frame in 0u64 .. 200 {
+        let ticks: f64 = float.from_int(frame)
+        let now = ticks / 60.0
+        if frame >= 10 && frame < 120 {
+            ui_core.root.handle_pointer_event(
+                mut rr,
+                PointerWheel(x: 150.0, y: 100.0, dx: 0.0, dy: -7.0),
+            )
+        }
+        ui_core.root.reset_stats(mut rr)
+        let rows_changed = vrows.sync(mut r, rr, log_key())
+        let at = scrollbar.scroll_pos(200.0, vrows.total_height(r), vrows.scroll_y(r))
+        let synced = scrollbar.sync(mut bar, mut rr, 71, at, now)
+        if frame == 0 || rows_changed || synced.changed {
+            views += 1
+            ui_core.root.set_view(mut rr, log_with_bar(r, bar))
+        } else {
+            // Nothing but the bar's own fade is painted.
+            assert(rr.stats.layout_nodes == 0)
+            ui_core.root.redraw(mut rr)
+            assert(rr.stats.painted_nodes <= 1)
+            still += 1
+        }
+        ui_core.root.redraw(mut rr)
+        // No blank rows: the row at each end of the viewport is a row, not a spacer.
+        for y in [1.0f32, 199.0f32] {
+            let under = ui_core.root.node_at(rr, ui_core.geom.Point(x: 150.0, y: y))
+            let i = vrows.row_at(r, vrows.scroll_y(r) + y).index
+            let row = ui_core.root.node_of_key(rr, vrows.row_key(log_key(), vrows.row_id(r, i)))
+            assert(frame < 3 || under == row || rr.tree.links[int.widen(under)].parent == row)
+        }
+    }
+    // 770 pixels go by 26 rows of 30 on the average: four windows of 8, each built and
+    // measured, and never a view for a scroll or a fade alone.
+    assert(near(vrows.scroll_y(r), 770.0))
+    assert(views <= 14 && still >= 186)
+    // Drawn as if the view had been built for this very frame.
+    let mut anew: ui_core.root.RenderRoot[
+        DataMsg,
+    ] = ui_core.root.root_new(320.0f32, 200.0f32, 1.0f32)
+    ui_core.root.set_view(mut anew, log_with_bar(r, bar))
+    ui_core.root.redraw(mut anew)
+    let thumb = ui_core.vnode.key_indexed("scrollbar_thumb", 71)
+    assert(near(rect_of(rr, thumb).y, rect_of(anew, thumb).y))
+    // 770 of the way through what does not show, along what the thumb leaves of the track.
+    let way = 770.0f32 / (vrows.total_height(r) - 200.0) * (200.0f32 - scrollbar.MIN_THUMB)
+    assert(near(rect_of(rr, thumb).y, way))
+    Ok(())
+}
+
 @test
 fn a_row_scrolled_to_stays_put_while_rows_above_it_are_measured() -> Result[(), ()] {
     let mut rr: ui_core.root.RenderRoot[DataMsg] = ui_core.root.root_new(300.0f32, 200.0f32, 1.0f32)
@@ -428,11 +494,11 @@ fn settle_grid(mut rr: ui_core.root.RenderRoot[DataMsg], mut t: table.Table, now
                 _ => {},
             }
         }
-        let _ = table.sync(mut t, rr, grid_key(), now)
+        let _ = table.sync(mut t, mut rr, grid_key(), now)
         let focus = ui_core.root.focused_key(rr)
         ui_core.root.set_view(mut rr, grid_view(t, focus))
         ui_core.root.redraw(mut rr)
-        let _ = table.sync(mut t, rr, grid_key(), now)
+        let _ = table.sync(mut t, mut rr, grid_key(), now)
     }
 }
 
@@ -690,10 +756,10 @@ fn tall_view(t: table.Table) -> ui_core.vnode.Element[DataMsg] {
 
 fn settle_tall(mut rr: ui_core.root.RenderRoot[DataMsg], mut t: table.Table, now: f64) {
     for _ in 0u64 .. 6 {
-        let _ = table.sync(mut t, rr, grid_key(), now)
+        let _ = table.sync(mut t, mut rr, grid_key(), now)
         ui_core.root.set_view(mut rr, tall_view(t))
         ui_core.root.redraw(mut rr)
-        let _ = table.sync(mut t, rr, grid_key(), now)
+        let _ = table.sync(mut t, mut rr, grid_key(), now)
     }
 }
 
@@ -737,7 +803,7 @@ fn table_rows_of_their_own_heights_are_measured_and_a_revealed_row_holds_its_pla
 
     // The wheel scrolls it; the row left at the top stays there while rows above are measured.
     ui_core.root.handle_pointer_event(mut rr, PointerWheel(x: 100.0, y: 150.0, dx: 0.0, dy: 120.0))
-    let _ = table.sync(mut t, rr, grid_key(), 2.0f64)
+    let _ = table.sync(mut t, mut rr, grid_key(), 2.0f64)
     let held = held_row(t.rows)
     let inset = t.rows.inset
     settle_tall(mut rr, mut t, 2.0)

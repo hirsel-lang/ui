@@ -49,7 +49,8 @@ pub type Rows {
     tree: row_tree.RowTree,
     // Height assumed for a row that has not been laid out yet.
     estimate: f32,
-    // Rows built beyond each end of the viewport.
+    // Rows built beyond each end of the viewport, at least. The window moves by as many rows at
+    // a time, so a scroll inside it needs no new view.
     overscan: u64,
     // Counts the widths the rows were laid out at: a height measured at another is an estimate.
     epoch: u32,
@@ -692,17 +693,7 @@ pub fn window(r: Rows) -> RowWindow noalloc {
     }
     let first = row_at(r, y).index
     let last = row_at(r, y + std.float.max_f32(r.viewport, 1.0f32)).index
-    let start = if first > r.overscan {
-        first - r.overscan
-    } else {
-        0u64
-    }
-    let end_raw = last + 1 + r.overscan
-    let end = if end_raw < count {
-        end_raw
-    } else {
-        count
-    }
+    let (start, end) = vlist.paged(first, last, r.overscan, count)
     let top = offset_of(r, start)
     let (header, above, between) = match header_to(r, start) {
         Some(h) => if h < start {
@@ -758,12 +749,11 @@ pub fn sync[Msg](mut r: Rows, rr: ui_core.root.RenderRoot[Msg], key: u64) -> boo
     }
     let idx: u64 = int.widen(sid)
     let mut changed = false
-    let shown = built(window(r))
+    let was = window(r)
     let off = rr.tree.scrolls[idx].offset_y
     if float.gt(float.abs(off - r.shown), 0.01f32)
         && float.gt(float.abs(off - scroll_y(r)), 0.01f32) {
         scrolled_to(mut r, off)
-        changed = true
     }
     // At another width the rows wrap differently: every height is an estimate again, and the
     // rows built now are read below.
@@ -783,7 +773,7 @@ pub fn sync[Msg](mut r: Rows, rr: ui_core.root.RenderRoot[Msg], key: u64) -> boo
         r.viewport = h
         changed = true
     }
-    for i in shown {
+    for i in built(was) {
         match ui_core.root.rect_of_key(rr, row_key(key, row_id(r, i))) {
             Some(rect) => {
                 if set_height(mut r, i, rect.h) {
@@ -808,6 +798,10 @@ pub fn sync[Msg](mut r: Rows, rr: ui_core.root.RenderRoot[Msg], key: u64) -> boo
         None => {},
     }
     r.shown = off
+    let win = window(r)
+    if win.start != was.start || win.end != was.end || win.header != was.header {
+        changed = true
+    }
     if float.gt(float.abs(scroll_y(r) - off), 0.01f32) {
         changed = true
     }

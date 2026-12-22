@@ -9,6 +9,31 @@ pub type VirtualRange {
     total_height: f32,
 }
 
+// The rows to build around those on screen, `first ..= last`: at least `overscan` more at each
+// end, moving that many rows at a time.
+pub fn paged(first: u64, last: u64, overscan: u64, count: u64) -> (u64, u64) noalloc {
+    let page = if overscan > 0 {
+        overscan
+    } else {
+        1
+    }
+    let from = first / page * page
+    let start = if from > overscan {
+        from - overscan
+    } else {
+        0u64
+    }
+    let end = (last / page + 1) * page + overscan
+    (
+        start,
+        if end < count {
+            end
+        } else {
+            count
+        },
+    )
+}
+
 pub fn visible_range(
     total_items: u64,
     row_height: f32,
@@ -39,12 +64,6 @@ pub fn visible_range(
         Ok(v) => v,
         Error(_) => 0,
     }
-    let start = if first_raw > overscan {
-        first_raw - overscan
-    } else {
-        0u64
-    }
-
     let vis_res: Result[
         u64,
         FloatError,
@@ -53,12 +72,7 @@ pub fn visible_range(
         Ok(v) => v,
         Error(_) => 1,
     }
-    let end_raw = first_raw + vis_count + overscan + 1
-    let end = if end_raw < total_items {
-        end_raw
-    } else {
-        total_items
-    }
+    let (start, end) = paged(first_raw, first_raw + vis_count, overscan, total_items)
 
     let start_f: f32 = float.from_int(start)
     let rem_f: f32 = float.from_int(total_items - end)
@@ -69,6 +83,20 @@ pub fn visible_range(
         bottom_spacer: rem_f * rh,
         total_height: total_h,
     )
+}
+
+// Whether a scroll from `from` to `to` asks for other rows than `visible_range` gave.
+pub fn turned(
+    total_items: u64,
+    row_height: f32,
+    viewport_height: f32,
+    from: f32,
+    to: f32,
+    overscan: u64,
+) -> bool noalloc {
+    let a = visible_range(total_items, row_height, viewport_height, from, overscan)
+    let b = visible_range(total_items, row_height, viewport_height, to, overscan)
+    a.start != b.start || a.end != b.end
 }
 
 pub fn virtual_list[Msg](
