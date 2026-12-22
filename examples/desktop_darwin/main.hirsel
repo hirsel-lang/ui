@@ -574,6 +574,29 @@ fn new_settings(shared: Shared) -> Result[mac.app.Window[notes.app.Msg], RunErro
     Ok(take window)
 }
 
+// How long the one wait of a turn may last: until input, unless a window has something to draw.
+fn wait_ms(
+    pads: List[Pad],
+    settings: List[mac.app.Window[notes.app.Msg]],
+    shared: Shared,
+) -> u32 noalloc {
+    let mut wait = 0xffffffffu32
+    for pad in pads {
+        if pad.generation != shared.generation {
+            return 0
+        }
+        if !mac.host.frame_shown(pad.window.win) {
+            wait = 16
+        }
+    }
+    for window in settings {
+        if !mac.host.frame_shown(window.win) {
+            wait = 16
+        }
+    }
+    wait
+}
+
 fn settings_step(
     mut settings: List[mac.app.Window[notes.app.Msg]],
     mut shared: Shared,
@@ -737,27 +760,18 @@ pub fn main(
         let was_quitting = shared.quitting
         for i in 0 .. list.len(pads) {
             let wait = if i == 0 {
-                Some(
-                    if pads[i].generation == shared.generation {
-                        500u32
-                    } else {
-                        0u32
-                    },
-                )
+                Some(wait_ms(pads, settings, shared))
             } else {
                 None
             }
             step(mut pads[i], mut shared, clock, wait)?
         }
-        settings_step(
-            mut settings,
-            mut shared,
-            if list.len(pads) == 0 {
-                Some(500)
-            } else {
-                None
-            },
-        )?
+        let wait = if list.len(pads) == 0 {
+            Some(wait_ms(pads, settings, shared))
+        } else {
+            None
+        }
+        settings_step(mut settings, mut shared, wait)?
         if shared.quitting && !was_quitting {
             save_session(mut shared, pads)
         }
