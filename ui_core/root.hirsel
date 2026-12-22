@@ -318,6 +318,7 @@ pub type RenderRoot[Msg] {
     tab_entry: bool,
     // Text inputs answer to the macOS key bindings; see `set_mac_keys`.
     mac_keys: bool,
+    // Measure again wherever a kept measurement is used, and stop where they differ.
     verify_cache_purity: bool,
     panic_on_saturation: bool,
     // Set where the picture went out of date by more than a node's paint; `wants_frame` is
@@ -387,6 +388,13 @@ type PendingRing {
     id: u32,
 }
 
+// A root for tests: every kept measurement it uses is measured again and must be the same.
+pub fn root_checked[Msg](width: f32, height: f32, scale_factor: f32) -> RenderRoot[Msg] {
+    let mut rr: RenderRoot[Msg] = root_new(width, height, scale_factor)
+    rr.verify_cache_purity = true
+    take rr
+}
+
 pub fn root_new[Msg](width: f32, height: f32, scale_factor: f32) -> RenderRoot[Msg] {
     let hitboxes: List[Hitbox] = list.new()
     let signals: List[RenderRootSignal[Msg]] = list.new()
@@ -445,7 +453,7 @@ pub fn root_new[Msg](width: f32, height: f32, scale_factor: f32) -> RenderRoot[M
         custom_ime_generation: 0,
         tab_entry: false,
         mac_keys: false,
-        verify_cache_purity: true,
+        verify_cache_purity: false,
         panic_on_saturation: true,
         needs_redraw: true,
         view_due: false,
@@ -2445,20 +2453,8 @@ pub fn handle_window_focus[Msg](mut rr: RenderRoot[Msg], focused: bool) {
 
 fn relayout_text_input[Msg](mut rr: RenderRoot[Msg], id: u32) {
     let idx: u64 = int.widen(id)
-    let vis = rr.tree.visuals[idx]
     let st = rr.tree.styles[idx]
     let wr = rr.tree.window_rects[idx]
-    let disp = match rr.tree.edits[idx] {
-        Some(ed) => {
-            let s = ui_edit.edit.display_text(ed)
-            if string.byte_len(s) > 0 {
-                take s
-            } else {
-                string.from(rr.tree.placeholders[idx])
-            }
-        },
-        None => string.from(rr.tree.placeholders[idx]),
-    }
     let wrap_opt: Option[f32] = if st.multiline {
         let base_w = if float.gt(wr.w, 0.0f32) {
             wr.w
@@ -2472,7 +2468,7 @@ fn relayout_text_input[Msg](mut rr: RenderRoot[Msg], id: u32) {
     } else {
         None
     }
-    let lay = ui_text.text.layout_text(mut rr.fonts, disp, vis.font_id, vis.font_size, 0, wrap_opt)
+    let lay = layout.shape_text(mut rr.tree, mut rr.fonts, idx, wrap_opt)
     rr.tree.text_layouts[idx] = Some(take lay)
     ensure_text_input_caret_visible(mut rr, id)
     arena.mark_dirty_layout(mut rr.tree, id)

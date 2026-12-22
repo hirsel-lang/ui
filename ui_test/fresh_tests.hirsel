@@ -189,6 +189,7 @@ fn next(mut seed: u64, below: u64) -> u64 noalloc {
     (seed >> 33) % below
 }
 
+// The root an app has, not a checked one: measuring again must not be what keeps it right.
 fn root() -> ui_core.root.RenderRoot[Cmd] {
     ui_core.root.root_new(260.0f32, 130.0f32, 1.0f32)
 }
@@ -281,6 +282,73 @@ fn changed_views_match(from: u64, steps: u64) {
 fn a_view_changed_scrolled_and_pointed_at_is_the_view_built_from_nothing() -> Result[(), ()] {
     for seed in 1u64 .. 13 {
         changed_views_match(seed * 7919, 25)
+    }
+    Ok(())
+}
+
+// Words that wrap beside something that takes room of its own, in a row that has room to give.
+fn wrapping(room: u64, side: u64, tint: u64, says: u64) -> ui_core.vnode.Element[Cmd] {
+    let words = "several words that wrap over a few short lines \(says)"
+    ui_core.vnode.col(
+        [Gap(4.0)],
+        [
+            ui_core.vnode.row(
+                [W(170.0 + px(room) * 12.0), Gap(4.0)],
+                [
+                    ui_core.vnode.text_v(
+                        string.from(words),
+                        [WGrow(1.0), FontSize(11.0), TextColor(shade(tint))],
+                    ),
+                    ui_core.vnode.rich_text(
+                        [ui_core.vnode.span(take words, 0, 11.0, shade(tint + 1), false)],
+                        [WGrow(1.0)],
+                    ),
+                    ui_core.vnode.keyed_box(
+                        part("side"),
+                        [W(30.0 + px(side) * 12.0), H(12.0), Bg(shade(2))],
+                        [],
+                    ),
+                ],
+            ),
+            ui_core.vnode.text_v("below", [FontSize(9.0)]),
+        ],
+    )
+}
+
+fn wrapped_words_match(from: u64, steps: u64) {
+    let mut seed = from
+    let mut at = [0u64; 4]
+    let mut kept = root()
+    ui_core.root.set_view(mut kept, wrapping(0, 0, 0, 0))
+    for step in 0 .. steps {
+        // The row and what is beside the words often change by as much, which leaves the
+        // words where they were.
+        match next(mut seed, 3) {
+            0 => {
+                at[2] = next(mut seed, 4)
+            },
+            1 => {
+                at[next(mut seed, 4)] = next(mut seed, 4)
+            },
+            _ => {
+                at[0] = next(mut seed, 4)
+                at[1] = at[0]
+            },
+        }
+        ui_core.root.set_view(mut kept, wrapping(at[0], at[1], at[2], at[3]))
+        let mut anew = root()
+        ui_core.root.set_view(mut anew, wrapping(at[0], at[1], at[2], at[3]))
+        if let Some(d) = fresh.drift(mut kept, mut anew, 13.0, same_cmd) {
+            let how = fresh.describe(d)
+            fail("seed \(from) step \(step): \(how) with \(at[0]) \(at[1]) \(at[2]) \(at[3])")
+        }
+    }
+}
+
+@test
+fn words_that_keep_their_place_in_a_changed_row_keep_their_lines() -> Result[(), ()] {
+    for seed in 1u64 .. 9 {
+        wrapped_words_match(seed * 6151, 30)
     }
     Ok(())
 }

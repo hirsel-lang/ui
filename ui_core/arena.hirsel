@@ -43,11 +43,11 @@ pub type MeasureCache {
     next_evict: u8,
 }
 
-// The layout pass a node's text layout was made in, and the width it was wrapped to.
-pub type TextWrap {
+// Lines made to measure a node, the layout pass they were made in and the width they wrap to.
+pub type TextDraft {
     pass: u64,
-    wrapped: bool,
-    w: f32,
+    wrap: Option[f32],
+    layout: ui_text.text.TextLayout,
 }
 
 pub type FragmentRange {
@@ -155,9 +155,11 @@ pub type RetainedTree[Msg] {
     edit_sessions: List[session.EditSession],
     sessions: session.SessionStore,
     underlines: Map[u32, EditorUnderlines],
+    // The lines each text is drawn from. Only placing a node changes them: one that keeps its
+    // rectangle is not placed again, however often it was measured.
     text_layouts: List[Option[ui_text.text.TextLayout]],
-    // The pass and the wrap width `text_layouts` was made in (`layout.text_fits`).
-    text_wraps: List[TextWrap],
+    // What measuring laid out, for placing to take (`layout.draft_fits`).
+    text_drafts: List[Option[TextDraft]],
     clicks: List[Option[Msg]],
     submits: List[Option[Msg]],
     image_ids: List[u32],
@@ -240,7 +242,7 @@ pub fn tree_new[Msg]() -> RetainedTree[Msg] {
     let values: List[String] = list.new()
     let edits: List[Option[ui_edit.edit.TextEdit]] = list.new()
     let text_layouts: List[Option[ui_text.text.TextLayout]] = list.new()
-    let text_wraps: List[TextWrap] = list.new()
+    let text_drafts: List[Option[TextDraft]] = list.new()
     let clicks: List[Option[Msg]] = list.new()
     let submits: List[Option[Msg]] = list.new()
     let image_ids: List[u32] = list.new()
@@ -280,7 +282,7 @@ pub fn tree_new[Msg]() -> RetainedTree[Msg] {
         sessions: session.store_new(),
         underlines: map.new(),
         text_layouts: take text_layouts,
-        text_wraps: take text_wraps,
+        text_drafts: take text_drafts,
         clicks: take clicks,
         submits: take submits,
         image_ids: take image_ids,
@@ -370,6 +372,7 @@ pub fn alloc_node[Msg](mut t: RetainedTree[Msg], kind: NodeKind, key: u64, paren
         t.edits[idx] = None
         t.edit_sessions[idx] = session.none()
         t.text_layouts[idx] = None
+        t.text_drafts[idx] = None
         t.clicks[idx] = None
         t.submits[idx] = None
         t.image_ids[idx] = 0
@@ -449,7 +452,7 @@ pub fn alloc_node[Msg](mut t: RetainedTree[Msg], kind: NodeKind, key: u64, paren
     list.push(mut t.edits, None)
     list.push(mut t.edit_sessions, session.none())
     list.push(mut t.text_layouts, None)
-    list.push(mut t.text_wraps, TextWrap(pass: 0, wrapped: false, w: 0.0))
+    list.push(mut t.text_drafts, None)
     list.push(mut t.clicks, None)
     list.push(mut t.submits, None)
     list.push(mut t.image_ids, 0u32)
@@ -564,6 +567,7 @@ pub fn free_subtree[Msg](mut t: RetainedTree[Msg], id: u32) {
     t.submits[idx] = None
     session.park(mut t, id)
     t.text_layouts[idx] = None
+    t.text_drafts[idx] = None
     let cleared_spans: List[vnode.RichSpan] = list.new()
     t.rich_spans[idx] = take cleared_spans
     list.push(mut t.free_list, id)

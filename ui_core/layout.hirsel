@@ -49,37 +49,110 @@ fn grow_weight(spec: style.SizeSpec) -> f32 noalloc {
     }
 }
 
-// The text layout node `idx` holds was made in this pass and is what wrapping to `wrap_w`
-// would give again: the same constraint, or one between the widest line and the width it
-// was wrapped to, where no line breaks elsewhere. The measure and the layout of one pass
+// What measuring laid out for node `idx` was made in this pass and is what wrapping to
+// `wrap` would give again: the same constraint, or one between the widest line and the width
+// it was wrapped to, where no line breaks elsewhere. The measure and the layout of one pass
 // then shape a text once.
-fn text_fits[Msg](t: arena.RetainedTree[Msg], idx: u64, wrap_w: Option[f32]) -> bool noalloc {
-    let was = t.text_wraps[idx]
-    if was.pass != t.layout_pass || t.layout_pass == 0 {
-        return false
-    }
-    match t.text_layouts[idx] {
-        Some(lay) => match wrap_w {
-            Some(w) => float.le(lay.width, w) && (!was.wrapped || float.le(w, was.w)),
-            None => !was.wrapped,
-        },
+fn draft_fits[Msg](t: arena.RetainedTree[Msg], idx: u64, wrap: Option[f32]) -> bool noalloc {
+    match t.text_drafts[idx] {
+        Some(d) => d.pass == t.layout_pass
+            && match wrap {
+                Some(w) => float.le(d.layout.width, w)
+                    && match d.wrap {
+                        Some(was) => float.le(w, was),
+                        None => true,
+                    },
+                None => option.is_none(d.wrap),
+            },
         None => false,
     }
 }
 
-fn text_made[Msg](mut t: arena.RetainedTree[Msg], idx: u64, wrap_w: Option[f32]) noalloc {
+pub fn shape_text[Msg](
+    mut t: arena.RetainedTree[Msg],
+    mut fonts: ui_text.text.FontRegistry,
+    idx: u64,
+    wrap: Option[f32],
+) -> ui_text.text.TextLayout {
     t.text_shapes += 1
-    t.text_wraps[idx] = match wrap_w {
-        Some(w) => arena.TextWrap(pass: t.layout_pass, wrapped: true, w: w),
-        None => arena.TextWrap(pass: t.layout_pass, wrapped: false, w: 0.0),
+    let vis = t.visuals[idx]
+    if t.links[idx].kind == KindRichText {
+        return ui_text.text.layout_rich_text(
+            mut fonts,
+            build_styled_spans(t.rich_spans[idx]),
+            wrap,
+            rich_line_height(vis),
+        )
+    }
+    if t.links[idx].kind == KindTextInput {
+        if let Some(ed) = t.edits[idx] {
+            let shown = ui_edit.edit.display_text(ed)
+            if string.byte_len(shown) > 0 {
+                return ui_text.text.layout_text(
+                    mut fonts,
+                    shown,
+                    vis.font_id,
+                    vis.font_size,
+                    0,
+                    wrap,
+                )
+            }
+        }
+        return ui_text.text.layout_text(
+            mut fonts,
+            t.placeholders[idx],
+            vis.font_id,
+            vis.font_size,
+            0,
+            wrap,
+        )
+    }
+    let mut lay = ui_text.text.layout_text(
+        mut fonts,
+        t.texts[idx],
+        vis.font_id,
+        vis.font_size,
+        0,
+        wrap,
+    )
+    if float.gt(vis.line_height, 0.0f32) {
+        ui_text.text.respace_lines(mut lay, vis.line_height)
+    }
+    take lay
+}
+
+fn measure_text[Msg](
+    mut t: arena.RetainedTree[Msg],
+    mut fonts: ui_text.text.FontRegistry,
+    idx: u64,
+    wrap: Option[f32],
+) -> geom.Size {
+    if !draft_fits(t, idx, wrap) {
+        let lay = shape_text(mut t, mut fonts, idx, wrap)
+        t.text_drafts[
+            idx
+        ] = Some(arena.TextDraft(pass: t.layout_pass, wrap: wrap, layout: take lay))
+    }
+    match t.text_drafts[idx] {
+        Some(d) => geom.size(d.layout.width, d.layout.height),
+        None => geom.size(0.0, 0.0),
     }
 }
 
-fn text_size[Msg](t: arena.RetainedTree[Msg], idx: u64) -> geom.Size noalloc {
-    match t.text_layouts[idx] {
-        Some(lay) => geom.size(lay.width, lay.height),
-        None => geom.size(0.0, 0.0),
+fn placed_text[Msg](
+    mut t: arena.RetainedTree[Msg],
+    mut fonts: ui_text.text.FontRegistry,
+    idx: u64,
+    wrap: Option[f32],
+) -> ui_text.text.TextLayout {
+    let fits = draft_fits(t, idx, wrap)
+    let draft = replace(mut t.text_drafts[idx], None)
+    if let Some(TextDraft(pass: _, wrap: _, layout: take lay)) = take draft {
+        if fits {
+            return take lay
+        }
     }
+    shape_text(mut t, mut fonts, idx, wrap)
 }
 
 fn rich_line_height(vis: style.VisualStyle) -> Option[f32] noalloc {
@@ -301,45 +374,8 @@ fn measure_node_uncached[Msg](
         } else {
             None
         }
-        if !text_fits(t, idx, wrap_w) {
-            let mut lay = ui_text.text.layout_text(
-                mut fonts,
-                t.texts[idx],
-                vis.font_id,
-                vis.font_size,
-                0,
-                wrap_w,
-            )
-            if float.gt(vis.line_height, 0.0f32) {
-                ui_text.text.respace_lines(mut lay, vis.line_height)
-            }
-            // A sibling can trigger a new intrinsic measurement while this
-            // label keeps its rectangle. Layout then skips the unchanged
-            // subtree, so measuring may not overwrite its fitted glyphs.
-            if vis.ellipsis && t.text_wraps[idx].wrapped && option.is_some(t.text_layouts[idx]) {
-                t.text_shapes += 1
-                return geom.size(
-                    resolve_axis(
-                        st.width,
-                        avail_w,
-                        float.ceil(lay.width) + pad_h,
-                        st.min_w,
-                        st.max_w,
-                    ),
-                    resolve_axis(
-                        st.height,
-                        avail_h,
-                        float.ceil(lay.height) + pad_v,
-                        st.min_h,
-                        st.max_h,
-                    ),
-                )
-            }
-            t.text_layouts[idx] = Some(take lay)
-            text_made(mut t, idx, wrap_w)
-        }
         // Ceil intrinsic text width/height so physical-pixel snapping never shrinks a box below its text.
-        let made = text_size(t, idx)
+        let made = measure_text(mut t, mut fonts, idx, wrap_w)
         let cw = float.ceil(made.w) + pad_h
         let ch = float.ceil(made.h) + pad_v
         return geom.size(
@@ -356,18 +392,7 @@ fn measure_node_uncached[Msg](
         } else {
             None
         }
-        if !text_fits(t, idx, wrap_w) {
-            let styled = build_styled_spans(t.rich_spans[idx])
-            let lay = ui_text.text.layout_rich_text(
-                mut fonts,
-                styled,
-                wrap_w,
-                rich_line_height(t.visuals[idx]),
-            )
-            t.text_layouts[idx] = Some(take lay)
-            text_made(mut t, idx, wrap_w)
-        }
-        let made = text_size(t, idx)
+        let made = measure_text(mut t, mut fonts, idx, wrap_w)
         let cw = float.ceil(made.w) + pad_h
         let ch = float.ceil(made.h) + pad_v
         return geom.size(
@@ -378,28 +403,15 @@ fn measure_node_uncached[Msg](
 
     if kind == KindTextInput {
         let vis = t.visuals[idx]
-        let disp = match t.edits[idx] {
-            Some(ed) => {
-                let s = ui_edit.edit.display_text(ed)
-                if string.byte_len(s) > 0 {
-                    take s
-                } else {
-                    string.from(t.placeholders[idx])
-                }
-            },
-            None => string.from(t.placeholders[idx]),
-        }
         let wrap_w: Option[f32] = if st.multiline && float.lt(inner_avail_w, style.INF_SIZE * 0.5) {
             Some(inner_avail_w)
         } else {
             None
         }
-        let lay = ui_text.text.layout_text(mut fonts, disp, vis.font_id, vis.font_size, 0, wrap_w)
+        let made = measure_text(mut t, mut fonts, idx, wrap_w)
         let lh = ui_text.text.line_height_px(fonts, vis.font_id, vis.font_size)
-        let cw = std.float.max_f32(float.ceil(lay.width), 80.0f32) + pad_h
-        let ch = float.ceil(std.float.max_f32(lay.height, lh)) + pad_v
-        t.text_layouts[idx] = Some(take lay)
-        t.text_shapes += 1
+        let cw = std.float.max_f32(float.ceil(made.w), 80.0f32) + pad_h
+        let ch = float.ceil(std.float.max_f32(made.h, lh)) + pad_v
         return geom.size(
             resolve_axis(st.width, avail_w, cw, st.min_w, st.max_w),
             resolve_axis(st.height, avail_h, ch, st.min_h, st.max_h),
@@ -735,48 +747,16 @@ pub fn layout_node[Msg](
             Some(inner_w)
         }
         if vis.ellipsis {
-            let measured = text_fits(t, idx, None)
-            if measured
-                && float.le(text_size(t, idx).w, inner_w)
-                && !std.string.contains(t.texts[idx], "\n") {
-                return laid_out
-            }
-            let full = if measured {
-                option.unwrap(replace(mut t.text_layouts[idx], None))
-            } else {
-                ui_text.text.layout_text(
-                    mut fonts,
-                    t.texts[idx],
-                    vis.font_id,
-                    vis.font_size,
-                    0,
-                    None,
-                )
-            }
+            let full = placed_text(mut t, mut fonts, idx, None)
             let mut lay = fit_label(mut fonts, t.texts[idx], vis, inner_w, take full)
             if float.gt(vis.line_height, 0.0f32) {
                 ui_text.text.respace_lines(mut lay, vis.line_height)
             }
             t.text_layouts[idx] = Some(take lay)
-            text_made(mut t, idx, Some(inner_w))
             return laid_out
         }
-        if text_fits(t, idx, wrap_w) {
-            return laid_out
-        }
-        let mut lay = ui_text.text.layout_text(
-            mut fonts,
-            t.texts[idx],
-            vis.font_id,
-            vis.font_size,
-            0,
-            wrap_w,
-        )
-        if float.gt(vis.line_height, 0.0f32) {
-            ui_text.text.respace_lines(mut lay, vis.line_height)
-        }
+        let lay = placed_text(mut t, mut fonts, idx, wrap_w)
         t.text_layouts[idx] = Some(take lay)
-        text_made(mut t, idx, wrap_w)
         return laid_out
     }
 
@@ -786,18 +766,8 @@ pub fn layout_node[Msg](
         } else {
             Some(inner_w)
         }
-        if text_fits(t, idx, wrap_w) {
-            return laid_out
-        }
-        let styled = build_styled_spans(t.rich_spans[idx])
-        let lay = ui_text.text.layout_rich_text(
-            mut fonts,
-            styled,
-            wrap_w,
-            rich_line_height(t.visuals[idx]),
-        )
+        let lay = placed_text(mut t, mut fonts, idx, wrap_w)
         t.text_layouts[idx] = Some(take lay)
-        text_made(mut t, idx, wrap_w)
         return laid_out
     }
 
@@ -807,26 +777,13 @@ pub fn layout_node[Msg](
     }
 
     if kind == KindTextInput {
-        let vis = t.visuals[idx]
-        let disp = match t.edits[idx] {
-            Some(ed) => {
-                let s = ui_edit.edit.display_text(ed)
-                if string.byte_len(s) > 0 {
-                    take s
-                } else {
-                    string.from(t.placeholders[idx])
-                }
-            },
-            None => string.from(t.placeholders[idx]),
-        }
         let wrap_w: Option[f32] = if st.multiline {
             Some(inner_w)
         } else {
             None
         }
-        let lay = ui_text.text.layout_text(mut fonts, disp, vis.font_id, vis.font_size, 0, wrap_w)
+        let lay = placed_text(mut t, mut fonts, idx, wrap_w)
         t.text_layouts[idx] = Some(take lay)
-        t.text_shapes += 1
         return laid_out
     }
 
