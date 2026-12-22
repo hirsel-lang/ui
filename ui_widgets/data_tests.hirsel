@@ -164,6 +164,69 @@ fn a_scroll_over_rows_already_built_needs_no_view_and_the_bar_still_follows() ->
     Ok(())
 }
 
+fn even_view(r: vrows.Rows) -> ui_core.vnode.Element[DataMsg] {
+    let win = vrows.window(r)
+    let mut rows: List[ui_core.vnode.Element[DataMsg]] = list.new()
+    for _ in vrows.built(win) {
+        let none: List[ui_core.vnode.Element[DataMsg]] = list.new()
+        list.push(mut rows, ui_core.vnode.box_v([H(90.0)], take none))
+    }
+    let thumb: ui_core.vnode.Element[
+        DataMsg,
+    ] = ui_core.vnode.keyed_box(
+        ui_core.vnode.key_str("even_thumb"),
+        [W(6.0), H(20.0), ThumbOf(scroll: log_key(), horizontal: false)],
+        [],
+    )
+    ui_core.vnode.row(
+        [],
+        [
+            vrows.rows_view(log_key(), [W(290.0), H(200.0)], r, "Log", take rows),
+            ui_core.vnode.box_v([Col, W(6.0), H(200.0)], [take thumb]),
+        ],
+    )
+}
+
+// Row 199,000 of 90-pixel rows starts at 17,910,000, where an f32 only tells every other pixel.
+@test
+fn the_end_of_a_very_long_list_scrolls_by_quarter_pixels_and_holds_as_rows_arrive() -> Result[
+    (),
+    (),
+] {
+    let mut rr: ui_core.root.RenderRoot[DataMsg] = ui_core.root.root_new(300.0f32, 200.0f32, 1.0f32)
+    let mut r = vrows.rows_new(200000, 90.0, 2)
+    vrows.scroll_to_row(mut r, 199000, AlignRowStart)
+    ui_core.root.set_view(mut rr, even_view(r))
+    ui_core.root.redraw(mut rr)
+    let _ = vrows.sync(mut r, rr, log_key())
+    let row = vrows.row_key(log_key(), vrows.row_id(r, 199001))
+    let mut wheeled: f32 = 0.0
+    for step in 0u64 .. 40 {
+        assert(float.eq(rect_of(rr, row).y, 90.0f32 - wheeled))
+        // Rows come in above in the same frame as the wheel.
+        if step % 8 == 3 {
+            vrows.insert_rows(mut r, 5, 7)
+        }
+        ui_core.root.handle_pointer_event(
+            mut rr,
+            PointerWheel(x: 150.0, y: 100.0, dx: 0.0, dy: -0.25),
+        )
+        wheeled = wheeled + 0.25
+        if step % 3 != 0 {
+            let _ = vrows.sync(mut r, rr, log_key())
+            ui_core.root.set_view(mut rr, even_view(r))
+        }
+        ui_core.root.redraw(mut rr)
+        let _ = vrows.sync(mut r, rr, log_key())
+    }
+    // 35 rows came in above. The thumb goes 180 pixels for all that does not show.
+    let at: f64 = 199035.0 * 90.0 + 10.0
+    let all: f64 = 200035.0 * 90.0 - 200.0
+    let thumb = rect_of(rr, ui_core.vnode.key_str("even_thumb"))
+    assert(float.lt(float.abs(float.widen(thumb.y) - 180.0 * at / all), 0.001))
+    Ok(())
+}
+
 @test
 fn a_row_scrolled_to_stays_put_while_rows_above_it_are_measured() -> Result[(), ()] {
     let mut rr: ui_core.root.RenderRoot[DataMsg] = ui_core.root.root_new(300.0f32, 200.0f32, 1.0f32)

@@ -46,6 +46,9 @@ pub const EV_WINDOW_STATE: u32 = 15
 // Data is waiting on the descriptor given to `set_wake_source` (the session bus).
 pub const EV_WAKE_SOURCE: u32 = 16
 
+// Fingers left the touchpad they scrolled with.
+pub const EV_POINTER_LIFT: u32 = 17
+
 pub const EVENT_WORDS: u64 = 8
 
 const WAKE_NOTIFY: u32 = 0
@@ -76,6 +79,8 @@ pub opaque resource type LinuxWindow {
     height: u32,
     scale_factor: f32,
     ring_buf: List[u32],
+    // How fast the fingers on the touchpad scroll.
+    pace: ui_core.motion.Pace,
     sublayer_buf: List[u32],
     io_buf: Bytes,
     // The last frame did not reach the compositor.
@@ -204,6 +209,7 @@ pub fn open_window(
         height: height,
         scale_factor: scale,
         ring_buf: take ring_buf,
+        pace: ui_core.motion.pace_new(),
         sublayer_buf: take sublayer_buf,
         io_buf: take io_buf,
         unshown: false,
@@ -226,6 +232,7 @@ pub fn open_window(
                     gc,
                     take wh,
                     take gh,
+                    _,
                     _,
                     _,
                     _,
@@ -781,6 +788,11 @@ pub fn set_ime_rect(w: LinuxWindow, r: ui_core.geom.Rect) waits {
     win_native.set_ime_rect(w.win_cap, w.win, ix, iy, iw, ih)
 }
 
+fn seconds_of(ms: u32) -> f64 noalloc {
+    let f: f64 = float.from_int(ms)
+    f / 1000.0
+}
+
 // Polls Wayland + eventfd, decodes events into `rr`, and returns true if a frame tick or
 // UI invalidation requests a redraw.
 pub fn pump_into_root[Msg: plain](
@@ -833,6 +845,24 @@ pub fn pump_into_root[Msg: plain](
             let dy = float.from_bits32(a3)
             ui_core.root.set_held_mods(mut rr, w.ring_buf[base + 5])
             ui_core.root.handle_pointer_event(mut rr, PointerWheel(x: x, y: y, dx: dx, dy: dy))
+            if w.ring_buf[base + 7] != 0 {
+                ui_core.motion.pace_add(mut w.pace, seconds_of(w.ring_buf[base + 6]), dx, dy)
+            }
+            needs_redraw = true
+        } else if kind == EV_POINTER_LIFT {
+            let (vx, vy) = ui_core.motion.pace_let_go(mut w.pace, seconds_of(w.ring_buf[base + 6]))
+            // With Ctrl held the turns were a zoom, which ends with the fingers.
+            if w.ring_buf[base + 5] & ui_core.root.MOD_CTRL == 0 {
+                ui_core.root.handle_pointer_event(
+                    mut rr,
+                    PointerFling(
+                        x: float.from_bits32(a0),
+                        y: float.from_bits32(a1),
+                        vx: vx,
+                        vy: vy,
+                    ),
+                )
+            }
             needs_redraw = true
         } else if kind == EV_POINTER_LEAVE {
             ui_core.root.handle_pointer_event(mut rr, PointerLeave)

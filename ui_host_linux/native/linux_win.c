@@ -381,6 +381,7 @@ enum {
     EV_IME_PREEDIT   = 13,
     EV_IME_COMMIT    = 14,
     EV_WINDOW_STATE  = 15,
+    EV_POINTER_LIFT  = 17,
 };
 
 // EV_WINDOW_STATE a0 bits (ui_core.window).
@@ -508,6 +509,8 @@ typedef struct {
     int32_t axis_discrete[2];
     uint32_t axis_source;
     int axis_pending;
+    int axis_stopped;
+    uint32_t axis_time_ms;
 
     // Key repeat (wl_keyboard.repeat_info); the pump synthesizes the repeats.
     int32_t repeat_rate;     // repeats per second, 0 disables
@@ -801,10 +804,20 @@ static void on_ptr_button(void *data, struct wl_proxy *p, uint32_t serial, uint3
 
 #define AXIS_SOURCE_NONE 0xffffffffu
 
+// The record last pushed has the modifiers held in its sixth word, the event's time in its
+// seventh and whether fingers made it in its last.
+static void note_axis(LinuxWinState *st, int finger) {
+    uint32_t *ev = &st->ring[((st->ring_head + st->ring_count - 1u) % RING_CAP) * EV_WORDS];
+    ev[5] = st->mods;
+    ev[6] = st->axis_time_ms;
+    ev[7] = finger ? 1u : 0u;
+}
+
 // Emits the scroll of one wl_pointer frame. ui_core moves content by the delta (positive dy
 // shows what is above), the opposite sign of a Wayland axis value.
 static void flush_axis(LinuxWinState *st) {
-    if (!st->axis_pending) return;
+    if (!st->axis_pending && !st->axis_stopped) return;
+    int stopped = st->axis_stopped, finger = st->axis_source == 1u;
     float d[2];
     // wl_pointer.axis_source: 0 wheel, 1 finger, 2 continuous, 3 wheel_tilt.
     int wheel = (st->axis_source == 0u || st->axis_source == 3u);
@@ -822,18 +835,23 @@ static void flush_axis(LinuxWinState *st) {
         st->axis_discrete[a] = 0;
     }
     st->axis_pending = 0;
+    st->axis_stopped = 0;
     st->axis_source = AXIS_SOURCE_NONE;
     if (d[0] != 0.0f || d[1] != 0.0f) {
         // wl_pointer.axis: 0 vertical, 1 horizontal.
         push_event(st, EV_POINTER_WHEEL, f32_bits(st->pointer_x), f32_bits(st->pointer_y), f32_bits(d[1]), f32_bits(d[0]));
-        // The modifiers held ride in the record's sixth word.
-        st->ring[((st->ring_head + st->ring_count - 1u) % RING_CAP) * EV_WORDS + 5u] = st->mods;
+        note_axis(st, finger);
+    }
+    // The compositor sends no momentum: what follows when fingers lift is the client's.
+    if (stopped && finger) {
+        push_event(st, EV_POINTER_LIFT, f32_bits(st->pointer_x), f32_bits(st->pointer_y), 0u, 0u);
+        note_axis(st, 1);
     }
 }
 static void on_ptr_axis(void *data, struct wl_proxy *p, uint32_t t, uint32_t axis, int32_t val) {
-    (void)t;
     LinuxWinState *st = (LinuxWinState *)data;
     if (axis > 1u) return;
+    st->axis_time_ms = t;
     st->axis_px[axis] += (float)val / 256.0f;
     st->axis_pending = 1;
     // wl_pointer.frame groups axis events since version 5; before that each one stands alone.
@@ -847,7 +865,13 @@ static void on_ptr_axis_source(void *data, struct wl_proxy *p, uint32_t s) {
     (void)p;
     ((LinuxWinState *)data)->axis_source = s;
 }
-static void on_ptr_axis_stop(void *data, struct wl_proxy *p, uint32_t t, uint32_t a) { (void)data; (void)p; (void)t; (void)a; }
+static void on_ptr_axis_stop(void *data, struct wl_proxy *p, uint32_t t, uint32_t a) {
+    (void)p;
+    (void)a;
+    LinuxWinState *st = (LinuxWinState *)data;
+    st->axis_stopped = 1;
+    st->axis_time_ms = t;
+}
 static void on_ptr_axis_discrete(void *data, struct wl_proxy *p, uint32_t a, int32_t d) {
     (void)p;
     LinuxWinState *st = (LinuxWinState *)data;

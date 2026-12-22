@@ -27,6 +27,11 @@
 
 const UNIT: f32 = 64.0
 
+// How much of the space before and after its rows a long list lays out, at least and at most
+// twice. Every offset in its scroll view is then a small whole number of units, which an f32
+// holds exactly.
+const SPAN: u64 = 0x400000
+
 // The id of no row.
 pub const NO_ROW: u64 = 0xFFFFFFFFFFFFFFFF
 
@@ -66,9 +71,10 @@ pub type Rows {
     // Height at the top of the viewport that something covers (a pinned header): a row
     // scrolled to the start lands below it.
     lead: f32,
-    // The scroll view's offset as `sync` last found it: one that is neither this nor
-    // `scroll_y` was the user's doing.
-    shown: f32,
+    // The scroll view `sync` last read, and how far that had been scrolled in all: what came
+    // on top of it since is the user's doing.
+    port: ui_core.root.ActionTarget,
+    moved: f64,
     // A `scroll_to_row` whose row has not been measured yet; it is applied again once it has.
     aim: Option[RowAim],
 }
@@ -85,8 +91,39 @@ fn to_units(h: f32) -> u64 noalloc {
 }
 
 fn to_px(u: u64) -> f32 noalloc {
-    let f: f32 = float.from_int(u)
-    f / UNIT
+    float.narrow(place(u))
+}
+
+// A place in the list in pixels, exact in a list of any length.
+fn place(u: u64) -> f64 noalloc {
+    let f: f64 = float.from_int(u)
+    f / 64.0
+}
+
+fn greater(a: f64, b: f64) -> f64 noalloc {
+    if float.gt(a, b) {
+        a
+    } else {
+        b
+    }
+}
+
+fn within(v: f64, lo: f64, hi: f64) -> f64 noalloc {
+    if float.lt(v, lo) {
+        lo
+    } else if float.gt(v, hi) {
+        hi
+    } else {
+        v
+    }
+}
+
+fn units_of(y: f64) -> u64 noalloc {
+    let res: Result[u64, FloatError] = float.to_int(float.round(greater(y, 0.0) * 64.0))
+    match res {
+        Ok(v) => v,
+        Error(_) => 0,
+    }
 }
 
 pub fn rows_new(count: u64, estimate: f32, overscan: u64) -> Rows {
@@ -102,7 +139,12 @@ pub fn rows_new(count: u64, estimate: f32, overscan: u64) -> Rows {
         viewport: 0.0f32,
         width: 0.0f32,
         lead: 0.0f32,
-        shown: 0.0f32,
+        port: ui_core.root.ActionTarget(
+            node: ui_core.arena.NONE_NODE,
+            incarnation: 0u32,
+            revision: 0u64,
+        ),
+        moved: 0.0,
         aim: None,
     )
     insert_rows(mut r, 0, count)
@@ -152,6 +194,10 @@ pub fn offset_of(r: Rows, i: u64) -> f32 noalloc {
     to_px(row_tree.before(r.tree, i))
 }
 
+fn row_place(r: Rows, i: u64) -> f64 noalloc {
+    place(row_tree.before(r.tree, i))
+}
+
 pub type RowAt {
     index: u64,
     // How far into the row the offset is.
@@ -160,32 +206,40 @@ pub type RowAt {
 
 // The row at offset `y` of the content. Past the end it is the last row.
 pub fn row_at(r: Rows, y: f32) -> RowAt noalloc {
+    row_under(r, float.widen(y))
+}
+
+fn row_under(r: Rows, y: f64) -> RowAt noalloc {
     if row_count(r) == 0 {
         return RowAt(index: 0u64, inset: 0.0f32)
     }
-    let (i, into) = row_tree.row_at(r.tree, to_units(y))
+    let (i, into) = row_tree.row_at(r.tree, units_of(y))
     RowAt(index: i, inset: to_px(into))
 }
 
-fn max_scroll(r: Rows) -> f32 noalloc {
-    std.float.max_f32(0.0f32, total_height(r) - r.viewport)
+fn max_scroll(r: Rows) -> f64 noalloc {
+    greater(0.0, place(row_tree.total(r.tree)) - float.widen(r.viewport))
 }
 
-// The offset to give the scroll view.
+// How far the list is scrolled, to the nearest pixel that an f32 can tell in a very long one.
 pub fn scroll_y(r: Rows) -> f32 noalloc {
+    float.narrow(position(r))
+}
+
+fn position(r: Rows) -> f64 noalloc {
     let top = max_scroll(r)
     if r.follow {
         return top
     }
     match row_tree.find(r.tree, r.anchor) {
-        Some((_, above)) => std.float.clamp(to_px(above) + r.inset, 0.0f32, top),
+        Some((_, above)) => within(place(above) + float.widen(r.inset), 0.0, top),
         None => 0.0,
     }
 }
 
 // The list is scrolled to its end.
 pub fn at_end(r: Rows) -> bool noalloc {
-    float.ge(scroll_y(r), max_scroll(r) - 1.0)
+    float.ge(position(r), max_scroll(r) - 1.0)
 }
 
 // The list is keeping to its end as rows arrive.
@@ -234,10 +288,10 @@ pub fn invalidate_all(mut r: Rows) noalloc {
 
 // Holds the view, scrolled to `y`, by another row: `next`, where it is on screen, or at the top
 // when it was not on screen; else `last`, with the list then at its end.
-fn hand_over(mut r: Rows, y: f32, next: Option[u64], last: Option[u64]) noalloc {
+fn hand_over(mut r: Rows, y: f64, next: Option[u64], last: Option[u64]) noalloc {
     match next {
         Some(i) => {
-            let above = y - offset_of(r, i)
+            let above = float.narrow(y - row_place(r, i))
             r.anchor = row_id(r, i)
             r.inset = if float.gt(above + r.viewport, 0.0f32) {
                 above
@@ -248,7 +302,7 @@ fn hand_over(mut r: Rows, y: f32, next: Option[u64], last: Option[u64]) noalloc 
         None => match last {
             Some(i) => {
                 r.anchor = row_id(r, i)
-                r.inset = y - offset_of(r, i)
+                r.inset = float.narrow(y - row_place(r, i))
             },
             None => {
                 r.anchor = NO_ROW
@@ -298,7 +352,7 @@ pub fn remove_rows(mut r: Rows, at: u64, n: u64) {
     }
     if let Some(held) = row_index(r, r.anchor) {
         if held >= at && held < end {
-            let y = scroll_y(r)
+            let y = position(r)
             let next = if end < count {
                 Some(end)
             } else {
@@ -380,7 +434,7 @@ pub fn set_rows[K: key](mut r: Rows, was: List[K], now: List[K], moved: RowMoved
         if held >= lo && held < old_end && !stays[held - lo] {
             let goes_along = moved == FollowRow && map.get(places, was[held]) == None
             if !goes_along {
-                let y = scroll_y(r)
+                let y = position(r)
                 let mut next = held - lo + 1
                 while next < old_end - lo && !stays[next] {
                     next += 1
@@ -489,14 +543,18 @@ fn in_order(from: List[u64], n: u64) -> List[bool] {
     stays
 }
 
-fn anchor_at(mut r: Rows, y: f32) noalloc {
-    let at = row_at(r, std.float.clamp(y, 0.0f32, max_scroll(r)))
+fn anchor_at(mut r: Rows, y: f64) noalloc {
+    let at = row_under(r, within(y, 0.0, max_scroll(r)))
     r.anchor = row_id(r, at.index)
     r.inset = at.inset
 }
 
 // The user scrolled the view to offset `y` (the wheel, a scrollbar).
 pub fn scrolled_to(mut r: Rows, y: f32) noalloc {
+    scrolled(mut r, float.widen(y))
+}
+
+fn scrolled(mut r: Rows, y: f64) noalloc {
     r.aim = None
     r.follow = false
     anchor_at(mut r, y)
@@ -527,12 +585,12 @@ fn apply_aim(mut r: Rows, a: RowAim) noalloc {
             r.inset = h - r.viewport
         },
         AlignRowNearest => {
-            let y = scroll_y(r)
-            let top = offset_of(r, i)
-            if float.lt(top, y + r.lead) || float.gt(h, r.viewport - r.lead) {
+            // Where the row's top is below the viewport's.
+            let top: f32 = float.narrow(row_place(r, i) - position(r))
+            if float.lt(top, r.lead) || float.gt(h, r.viewport - r.lead) {
                 r.anchor = a.row
                 r.inset = 0.0 - r.lead
-            } else if float.gt(top + h, y + r.viewport) {
+            } else if float.gt(top + h, r.viewport) {
                 r.anchor = a.row
                 r.inset = h - r.viewport
             }
@@ -554,7 +612,7 @@ pub fn scroll_to_row(mut r: Rows, i: u64, align: RowAlign) noalloc {
     }
     r.follow = false
     // Leave the end first, so "nearest" measures from where the view really is.
-    anchor_at(mut r, scroll_y(r))
+    anchor_at(mut r, position(r))
     let a = RowAim(row: row_id(r, row), align: align)
     apply_aim(mut r, a)
     r.aim = if measured(r, row) {
@@ -640,13 +698,13 @@ pub fn header_at(r: Rows) -> Option[u64] noalloc {
     if row_count(r) == 0 {
         return None
     }
-    header_to(r, row_at(r, scroll_y(r)).index)
+    header_to(r, row_under(r, position(r)).index)
 }
 
 // Turns keeping to the end on or off. On, the list goes to its end now.
 pub fn set_stick(mut r: Rows, on: bool) noalloc {
     if !on {
-        anchor_at(mut r, scroll_y(r))
+        anchor_at(mut r, position(r))
     }
     r.stick = on
     r.follow = on
@@ -667,7 +725,11 @@ pub type RowWindow {
     top_spacer: f32,
     header_spacer: f32,
     bottom_spacer: f32,
+    // What is left out of the scroll view's content above and below that (`ScrollSpan`).
+    before: f32,
+    after: f32,
     total_height: f32,
+    // The offset to give the scroll view.
     scroll_y: f32,
     // How many rows there are in all.
     count: u64,
@@ -675,8 +737,7 @@ pub type RowWindow {
 
 // The rows on screen at the current scroll position, with the overscan.
 pub fn window(r: Rows) -> RowWindow noalloc {
-    let total = total_height(r)
-    let y = scroll_y(r)
+    let y = position(r)
     let count = row_count(r)
     if count == 0 {
         return RowWindow(
@@ -686,32 +747,56 @@ pub fn window(r: Rows) -> RowWindow noalloc {
             top_spacer: 0.0f32,
             header_spacer: 0.0f32,
             bottom_spacer: 0.0f32,
+            before: 0.0f32,
+            after: 0.0f32,
             total_height: 0.0f32,
             scroll_y: 0.0f32,
             count: 0u64,
         )
     }
-    let first = row_at(r, y).index
-    let last = row_at(r, y + std.float.max_f32(r.viewport, 1.0f32)).index
+    let first = row_under(r, y).index
+    let last = row_under(r, y + float.widen(std.float.max_f32(r.viewport, 1.0f32))).index
     let (start, end) = vlist.paged(first, last, r.overscan, count)
-    let top = offset_of(r, start)
+    let top = row_tree.before(r.tree, start)
+    let base = if top < SPAN * 2 {
+        0
+    } else {
+        (top / SPAN - 1) * SPAN
+    }
+    let lead = top - base
+    // The header of a long section stands nearer than it is: it holds at the top of the view
+    // all the same.
     let (header, above, between) = match header_to(r, start) {
         Some(h) => if h < start {
-            (Some(h), offset_of(r, h), top - offset_of(r, h + 1))
+            let own = row_tree.units_at(r.tree, h)
+            let gap = top - row_tree.before(r.tree, h + 1)
+            if gap + own <= lead {
+                (Some(h), lead - own - gap, gap)
+            } else {
+                (Some(h), 0u64, lead - own)
+            }
         } else {
-            (None, top, 0.0f32)
+            (None, lead, 0u64)
         },
-        None => (None, top, 0.0f32),
+        None => (None, lead, 0u64),
+    }
+    let left = row_tree.total(r.tree) - row_tree.before(r.tree, end)
+    let below = if left < SPAN * 2 {
+        left
+    } else {
+        SPAN
     }
     RowWindow(
         start: start,
         end: end,
         header: header,
-        top_spacer: above,
-        header_spacer: between,
-        bottom_spacer: std.float.max_f32(0.0f32, total - offset_of(r, end)),
-        total_height: total,
-        scroll_y: y,
+        top_spacer: to_px(above),
+        header_spacer: to_px(between),
+        bottom_spacer: to_px(below),
+        before: to_px(base),
+        after: to_px(left - below),
+        total_height: total_height(r),
+        scroll_y: float.narrow(y - place(base)),
         count: count,
     )
 }
@@ -739,6 +824,19 @@ pub fn row_key(key: u64, id: u64) -> u64 noalloc {
     )
 }
 
+// How far the user has scrolled the scroll view with `key` since `sync` last read it.
+pub fn scrolled_by[Msg](r: Rows, rr: ui_core.root.RenderRoot[Msg], key: u64) -> f64 noalloc {
+    let sid = ui_core.root.node_of_key(rr, key)
+    if sid == ui_core.arena.NONE_NODE || !same_port(r.port, ui_core.root.target_of(rr, sid)) {
+        return 0.0
+    }
+    rr.tree.scrolls[int.widen(sid)].moved_y - r.moved
+}
+
+fn same_port(a: ui_core.root.ActionTarget, b: ui_core.root.ActionTarget) -> bool noalloc {
+    a.node == b.node && a.incarnation == b.incarnation
+}
+
 // Takes in the last layout of the scroll view with `key`: its height, a scroll the user
 // made, and the heights of the rows that were built. Call it after every layout. True when
 // the view must be rebuilt.
@@ -750,11 +848,13 @@ pub fn sync[Msg](mut r: Rows, rr: ui_core.root.RenderRoot[Msg], key: u64) -> boo
     let idx: u64 = int.widen(sid)
     let mut changed = false
     let was = window(r)
-    let off = rr.tree.scrolls[idx].offset_y
-    if float.gt(float.abs(off - r.shown), 0.01f32)
-        && float.gt(float.abs(off - scroll_y(r)), 0.01f32) {
-        scrolled_to(mut r, off)
+    let by = scrolled_by(r, rr, key)
+    if !float.eq(by, 0.0f64) {
+        let to = position(r) + by
+        scrolled(mut r, to)
     }
+    r.port = ui_core.root.target_of(rr, sid)
+    r.moved = rr.tree.scrolls[idx].moved_y
     // At another width the rows wrap differently: every height is an estimate again, and the
     // rows built now are read below.
     let w = rr.tree.local_rects[idx].w
@@ -768,7 +868,7 @@ pub fn sync[Msg](mut r: Rows, rr: ui_core.root.RenderRoot[Msg], key: u64) -> boo
     if float.gt(float.abs(h - r.viewport), 0.01f32) {
         // Hold the same row at the top through a resize.
         if !r.follow {
-            anchor_at(mut r, scroll_y(r))
+            anchor_at(mut r, position(r))
         }
         r.viewport = h
         changed = true
@@ -797,12 +897,14 @@ pub fn sync[Msg](mut r: Rows, rr: ui_core.root.RenderRoot[Msg], key: u64) -> boo
         },
         None => {},
     }
-    r.shown = off
     let win = window(r)
     if win.start != was.start || win.end != was.end || win.header != was.header {
         changed = true
     }
-    if float.gt(float.abs(scroll_y(r) - off), 0.01f32) {
+    // Where the view on screen stands in the whole list.
+    let seen: f64 = float.widen(rr.tree.styles[idx].span_before)
+        + float.widen(rr.tree.scrolls[idx].offset_y)
+    if float.gt(float.abs(position(r) - seen), 0.01f64) {
         changed = true
     }
     changed
@@ -882,6 +984,7 @@ pub fn rows_view[Msg](
     for op in ops {
         list.push(mut all, op)
     }
+    list.push(mut all, ScrollSpan(before: win.before, after: win.after))
     list.push(mut all, SemRole(RoleList))
     list.push(mut all, SemPos(pos: 0u32, count: count))
     ui_core.vnode.named(

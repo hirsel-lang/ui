@@ -197,6 +197,60 @@ pub fn coast_at(c: Coast, now: f64) -> f32 noalloc {
     c.from + float.narrow(far)
 }
 
+// How fast fingers were moving when they let go, from the moves a host reports. Neither how
+// often it reports nor how unevenly changes the answer.
+pub type Pace {
+    moves: List[Moved],
+}
+
+pub type Moved {
+    at: f64,
+    dx: f32,
+    dy: f32,
+}
+
+// Only the last tenth of a second counts, and fingers that rested this long let go of nothing.
+const PACE_SPAN: f64 = 0.1
+
+const PACE_REST: f64 = 0.05
+
+pub fn pace_new() -> Pace {
+    Pace(moves: list.new())
+}
+
+// The fingers came (`dx`, `dy`) further by `now`, in seconds.
+pub fn pace_add(mut p: Pace, now: f64, dx: f32, dy: f32) {
+    let n = list.len(p.moves)
+    if n > 0 && (float.lt(now, p.moves[n - 1].at) || float.gt(now - p.moves[n - 1].at, PACE_REST)) {
+        list.clear(mut p.moves)
+    }
+    while list.len(p.moves) > 0 && float.gt(now - p.moves[0].at, PACE_SPAN) {
+        let _ = list.remove(mut p.moves, 0)
+    }
+    list.push(mut p.moves, Moved(at: now, dx: dx, dy: dy))
+}
+
+// The fingers let go at `now`: their speed, in units a second. The next move starts anew.
+pub fn pace_let_go(mut p: Pace, now: f64) -> (f32, f32) {
+    let moves = replace(mut p.moves, list.new())
+    let n = list.len(moves)
+    if n < 2 || float.gt(now - moves[n - 1].at, PACE_REST) {
+        return (0.0f32, 0.0f32)
+    }
+    // What the first move covered came before it, so it only marks the time.
+    let took = moves[n - 1].at - moves[0].at
+    if !float.gt(took, 0.0f64) {
+        return (0.0f32, 0.0f32)
+    }
+    let mut x: f64 = 0.0
+    let mut y: f64 = 0.0
+    for i in 1 .. n {
+        x += float.widen(moves[i].dx)
+        y += float.widen(moves[i].dy)
+    }
+    (float.narrow(x / took), float.narrow(y / took))
+}
+
 // A value that goes to its target at an even pace.
 pub type Ramp {
     from: f32,

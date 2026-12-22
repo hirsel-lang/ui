@@ -97,6 +97,10 @@ pub type PointerEvent =
     | PointerDown(x: f32, y: f32, button: u32, mods: u32, clicks: u32)
     | PointerUp(x: f32, y: f32, button: u32, mods: u32)
     | PointerWheel(x: f32, y: f32, dx: f32, dy: f32)
+    // Two fingers let go of the wheel at (`vx`, `vy`) pixels a second, in the direction of its
+    // `dx` and `dy`. Only a host whose system sends no wheel turns for the momentum sends this:
+    // the root then keeps scrolling what is under them until friction stops it.
+    | PointerFling(x: f32, y: f32, vx: f32, vy: f32)
     | PointerLeave
 
 pub type KeyEvent =
@@ -168,6 +172,29 @@ pub type SpringTrack {
     at: motion.Motion,
 }
 
+// The share of its speed a thrown scroll view loses a second, as a rate, and the speed in
+// pixels a second at which it stands still.
+const FLING_FRICTION: f32 = 4.0
+
+const FLING_STOP: f32 = 20.0
+
+// One axis of a thrown wheel: the node it turns, and how much of its way the node has had.
+type Throw {
+    node: u32,
+    generation: u32,
+    way: motion.Coast,
+    had: f32,
+}
+
+type Fling {
+    x: f32,
+    y: f32,
+    // The node takes the wheel itself (`TakesWheel`).
+    to_app: bool,
+    side: Throw,
+    up: Throw,
+}
+
 pub type Hitbox {
     node_id: u32,
     bounds: geom.Rect,
@@ -221,6 +248,7 @@ pub type RenderRoot[Msg] {
     images: image.ImageStore,
     a11y: a11y.A11yTree,
     springs: List[SpringTrack],
+    fling: Option[Fling],
     // The time the next frame shows, in seconds: what every curve is read and set off at.
     now: f64,
     // The person asked for less movement: what would travel is at its place at once.
@@ -360,6 +388,7 @@ pub fn root_new[Msg](width: f32, height: f32, scale_factor: f32) -> RenderRoot[M
         images: image.store_new(),
         a11y: a11y.tree_new(),
         springs: take springs,
+        fling: None,
         now: 0.0f64,
         reduce_motion: false,
         scene: scene.scene_new(geom.rect(0.0, 0.0, width, height)),
@@ -457,15 +486,19 @@ pub fn animate_spring[Msg](
 pub fn tick_animations[Msg](mut rr: RenderRoot[Msg], now: f64) -> bool {
     let mut moved = false
     let mut moving = false
+    let was = rr.now
+    rr.now = now
     for track in rr.springs {
-        if motion.moving(track.at, rr.now) {
+        if motion.moving(track.at, was) {
             moved = true
         }
         if motion.moving(track.at, now) {
             moving = true
         }
     }
-    rr.now = now
+    if carry_fling(mut rr) {
+        moving = true
+    }
     if moving {
         list.push(mut rr.signals, SigRequestAnimFrame)
     }
@@ -680,6 +713,7 @@ pub fn set_scroll[Msg](mut rr: RenderRoot[Msg], node_id: u32, offset_x: f32, off
         || float.to_bits32(st.offset_y) != float.to_bits32(ny) {
         rr.tree.scrolls[idx].offset_x = nx
         rr.tree.scrolls[idx].offset_y = ny
+        rr.tree.scrolls[idx].moved_y += float.widen(ny) - float.widen(st.offset_y)
         arena.mark_dirty_compose_only(mut rr.tree, node_id)
         rr.needs_redraw = true
         run_rewrite_passes(mut rr)
@@ -712,6 +746,7 @@ pub fn scroll_into_view[Msg](mut rr: RenderRoot[Msg], scroll_key: u64, item_key:
     if sid == arena.NONE_NODE || iid == arena.NONE_NODE {
         return false
     }
+    rr.fling = None
     reveal_item(mut rr, sid, iid)
 }
 
@@ -907,7 +942,12 @@ fn thumb_shift[Msg](t: arena.RetainedTree[Msg], id: u32) -> (f32, f32) noalloc {
     let (at, far, room) = if st.thumb_x {
         (sc.offset_x, sc.content_w - port.w, track.w - pad.left - pad.right - own.w)
     } else {
-        (sc.offset_y, sc.content_h - port.h, track.h - pad.top - pad.bottom - own.h)
+        let span = t.styles[int.widen(of)]
+        (
+            span.span_before + sc.offset_y,
+            span.span_before + sc.content_h + span.span_after - port.h,
+            track.h - pad.top - pad.bottom - own.h,
+        )
     }
     if float.le(far, 0.0f32) || float.le(room, 0.0f32) {
         return (0.0f32, 0.0f32)
@@ -2927,66 +2967,200 @@ fn wheel_taker[Msg](rr: RenderRoot[Msg], first: u32, delta: f32, sideways: bool)
     arena.NONE_NODE
 }
 
-fn wheel_scroll[Msg](mut rr: RenderRoot[Msg], x: f32, y: f32, dx: f32, dy: f32) {
-    // First check if pointer is over a scrollable multiline TextInputNode.
-    let mut handled_ta = false
-    let n_hb = list.len(rr.hitboxes)
-    let wheel_floor = modal_floor(rr)
-    let mut hi = n_hb
-    while hi > wheel_floor {
+// The text area with more text than it shows that a wheel at `p` scrolls, before any scroll
+// view around it.
+fn text_under[Msg](rr: RenderRoot[Msg], p: geom.Point) -> u32 noalloc {
+    let floor = modal_floor(rr)
+    let mut hi = list.len(rr.hitboxes)
+    while hi > floor {
         hi -= 1
         let hb = rr.hitboxes[hi]
-        if hit_contains(hb, geom.pt(x, y)) {
-            let idx: u64 = int.widen(hb.node_id)
-            if rr.tree.links[idx].kind == KindTextInput && rr.tree.styles[idx].multiline {
-                let st = rr.tree.styles[idx]
-                let wr = rr.tree.window_rects[idx]
-                let inner_h = std.float.max_f32(1.0f32, wr.h - st.pad.top - st.pad.bottom)
-                let lay_h = match rr.tree.text_layouts[idx] {
-                    Some(lay) => lay.height,
-                    None => 0.0f32,
-                }
-                if float.gt(lay_h, inner_h) {
-                    let max_y = lay_h - inner_h
-                    let ny = std.float.clamp(rr.tree.scrolls[idx].offset_y - dy, 0.0f32, max_y)
-                    if float.to_bits32(ny) != float.to_bits32(rr.tree.scrolls[idx].offset_y) {
-                        rr.tree.scrolls[idx].offset_y = ny
-                        rr.tree.scrolls[idx].content_h = lay_h
-                        arena.mark_dirty_paint_only(mut rr.tree, hb.node_id)
-                        sync_text_input_ime(mut rr, hb.node_id)
-                        run_rewrite_passes(mut rr)
-                    }
-                    handled_ta = true
-                    break
-                }
+        if hit_contains(hb, p) {
+            if float.gt(text_room(rr, hb.node_id), 0.0f32) {
+                return hb.node_id
             }
             if hb.behavior == HitBlockMouse {
                 break
             }
         }
     }
-    if !handled_ta {
-        let target = hit_test_scroll_target(rr, geom.pt(x, y))
-        let take_x = wheel_taker(rr, target, dx, true)
-        let take_y = wheel_taker(rr, target, dy, false)
-        if take_x != arena.NONE_NODE {
-            let st = rr.tree.scrolls[int.widen(take_x)]
-            set_scroll(
-                mut rr,
-                take_x,
-                st.offset_x - dx,
-                if take_y == take_x {
-                    st.offset_y - dy
-                } else {
-                    st.offset_y
-                },
-            )
+    arena.NONE_NODE
+}
+
+// How far the text of a text area can be scrolled; 0 for any other node.
+fn text_room[Msg](rr: RenderRoot[Msg], node: u32) -> f32 noalloc {
+    let idx: u64 = int.widen(node)
+    let st = rr.tree.styles[idx]
+    if rr.tree.links[idx].kind != KindTextInput || !st.multiline {
+        return 0.0
+    }
+    let shown = std.float.max_f32(1.0f32, rr.tree.window_rects[idx].h - st.pad.top - st.pad.bottom)
+    match rr.tree.text_layouts[idx] {
+        Some(lay) => std.float.max_f32(0.0f32, lay.height - shown),
+        None => 0.0f32,
+    }
+}
+
+// Turns the wheel by (`dx`, `dy`) over `node`, a scroll view or a text area. False when that
+// moved nothing.
+fn turn_node[Msg](mut rr: RenderRoot[Msg], node: u32, dx: f32, dy: f32) -> bool {
+    let idx: u64 = int.widen(node)
+    let was = rr.tree.scrolls[idx]
+    if rr.tree.links[idx].kind != KindTextInput {
+        set_scroll(mut rr, node, was.offset_x - dx, was.offset_y - dy)
+        let is = rr.tree.scrolls[idx]
+        return float.to_bits32(is.offset_x) != float.to_bits32(was.offset_x)
+            || float.to_bits32(is.offset_y) != float.to_bits32(was.offset_y)
+    }
+    let room = text_room(rr, node)
+    let to = std.float.clamp(was.offset_y - dy, 0.0f32, room)
+    if float.to_bits32(to) == float.to_bits32(was.offset_y) {
+        return false
+    }
+    rr.tree.scrolls[idx].offset_y = to
+    arena.mark_dirty_paint_only(mut rr.tree, node)
+    sync_text_input_ime(mut rr, node)
+    run_rewrite_passes(mut rr)
+    true
+}
+
+// What a wheel turn of (`dx`, `dy`) at `p` turns sideways, and up and down.
+fn wheel_nodes[Msg](rr: RenderRoot[Msg], p: geom.Point, dx: f32, dy: f32) -> (u32, u32) noalloc {
+    let area = text_under(rr, p)
+    if area != arena.NONE_NODE {
+        return (arena.NONE_NODE, area)
+    }
+    let first = hit_test_scroll_target(rr, p)
+    (wheel_taker(rr, first, dx, true), wheel_taker(rr, first, dy, false))
+}
+
+fn wheel_scroll[Msg](mut rr: RenderRoot[Msg], x: f32, y: f32, dx: f32, dy: f32) {
+    let (side, up) = wheel_nodes(rr, geom.pt(x, y), dx, dy)
+    if side == up && side != arena.NONE_NODE {
+        let _ = turn_node(mut rr, side, dx, dy)
+        return
+    }
+    if side != arena.NONE_NODE {
+        let _ = turn_node(mut rr, side, dx, 0.0)
+    }
+    if up != arena.NONE_NODE {
+        let _ = turn_node(mut rr, up, 0.0, dy)
+    }
+}
+
+// Hands the app a wheel turn over its `TakesWheel` node.
+fn send_wheel[Msg](mut rr: RenderRoot[Msg], taker: u32, x: f32, y: f32, dx: f32, dy: f32) {
+    let idx: u64 = int.widen(taker)
+    let wr = rr.tree.window_rects[idx]
+    list.push(
+        mut rr.signals,
+        SigWheel(WheelTurn(
+            key: rr.tree.links[idx].key,
+            x: x,
+            y: y,
+            rel_x: std.float.clamp((x - wr.x) / std.float.max_f32(wr.w, 1.0e-4f32), 0.0f32, 1.0f32),
+            rel_y: std.float.clamp((y - wr.y) / std.float.max_f32(wr.h, 1.0e-4f32), 0.0f32, 1.0f32),
+            dx: dx,
+            dy: dy,
+            mods: rr.held_mods,
+        )),
+    )
+}
+
+fn throw_new[Msg](rr: RenderRoot[Msg], node: u32, speed: f32) -> Throw noalloc {
+    Throw(
+        node: node,
+        generation: if node == arena.NONE_NODE {
+            0u32
+        } else {
+            rr.tree.links[int.widen(node)].generation
+        },
+        way: motion.coast(0.0, speed, FLING_FRICTION, FLING_STOP, rr.now),
+        had: 0.0,
+    )
+}
+
+fn start_fling[Msg](mut rr: RenderRoot[Msg], x: f32, y: f32, vx: f32, vy: f32) {
+    let taker = hit_test_wheel_taker(rr, geom.pt(x, y))
+    let (side, up) = if taker != arena.NONE_NODE {
+        (taker, taker)
+    } else {
+        wheel_nodes(rr, geom.pt(x, y), vx, vy)
+    }
+    let f = Fling(
+        x: x,
+        y: y,
+        to_app: taker != arena.NONE_NODE,
+        side: throw_new(rr, side, vx),
+        up: throw_new(rr, up, vy),
+    )
+    rr.fling = Some(f)
+    if carry_fling(mut rr) {
+        list.push(mut rr.signals, SigRequestAnimFrame)
+    }
+}
+
+// The node the throw began on is still there.
+fn holds_throw[Msg](rr: RenderRoot[Msg], t: Throw) -> bool noalloc {
+    node_is_live(rr, t.node) && rr.tree.links[int.widen(t.node)].generation == t.generation
+}
+
+// What the throw has to move by the root's time. Where it has come to is rounded to a 64th of
+// a pixel, so the pieces add up to the same whatever the frames in between.
+fn throw_step(mut t: Throw, now: f64) -> f32 noalloc {
+    let to = float.round(motion.coast_at(t.way, now) * 64.0) / 64.0
+    let by = to - t.had
+    t.had = to
+    by
+}
+
+// Carries what was thrown on to the root's time. True while there is more to come.
+fn carry_fling[Msg](mut rr: RenderRoot[Msg]) -> bool {
+    let mut f = match replace(mut rr.fling, None) {
+        Some(f) => f,
+        None => {
+            return false
+        },
+    }
+    let now = rr.now
+    let mut side = holds_throw(rr, f.side)
+    let mut up = holds_throw(rr, f.up)
+    let dx: f32 = if side {
+        throw_step(mut f.side, now)
+    } else {
+        0.0
+    }
+    let dy: f32 = if up {
+        throw_step(mut f.up, now)
+    } else {
+        0.0
+    }
+    if f.to_app {
+        if (side || up) && (!float.eq(dx, 0.0f32) || !float.eq(dy, 0.0f32)) {
+            send_wheel(mut rr, f.up.node, f.x, f.y, dx, dy)
         }
-        if take_y != arena.NONE_NODE && take_y != take_x {
-            let st = rr.tree.scrolls[int.widen(take_y)]
-            set_scroll(mut rr, take_y, st.offset_x, st.offset_y - dy)
+    } else {
+        // One that has come to its end stays there.
+        if !float.eq(dx, 0.0f32) {
+            side = turn_node(mut rr, f.side.node, dx, 0.0)
+        }
+        if !float.eq(dy, 0.0f32) {
+            up = turn_node(mut rr, f.up.node, 0.0, dy)
         }
     }
+    side = side && motion.coasting(f.side.way, now)
+    up = up && motion.coasting(f.up.way, now)
+    if !side && !f.to_app {
+        f.side.node = arena.NONE_NODE
+    }
+    if !up && !f.to_app {
+        f.up.node = arena.NONE_NODE
+    }
+    if side || up {
+        rr.fling = Some(f)
+        return true
+    }
+    false
 }
 
 // Hands a wheel turn the app got as `SigWheel` and has no use for back to the view: it
@@ -3215,6 +3389,7 @@ pub fn handle_pointer_event[Msg: plain](mut rr: RenderRoot[Msg], ev: PointerEven
             run_rewrite_passes(mut rr)
         },
         PointerDown(x, y, button, mods, clicks) => {
+            rr.fling = None
             if option.is_some(rr.armed) {
                 rr.captured_node = arena.NONE_NODE
                 rr.armed = None
@@ -3420,35 +3595,15 @@ pub fn handle_pointer_event[Msg: plain](mut rr: RenderRoot[Msg], ev: PointerEven
         PointerWheel(x, y, dx, dy) => {
             // Momentum can keep targeting a view after the pointer has left.
             // Only pointer events from the host update the hover position.
+            rr.fling = None
             let taker = hit_test_wheel_taker(rr, geom.pt(x, y))
             if taker != arena.NONE_NODE {
-                let tidx: u64 = int.widen(taker)
-                let wr = rr.tree.window_rects[tidx]
-                list.push(
-                    mut rr.signals,
-                    SigWheel(WheelTurn(
-                        key: rr.tree.links[tidx].key,
-                        x: x,
-                        y: y,
-                        rel_x: std.float.clamp(
-                            (x - wr.x) / std.float.max_f32(wr.w, 1.0e-4f32),
-                            0.0f32,
-                            1.0f32,
-                        ),
-                        rel_y: std.float.clamp(
-                            (y - wr.y) / std.float.max_f32(wr.h, 1.0e-4f32),
-                            0.0f32,
-                            1.0f32,
-                        ),
-                        dx: dx,
-                        dy: dy,
-                        mods: rr.held_mods,
-                    )),
-                )
+                send_wheel(mut rr, taker, x, y, dx, dy)
                 return
             }
             wheel_scroll(mut rr, x, y, dx, dy)
         },
+        PointerFling(x, y, vx, vy) => start_fling(mut rr, x, y, vx, vy),
         PointerLeave => leave_pointer(mut rr),
     }
 }

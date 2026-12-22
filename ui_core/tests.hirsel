@@ -5228,3 +5228,155 @@ fn each_document_has_its_own_undo_history() -> Result[(), ()] {
     assert(field_text(rr) == "one")
     Ok(())
 }
+
+fn fling_page(app: bool, row_h: f32) -> vnode.Element[TestMsg] {
+    if app {
+        return vnode.keyed_box(vnode.key_str("stage"), [W(200.0), H(100.0), TakesWheel], [])
+    }
+    let mut rows: List[vnode.Element[TestMsg]] = list.new()
+    for i in 0u64 .. 20 {
+        list.push(mut rows, vnode.keyed_box(vnode.key_indexed("row", i), [H(row_h)], []))
+    }
+    let port = vnode.scroll(
+        vnode.key_str("port"),
+        [W(200.0), H(100.0)],
+        0.0f32,
+        0.0f32,
+        vnode.col([], take rows),
+    )
+    vnode.col([], [take port])
+}
+
+// What a view thrown at 1,000 pixels a second at 2 s has gone by each time in `times`: where
+// it is scrolled to, or the wheel turns the app was sent.
+fn thrown(app: bool, row_h: f32, times: List[f64]) -> List[f32] {
+    let mut rr: root.RenderRoot[TestMsg] = root.root_new(200.0f32, 200.0f32, 1.0f32)
+    root.set_view(mut rr, fling_page(app, row_h))
+    root.redraw(mut rr)
+    let _ = root.tick_animations(mut rr, 2.0)
+    root.handle_pointer_event(mut rr, PointerFling(x: 50.0, y: 50.0, vx: 0.0, vy: -1000.0))
+    // The pointer goes elsewhere; the throw keeps what it began on.
+    root.handle_pointer_event(mut rr, PointerMove(x: 50.0, y: 180.0))
+    let port = root.node_of_key(rr, vnode.key_str("port"))
+    let mut sent: f32 = 0.0
+    let mut out: List[f32] = list.new()
+    for t in times {
+        // A throw moves what is there: it is no reason to build a view.
+        assert(!root.tick_animations(mut rr, 2.0 + t))
+        for sig in root.drain_signals(mut rr) {
+            match sig {
+                SigWheel(turn) => {
+                    sent = sent - turn.dy
+                },
+                _ => {},
+            }
+        }
+        list.push(
+            mut out,
+            if app {
+                sent
+            } else {
+                rr.tree.scrolls[int.widen(port)].offset_y
+            },
+        )
+    }
+    out
+}
+
+@test
+fn a_throw_is_as_far_along_at_a_given_time_whatever_frames_came_before() -> Result[(), ()] {
+    for app in [false, true] {
+        let mut slow: List[f64] = list.new()
+        let mut fast: List[f64] = list.new()
+        for i in 0u64 .. 90 {
+            let f: f64 = float.from_int(i)
+            // One frame of 50 ms.
+            if i != 11 && i != 12 {
+                list.push(mut slow, f / 60.0)
+            }
+            list.push(mut fast, f / 60.0)
+            list.push(mut fast, f / 60.0 + 1.0 / 120.0)
+        }
+        let at_slow = thrown(app, 90.0, slow)
+        let at_fast = thrown(app, 90.0, fast)
+        for i in 0 .. list.len(slow) {
+            let j = if i < 11 {
+                i
+            } else {
+                i + 2
+            }
+            assert(float.eq(at_slow[i], at_fast[j * 2]))
+            // It loses four times its speed a second, until it does 20 pixels a second.
+            let t: f64 = slow[i]
+            if float.lt(t, 0.9) {
+                let way = 250.0 * (1.0 - std.float.exp(-4.0 * t))
+                assert(float.lt(float.abs(float.widen(at_slow[i]) - way), 0.01))
+            }
+        }
+        // 1,000 / 4 - 20 / 4.
+        assert(float.eq(at_slow[list.len(slow) - 1], 245.0f32))
+    }
+    // 60 pixels do not show: it goes no further than the end.
+    let short = thrown(false, 8.0, [0.1f64, 0.4, 2.0])
+    assert(float.eq(short[2], 60.0f32))
+    Ok(())
+}
+
+@test
+fn a_press_or_a_wheel_turn_stops_what_was_thrown() -> Result[(), ()] {
+    let stops: List[
+        root.PointerEvent,
+    ] = [
+        PointerDown(x: 50.0, y: 50.0, button: root.BUTTON_PRIMARY, mods: 0, clicks: 1),
+        PointerWheel(x: 50.0, y: 50.0, dx: 0.0, dy: 0.0),
+        PointerFling(x: 50.0, y: 50.0, vx: 0.0, vy: 0.0),
+    ]
+    for stop in stops {
+        let mut rr: root.RenderRoot[TestMsg] = root.root_new(200.0f32, 200.0f32, 1.0f32)
+        root.set_view(mut rr, fling_page(false, 90.0))
+        root.redraw(mut rr)
+        let port: u64 = int.widen(root.node_of_key(rr, vnode.key_str("port")))
+        root.handle_pointer_event(mut rr, PointerFling(x: 50.0, y: 50.0, vx: 0.0, vy: -1000.0))
+        let _ = root.tick_animations(mut rr, 0.1)
+        let here = rr.tree.scrolls[port].offset_y
+        assert(float.gt(here, 50.0f32))
+        root.handle_pointer_event(mut rr, stop)
+        let _ = root.drain_signals(mut rr)
+        let _ = root.tick_animations(mut rr, 0.2)
+        assert(float.eq(rr.tree.scrolls[port].offset_y, here))
+        // Nor does it keep asking for frames.
+        assert(list.len(root.drain_signals(mut rr)) == 0)
+    }
+    Ok(())
+}
+
+@test
+fn fingers_let_go_at_the_speed_they_had_however_unevenly_it_was_reported() -> Result[(), ()] {
+    // 300 to the left and 800 down a second, told at uneven times.
+    let mut p = motion.pace_new()
+    let mut was = 7.0f64
+    for ms in [3.0f64, 9.0, 12.0, 30.0, 31.0, 55.0, 72.0, 73.0, 74.0, 90.0, 140.0, 141.0] {
+        let now = 7.0 + ms / 1000.0
+        motion.pace_add(
+            mut p,
+            now,
+            float.narrow(-300.0 * (now - was)),
+            float.narrow(800.0 * (now - was)),
+        )
+        was = now
+    }
+    let (vx, vy) = motion.pace_let_go(mut p, 7.15)
+    assert(float.lt(float.abs(vx + 300.0), 0.1f32) && float.lt(float.abs(vy - 800.0), 0.1f32))
+    // Fingers that come to rest before they lift throw nothing, and a rest cuts off what
+    // came before it.
+    motion.pace_add(mut p, 8.0, 0.0, 40.0)
+    motion.pace_add(mut p, 8.01, 0.0, 40.0)
+    let (_, rested) = motion.pace_let_go(mut p, 8.2)
+    assert(float.eq(rested, 0.0f32))
+    motion.pace_add(mut p, 9.0, 0.0, 400.0)
+    motion.pace_add(mut p, 9.2, 0.0, 1.0)
+    motion.pace_add(mut p, 9.21, 0.0, 1.0)
+    let (_, again) = motion.pace_let_go(mut p, 9.21)
+    assert(float.lt(float.abs(again - 100.0), 0.1f32))
+    Ok(())
+}
