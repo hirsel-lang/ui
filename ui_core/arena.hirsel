@@ -104,10 +104,10 @@ pub type RetainedTree[Msg] {
     links: List[TreeLinks],
     styles: List[style.CompactStyle],
     visuals: List[style.VisualStyle],
-    hover_visuals: List[Option[style.VisualStyle]],
+    hover_visuals: List[Option[Box[style.VisualStyle]]],
     // The look while the primary button is held down on the node (`flags.active`).
-    pressed_visuals: List[Option[style.VisualStyle]],
-    focus_visuals: List[Option[style.VisualStyle]],
+    pressed_visuals: List[Option[Box[style.VisualStyle]]],
+    focus_visuals: List[Option[Box[style.VisualStyle]]],
     texts: List[String],
     rich_spans: List[List[vnode.RichSpan]],
     placeholders: List[String],
@@ -189,9 +189,9 @@ pub fn tree_new[Msg]() -> RetainedTree[Msg] {
     let links: List[TreeLinks] = list.new()
     let styles: List[style.CompactStyle] = list.new()
     let visuals: List[style.VisualStyle] = list.new()
-    let hover_visuals: List[Option[style.VisualStyle]] = list.new()
-    let pressed_visuals: List[Option[style.VisualStyle]] = list.new()
-    let focus_visuals: List[Option[style.VisualStyle]] = list.new()
+    let hover_visuals: List[Option[Box[style.VisualStyle]]] = list.new()
+    let pressed_visuals: List[Option[Box[style.VisualStyle]]] = list.new()
+    let focus_visuals: List[Option[Box[style.VisualStyle]]] = list.new()
     let texts: List[String] = list.new()
     let rich_spans: List[List[vnode.RichSpan]] = list.new()
     let placeholders: List[String] = list.new()
@@ -693,29 +693,30 @@ fn set_looks[Msg](
     mut t: RetainedTree[Msg],
     id: u32,
     rest: style.VisualStyle,
-    hover: Option[style.ResolvedStyle],
-    pressed: Option[style.ResolvedStyle],
-    focus: Option[style.ResolvedStyle],
+    take hover: Option[Box[style.VisualStyle]],
+    take pressed: Option[Box[style.VisualStyle]],
+    take focus: Option[Box[style.VisualStyle]],
 ) noalloc {
     let idx: u64 = int.widen(id)
-    let was = effective_visual(t, idx)
     // What the pointer rests on is a node with a hover look, so gaining or losing one can
     // move the hover without the pointer moving.
     if option.is_some(hover) != option.is_some(t.hover_visuals[idx]) {
         mark_dirty_compose_only(mut t, id)
     }
-    t.visuals[idx] = rest
-    t.hover_visuals[idx] = visual_of(hover)
-    t.pressed_visuals[idx] = visual_of(pressed)
-    t.focus_visuals[idx] = visual_of(focus)
-    look_changed(mut t, id, was)
-}
-
-fn visual_of(s: Option[style.ResolvedStyle]) -> Option[style.VisualStyle] noalloc {
-    match s {
-        Some(r) => Some(r.visual),
-        None => None,
+    let state = t.flags[idx]
+    let resting = !state.active && !state.focused && !state.hovered
+    if resting && visual_style_eq(t.visuals[idx], rest) {
+        t.hover_visuals[idx] = take hover
+        t.pressed_visuals[idx] = take pressed
+        t.focus_visuals[idx] = take focus
+        return
     }
+    let was = effective_visual(t, idx)
+    t.visuals[idx] = rest
+    t.hover_visuals[idx] = take hover
+    t.pressed_visuals[idx] = take pressed
+    t.focus_visuals[idx] = take focus
+    look_changed(mut t, id, was)
 }
 
 pub fn mark_dirty_a11y[Msg](mut t: RetainedTree[Msg], id: u32) noalloc {
@@ -985,8 +986,8 @@ fn reconcile_node[Msg](
         BoxNode(
             key: _,
             style: rs,
-            hover_style,
-            pressed_style,
+            hover_look: take hover_look,
+            pressed_look: take pressed_look,
             on_click: take oc,
             label: take lb,
             value: take vl,
@@ -997,7 +998,7 @@ fn reconcile_node[Msg](
                 t.styles[idx] = rs.layout
                 mark_dirty_layout(mut t, id)
             }
-            set_looks(mut t, id, rs.visual, hover_style, pressed_style, None)
+            set_looks(mut t, id, rs.visual, take hover_look, take pressed_look, None)
             let is_clickable = option.is_some(oc)
             if is_clickable != option.is_some(t.clicks[idx]) {
                 std.bitset.set(mut t.dirty_a11y, idx)
@@ -1057,7 +1058,7 @@ fn reconcile_node[Msg](
             value: take value,
             placeholder: take placeholder,
             style: rs,
-            focus_style,
+            focus_look: take focus_look,
             on_submit: take os,
             label: take lb,
             source,
@@ -1080,7 +1081,7 @@ fn reconcile_node[Msg](
                 t.text_layouts[idx] = None
                 mark_dirty_layout(mut t, id)
             }
-            set_looks(mut t, id, rs.visual, None, None, focus_style)
+            set_looks(mut t, id, rs.visual, None, None, take focus_look)
             t.submits[idx] = take os
             t.focus_meta[idx].focusable = true
             if t.focus_meta[idx].context_tag == 0 {
