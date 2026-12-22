@@ -62,12 +62,11 @@ cp ui_host_darwin/native/standalone_test.hirsel "$stage/probe/main.hirsel"
 cat >"$stage/hirsel.hdata" <<'HDATA'
 pkg_v1.Workspace(
     members: ["ui_text", "ui_edit", "ui_core", "ui_host_darwin", "probe"],
-    charge: Some(ChargeV1),
 )
 HDATA
 cat >"$stage/probe/hirsel.hdata" <<'HDATA'
 pkg_v1.Package(
-    name: "local/probe", version: "0.1.0", min_hirsel: "0.6.0", charge: WorkspaceCharge,
+    name: "local/probe", version: "0.1.0", min_hirsel: "0.6.0", charge: ChargeV1,
     sources: [("main.hirsel", "main"), ("fixture.hirsel", "fixture")],
     foreign: Some([
         ("fixture", Native(symbols: "probe_", thread: Some(Any), archives: [
@@ -97,11 +96,12 @@ printf '!<arch>\n' >"$stage/probe/libprobe.a"
     HIRSEL="${HIRSEL:-hirsel}"
     # shellcheck source=ui_host_darwin/native/setup-kit.sh
     . "$root/ui_host_darwin/native/setup-kit.sh"
-    : "${stage:?}" "${darwin_kit:?}"
+    : "${stage:?}"
+    "$HIRSEL" lock .
     "$HIRSEL" inspect probe --foreign-header local/probe@0/fixture >"$stage/probe_abi.h"
-    "$darwin_kit/darwin-cc" -std=c11 -O2 -fPIC -I"$stage" -I"$root/ui_host_darwin/native" \
+    darwin_cc -std=c11 -O2 -fPIC -I"$stage" -I"$root/ui_host_darwin/native" \
         -c "$root/ui_host_darwin/native/standalone_fixture.c" -o "$stage/fixture.o"
-    "$darwin_kit/foreign-archive.sh" --native "$stage/libprobe.a" "$stage/fixture.o"
+    darwin_ar "$stage/libprobe.a" "$stage/fixture.o"
     cp "$stage/libprobe.a" probe/libprobe.a
     digest=$(shasum -a 256 probe/libprobe.a | cut -d' ' -f1)
     sed -E -i '' "s/0{64}/$digest/" probe/hirsel.hdata

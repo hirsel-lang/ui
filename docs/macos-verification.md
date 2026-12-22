@@ -2,7 +2,7 @@
 
 ## Automated checks
 
-From the repository root on Apple Silicon with Xcode and a packaged Hirsel toolchain, run
+From the repository root on Apple Silicon with Xcode, Zig 0.16.0 and a packaged Hirsel toolchain, run
 
 ```sh
 tools/ci/macos.sh
@@ -11,11 +11,11 @@ tools/ci/macos.sh --require-metal --with-google
 
 The first command detects Metal. The second requires a working GPU and fetches the [pinned Google dependencies](../ui_apple_darwin/host/google/Package.resolved). `--without-metal` forces the headless path. Set `HIRSEL_VISUAL_RESULTS` to an output directory to keep the example renders. By default all stages use temporary paths.
 
-The [macOS CI job](../.github/workflows/ci.yml) runs on an [Apple Silicon macos-26 runner](https://docs.github.com/en/actions/reference/runners/github-hosted-runners). It installs the compiler seed [bootstrap-53d77cb7](https://github.com/hirsel-lang/hirsel/releases/tag/bootstrap-53d77cb7) for Apple Silicon, uses the project lock and runs the same [local script](../tools/ci/macos.sh). **These checks have not passed since the packages moved to Hirsel 0.6.0.** The seed has no macOS link recipe or Darwin foreign kit, and its `hirsel build` refuses both the `InstalledExec` grant an installed Pyra needs and every archive that declares an Apple system library. Expect the archive rebuild, every app and every Pyra stage to stop until a packaged 0.6.0 compiler for macOS has all four. The changes made since then to the Mac host, its recorder and its archives have been checked on Linux. The Metal renderer alone was also run on a macOS 27.3 virtual machine, where a small C program drew the scenes of `examples/gpu_diff_darwin` and every pixel matched the CPU images within the tolerance.
+The [macOS CI job](../.github/workflows/ci.yml) runs on an [Apple Silicon macos-26 runner](https://docs.github.com/en/actions/reference/runners/github-hosted-runners). It installs the compiler seed [bootstrap-53d77cb7](https://github.com/hirsel-lang/hirsel/releases/tag/bootstrap-53d77cb7) for Apple Silicon, uses the project lock and runs the same [local script](../tools/ci/macos.sh). **These checks have not passed since the packages moved to Hirsel 0.6.0.** A compiler built from Hirsel main at `6f05002f66` fetches the locked dependencies, rebuilds the archives byte for byte, runs every suite that is not for Linux only, builds all the apps, passes the AppKit harness and the Pyra binding tests, and draws the reference scenes on Metal, on a macOS 27.3 virtual machine. The checks that install Pyra or build the Swift services still stop. That compiler refuses the `Exec` grant when it runs on a Mac, and Hirsel no longer has the link recipe through which the [macOS host profile](../tools/pyra/macos-host) added MapKit, PDFKit, WebKit and the services library.
 
 | Check | Coverage |
 | --- | --- |
-| [Archive verification](../tools/ci/verify-darwin.sh) | Verify all three Darwin packages against their manifests. Rebuild the 33 native archives in a temporary workspace and require a byte match. |
+| [Archive verification](../tools/ci/verify-darwin.sh) | Verify all three Darwin packages against their manifests. Rebuild the 38 native archives with Zig 0.16.0 in a temporary workspace and require a byte match. |
 | [App bundle tests](../tools/pyra/test-macos.sh) | Inspect linked symbols in Preview, Atlas and Notes. The AppKit control wrappers must appear only in the opt-in test fixture. Atlas must include MapKit, PDFKit and Quick Look providers. Notes must use the base host. |
 | [AppKit harness](../ui_host_darwin/native/test-desktop.sh) | Hidden windows, input, menus, accessibility, sheet and document lifetimes, scoped selections, native views and event routing. Run the linked archives and the C sources instrumented with AddressSanitizer and UndefinedBehaviorSanitizer. |
 | [Swift service fixtures](../ui_apple_darwin/tests/test-services.sh) | Request validation, permission configuration, cancellation, service replies and packaging. With Google enabled, build the manual test app and exercise its synthetic checks on a Metal Mac. |

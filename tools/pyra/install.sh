@@ -163,9 +163,14 @@ POLICY_EOF
 
 echo "== Building pyra =="
 # `--dir .` is the directory pyra is started in: it reads the package and writes target/ there.
-"$HIRSEL" build "$ROOT/tools/pyra" --release -o "$SHARE/pyra-bin" \
+# The compiler reads the package and the policy only below the directory it runs in.
+mkdir -p "$ROOT/target"
+BUILD_POLICY="$(mktemp "$ROOT/target/pyra-exec.XXXXXX")"
+trap 'rm -rf "$STAGE" "${BUILD_POLICY:?}"' EXIT
+cp "$POLICY" "$BUILD_POLICY"
+(cd "$ROOT" && "$HIRSEL_BIN" build tools/pyra --release -o "$SHARE/pyra-bin" \
     --dir . --grant Stdout --grant Stderr --grant Tasks --grant Env=PWD \
-    --grant "Exec=$POLICY $NAMES"
+    --grant "Exec=target/${BUILD_POLICY##*/} $NAMES")
 
 /usr/bin/python3 -I -B -S "$ROOT/tools/pyra/project/install.py" "$ROOT" "$SHARE" "$HIRSEL_BIN" \
     "$NAMES" "$APPLE_SERVICES" "$WITH_PHOTOS"

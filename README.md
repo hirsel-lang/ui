@@ -146,7 +146,7 @@ Every package here needs Hirsel 0.6.0, whose toolchain is written in Hirsel and 
 | --- | --- |
 | Linux x86-64 | Checks, the native archives, release builds, windows, the GPU work and all tests. |
 | Web | `hirsel sdk ts` refuses packages with Compute exports ("standalone hirsel does not build yet"), and all three web examples have them. A compiler built from Hirsel main at `e09c93aa9e` builds all three, and they run in Chrome with WebGPU and with WebGL2. A `build.sh` that stops leaves the last `dist/` in place. |
-| macOS | The scroll tests of `ui_core` pass, and nothing else was tried. No app links: `hirsel build` refuses every archive that declares an Apple system library ("which is not a Linux system library"). The seed also has no link recipe, which [Pyra](docs/macos-apps.md) needs. |
+| macOS | The scroll tests of `ui_core` pass, and nothing else was tried. No app links: `hirsel build` refuses every archive that declares an Apple system library ("which is not a Linux system library"). A compiler built from Hirsel main at `6f05002f66` builds the apps and passes the tests on a macOS 27.3 virtual machine, but cannot install [Pyra](docs/macos-apps.md) or build the Swift services ([what was checked](docs/macos-verification.md)). |
 
 Run a package's deterministic tests (cached on repeat runs). A `--workspace` run stops at the first package without an archive for your system, so CI goes through the packages one at a time:
 

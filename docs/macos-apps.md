@@ -11,7 +11,7 @@ Hirsel owns the UI tree, layout, drawing, animation, focus and interaction. Writ
 
 ## Create a project
 
-Use a native Apple Silicon terminal, macOS 26 or newer, a packaged Hirsel compiler with its macOS link recipe, and Xcode or the Command Line Tools. The packages need Hirsel 0.6.0, and no 0.6.0 compiler carries that recipe yet: the steps below last worked with 0.5.2-pre and are waiting for one ([which compiler to use](../README.md#commands)). The Swift profiles require a Swift 6 compiler with the macOS 26 SDK or newer. From this checkout run
+Use a native Apple Silicon terminal, macOS 26 or newer, a packaged Hirsel compiler, and Xcode or the Command Line Tools. The packages need Hirsel 0.6.0, which no longer has the macOS link recipe these steps use: they last worked with 0.5.2-pre and are waiting for its replacement ([which compiler to use](../README.md#commands)). The Swift profiles require a Swift 6 compiler with the macOS 26 SDK or newer. From this checkout run
 
 ```sh
 ./tools/pyra/install.sh
