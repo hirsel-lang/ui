@@ -19,6 +19,7 @@
 #include <unistd.h>
 
 #include "../../native/instance_runs.h"
+#include "../../hosts/frame_trace.h"
 #include "hling_abi.h"
 #include "post_spv_embedded.h"
 
@@ -54,6 +55,7 @@ typedef uint64_t VkPipelineCache;
 typedef uint64_t VkCommandPool;
 typedef uint64_t VkSemaphore;
 typedef uint64_t VkFence;
+typedef uint64_t VkQueryPool;
 typedef uint64_t VkSampler;
 typedef void   (*PFN_vkVoidFunction)(void);
 
@@ -81,6 +83,8 @@ typedef void   (*PFN_vkVoidFunction)(void);
 #define VK_STRUCTURE_TYPE_SUBMIT_INFO                              4u
 #define VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO                     5u
 #define VK_STRUCTURE_TYPE_FENCE_CREATE_INFO                        8u
+#define VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO                   11u
+#define VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO                1000184000u
 #define VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO                    9u
 #define VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO                       12u
 #define VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO                        14u
@@ -184,6 +188,12 @@ typedef void   (*PFN_vkVoidFunction)(void);
 #define VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT   0x00000400ULL
 #define VK_PIPELINE_STAGE_2_TRANSFER_BIT                  0x00001000ULL
 #define VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT            0x00002000ULL
+#define VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT               0x00000001ULL
+#define VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT              0x00010000ULL
+#define VK_QUERY_TYPE_TIMESTAMP                           2u
+#define VK_QUERY_RESULT_64_BIT                            1u
+#define VK_TIME_DOMAIN_DEVICE                             0u
+#define VK_TIME_DOMAIN_CLOCK_MONOTONIC                    1u
 #define VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT             0x00000080ULL
 #define VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT            0x00000100ULL
 #define VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT    0x00000400ULL
@@ -898,6 +908,45 @@ typedef struct {
 typedef VkResult (*PFN_vkCreateSampler)(VkDevice, const VkSamplerCreateInfo *, const void *, VkSampler *);
 typedef void (*PFN_vkDestroySampler)(VkDevice, VkSampler, const void *);
 typedef void (*PFN_vkCmdDraw)(VkCommandBuffer, uint32_t, uint32_t, uint32_t, uint32_t);
+typedef struct {
+    uint32_t sType;
+    const void *pNext;
+    VkFlags flags;
+    uint32_t queryType;
+    uint32_t queryCount;
+    VkFlags pipelineStatistics;
+} VkQueryPoolCreateInfo;
+
+typedef struct {
+    uint32_t sType;
+    const void *pNext;
+    uint32_t timeDomain;
+} VkCalibratedTimestampInfo;
+
+typedef struct {
+    char extensionName[256];
+    uint32_t specVersion;
+} VkExtensionProperties;
+
+// Only the one limit that is read has a name.
+typedef struct {
+    uint64_t before[90];
+    float timestampPeriod;
+    uint32_t after[25];
+} VkPhysicalDeviceProperties;
+_Static_assert(sizeof(VkPhysicalDeviceProperties) == 824, "layout of VkPhysicalDeviceProperties");
+
+typedef VkResult (*PFN_vkGetFenceStatus)(VkDevice, VkFence);
+typedef VkResult (*PFN_vkCreateQueryPool)(VkDevice, const VkQueryPoolCreateInfo *, const void *, VkQueryPool *);
+typedef void (*PFN_vkDestroyQueryPool)(VkDevice, VkQueryPool, const void *);
+typedef VkResult (*PFN_vkGetQueryPoolResults)(VkDevice, VkQueryPool, uint32_t, uint32_t, size_t, void *, VkDeviceSize, VkFlags);
+typedef void (*PFN_vkCmdResetQueryPool)(VkCommandBuffer, VkQueryPool, uint32_t, uint32_t);
+typedef void (*PFN_vkCmdWriteTimestamp2)(VkCommandBuffer, uint64_t, VkQueryPool, uint32_t);
+typedef VkResult (*PFN_vkGetCalibratedTimestamps)(VkDevice, uint32_t, const VkCalibratedTimestampInfo *, uint64_t *, uint64_t *);
+typedef VkResult (*PFN_vkGetPhysicalDeviceCalibrateableTimeDomains)(VkPhysicalDevice, uint32_t *, uint32_t *);
+typedef VkResult (*PFN_vkEnumerateDeviceExtensionProperties)(VkPhysicalDevice, const char *, uint32_t *, VkExtensionProperties *);
+typedef void (*PFN_vkGetPhysicalDeviceProperties)(VkPhysicalDevice, VkPhysicalDeviceProperties *);
+
 typedef void (*PFN_vkCmdCopyImage)(VkCommandBuffer, VkImage, uint32_t, VkImage, uint32_t, uint32_t, const VkImageCopy *);
 typedef void (*PFN_vkCmdCopyImageToBuffer)(VkCommandBuffer, VkImage, uint32_t, VkBuffer, uint32_t, const VkBufferImageCopy *);
 
@@ -945,6 +994,8 @@ typedef struct {
     MappedBuffer instances;
     uint32_t *shadow; // the first `held` words of `instances`
     uint64_t held;
+    VkQueryPool stamps; // when the GPU began and ended the frame, if that can be told
+    uint64_t traced;    // the recorder's number of the frame being drawn, or 0
 } FrameSlot;
 
 typedef struct {
@@ -966,6 +1017,13 @@ typedef struct {
     Spirv frag_spv;
     uint32_t losses;
     uint64_t uploaded_bytes;
+    FrameTrace *trace;
+    TimingSlot *timing; // of the frame being submitted
+    // The compositor's last word on the screen's pace, and when it came.
+    uint64_t refresh_us, nominal_us, refresh_at_us;
+    // How to read the GPU's clock. No bits: it cannot be related to the processor's.
+    uint32_t stamp_bits;
+    float stamp_ns;
     PFN_vkDestroyInstance pfn_destroy_instance;
     PFN_vkDestroySurfaceKHR pfn_destroy_surface;
     PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR pfn_surf_caps;
@@ -977,6 +1035,7 @@ typedef struct {
     VkQueue queue;
 
     VkSwapchainKHR swapchain;
+    uint32_t present_mode;
     VkBool32 swap_stale; // still usable, but no longer what the surface wants
     uint32_t swap_format;
     uint32_t swap_color_space;
@@ -1065,6 +1124,13 @@ typedef struct {
     PFN_vkDestroyFence pfn_destroy_fence;
     PFN_vkWaitForFences pfn_wait_fences;
     PFN_vkResetFences pfn_reset_fences;
+    PFN_vkGetFenceStatus pfn_fence_status;
+    PFN_vkCreateQueryPool pfn_create_queries;
+    PFN_vkDestroyQueryPool pfn_destroy_queries;
+    PFN_vkGetQueryPoolResults pfn_query_results;
+    PFN_vkCmdResetQueryPool pfn_cmd_reset_queries;
+    PFN_vkCmdWriteTimestamp2 pfn_cmd_stamp;
+    PFN_vkGetCalibratedTimestamps pfn_calibrate;
     PFN_vkQueueSubmit pfn_queue_submit;
     PFN_vkCmdPipelineBarrier2 pfn_cmd_barrier2;
     PFN_vkCmdBeginRendering pfn_cmd_begin_rendering;
@@ -1294,6 +1360,7 @@ static VkResult create_swapchain_resources(LinuxGpuState *st) {
         ext = caps.currentExtent;
     }
     st->swap_extent = ext;
+    st->present_mode = present_mode;
 
     uint32_t img_count = caps.minImageCount + 1u;
     if (caps.maxImageCount > 0 && img_count > caps.maxImageCount) img_count = caps.maxImageCount;
@@ -2072,6 +2139,12 @@ static void load_device_procs(LinuxGpuState *st) {
     st->pfn_destroy_fence       = (PFN_vkDestroyFence)vkGetDeviceProcAddr(d, "vkDestroyFence");
     st->pfn_wait_fences         = (PFN_vkWaitForFences)vkGetDeviceProcAddr(d, "vkWaitForFences");
     st->pfn_reset_fences        = (PFN_vkResetFences)vkGetDeviceProcAddr(d, "vkResetFences");
+    st->pfn_fence_status        = (PFN_vkGetFenceStatus)vkGetDeviceProcAddr(d, "vkGetFenceStatus");
+    st->pfn_create_queries      = (PFN_vkCreateQueryPool)vkGetDeviceProcAddr(d, "vkCreateQueryPool");
+    st->pfn_destroy_queries     = (PFN_vkDestroyQueryPool)vkGetDeviceProcAddr(d, "vkDestroyQueryPool");
+    st->pfn_query_results       = (PFN_vkGetQueryPoolResults)vkGetDeviceProcAddr(d, "vkGetQueryPoolResults");
+    st->pfn_cmd_reset_queries   = (PFN_vkCmdResetQueryPool)vkGetDeviceProcAddr(d, "vkCmdResetQueryPool");
+    st->pfn_cmd_stamp           = (PFN_vkCmdWriteTimestamp2)vkGetDeviceProcAddr(d, "vkCmdWriteTimestamp2");
     st->pfn_queue_submit        = (PFN_vkQueueSubmit)vkGetDeviceProcAddr(d, "vkQueueSubmit");
     st->pfn_cmd_barrier2        = (PFN_vkCmdPipelineBarrier2)vkGetDeviceProcAddr(d, "vkCmdPipelineBarrier2");
     st->pfn_cmd_begin_rendering = (PFN_vkCmdBeginRendering)vkGetDeviceProcAddr(d, "vkCmdBeginRendering");
@@ -2123,11 +2196,51 @@ static VkBool32 pick_device(LinuxGpuState *st) {
             if (!fits) continue;
             st->phys = devs[d];
             st->queue_family = q;
+            st->stamp_bits = qps[q].timestampValidBits;
             pfn_mp(st->phys, &st->mem_props);
             return VK_TRUE;
         }
     }
     return VK_FALSE;
+}
+
+// The extension that relates the GPU's clock to the one input and presentation times are in, or
+// NULL when the device has none.
+static const char *clock_extension(LinuxGpuState *st) {
+    static const char *names[2] = { "VK_KHR_calibrated_timestamps", "VK_EXT_calibrated_timestamps" };
+    static const char *domains[2] = {
+        "vkGetPhysicalDeviceCalibrateableTimeDomainsKHR", "vkGetPhysicalDeviceCalibrateableTimeDomainsEXT"
+    };
+    PFN_vkEnumerateDeviceExtensionProperties pfn_exts = (PFN_vkEnumerateDeviceExtensionProperties)
+        vkGetInstanceProcAddr(st->instance, "vkEnumerateDeviceExtensionProperties");
+    uint32_t count = 0;
+    if (!st->stamp_bits || pfn_exts(st->phys, NULL, &count, NULL) != VK_SUCCESS) return NULL;
+    VkExtensionProperties *exts = (VkExtensionProperties *)calloc(count + 1u, sizeof(*exts));
+    if (!exts) return NULL;
+    if (pfn_exts(st->phys, NULL, &count, exts) < 0) count = 0;
+    const char *found = NULL;
+    for (uint32_t n = 0; n < 2u && !found; n++) {
+        for (uint32_t i = 0; i < count; i++) {
+            if (strcmp(exts[i].extensionName, names[n]) != 0) continue;
+            PFN_vkGetPhysicalDeviceCalibrateableTimeDomains pfn_domains =
+                (PFN_vkGetPhysicalDeviceCalibrateableTimeDomains)vkGetInstanceProcAddr(st->instance, domains[n]);
+            uint32_t have[8], have_count = 8u, wanted = 0;
+            if (!pfn_domains || pfn_domains(st->phys, &have_count, have) < 0) break;
+            for (uint32_t d = 0; d < have_count; d++) {
+                if (have[d] == VK_TIME_DOMAIN_DEVICE) wanted |= 1u;
+                if (have[d] == VK_TIME_DOMAIN_CLOCK_MONOTONIC) wanted |= 2u;
+            }
+            if (wanted == 3u) found = names[n];
+            break;
+        }
+    }
+    free(exts);
+    if (found) {
+        VkPhysicalDeviceProperties props;
+        ((PFN_vkGetPhysicalDeviceProperties)vkGetInstanceProcAddr(st->instance, "vkGetPhysicalDeviceProperties"))(st->phys, &props);
+        st->stamp_ns = props.timestampPeriod;
+    }
+    return found;
 }
 
 static VkResult create_frame_layout(LinuxGpuState *st) {
@@ -2198,6 +2311,10 @@ static VkResult open_slot(LinuxGpuState *st, FrameSlot *slot) {
     if (r == VK_SUCCESS) r = st->pfn_create_sem(st->device, &smci, NULL, &slot->img_avail);
     if (r == VK_SUCCESS) r = st->pfn_create_fence(st->device, &fci, NULL, &slot->retired);
     if (r == VK_SUCCESS) r = grow_mapped_buffer(st, &slot->instances, 0);
+    if (r == VK_SUCCESS && st->pfn_calibrate) {
+        VkQueryPoolCreateInfo qpci = { VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, NULL, 0, VK_QUERY_TYPE_TIMESTAMP, 2, 0 };
+        r = st->pfn_create_queries(st->device, &qpci, NULL, &slot->stamps);
+    }
     if (r != VK_SUCCESS) return r;
     slot->shadow = (uint32_t *)malloc((size_t)slot->instances.capacity);
     if (!slot->shadow) return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -2205,6 +2322,28 @@ static VkResult open_slot(LinuxGpuState *st, FrameSlot *slot) {
     bind_buffer(st, slot, 1, &st->outlines.buf);
     bind_buffer(st, slot, 2, &st->images.buf);
     return VK_SUCCESS;
+}
+
+// Records when the GPU drew the frame in `slot`, once it is done with it.
+static void trace_finished(LinuxGpuState *st, FrameSlot *slot) {
+    if (!slot->traced || st->pfn_fence_status(st->device, slot->retired) != VK_SUCCESS) return;
+    uint64_t seq = slot->traced, ticks[2], clocks[2], deviation;
+    slot->traced = 0;
+    atomic_fetch_sub(&st->trace->in_flight, 1);
+    VkCalibratedTimestampInfo infos[2] = {
+        { VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO, NULL, VK_TIME_DOMAIN_DEVICE },
+        { VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO, NULL, VK_TIME_DOMAIN_CLOCK_MONOTONIC },
+    };
+    if (!slot->stamps
+        || st->pfn_query_results(st->device, slot->stamps, 0, 2, sizeof(ticks), ticks, sizeof(ticks[0]), VK_QUERY_RESULT_64_BIT) != VK_SUCCESS
+        || st->pfn_calibrate(st->device, 2, infos, clocks, &deviation) != VK_SUCCESS) return;
+    uint64_t mask = st->stamp_bits >= 64u ? ~0ull : (1ull << st->stamp_bits) - 1u;
+    TimingSlot *timing = &st->trace->slots[(seq - 1u) % TRACE_SLOTS];
+    for (uint32_t i = 0; i < 2u; i++) {
+        double age_ns = (double)((clocks[0] - ticks[i]) & mask) * (double)st->stamp_ns;
+        if (age_ns < (double)clocks[1])
+            trace_publish(&timing->command[GPU_START_US - SCHEDULED_US + i], seq, (clocks[1] - (uint64_t)age_ns) / 1000u);
+    }
 }
 
 // Destroys the device and everything made from it. Works after VK_ERROR_DEVICE_LOST too.
@@ -2229,6 +2368,9 @@ static void close_device(LinuxGpuState *st) {
     destroy_mapped_buffer(st, &st->images.buf);
     for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++) {
         FrameSlot *slot = &st->slots[i];
+        trace_finished(st, slot);
+        if (slot->traced) atomic_fetch_sub(&st->trace->in_flight, 1);
+        if (slot->stamps) st->pfn_destroy_queries(d, slot->stamps, NULL);
         destroy_mapped_buffer(st, &slot->instances);
         if (slot->img_avail) st->pfn_destroy_sem(d, slot->img_avail, NULL);
         if (slot->retired) st->pfn_destroy_fence(d, slot->retired, NULL);
@@ -2267,16 +2409,18 @@ static VkResult open_device(LinuxGpuState *st) {
     feat13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
     feat13.synchronization2 = VK_TRUE;
     feat13.dynamicRendering = VK_TRUE;
-    const char *dev_exts[1] = { "VK_KHR_swapchain" };
+    const char *dev_exts[2];
+    uint32_t ext_count = 0;
+    if (st->surface) dev_exts[ext_count++] = "VK_KHR_swapchain";
+    const char *clocks = st->surface ? clock_extension(st) : NULL;
+    if (clocks) dev_exts[ext_count++] = clocks;
     VkDeviceCreateInfo dci = {0};
     dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
     dci.pNext = &feat13;
     dci.queueCreateInfoCount = 1;
     dci.pQueueCreateInfos = &qci;
-    if (st->surface) {
-        dci.enabledExtensionCount = 1;
-        dci.ppEnabledExtensionNames = dev_exts;
-    }
+    dci.enabledExtensionCount = ext_count;
+    dci.ppEnabledExtensionNames = dev_exts;
     PFN_vkCreateDevice pfn_create_dev =
         (PFN_vkCreateDevice)vkGetInstanceProcAddr(st->instance, "vkCreateDevice");
     VkResult r = pfn_create_dev(st->phys, &dci, NULL, &st->device);
@@ -2285,6 +2429,10 @@ static VkResult open_device(LinuxGpuState *st) {
         return r;
     }
     load_device_procs(st);
+    if (clocks) {
+        st->pfn_calibrate = (PFN_vkGetCalibratedTimestamps)vkGetDeviceProcAddr(
+            st->device, clocks[3] == 'K' ? "vkGetCalibratedTimestampsKHR" : "vkGetCalibratedTimestampsEXT");
+    }
     ((PFN_vkGetDeviceQueue)vkGetDeviceProcAddr(st->device, "vkGetDeviceQueue"))(
         st->device, st->queue_family, 0, &st->queue);
 
@@ -2333,6 +2481,7 @@ void hling_destroy(void *gpu) {
     }
     free(st->vert_spv.words);
     free(st->frag_spv.words);
+    trace_release(st->trace);
     free(st);
 }
 
@@ -2427,13 +2576,18 @@ static VkResult draw_frame(
 {
     FrameSlot *slot = &st->slots[st->frame_slot];
     VkResult r = st->pfn_wait_fences(st->device, 1, &slot->retired, VK_TRUE, ~0ULL);
+    if (r == VK_SUCCESS) trace_finished(st, slot);
     if (r == VK_SUCCESS) r = write_instances(st, slot, instances_ptr, instances_len);
     if (r != VK_SUCCESS) return r;
+    if (!st->timing) st->timing = trace_frame(st->trace, st->uploaded_bytes);
+    TimingSlot *timing = st->timing;
+    if (timing) timing->row[ACQUIRE_START_US] = trace_us();
 
     // A window nobody can see may never give an image back, and input still has to be read.
     uint32_t img = 0;
     VkResult acquired = st->pfn_acquire_next(
         st->device, st->swapchain, ACQUIRE_TIMEOUT_NS, slot->img_avail, 0, &img);
+    if (timing) timing->row[DRAWABLE_US] = trace_us();
     if (acquired == VK_SUBOPTIMAL_KHR) st->swap_stale = VK_TRUE;
     else if (acquired != VK_SUCCESS) return acquired;
 
@@ -2441,6 +2595,11 @@ static VkResult draw_frame(
     VkCommandBufferBeginInfo cbbi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, NULL, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, NULL };
     r = st->pfn_begin_cb(cmd, &cbbi);
     if (r != VK_SUCCESS) return r;
+    VkBool32 stamped = timing && slot->stamps;
+    if (stamped) {
+        st->pfn_cmd_reset_queries(cmd, slot->stamps, 0, 2);
+        st->pfn_cmd_stamp(cmd, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, slot->stamps, 0);
+    }
     record_scene_passes(
         st, cmd, slot->desc_set,
         st->swap_images[img], st->swap_views[img],
@@ -2452,6 +2611,7 @@ static VkResult draw_frame(
         VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
         VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
         VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, 0);
+    if (stamped) st->pfn_cmd_stamp(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, slot->stamps, 1);
     r = st->pfn_end_cb(cmd);
     if (r == VK_SUCCESS) r = st->pfn_reset_fences(st->device, 1, &slot->retired);
     if (r != VK_SUCCESS) return r;
@@ -2466,6 +2626,17 @@ static VkResult draw_frame(
     si.pCommandBuffers = &cmd;
     si.signalSemaphoreCount = 1;
     si.pSignalSemaphores = &st->render_done[img];
+    if (timing) {
+        timing->row[PRESENTATION_MODE] = st->present_mode == VK_PRESENT_MODE_FIFO_KHR ? 1u : 2u;
+        // A frame drawn again for a new swapchain is timed from its last submission alone.
+        for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++) {
+            if (st->slots[i].traced != timing->row[SEQ]) continue;
+            st->slots[i].traced = 0;
+            atomic_fetch_sub(&st->trace->in_flight, 1);
+        }
+        slot->traced = timing->row[SEQ];
+        trace_commit(st->trace, timing);
+    }
     r = st->pfn_queue_submit(st->queue, 1, &si, slot->retired);
     if (r != VK_SUCCESS) return r;
     st->frame_slot = (st->frame_slot + 1u) % MAX_FRAMES_IN_FLIGHT;
@@ -2495,17 +2666,12 @@ static VkResult reopen_surface(LinuxGpuState *st) {
     return r;
 }
 
-// Draws the scene and hands it to the compositor. HLING_NOT_SHOWN means that it did not get there
-// but the next frame can: the caller keeps the scene due, and uploads its outlines and images
-// again first because a lost device took them along. A negative result is final.
-int32_t hling_submit_frame(
-    void *gpu,
+static int32_t try_frame(
+    LinuxGpuState *st,
     const uint32_t *instances_ptr, uint64_t instances_len,
     float viewport_w, float viewport_h, float scale_factor,
     uint32_t bg_rgba)
 {
-    LinuxGpuState *st = (LinuxGpuState *)gpu;
-    if (!st || !st->device || !st->surface) return -1;
     for (uint32_t tries = 0; tries < 3u; tries++) {
         VkResult r = VK_SUCCESS;
         if (!st->swapchain || st->swap_stale) {
@@ -2539,6 +2705,99 @@ int32_t hling_submit_frame(
     return HLING_NOT_SHOWN;
 }
 
+// Draws the scene and hands it to the compositor. HLING_NOT_SHOWN means that it did not get there
+// but the next frame can: the caller keeps the scene due, and uploads its outlines and images
+// again first because a lost device took them along. A negative result is final.
+int32_t hling_submit_frame(
+    void *gpu,
+    const uint32_t *instances_ptr, uint64_t instances_len,
+    float viewport_w, float viewport_h, float scale_factor,
+    uint32_t bg_rgba)
+{
+    LinuxGpuState *st = (LinuxGpuState *)gpu;
+    if (!st || !st->device || !st->surface) return -1;
+    st->timing = NULL;
+    int32_t shown = try_frame(st, instances_ptr, instances_len, viewport_w, viewport_h, scale_factor, bg_rgba);
+    // A frame that got nowhere can be a hitch too.
+    if (st->timing && !st->timing->row[COMMIT_US])
+        trace_detect(st->trace, st->timing->row[SEQ], st->timing->start, trace_us());
+    return shown;
+}
+
+// ---- The frame recorder, which only a traced pump opens ----
+
+// Takes what `hlinw_presented` gave, 5 words per frame.
+void hling_trace_shown(void *gpu, const uint64_t *shown, uint64_t words, uint64_t count) {
+    LinuxGpuState *st = (LinuxGpuState *)gpu;
+    if (!st || !st->trace || count > words / 5u) return;
+    for (; count; count--, shown += 5) {
+        uint64_t seq = shown[0], display = shown[1];
+        if (!seq) continue;
+        TimingSlot *timing = &st->trace->slots[(seq - 1u) % TRACE_SLOTS];
+        uint64_t start = timing->start;
+        trace_publish(&timing->callback, seq, shown[2]);
+        if (trace_publish(&timing->display, seq, display)) trace_detect(st->trace, seq, start, display);
+        st->refresh_us = shown[3];
+        st->nominal_us = shown[4];
+        st->refresh_at_us = shown[2];
+    }
+}
+
+// Starts a turn with the events of its poll. `seen` is 0 when the compositor does not say when a
+// frame is on screen.
+void hling_trace_begin(void *gpu, const uint32_t *events, uint64_t words, uint64_t count, uint32_t seen) {
+    LinuxGpuState *st = (LinuxGpuState *)gpu;
+    if (!st || count > words / 8u) return;
+    if (!st->trace) {
+        st->trace = trace_new(st->uploaded_bytes);
+        if (!st->trace) return;
+    }
+    FrameTrace *t = st->trace;
+    t->unseen = !seen;
+    for (uint32_t i = 0; st->device && i < MAX_FRAMES_IN_FLIGHT; i++) trace_finished(st, &st->slots[i]);
+    trace_begin(t);
+    uint64_t now = t->pending[POLL_US];
+    if (now - st->refresh_at_us < 250000u) t->pending[REFRESH_US] = st->refresh_us;
+    t->pending[NOMINAL_US] = st->nominal_us;
+    uint64_t now_ms = now / 1000u;
+    for (uint64_t i = 0; i < count; i++) {
+        const uint32_t *ev = events + 8u * i;
+        // Wayland gives milliseconds of a clock it does not name. It is CLOCK_MONOTONIC wherever
+        // the times come from libinput; one that is not from the last seconds is another clock's.
+        uint32_t age = (uint32_t)now_ms - ev[6];
+        trace_input(t, ev[0], ev[6] && age < 5000u ? (now_ms - age) * 1000u : 0u);
+    }
+}
+
+// The number the recorder will give the next frame, or 0 when nothing is recorded.
+uint64_t hling_trace_next(void *gpu) {
+    LinuxGpuState *st = (LinuxGpuState *)gpu;
+    return st && st->trace ? st->trace->frames + 1u : 0u;
+}
+
+void hling_trace_mark(void *gpu, uint32_t phase, uint64_t layout, uint64_t paint, uint64_t reuse) {
+    LinuxGpuState *st = (LinuxGpuState *)gpu;
+    if (st && st->trace) trace_mark(st->trace, phase, layout, paint, reuse);
+}
+
+void hling_trace_work(void *gpu, uint64_t views, uint64_t glyphs) {
+    LinuxGpuState *st = (LinuxGpuState *)gpu;
+    if (!st || !st->trace) return;
+    st->trace->pending[VIEW_CALLS] = views;
+    st->trace->pending[SHAPED_GLYPHS] = glyphs;
+}
+
+void hling_trace_detail(void *gpu, uint32_t kind) {
+    LinuxGpuState *st = (LinuxGpuState *)gpu;
+    if (st && st->trace) trace_detail(st->trace, kind, trace_us());
+}
+
+uint32_t hling_trace_read(void *gpu, uint8_t *out, uint64_t cap, uint32_t frozen) {
+    LinuxGpuState *st = (LinuxGpuState *)gpu;
+    if (!st || !st->trace) return 0u;
+    for (uint32_t i = 0; st->device && i < MAX_FRAMES_IN_FLIGHT; i++) trace_finished(st, &st->slots[i]);
+    return trace_dump(st->trace, out, cap, (int)frozen);
+}
 int32_t hling_render_offscreen(
     void *gpu,
     const uint32_t *instances_ptr, uint64_t instances_len,

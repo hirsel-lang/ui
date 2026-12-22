@@ -376,6 +376,62 @@ static void effects_survive_resizing(void) {
     hling_destroy(st);
 }
 
+// Every frame has a row with its own input and times in the order they happened, whatever became of
+// it, and word of its display is put with it however late.
+static void recorded_frames_keep_their_times(void) {
+    static const struct { FaultPoint at; VkResult result; } losses[] = {
+        { AT_ACQUIRE, VK_TIMEOUT },                { AT_PRESENT, VK_ERROR_OUT_OF_DATE_KHR },
+        { AT_ACQUIRE, VK_ERROR_SURFACE_LOST_KHR }, { AT_SUBMIT, VK_ERROR_DEVICE_LOST },
+        { AT_PRESENT, VK_ERROR_DEVICE_LOST },
+    };
+    LinuxGpuState *st = open_renderer();
+    for (uint64_t at = 0; at < 50u * INSTANCE_WORDS; at += INSTANCE_WORDS) random_rect(scene + at);
+    uint32_t frames = 60u, committed = 0;
+    int32_t shown[60];
+    for (uint32_t i = 0; i < frames; i++) {
+        // A press and its release, one millisecond old, and every third time a clock of its own.
+        uint32_t when = i % 3u ? (uint32_t)(trace_us() / 1000u) - 1u : 5u;
+        uint32_t events[16] = { [0] = 2u, [6] = when, [8] = 3u, [14] = when };
+        hling_trace_begin(st, events, 16u, 2u, 1u);
+        for (uint32_t phase = DISPATCH_US; phase <= PAINT_US; phase++) hling_trace_mark(st, phase, 1u, 1u, 1u);
+        CHECK(hling_trace_next(st) == i + 1u);
+        inject(losses[i / 4u % 5u].at, losses[i / 4u % 5u].result, i % 4u == 3u);
+        shown[i] = show(st, 50u * INSTANCE_WORDS);
+        CHECK(shown[i] >= 0);
+        CHECK(atomic_load(&st->trace->in_flight) <= MAX_FRAMES_IN_FLIGHT);
+        // Every display is heard of two frames late.
+        if (i >= 2u && shown[i - 2u] == HLING_SHOWN) {
+            uint64_t heard[5] = { i - 1u, trace_us(), trace_us(), 16000u, 16666u };
+            hling_trace_shown(st, heard, 5u, 1u);
+        }
+    }
+    inject(AT_NONE, VK_SUCCESS, 0u);
+    CHECK(st->pfn_wait_idle(st->device) == VK_SUCCESS);
+    uint32_t none[8] = { 0 };
+    hling_trace_begin(st, none, 8u, 0u, 1u);
+    CHECK(atomic_load(&st->trace->in_flight) == 0u);
+    uint64_t now = trace_us();
+    for (uint32_t i = 0; i < frames; i++) {
+        uint64_t row[TRACE_FIELDS];
+        memcpy(row, st->trace->slots[i].row, sizeof(row));
+        trace_resolve(&st->trace->slots[i], row);
+        CHECK(row[SEQ] == i + 1u && row[INPUT_COUNT] == 2u && row[INPUT_MASK] == 12u && row[LAST_INPUT] == 2u * (i + 1u));
+        CHECK(i % 3u ? row[INPUT_US] && row[INPUT_US] <= row[POLL_US] : !row[INPUT_US]);
+        for (uint32_t phase = DISPATCH_US; phase <= PAINT_US; phase++) CHECK(row[phase - 1u] <= row[phase]);
+        if (shown[i] == HLING_SHOWN) CHECK(row[COMMIT_US]);
+        if (!row[COMMIT_US]) continue;
+        CHECK(row[PAINT_US] <= row[ACQUIRE_START_US] && row[ACQUIRE_START_US] <= row[DRAWABLE_US] && row[DRAWABLE_US] <= row[COMMIT_US]);
+        CHECK(row[COMMIT_US] <= now);
+        if (st->pfn_calibrate && shown[i] == HLING_SHOWN) {
+            committed++;
+            CHECK(row[COMMIT_US] <= row[GPU_START_US] + 50u && row[GPU_START_US] <= row[GPU_END_US] && row[GPU_END_US] <= now + 50u);
+        }
+        if (shown[i] == HLING_SHOWN && i + 2u < frames) CHECK(row[DISPLAY_US] > row[COMMIT_US] && row[PRESENT_RESULT] == PRESENT_TIMED);
+    }
+    CHECK(!st->pfn_calibrate || committed > 30u);
+    hling_destroy(st);
+}
+
 int main(int argc, char **argv) {
     const char *dir = argc > 1 ? argv[1] : "shaders";
     void *lib = dlopen("libvulkan.so.1", RTLD_NOW);
@@ -394,6 +450,7 @@ int main(int argc, char **argv) {
     stores_send_what_was_added();
     losses_end_in_a_whole_frame();
     effects_survive_resizing();
+    recorded_frames_keep_their_times();
     printf(failures ? "%d failures\n" : "gpu_test: ok\n", failures);
     return failures ? 1 : 0;
 }

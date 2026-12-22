@@ -70,11 +70,11 @@ Without a compositor the Linux host writes `chat_main.png`, `chat_picker_open.pn
 
 ## Interaction lab
 
-Press **⌥⇧⌘T** in Studio on macOS to capture the last five seconds, or
-**⌃⇧⌘T** to retrieve the most recent hitch over 50 ms. Open **Interaction lab**
-in the sidebar to review and copy the trace. The Studio web status bar opens
-a local viewer for comparing replays, inspecting dispatch and Metal timings,
-and exporting Perfetto traces. See the [iteration guide](docs/interaction-lab.md).
+Press **⌥⇧⌘T** in Studio on macOS, or **Ctrl+Alt+Shift+T** elsewhere, to
+capture the last five seconds. **⌃⇧⌘T** or **Ctrl+Alt+Shift+H** retrieves the
+most recent hitch over 50 ms. Open **Interaction lab** in the sidebar to review
+and copy the trace. The Studio web status bar opens a local viewer for
+comparing replays, inspecting dispatch and GPU timings, and exporting Perfetto traces. See the [iteration guide](docs/interaction-lab.md).
 
 ## Benchmarks
 

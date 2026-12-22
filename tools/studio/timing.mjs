@@ -1,5 +1,5 @@
 // The same decoder feeds Studio, CI summaries and Perfetto. Each row describes
-// one attempted frame. Only positive Metal timestamps count as presentations.
+// one attempted frame. Only positive display timestamps count as presentations.
 export const phases = ['Event queue', 'Dispatch', 'Update', 'Layout', 'Paint', 'Upload + acquire', 'Encode', 'Presentation'];
 export const fields = ['id','inputs','mask','input','poll','dispatch','update','layout','paint','acquire','commit','display','laidOut','painted','reused'];
 const metalFields = [...fields, 'scheduled','gpuStart','gpuEnd','kernelStart','kernelEnd',
@@ -17,7 +17,7 @@ const formats = new Map([
   ['hirsel.frame-trace.v5', [...v4Fields,'lastInput','views','glyphs','uploaded','wakeups','peakKib']]
 ]);
 export const presentationNames = ['Unavailable','Standard','Low latency','Live resize'];
-export const resultNames = ['No submission','Awaiting callback','Timestamp reported','No presentation time'];
+export const resultNames = ['No submission','Awaiting callback','Timestamp reported','No presentation time','Not observable'];
 export const isTrace = format => formats.has(format);
 
 export function readTrace(trace) {
@@ -37,7 +37,7 @@ export function readTrace(trace) {
         (metal && (row.slice(15,20).some(t => t > 5_000_000) || row[21] > 5_000_000 ||
           row[28] > 5_000_000 || row[30] > 4 || row[31] > 2 || row[32] > 3 ||
           (row.length >= 36 && (row[33] > 5_000_000 || row[34] > 5_000_000 ||
-            row[35] > 3 || (row[11] && row[35] !== 2))) ||
+            row[35] > 4 || (row[11] && row[35] !== 2))) ||
           (row.length === 42 && row[36] < lastInput + row[1]) || (row[31] && i !== trace.frames.length-1))))
       throw Error('Invalid frame sample');
     last = row[0];
@@ -169,12 +169,12 @@ export function perfetto(frames) {
     if (f.commit && f.transactionReady >= f.commit)
       interval('Resize transaction','Wait until scheduled',f.commit,f.transactionReady-f.commit,f);
     if (f.presentCallback)
-      interval('Metal callback',f.presentResult === 3 ? 'No presentation time' : 'Presentation callback',
+      interval('Presentation callback',f.presentResult === 3 ? 'No presentation time' : 'Presentation callback',
         f.presentCallback,0,f);
     if (f.scheduled && f.scheduled >= f.commit)
-      interval('Metal scheduling', 'Scheduled callback', f.scheduled, 0, f);
+      interval('Command scheduling', 'Scheduled callback', f.scheduled, 0, f);
     if (f.kernelStart && f.kernelEnd >= f.kernelStart)
-      interval('Metal driver', 'Kernel scheduling', f.kernelStart, f.kernelEnd-f.kernelStart, f);
+      interval('GPU driver', 'Kernel scheduling', f.kernelStart, f.kernelEnd-f.kernelStart, f);
     if (f.longestKind && f.longestStart && f.longestDuration && f.longestStart + f.longestDuration <= f.dispatch)
       interval('Longest dispatch step', detailNames[f.longestKind-1], f.longestStart, f.longestDuration, f);
     if (f.trigger) {

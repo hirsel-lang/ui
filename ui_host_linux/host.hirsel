@@ -62,6 +62,9 @@ const BUS_CHUNK: u64 = 8192
 
 pub const RING_CAP_EVENTS: u64 = 128
 
+// Room for what `win_native.presented` gives at a time.
+const SHOWN_WORDS: u64 = 80
+
 // The longest wait before a frame that did not reach the compositor is drawn again.
 const RETRY_MS: u32 = 16
 
@@ -83,6 +86,9 @@ pub opaque resource type LinuxWindow {
     pace: ui_core.motion.Pace,
     sublayer_buf: List[u32],
     io_buf: Bytes,
+    // The compositor says when a frame was on screen.
+    hears: bool,
+    shown_buf: List[u64],
     // The last frame did not reach the compositor.
     unshown: bool,
     focused: bool,
@@ -129,9 +135,9 @@ pub fn open_window(
     vert_spv: Bytes,
     frag_spv: Bytes,
 ) -> Result[LinuxWindow, HostError] waits {
-    // out_meta receives [wl_display_ptr, wl_surface_ptr, wake_fd, initial_scale_x120].
-    let mut meta: List[u64] = list.with_capacity(4)
-    list.fill(mut meta, 4, 0u64)
+    // out_meta receives [wl_display_ptr, wl_surface_ptr, wake_fd, initial_scale_x120, hears].
+    let mut meta: List[u64] = list.with_capacity(5)
+    list.fill(mut meta, 5, 0u64)
     let win_opt = win_native.open(win_cap, string.as_bytes(title), width, height, mut meta)
     let win = match win_opt {
         Some(w) => w,
@@ -196,6 +202,8 @@ pub fn open_window(
     let sublayer_buf: List[u32] = list.new()
     let mut io_buf: Bytes = list.with_capacity(4096)
     list.fill(mut io_buf, 4096, 0u8)
+    let mut shown_buf: List[u64] = list.with_capacity(SHOWN_WORDS)
+    list.fill(mut shown_buf, SHOWN_WORDS, 0u64)
 
     match LinuxWindow(
         win_cap: win_cap,
@@ -212,6 +220,8 @@ pub fn open_window(
         pace: ui_core.motion.pace_new(),
         sublayer_buf: take sublayer_buf,
         io_buf: take io_buf,
+        hears: meta[4] != 0,
+        shown_buf: take shown_buf,
         unshown: false,
         focused: true,
         chrome: ui_core.window.chrome_default(),
@@ -232,6 +242,8 @@ pub fn open_window(
                     gc,
                     take wh,
                     take gh,
+                    _,
+                    _,
                     _,
                     _,
                     _,
@@ -788,6 +800,16 @@ fn seconds_of(ms: u32) -> f64 noalloc {
     f / 1000.0
 }
 
+// Waits for input and says how many events came.
+fn poll(mut w: LinuxWindow, timeout_ms: u32) -> u64 waits {
+    let wait = if w.unshown && timeout_ms > RETRY_MS {
+        RETRY_MS
+    } else {
+        timeout_ms
+    }
+    int.widen(win_native.poll_events(w.win_cap, w.win, wait, mut w.ring_buf))
+}
+
 // Waits for input, tells `rr` the time and hands it what has happened by then. The root's
 // `now` is the time of the turn this begins.
 pub fn pump_into_root[Msg: plain](
@@ -796,123 +818,198 @@ pub fn pump_into_root[Msg: plain](
     clock: Clock,
     timeout_ms: u32,
 ) waits {
-    let wait = if w.unshown && timeout_ms > RETRY_MS {
-        RETRY_MS
-    } else {
-        timeout_ms
-    }
-    let count = win_native.poll_events(w.win_cap, w.win, wait, mut w.ring_buf)
-    let n: u64 = int.widen(count)
+    let n = poll(mut w, timeout_ms)
     let ns: f64 = float.from_int(host.mono_ns(clock))
     ui_core.root.tick(mut rr, ns / 1000000000.0)
-
     for i in 0 .. n {
-        let base = i * EVENT_WORDS
-        let kind = w.ring_buf[base]
-        let a0 = w.ring_buf[base + 1]
-        let a1 = w.ring_buf[base + 2]
-        let a2 = w.ring_buf[base + 3]
-        let a3 = w.ring_buf[base + 4]
-
-        if kind == EV_POINTER_MOVE {
-            let x = float.from_bits32(a0)
-            let y = float.from_bits32(a1)
-            ui_core.root.handle_pointer_event(mut rr, PointerMove(x: x, y: y))
-        } else if kind == EV_POINTER_DOWN {
-            let x = float.from_bits32(a0)
-            let y = float.from_bits32(a1)
-            ui_core.root.handle_pointer_event(
-                mut rr,
-                PointerDown(x: x, y: y, button: a2, mods: a3 & 0xff, clicks: a3 >> 8u32),
-            )
-        } else if kind == EV_POINTER_UP {
-            let x = float.from_bits32(a0)
-            let y = float.from_bits32(a1)
-            ui_core.root.handle_pointer_event(
-                mut rr,
-                PointerUp(x: x, y: y, button: a2, mods: a3 & 0xff),
-            )
-        } else if kind == EV_POINTER_WHEEL {
-            let x = float.from_bits32(a0)
-            let y = float.from_bits32(a1)
-            let dx = float.from_bits32(a2)
-            let dy = float.from_bits32(a3)
-            ui_core.root.set_held_mods(mut rr, w.ring_buf[base + 5])
-            ui_core.root.handle_pointer_event(mut rr, PointerWheel(x: x, y: y, dx: dx, dy: dy))
-            if w.ring_buf[base + 7] != 0 {
-                ui_core.motion.pace_add(mut w.pace, seconds_of(w.ring_buf[base + 6]), dx, dy)
-            }
-        } else if kind == EV_POINTER_LIFT {
-            let (vx, vy) = ui_core.motion.pace_let_go(mut w.pace, seconds_of(w.ring_buf[base + 6]))
-            // With Ctrl held the turns were a zoom, which ends with the fingers.
-            if w.ring_buf[base + 5] & ui_core.root.MOD_CTRL == 0 {
-                ui_core.root.handle_pointer_event(
-                    mut rr,
-                    PointerFling(
-                        x: float.from_bits32(a0),
-                        y: float.from_bits32(a1),
-                        vx: vx,
-                        vy: vy,
-                    ),
-                )
-            }
-        } else if kind == EV_POINTER_LEAVE {
-            ui_core.root.handle_pointer_event(mut rr, PointerLeave)
-        } else if kind == EV_KEY_DOWN {
-            ui_core.root.handle_key_event(mut rr, KeyDown(codepoint: a0, key_code: a1, mods: a2))
-        } else if kind == EV_KEY_UP {
-            ui_core.root.handle_key_event(mut rr, KeyUp(key_code: a1, mods: a2))
-        } else if kind == EV_RESIZE {
-            if a0 > 0 && a1 > 0 {
-                w.width = a0
-                w.height = a1
-                let wf: f32 = float.from_int(a0)
-                let hf: f32 = float.from_int(a1)
-                ui_core.root.set_viewport(mut rr, wf, hf, w.scale_factor)
-                fit_buffer(w)
-            }
-        } else if kind == EV_SCALE {
-            if a0 > 0 {
-                let s120: f32 = float.from_int(a0)
-                w.scale_factor = s120 / 120.0
-                let wf: f32 = float.from_int(w.width)
-                let hf: f32 = float.from_int(w.height)
-                ui_core.root.set_viewport(mut rr, wf, hf, w.scale_factor)
-                fit_buffer(w)
-            }
-        } else if kind == EV_FRAME_TICK {
-            rr.needs_redraw = true
-        } else if kind == EV_IME_PREEDIT {
-            let n_bytes = win_native.ime_take_text(w.win_cap, w.win, mut w.io_buf)
-            let preedit = bytes_prefix_to_string(w.io_buf, n_bytes)
-            ui_core.root.handle_ime_event(
-                mut rr,
-                ImePreedit(
-                    text: take preedit,
-                    cursor_start: int.widen(a1),
-                    cursor_end: int.widen(a2),
-                ),
-            )
-        } else if kind == EV_IME_COMMIT {
-            let n_bytes = win_native.ime_take_text(w.win_cap, w.win, mut w.io_buf)
-            let committed = bytes_prefix_to_string(w.io_buf, n_bytes)
-            ui_core.root.handle_ime_event(mut rr, ImeCommit(text: take committed))
-        } else if kind == EV_FOCUS {
-            w.focused = a0 != 0
-            ui_core.root.handle_window_focus(mut rr, w.focused)
-        } else if kind == EV_WINDOW_STATE {
-            w
-                .chrome = ui_core.window.chrome_from_event(
-                a0,
-                float.from_bits32(a1),
-                float.from_bits32(a2),
-                float.from_bits32(a3),
-            )
-        } else if kind == EV_CLOSE_REQ {
-            w.should_close = true
-        }
+        dispatch(mut w, mut rr, i)
     }
-    // The buses are read on every pass: EV_WAKE_SOURCE only ends the wait for them.
+    deliver(mut w, mut rr)
+}
+
+// The same wait for an app that has the interaction lab: it hands the root the events itself, with
+// `dispatch` and then `deliver`. The first call opens the recorder, which owns a bounded
+// five-second history and only writes it down on request.
+pub fn poll_traced(mut w: LinuxWindow, timeout_ms: u32) -> u64 waits {
+    let n = poll(mut w, timeout_ms)
+    let shown: u64 = int.widen(win_native.presented(w.win_cap, w.win, mut w.shown_buf))
+    let hears = if w.hears {
+        1u32
+    } else {
+        0u32
+    }
+    gpu_native.trace_shown(w.gpu_cap, w.gpu, w.shown_buf, shown)
+    gpu_native.trace_begin(w.gpu_cap, w.gpu, w.ring_buf, n, hears)
+    n
+}
+
+const TRACE_CHORD: u32 = ui_core.root.MOD_CTRL | ui_core.root.MOD_ALT | ui_core.root.MOD_SHIFT
+
+fn chord(w: LinuxWindow, i: u64, key: u32) -> bool noalloc {
+    let base = i * EVENT_WORDS
+    w.ring_buf[base] == EV_KEY_DOWN
+        && w.ring_buf[base + 2] == key
+        && w.ring_buf[base + 3] == TRACE_CHORD
+        && w.ring_buf[base + 4] == 0
+}
+
+// Ctrl+Alt+Shift+T asks for the last five seconds.
+pub fn trace_requested(w: LinuxWindow, i: u64) -> bool noalloc {
+    chord(w, i, 84)
+}
+
+// Ctrl+Alt+Shift+H asks for the last frame that took too long.
+pub fn hitch_requested(w: LinuxWindow, i: u64) -> bool noalloc {
+    chord(w, i, 72)
+}
+
+// Switch the active dispatch timer. trace_dispatch closes the final span.
+pub const TRACE_ROUTING: u32 = 1
+
+pub const TRACE_ACTIONS: u32 = 2
+
+pub const TRACE_RECONCILE: u32 = 3
+
+pub const TRACE_HOST: u32 = 4
+
+pub fn trace_detail(w: LinuxWindow, kind: u32) {
+    gpu_native.trace_detail(w.gpu_cap, w.gpu, kind)
+}
+
+pub fn trace_dispatch(w: LinuxWindow) {
+    gpu_native.trace_mark(w.gpu_cap, w.gpu, 5, 0, 0, 0)
+}
+
+pub fn trace_update(w: LinuxWindow) {
+    gpu_native.trace_mark(w.gpu_cap, w.gpu, 6, 0, 0, 0)
+}
+
+pub fn trace_layout(w: LinuxWindow) {
+    gpu_native.trace_mark(w.gpu_cap, w.gpu, 7, 0, 0, 0)
+}
+
+// The capture as JSON, or nothing when there is no frame to show.
+pub fn trace_snapshot(w: LinuxWindow) -> String {
+    read_snapshot(w, 0)
+}
+
+pub fn hitch_snapshot(w: LinuxWindow) -> String {
+    read_snapshot(w, 1)
+}
+
+fn read_snapshot(w: LinuxWindow, frozen: u32) -> String {
+    let mut buf: Bytes = list.with_capacity(262144)
+    list.fill(mut buf, 262144, 0u8)
+    let n = gpu_native.trace_read(w.gpu_cap, w.gpu, mut buf, frozen)
+    bytes_prefix_to_string(buf, n)
+}
+
+// Hands `rr` one event of the last poll.
+pub fn dispatch[Msg: plain](
+    mut w: LinuxWindow,
+    mut rr: ui_core.root.RenderRoot[Msg],
+    i: u64,
+) waits {
+    let base = i * EVENT_WORDS
+    let kind = w.ring_buf[base]
+    let a0 = w.ring_buf[base + 1]
+    let a1 = w.ring_buf[base + 2]
+    let a2 = w.ring_buf[base + 3]
+    let a3 = w.ring_buf[base + 4]
+
+    if kind == EV_POINTER_MOVE {
+        let x = float.from_bits32(a0)
+        let y = float.from_bits32(a1)
+        ui_core.root.handle_pointer_event(mut rr, PointerMove(x: x, y: y))
+    } else if kind == EV_POINTER_DOWN {
+        let x = float.from_bits32(a0)
+        let y = float.from_bits32(a1)
+        ui_core.root.handle_pointer_event(
+            mut rr,
+            PointerDown(x: x, y: y, button: a2, mods: a3 & 0xff, clicks: a3 >> 8u32),
+        )
+    } else if kind == EV_POINTER_UP {
+        let x = float.from_bits32(a0)
+        let y = float.from_bits32(a1)
+        ui_core.root.handle_pointer_event(
+            mut rr,
+            PointerUp(x: x, y: y, button: a2, mods: a3 & 0xff),
+        )
+    } else if kind == EV_POINTER_WHEEL {
+        let x = float.from_bits32(a0)
+        let y = float.from_bits32(a1)
+        let dx = float.from_bits32(a2)
+        let dy = float.from_bits32(a3)
+        ui_core.root.set_held_mods(mut rr, w.ring_buf[base + 5])
+        ui_core.root.handle_pointer_event(mut rr, PointerWheel(x: x, y: y, dx: dx, dy: dy))
+        if w.ring_buf[base + 7] != 0 {
+            ui_core.motion.pace_add(mut w.pace, seconds_of(w.ring_buf[base + 6]), dx, dy)
+        }
+    } else if kind == EV_POINTER_LIFT {
+        let (vx, vy) = ui_core.motion.pace_let_go(mut w.pace, seconds_of(w.ring_buf[base + 6]))
+        // With Ctrl held the turns were a zoom, which ends with the fingers.
+        if w.ring_buf[base + 5] & ui_core.root.MOD_CTRL == 0 {
+            ui_core.root.handle_pointer_event(
+                mut rr,
+                PointerFling(x: float.from_bits32(a0), y: float.from_bits32(a1), vx: vx, vy: vy),
+            )
+        }
+    } else if kind == EV_POINTER_LEAVE {
+        ui_core.root.handle_pointer_event(mut rr, PointerLeave)
+    } else if kind == EV_KEY_DOWN {
+        ui_core.root.handle_key_event(mut rr, KeyDown(codepoint: a0, key_code: a1, mods: a2))
+    } else if kind == EV_KEY_UP {
+        ui_core.root.handle_key_event(mut rr, KeyUp(key_code: a1, mods: a2))
+    } else if kind == EV_RESIZE {
+        if a0 > 0 && a1 > 0 {
+            w.width = a0
+            w.height = a1
+            let wf: f32 = float.from_int(a0)
+            let hf: f32 = float.from_int(a1)
+            ui_core.root.set_viewport(mut rr, wf, hf, w.scale_factor)
+            fit_buffer(w)
+        }
+    } else if kind == EV_SCALE {
+        if a0 > 0 {
+            let s120: f32 = float.from_int(a0)
+            w.scale_factor = s120 / 120.0
+            let wf: f32 = float.from_int(w.width)
+            let hf: f32 = float.from_int(w.height)
+            ui_core.root.set_viewport(mut rr, wf, hf, w.scale_factor)
+            fit_buffer(w)
+        }
+    } else if kind == EV_FRAME_TICK {
+        rr.needs_redraw = true
+    } else if kind == EV_IME_PREEDIT {
+        let n_bytes = win_native.ime_take_text(w.win_cap, w.win, mut w.io_buf)
+        let preedit = bytes_prefix_to_string(w.io_buf, n_bytes)
+        ui_core.root.handle_ime_event(
+            mut rr,
+            ImePreedit(text: take preedit, cursor_start: int.widen(a1), cursor_end: int.widen(a2)),
+        )
+    } else if kind == EV_IME_COMMIT {
+        let n_bytes = win_native.ime_take_text(w.win_cap, w.win, mut w.io_buf)
+        let committed = bytes_prefix_to_string(w.io_buf, n_bytes)
+        ui_core.root.handle_ime_event(mut rr, ImeCommit(text: take committed))
+    } else if kind == EV_FOCUS {
+        w.focused = a0 != 0
+        ui_core.root.handle_window_focus(mut rr, w.focused)
+    } else if kind == EV_WINDOW_STATE {
+        w
+            .chrome = ui_core.window.chrome_from_event(
+            a0,
+            float.from_bits32(a1),
+            float.from_bits32(a2),
+            float.from_bits32(a3),
+        )
+    } else if kind == EV_CLOSE_REQ {
+        w.should_close = true
+    }
+}
+
+// Hands `rr` what came over the buses. They are read on every pass: EV_WAKE_SOURCE only ends the
+// wait for them.
+pub fn deliver[Msg: plain](mut w: LinuxWindow, mut rr: ui_core.root.RenderRoot[Msg]) waits {
     notify_deliver(mut w, mut rr)
     look_deliver(mut w, mut rr)
     let was = access_fd(w.access)
@@ -959,6 +1056,20 @@ pub fn present_root[Msg](
         return Ok(false)
     }
     ui_core.root.redraw(mut rr)
+    gpu_native.trace_mark(
+        w.gpu_cap,
+        w.gpu,
+        8,
+        rr.stats.layout_nodes,
+        rr.stats.painted_nodes,
+        rr.stats.reused_fragments,
+    )
+    gpu_native.trace_work(
+        w.gpu_cap,
+        w.gpu,
+        rr.stats.view_calls,
+        rr.fonts.shaped - rr.stats.shaped_before,
+    )
 
     let outlines = gpu_native.upload_outlines(w.gpu_cap, w.gpu, rr.fonts.outlines.texels)
     if outlines != 0 {
@@ -1019,6 +1130,15 @@ pub fn present_root[Msg](
     }
     let bg_rgba = (r8 << 24) | (g8 << 16) | (b8 << 8) | a8
 
+    let frame = gpu_native.trace_next(w.gpu_cap, w.gpu)
+    if frame != 0 {
+        let again = if w.unshown {
+            1u32
+        } else {
+            0u32
+        }
+        win_native.expect_presented(w.win_cap, w.win, frame, again)
+    }
     let rc = gpu_native.submit_frame(
         w.gpu_cap,
         w.gpu,

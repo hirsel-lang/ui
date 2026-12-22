@@ -349,7 +349,33 @@ static const struct wl_interface xdg_activation_token_v1_iface = {
 
 // libwayland's own interfaces live in its shared library, so their addresses are known only
 // at run time: a static table naming one would need an absolute relocation.
+static const struct wl_interface wp_presentation_feedback_iface;
+static const struct wl_interface *wp_presentation_feedback_types[] = { NULL, &wp_presentation_feedback_iface };
+static const struct wl_message wp_presentation_requests[] = {
+    { "destroy", "", xdg_types_none },
+    { "feedback", "on", wp_presentation_feedback_types },
+};
+static const struct wl_message wp_presentation_events[] = {
+    { "clock_id", "u", xdg_types_none },
+};
+static const struct wl_interface wp_presentation_iface = {
+    "wp_presentation", 1, 2, wp_presentation_requests, 1, wp_presentation_events
+};
+static const struct wl_interface *wp_feedback_types[7];
+static const struct wl_message wp_feedback_events[] = {
+    { "sync_output", "o", wp_feedback_types },
+    { "presented", "uuuuuuu", &wp_feedback_types[0] },
+    { "discarded", "", xdg_types_none },
+};
+static const struct wl_interface wp_presentation_feedback_iface = {
+    "wp_presentation_feedback", 1, 0, NULL, 3, wp_feedback_events
+};
+#define WP_PRESENTATION_FEEDBACK 1u
+#define WP_FEEDBACK_HW_COMPLETION 4u
+
 static void bind_wayland_types(void) {
+    wp_presentation_feedback_types[0] = &wl_surface_interface;
+    wp_feedback_types[0] = &wl_output_interface;
     xdg_wm_base_get_xdg_surface_types[1] = &wl_surface_interface;
     wp_frac_mgr_get_types[1] = &wl_surface_interface;
     wp_cursor_mgr_get_ptr_types[1] = &wl_pointer_interface;
@@ -427,6 +453,17 @@ enum {
 
 #define EXTRA_FDS 3u
 
+// Frames whose showing is asked about at a time, and the words of an answer (hlinw_presented).
+#define MAX_FEEDBACK 16u
+#define SHOWN_WORDS 5u
+
+// A frame the compositor was asked to tell about. No proxy: a free slot.
+typedef struct {
+    struct wl_proxy *proxy;
+    uint64_t frame;
+    void *win;
+} Feedback;
+
 typedef struct {
     uint32_t layer_id;
     struct wl_proxy *surface;
@@ -460,6 +497,7 @@ typedef struct {
     struct wl_proxy *frame_cb;
     struct wl_proxy *deco_mgr;
     struct wl_proxy *deco;
+    struct wl_proxy *presentation;
 
     struct xkb_context *xkb_ctx;
     struct xkb_keymap *xkb_keymap;
@@ -538,6 +576,14 @@ typedef struct {
     uint32_t ring_head;
     uint32_t ring_count;
 
+    Feedback feedback[MAX_FEEDBACK];
+    uint64_t expected; // the frame last asked about
+    uint32_t presentation_clock;
+    uint64_t shown[MAX_FEEDBACK * SHOWN_WORDS];
+    uint32_t shown_count;
+    // The last frame that the display timed: when, and at which refresh.
+    uint64_t vblank_ns, vblank_seq, period_us;
+
     SublayerSlot sublayers[MAX_SUBLAYERS];
     uint32_t sublayer_count;
 
@@ -565,6 +611,11 @@ static void push_event(LinuxWinState *st, uint32_t kind, uint32_t a0, uint32_t a
     dst[6] = 0;
     dst[7] = 0;
     st->ring_count += 1u;
+}
+
+// Gives the record last pushed the compositor's time of the event.
+static void note_time(LinuxWinState *st, uint32_t ms) {
+    st->ring[((st->ring_head + st->ring_count - 1u) % RING_CAP) * EV_WORDS + 6u] = ms;
 }
 
 // --- Wayland listeners ---
@@ -762,12 +813,13 @@ static void on_ptr_leave(void *data, struct wl_proxy *p, uint32_t serial, struct
     push_event(st, EV_POINTER_LEAVE, 0, 0, 0, 0);
 }
 static void on_ptr_motion(void *data, struct wl_proxy *p, uint32_t t, int32_t sx, int32_t sy) {
-    (void)p; (void)t;
+    (void)p;
     LinuxWinState *st = (LinuxWinState *)data;
     st->pointer_x = (float)sx / 256.0f;
     st->pointer_y = (float)sy / 256.0f;
     update_resize_edge(st);
     push_event(st, EV_POINTER_MOVE, f32_bits(st->pointer_x), f32_bits(st->pointer_y), 0, 0);
+    note_time(st, t);
 }
 static void on_ptr_button(void *data, struct wl_proxy *p, uint32_t serial, uint32_t t, uint32_t btn, uint32_t state) {
     (void)p;
@@ -797,9 +849,11 @@ static void on_ptr_button(void *data, struct wl_proxy *p, uint32_t serial, uint3
         st->click_y = st->pointer_y;
         // Pointer events carry the held modifiers in the low byte of a3 and, for a press, the click count above it.
         push_event(st, EV_POINTER_DOWN, f32_bits(st->pointer_x), f32_bits(st->pointer_y), mapped, st->mods | (st->click_count << 8));
+        note_time(st, t);
         return;
     }
     push_event(st, EV_POINTER_UP, f32_bits(st->pointer_x), f32_bits(st->pointer_y), mapped, st->mods);
+    note_time(st, t);
 }
 
 #define AXIS_SOURCE_NONE 0xffffffffu
@@ -987,7 +1041,7 @@ static uint32_t text_codepoint(LinuxWinState *st, uint32_t cp) {
 }
 
 static void on_kbd_key(void *data, struct wl_proxy *k, uint32_t s, uint32_t t, uint32_t key, uint32_t state) {
-    (void)k; (void)t;
+    (void)k;
     LinuxWinState *st = (LinuxWinState *)data;
     st->last_serial = s;
     uint32_t cp = 0;
@@ -1018,6 +1072,7 @@ static void on_kbd_key(void *data, struct wl_proxy *k, uint32_t s, uint32_t t, u
         st->repeat_key = 0u;
     }
     push_event(st, state ? EV_KEY_DOWN : EV_KEY_UP, text_codepoint(st, cp), core_key_code(st, xkb_key, sym), st->mods, 0);
+    note_time(st, t);
 }
 
 // Synthesizes the key presses of a held key that are due. Returns the milliseconds until the
@@ -1031,7 +1086,8 @@ static int pump_key_repeat(LinuxWinState *st) {
         uint32_t xkb_key = st->repeat_key + 8u;
         uint32_t sym = xkb_state_key_get_one_sym(st->xkb_state, xkb_key);
         uint32_t cp = xkb_state_key_get_utf32(st->xkb_state, xkb_key);
-        push_event(st, EV_KEY_DOWN, text_codepoint(st, cp), core_key_code(st, xkb_key, sym), st->mods, 0);
+        push_event(st, EV_KEY_DOWN, text_codepoint(st, cp), core_key_code(st, xkb_key, sym), st->mods, 1);
+        note_time(st, (uint32_t)st->repeat_next_ms);
         // A pump that fell behind does not replay the repeats it missed.
         st->repeat_next_ms += interval;
         if (st->repeat_next_ms <= now) st->repeat_next_ms = now + interval;
@@ -1236,6 +1292,65 @@ static void (*seat_listener[])(void) = {
     (void (*)(void))on_seat_name,
 };
 
+static void on_presentation_clock(void *data, struct wl_proxy *p, uint32_t clock) {
+    (void)p;
+    ((LinuxWinState *)data)->presentation_clock = clock;
+}
+static void (*presentation_listener[])(void) = { (void (*)(void))on_presentation_clock };
+
+// Keeps what became of the frame for hlinw_presented. `display_us` is 0 when nobody can say when
+// it was on screen, or it never was.
+static void feedback_done(Feedback *asked, uint64_t display_us, uint32_t refresh_ns) {
+    LinuxWinState *st = (LinuxWinState *)asked->win;
+    wl_proxy_destroy(asked->proxy);
+    asked->proxy = NULL;
+    if (st->shown_count == MAX_FEEDBACK) {
+        st->shown_count -= 1u;
+        memmove(st->shown, st->shown + SHOWN_WORDS, st->shown_count * SHOWN_WORDS * sizeof(uint64_t));
+    }
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    uint64_t *out = &st->shown[st->shown_count * SHOWN_WORDS];
+    out[0] = asked->frame;
+    out[1] = display_us;
+    out[2] = (uint64_t)now.tv_sec * 1000000u + (uint64_t)now.tv_nsec / 1000u;
+    out[3] = st->period_us;
+    out[4] = refresh_ns / 1000u;
+    st->shown_count += 1u;
+}
+static void on_feedback_output(void *data, struct wl_proxy *f, struct wl_proxy *output) { (void)data; (void)f; (void)output; }
+static void on_feedback_presented(
+    void *data, struct wl_proxy *f,
+    uint32_t sec_hi, uint32_t sec_lo, uint32_t nsec, uint32_t refresh, uint32_t seq_hi, uint32_t seq_lo, uint32_t flags)
+{
+    (void)f;
+    Feedback *asked = (Feedback *)data;
+    LinuxWinState *st = (LinuxWinState *)asked->win;
+    uint64_t ns = (((uint64_t)sec_hi << 32) | sec_lo) * 1000000000u + nsec;
+    uint64_t seq = ((uint64_t)seq_hi << 32) | seq_lo;
+    // A compositor that shows its picture in a window, or to nobody, says when it drew. That is
+    // not when the frame was seen.
+    int timed = st->presentation_clock == (uint32_t)CLOCK_MONOTONIC && (flags & WP_FEEDBACK_HW_COMPLETION);
+    if (!timed) {
+        st->vblank_seq = st->period_us = 0u;
+    } else {
+        st->period_us = st->vblank_seq && seq > st->vblank_seq && ns > st->vblank_ns
+            ? (ns - st->vblank_ns) / (seq - st->vblank_seq) / 1000u : 0u;
+        st->vblank_seq = seq;
+        st->vblank_ns = ns;
+    }
+    feedback_done(asked, timed ? ns / 1000u : 0u, refresh);
+}
+static void on_feedback_discarded(void *data, struct wl_proxy *f) {
+    (void)f;
+    feedback_done((Feedback *)data, 0u, 0u);
+}
+static void (*feedback_listener[])(void) = {
+    (void (*)(void))on_feedback_output,
+    (void (*)(void))on_feedback_presented,
+    (void (*)(void))on_feedback_discarded,
+};
+
 static void on_registry_global(void *data, struct wl_proxy *reg, uint32_t name, const char *iface, uint32_t ver) {
     LinuxWinState *st = (LinuxWinState *)data;
     if (strcmp(iface, "wl_compositor") == 0 && !st->compositor) {
@@ -1264,6 +1379,9 @@ static void on_registry_global(void *data, struct wl_proxy *reg, uint32_t name, 
         st->deco_mgr = wl_proxy_marshal_flags(reg, 0u, &zxdg_decoration_manager_v1_iface, 1u, 0u, name, "zxdg_decoration_manager_v1", 1u, NULL);
     } else if (strcmp(iface, "xdg_activation_v1") == 0 && !st->activation) {
         st->activation = wl_proxy_marshal_flags(reg, 0u, &xdg_activation_v1_iface, 1u, 0u, name, "xdg_activation_v1", 1u, NULL);
+    } else if (strcmp(iface, "wp_presentation") == 0 && !st->presentation) {
+        st->presentation = wl_proxy_marshal_flags(reg, 0u, &wp_presentation_iface, 1u, 0u, name, "wp_presentation", 1u, NULL);
+        if (st->presentation) wl_proxy_add_listener(st->presentation, presentation_listener, st);
     } else if (strcmp(iface, "zwp_text_input_manager_v3") == 0 && !st->ti_mgr) {
         st->ti_mgr = wl_proxy_marshal_flags(reg, 0u, &zwp_text_input_manager_v3_iface, 1u, 0u, name, "zwp_text_input_manager_v3", 1u, NULL);
     }
@@ -1411,11 +1529,12 @@ void *hlinw_open(
     wl_proxy_marshal_flags(st->surface, 6u, NULL, wl_proxy_get_version(st->surface), 0u);
     wl_display_roundtrip(st->display);
 
-    if (out_meta_ptr && out_meta_len >= 4u) {
+    if (out_meta_ptr && out_meta_len >= 5u) {
         out_meta_ptr[0] = (uint64_t)(uintptr_t)st->display;
         out_meta_ptr[1] = (uint64_t)(uintptr_t)st->surface;
         out_meta_ptr[2] = (uint64_t)(uint32_t)st->wake_fd;
         out_meta_ptr[3] = (uint64_t)st->scale_x120;
+        out_meta_ptr[4] = st->presentation ? 1u : 0u;
     }
     return st;
 }
@@ -1427,6 +1546,10 @@ void hlinw_close(void *win) {
         if (st->sublayers[i].subsurface) wl_proxy_destroy(st->sublayers[i].subsurface);
         if (st->sublayers[i].surface) wl_proxy_destroy(st->sublayers[i].surface);
     }
+    for (uint32_t i = 0; i < MAX_FEEDBACK; i++) {
+        if (st->feedback[i].proxy) wl_proxy_destroy(st->feedback[i].proxy);
+    }
+    if (st->presentation) wl_proxy_destroy(st->presentation);
     if (st->frame_cb) wl_proxy_destroy(st->frame_cb);
     if (st->deco) wl_proxy_destroy(st->deco);
     if (st->deco_mgr) wl_proxy_destroy(st->deco_mgr);
@@ -1532,6 +1655,41 @@ uint32_t hlinw_poll_events(void *win, uint32_t timeout_ms, uint32_t *ring_out_pt
         emitted += 1u;
     }
     return emitted;
+}
+
+// Asks when the frame about to be committed is on screen. With `again` the frame asked about before
+// never was committed, and its question goes with this one. A compositor that stopped answering
+// loses the oldest question.
+void hlinw_expect_presented(void *win, uint64_t frame, uint32_t again) {
+    LinuxWinState *st = (LinuxWinState *)win;
+    if (!st || !st->presentation) return;
+    Feedback *slot = &st->feedback[0];
+    for (uint32_t i = 0; i < MAX_FEEDBACK; i++) {
+        Feedback *f = &st->feedback[i];
+        if (again && f->proxy && f->frame == st->expected) {
+            f->frame = st->expected = frame;
+            return;
+        }
+        if (slot->proxy && (!f->proxy || f->frame < slot->frame)) slot = f;
+    }
+    if (slot->proxy) wl_proxy_destroy(slot->proxy);
+    slot->proxy = wl_proxy_marshal_flags(
+        st->presentation, WP_PRESENTATION_FEEDBACK, &wp_presentation_feedback_iface, 1u, 0u, st->surface, NULL);
+    slot->frame = st->expected = frame;
+    slot->win = st;
+    if (slot->proxy) wl_proxy_add_listener(slot->proxy, feedback_listener, slot);
+}
+
+// Takes the answers since the last call, 5 words each: the frame, when it was on screen (or 0),
+// when this window heard, and the display's measured and nominal refresh periods (or 0), all in
+// microseconds of CLOCK_MONOTONIC.
+uint32_t hlinw_presented(void *win, uint64_t *out_ptr, uint64_t out_len) {
+    LinuxWinState *st = (LinuxWinState *)win;
+    if (!st || out_len < sizeof(st->shown) / sizeof(st->shown[0])) return 0u;
+    uint32_t count = st->shown_count;
+    memcpy(out_ptr, st->shown, count * SHOWN_WORDS * sizeof(uint64_t));
+    st->shown_count = 0u;
+    return count;
 }
 
 void hlinw_set_title(void *win, const uint8_t *title_ptr, uint64_t title_len) {

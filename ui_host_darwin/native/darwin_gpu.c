@@ -16,7 +16,7 @@
 #include <string.h>
 
 #include "../../native/instance_runs.h"
-#include "frame_trace.h"
+#include "../../hosts/frame_trace.h"
 #include "hdarg_abi.h"
 #include "uber_metal_src.h"
 
@@ -661,8 +661,7 @@ void *hdarg_create(
     return st;
 }
 
-// Only the traced pump enables this. A draw without a preceding poll can
-// occur on startup, and polls with no draw consume no history slots.
+// Only the traced pump enables this.
 void hdarg_trace_begin(void *gpu, const uint32_t *events, uint64_t words, uint64_t count, uint64_t refresh) {
     DarwinGpuState *st = gpu;
     if (!st || count > words / 8) return;
@@ -670,40 +669,18 @@ void hdarg_trace_begin(void *gpu, const uint32_t *events, uint64_t words, uint64
         st->trace = trace_new(st->uploaded_bytes);
         if (!st->trace) return;
     }
-    trace_freeze(st->trace);
-    st->trace->detail_kind = st->trace->capturing = 0;
-    st->trace->wakeups++;
-    uint64_t *row = st->trace->pending;
-    memset(row, 0, TRACE_FIELDS * sizeof(uint64_t));
-    row[POLL_US] = trace_us();
-    row[REFRESH_US] = (uint32_t)refresh;
-    row[NOMINAL_US] = refresh >> 32;
+    trace_begin(st->trace);
+    st->trace->pending[REFRESH_US] = (uint32_t)refresh;
+    st->trace->pending[NOMINAL_US] = refresh >> 32;
     for (uint64_t i = 0; i < count; ++i) {
         const uint32_t *ev = events + 8 * i;
-        // Include timed resize notifications. Ignore startup geometry,
-        // key releases and display-link ticks.
-        uint64_t when = ((uint64_t)ev[7] << 32) | ev[6];
-        if (!((ev[0] >= 1 && ev[0] <= 6) || (ev[0] == 8 && when) ||
-              ev[0] == 13 || ev[0] == 14)) continue;
-        if (when && when <= row[POLL_US] && (!row[INPUT_US] || when < row[INPUT_US]))
-            row[INPUT_US] = when;
-        row[INPUT_MASK] |= 1ull << ev[0];
-        row[INPUT_COUNT]++;
-        st->trace->inputs++;
+        trace_input(st->trace, ev[0], ((uint64_t)ev[7] << 32) | ev[6]);
     }
 }
 
 void hdarg_trace_mark(void *gpu, uint32_t phase, uint64_t layout, uint64_t paint, uint64_t reuse) {
     DarwinGpuState *st = gpu;
-    if (!st || !st->trace || phase < DISPATCH_US || phase > PAINT_US) return;
-    uint64_t *row = st->trace->pending;
-    row[phase] = trace_us();
-    if (phase == DISPATCH_US) trace_detail(st->trace, 0, row[phase]);
-    if (phase == PAINT_US) {
-        row[LAYOUT_NODES] = layout;
-        row[PAINT_NODES] = paint;
-        row[REUSED_NODES] = reuse;
-    }
+    if (st && st->trace) trace_mark(st->trace, phase, layout, paint, reuse);
 }
 
 void hdarg_trace_work(void *gpu, uint64_t views, uint64_t glyphs) {
@@ -923,7 +900,6 @@ int32_t hdarg_submit_frame(
     }
     FrameTrace *history = st->trace;
     TimingSlot *slot = trace_frame(history, st->uploaded_bytes);
-    uint64_t start = slot && !history->capturing ? trace_start(slot->row) : 0;
     if (slot) slot->row[ACQUIRE_START_US] = trace_us();
     id drawable = MSG0(id, st->layer, SEL_("nextDrawable"));
     // A timeout still has a measured acquisition duration. COMMIT_US remains
@@ -933,14 +909,14 @@ int32_t hdarg_submit_frame(
     if (!cmd) {
         put_back(st->frames_out, copy);
         // Preserve a slow acquisition, without manufacturing a submit.
-        if (slot) trace_detect(history, slot->row[SEQ], start, trace_us());
+        if (slot) trace_detect(history, slot->row[SEQ], slot->start, trace_us());
         objc_autoreleasePoolPop(pool);
         return NOT_SHOWN;
     }
     if (slot) {
         // A callback can outlive the window. It holds the trace, never the
         // DarwinGpuState or drawable. No waiting on the UI or GPU queue.
-        uint64_t seq = slot->row[SEQ];
+        uint64_t seq = slot->row[SEQ], start = slot->start;
         atomic_fetch_add_explicit(&history->refs, 3, memory_order_relaxed);
         void (^scheduled)(id) = ^(id buffer) {
             (void)buffer;
@@ -994,7 +970,7 @@ int32_t hdarg_submit_frame(
     if (transaction) {
         // Live resize: the window pump is suspended inside AppKit's resize step, waiting for this
         // frame. Render it now and leave the present to the pump (see hdarg_take_pending_drawable).
-        trace_commit(history, slot, start);
+        trace_commit(history, slot);
         MSG0(void, cmd, SEL_("commit"));
         MSG0(void, cmd, SEL_("waitUntilScheduled"));
         if (slot) slot->row[TRANSACTION_READY_US] = trace_us();
@@ -1003,7 +979,7 @@ int32_t hdarg_submit_frame(
         if (stale) MSG0(void, (id)stale, SEL_("release"));
     } else {
         MSG1(void, cmd, SEL_("presentDrawable:"), id, drawable);
-        trace_commit(history, slot, start);
+        trace_commit(history, slot);
         MSG0(void, cmd, SEL_("commit"));
     }
 

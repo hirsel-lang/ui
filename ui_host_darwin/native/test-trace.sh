@@ -8,7 +8,7 @@ esac
 root="$(cd "$(dirname "$0")/.." && pwd)"
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
-xcrun clang -Wall -Werror "$root/native/frame_trace_test.c" -o "$stage/recorder-test"
+xcrun clang -Wall -Werror "$root/../hosts/frame_trace_test.c" -o "$stage/recorder-test"
 "$stage/recorder-test"
 for part in win gpu; do
     "${HIRSEL:-hirsel}" inspect "$root" --foreign-header "local/ui_host_darwin@0/${part}_native" > "$stage/$part.h"

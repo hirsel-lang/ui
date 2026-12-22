@@ -1,4 +1,8 @@
-// Deterministic tests for the flight recorder, independent of AppKit and VSync.
+// Deterministic tests for the flight recorder, independent of a window and VSync:
+//
+//   cc -Wall -Wextra -o out/frame_trace_test hosts/frame_trace_test.c && out/frame_trace_test
+#undef NDEBUG
+#define _GNU_SOURCE
 #include <assert.h>
 #include "frame_trace.h"
 
@@ -66,13 +70,13 @@ int main(void) {
     assert(!trace_dump(t, bytes, sizeof(bytes), 0));
     t->pending[POLL_US] = trace_us();
     s = trace_frame(t, 900);
-    trace_commit(t, s, 0);
+    trace_commit(t, s);
     assert(s->row[IN_FLIGHT] == 1 && trace_dump(t, bytes, sizeof(bytes), 0) > 2);
     assert(t->frozen_seq == seq);
     assert(!trace_input_pending(t, s->row[COMMIT_US]+1, 20000));
     t->pending[INPUT_COUNT] = 1;
     s = trace_frame(t, 900);
-    trace_commit(t, s, 0);
+    trace_commit(t, s);
     uint64_t at = s->row[COMMIT_US]+10;
     assert(trace_publish(&s->callback, s->row[SEQ], at));
     assert(trace_input_pending(t, at, 20000));
@@ -80,6 +84,29 @@ int main(void) {
     assert(!trace_input_pending(t, at, 20000));
     trace_resolve(s, s->row);
     assert(!s->row[DISPLAY_US] && s->row[PRESENT_RESULT] == 3 && s->row[PRESENT_CALLBACK_US] == at);
+    // The oldest time of a poll's input counts. What came without one, or claims to be from the
+    // future, is an input all the same, but window geometry without one is not.
+    trace_begin(t);
+    uint64_t poll = t->pending[POLL_US], known = t->inputs;
+    trace_input(t, 1, poll - 200);
+    trace_input(t, 6, poll - 900);
+    trace_input(t, 4, 0);
+    trace_input(t, 2, poll + 1);
+    trace_input(t, 7, poll - 5000);
+    trace_input(t, 8, 0);
+    assert(t->pending[INPUT_US] == poll - 900 && t->pending[INPUT_COUNT] == 4);
+    assert(t->pending[INPUT_MASK] == (1u << 1 | 1u << 6 | 1u << 4 | 1u << 2) && t->inputs == known + 4);
+    trace_input(t, 8, poll - 1000);
+    assert(t->pending[INPUT_US] == poll - 1000 && t->pending[INPUT_COUNT] == 5);
+    // Without anything that tells, no frame is said to be on screen or about to be.
+    t->unseen = 1;
+    s = trace_frame(t, 900);
+    trace_commit(t, s);
+    trace_resolve(s, s->row);
+    assert(!s->row[DISPLAY_US] && s->row[PRESENT_RESULT] == PRESENT_UNSEEN);
+    s = trace_frame(t, 900);
+    trace_resolve(s, s->row);
+    assert(s->row[PRESENT_RESULT] == PRESENT_NONE);
     trace_release(t);
     return 0;
 }

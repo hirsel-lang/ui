@@ -390,10 +390,41 @@ pub fn main(
 
     while !ui_host_linux.host.should_close(win) {
         let wait = ui_core.app.wait_ms(sess, animating, dirty)
-        ui_host_linux.host.pump_into_root(mut win, mut sess.root, clock, wait)
+        let n = ui_host_linux.host.poll_traced(mut win, wait)
+        ui_core.root.reset_stats(mut sess.root)
+        let now_ns: f64 = float.from_int(host.mono_ns(clock))
+        ui_core.root.tick(mut sess.root, now_ns / 1000000000.0)
+        let mut capture = false
+        let mut hitch = false
+        for i in 0 .. n {
+            if ui_host_linux.host.hitch_requested(win, i) {
+                hitch = true
+            } else if ui_host_linux.host.trace_requested(win, i) {
+                capture = true
+            } else {
+                ui_host_linux.host.trace_detail(win, ui_host_linux.host.TRACE_ROUTING)
+                ui_host_linux.host.dispatch(mut win, mut sess.root, i)
+            }
+        }
+        ui_host_linux.host.trace_detail(win, ui_host_linux.host.TRACE_HOST)
+        ui_host_linux.host.deliver(mut win, mut sess.root)
+        ui_host_linux.host.trace_dispatch(win)
         workbench_app.app.set_clock(mut st, sess.root.now)
         let mut changed = workbench_app.app.tick(mut st) || dirty || sess.root.view_due
         dirty = false
+        if capture || hitch {
+            let rows = if hitch {
+                ui_host_linux.host.hitch_snapshot(win)
+            } else {
+                ui_host_linux.host.trace_snapshot(win)
+            }
+            if hitch && rows == "" {
+                workbench_app.app.no_hitch(mut st)
+            } else {
+                workbench_app.app.record_trace(mut st, mut live, take rows)
+            }
+            changed = true
+        }
         let sigs = ui_core.root.drain_signals(mut sess.root)
         for take s in take sigs {
             match workbench_app.app.on_signal(mut sess.root, mut st, live, take s) {
@@ -426,12 +457,13 @@ pub fn main(
             changed = true
         }
 
+        ui_host_linux.host.trace_update(win)
         if changed {
             let anim = workbench_app.app.animate(mut sess.root, st)
             let v = workbench_app.app.render(mut sess.root.tree.regions, st, fonts, live, anim)
             ui_core.app.set_view(mut sess, fonts.mono, take v)
         }
-        ui_core.root.reset_stats(mut sess.root)
+        ui_host_linux.host.trace_layout(win)
         let bg_now = if st.light {
             ui_core.geom.hex(0xEFF1F5)
         } else {

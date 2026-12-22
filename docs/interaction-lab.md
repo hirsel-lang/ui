@@ -1,14 +1,15 @@
 # Interaction lab
 
 Use a replay to reproduce a state change. Use a frame trace to find the slow
-stage on a real Mac. The two formats stay separate so a timing capture never
+stage on real hardware. The two formats stay separate so a timing capture never
 needs to contain what somebody typed.
 
 ## Catch a hitch
 
-In Studio on macOS, use **⌥⇧⌘T** to capture the last five seconds when an
-interaction feels wrong. Use **⌃⇧⌘T** to retrieve the latest frame that took
-more than 50 ms, even if it happened minutes ago. Each capture holds up to
+In Studio, use **⌥⇧⌘T** on macOS or **Ctrl+Alt+Shift+T** elsewhere to capture
+the last five seconds when an interaction feels wrong. Use **⌃⇧⌘T** or
+**Ctrl+Alt+Shift+H** to retrieve the latest frame that took more than 50 ms,
+even if it happened minutes ago. Each capture holds up to
 640 frames. The provisional threshold starts at the earliest timed input,
 or at poll return for a frame with no timed input. Time spent asleep in the
 event pump is excluded for those frames.
@@ -106,16 +107,17 @@ Opt in with `poll_traced`, consume `trace_requested` and `hitch_requested`,
 and dispatch the other indices once in order. Call `trace_detail` when
 switching between `TRACE_ROUTING`, `TRACE_ACTIONS`, `TRACE_RECONCILE` and
 `TRACE_HOST`. Call `trace_dispatch`, `trace_update` and `trace_layout` at the
-corresponding boundaries. The normal presentation path attaches Metal
-callbacks. Only request `trace_snapshot` or `hitch_snapshot` in response to
+corresponding boundaries. The normal presentation path attaches the
+callbacks of Metal, or of Vulkan and Wayland. On Linux, call `deliver` once
+after the last `dispatch`. Only request `trace_snapshot` or `hitch_snapshot` in response to
 the user's shortcut. Both return the whole capture as JSON, or an empty string
 when there is no frame to show. Call `root.reset_stats` once per turn so that the
 counts are of that turn. Apps using `pump_into_root` do not allocate a recorder.
 
 A v5 capture is `{"format":"hirsel.frame-trace.v5","window":1,"origin":0,"frames":[]}`.
 `window` numbers the traced windows of one process. `origin` is the uptime in
-microseconds at time 0, the clock of Metal and AppKit events, so captures of two
-windows line up in Perfetto. Each row contains 42 unsigned integers. Readers also
+microseconds at time 0, so captures of two windows line up in Perfetto. It is
+the clock of Metal and AppKit events on macOS and `CLOCK_MONOTONIC` on Linux. Each row contains 42 unsigned integers. Readers also
 accept v4 files with 36 columns, v3 with 33, v2 with 32 and v1 with the first 15.
 
 | Index | Meaning |
@@ -124,7 +126,7 @@ accept v4 files with 36 columns, v3 with 33, v2 with 32 and v1 with the first 15
 | 1–2 | Input count and bit mask of event kinds from the [host protocol](../hosts/PROTOCOL.md) |
 | 3–4 | Earliest timed input in this poll and end of poll |
 | 5–8 | End of dispatch, update, layout and CPU paint |
-| 9–11 | Return from drawable acquisition, command buffer about to submit, Metal display time |
+| 9–11 | Return from drawable acquisition, command buffer about to submit, reported display time |
 | 12–14 | Layout nodes, painted nodes and reused fragments |
 | 15 | Arrival of the scheduled callback |
 | 16–17 | GPU start and end reported by the completed command buffer |
@@ -135,15 +137,42 @@ accept v4 files with 36 columns, v3 with 33, v2 with 32 and v1 with the first 15
 | 24–27 | Total µs in event routing, actions and focus, mid-poll layout, host signals |
 | 28–30 | Longest dispatch step's start, duration in µs and kind (1–4 in the same order, 0 if absent) |
 | 31 | Trigger on final frozen row (1 crossed by CPU, 2 crossed by presentation, 0 otherwise) |
-| 32 | Metal presentation mode at submission (0 unavailable, 1 standard, 2 low latency, 3 synchronized resize) |
+| 32 | Presentation mode at submission (0 unavailable, 1 standard, 2 low latency, 3 synchronized resize) |
 | 33 | Time the CPU returned from `waitUntilScheduled` for a resize transaction |
-| 34 | Time the Metal presentation callback arrived |
-| 35 | Presentation result (0 no submission, 1 awaiting callback, 2 timestamp reported, 3 callback without a presentation time) |
+| 34 | Time the presentation callback arrived |
+| 35 | Presentation result (0 no submission, 1 awaiting callback, 2 timestamp reported, 3 callback without a presentation time, 4 nothing can report one) |
 | 36 | Number of the last input the recorder saw, counted from 1. The inputs of this frame are the last ones up to it |
 | 37–38 | View calls and glyphs shaped in this turn |
 | 39 | Bytes of instances, outlines and images written for the GPU since the frame before |
 | 40 | Polls that returned since the frame before, including this one |
 | 41 | Peak resident memory of the process in KiB |
+
+## What Linux can and cannot time
+
+The Linux recorder writes the same rows. Vulkan calls the drawable a swapchain
+image. GPU start and end are timestamp queries around the scene, brought to
+`CLOCK_MONOTONIC` with calibrated timestamps. They are 0 on a driver without
+`VK_KHR_calibrated_timestamps` or its EXT form. Columns 15, 18, 19 and 33
+stay 0 because Vulkan reports no such steps. Mode 1 is the FIFO swapchain
+and mode 2 any other.
+
+A display time comes from the compositor through `wp_presentation`. It counts
+only when the compositor runs on `CLOCK_MONOTONIC` and says that the display
+hardware reported the completion. A compositor that itself draws into a window,
+or to nothing, does not, and its frames get result 3. Without `wp_presentation`
+every submitted frame gets result 4.
+
+Wayland gives input in milliseconds of a clock it does not name. An event
+whose time is not within the last five seconds of `CLOCK_MONOTONIC` counts
+as an untimed input. Whole milliseconds make the event queue up to 1 ms longer
+than it was.
+
+`hosts/frame_trace_test.c` checks the ring, the frozen history and late
+callbacks. `ui_host_linux/native/gpu_test.c` checks that each row keeps its
+own input, submission, GPU and display times through lost surfaces and devices.
+Neither measures the latency of a display.
+
+## Presentation on macOS
 
 Standard uses display synchronization. An app can call
 `ui_host_darwin.host.set_low_latency(window, true)` on its initial thread
@@ -180,7 +209,7 @@ display times contribute to latency percentiles. Several inputs can share one fr
 coordinates, window titles and pixels are absent.
 
 **GPU queue** spans commit to GPU start. **GPU execution** and **Display wait**
-run from GPU start to end and from GPU end to Metal's reported presentation.
+run from GPU start to end and from GPU end to the reported presentation.
 These three intervals partition the time after submission. A scheduled callback
 can arrive late and driver work can overlap other phases, so neither is added
 to those intervals. Without usable GPU timestamps, the viewer shows a single

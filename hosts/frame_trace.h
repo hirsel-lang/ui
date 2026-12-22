@@ -1,5 +1,6 @@
-// Optional, per-window flight recorder. Only sequence-tagged atomic values
-// cross threads. No event payload, device identity, text or pixels enter the log.
+// The optional, per-window flight recorder of the native hosts. Only sequence-tagged atomic
+// values cross threads. No event payload, device identity, text or pixels enter the log.
+// ui_host_web/web/frame_trace.js keeps the same rules in a page.
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -34,7 +35,12 @@ typedef struct {
     uint64_t row[TRACE_FIELDS];
     _Atomic uint64_t display, callback;
     _Atomic uint64_t command[5];
+    // When the frame's turn began to matter to somebody, or 0 for one that must not be a hitch.
+    uint64_t start;
 } TimingSlot;
+
+// What a frame's PRESENT_RESULT says.
+enum { PRESENT_NONE, PRESENT_AWAITED, PRESENT_TIMED, PRESENT_UNTIMED, PRESENT_UNSEEN };
 
 typedef struct {
     _Atomic unsigned refs, in_flight;
@@ -46,13 +52,21 @@ typedef struct {
     uint64_t pending[TRACE_FIELDS];
     uint64_t detail_start;
     unsigned detail_kind, capturing;
+    // Nothing tells this host when a frame is on screen.
+    unsigned unseen;
     TimingSlot slots[TRACE_SLOTS];
     uint64_t frozen[TRACE_SLOTS][TRACE_FIELDS];
     uint64_t frozen_seq, frozen_count;
 } FrameTrace;
 
+// The clock of the platform's input events and presentation times.
 static uint64_t trace_us(void) {
+#ifdef __APPLE__
     return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000u;
+#else
+    struct timespec now;
+    return clock_gettime(CLOCK_MONOTONIC, &now) ? 0 : (uint64_t)now.tv_sec * 1000000u + (uint64_t)now.tv_nsec / 1000u;
+#endif
 }
 
 // Starts with one reference. The window number tells the captures of one process apart.
@@ -68,7 +82,12 @@ static FrameTrace *trace_new(uint64_t uploaded) {
 
 static uint64_t trace_peak_kib(void) {
     struct rusage used;
-    return getrusage(RUSAGE_SELF, &used) ? 0 : (uint64_t)used.ru_maxrss / 1024u;
+    if (getrusage(RUSAGE_SELF, &used)) return 0;
+#ifdef __APPLE__
+    return (uint64_t)used.ru_maxrss / 1024u;
+#else
+    return (uint64_t)used.ru_maxrss;
+#endif
 }
 
 static void trace_release(FrameTrace *t) {
@@ -91,14 +110,16 @@ static void trace_resolve(TimingSlot *slot, uint64_t *row) {
     int pending = display == ~row[SEQ];
     row[DISPLAY_US] = pending ? 0 : display;
     row[PRESENT_CALLBACK_US] = pending ? 0 : trace_value(&slot->callback, row[SEQ]);
-    row[PRESENT_RESULT] = !row[COMMIT_US] ? 0 : pending ? 1 : display ? 2 : 3;
+    if (!row[COMMIT_US]) row[PRESENT_RESULT] = PRESENT_NONE;
+    else if (row[PRESENT_RESULT] != PRESENT_UNSEEN)
+        row[PRESENT_RESULT] = pending ? PRESENT_AWAITED : display ? PRESENT_TIMED : PRESENT_UNTIMED;
     for (unsigned i = 0; i < 5; ++i)
         row[SCHEDULED_US+i] = trace_value(&slot->command[i], row[SEQ]);
 }
 
 // Only defer animation-only work. The next input always gets its own
 // frame, and an occluded window cannot suppress animation indefinitely.
-static int trace_input_pending(FrameTrace *t, uint64_t now, uint32_t limit_us) {
+static inline int trace_input_pending(FrameTrace *t, uint64_t now, uint32_t limit_us) {
     if (!t || !t->frames) return 0;
     TimingSlot *s = &t->slots[(t->frames - 1) % TRACE_SLOTS];
     uint64_t commit = s->row[COMMIT_US];
@@ -135,6 +156,27 @@ static void trace_freeze(FrameTrace *t) {
     last[TRIGGER] = !last[COMMIT_US] || last[COMMIT_US] > trace_start(last) + TRACE_HITCH_US ? 1 : 2;
 }
 
+// A turn starts when its poll returns. A draw without a preceding poll can occur on startup, and
+// polls with no draw consume no history slots.
+static void trace_begin(FrameTrace *t) {
+    trace_freeze(t);
+    t->detail_kind = t->capturing = 0;
+    t->wakeups++;
+    memset(t->pending, 0, sizeof(t->pending));
+    t->pending[POLL_US] = trace_us();
+}
+
+// One event of the poll. `when` is 0 for one that says no time. Startup geometry is one of those
+// and does not count, nor do key releases and frame ticks.
+static void trace_input(FrameTrace *t, uint32_t kind, uint64_t when) {
+    if (!((kind >= 1 && kind <= 6) || (kind == 8 && when) || kind == 13 || kind == 14)) return;
+    uint64_t *row = t->pending;
+    if (when && when <= row[POLL_US] && (!row[INPUT_US] || when < row[INPUT_US])) row[INPUT_US] = when;
+    row[INPUT_MASK] |= 1ull << kind;
+    row[INPUT_COUNT]++;
+    t->inputs++;
+}
+
 static TimingSlot *trace_frame(FrameTrace *t, uint64_t uploaded) {
     if (!t) return NULL;
     trace_freeze(t);
@@ -151,6 +193,8 @@ static TimingSlot *trace_frame(FrameTrace *t, uint64_t uploaded) {
     slot->row[UPLOAD_BYTES] = uploaded - t->uploaded;
     slot->row[WAKEUPS] = t->wakeups;
     slot->row[PEAK_KIB] = trace_peak_kib();
+    // The turn that writes a capture down is slow because of it.
+    slot->start = t->capturing ? 0 : trace_start(slot->row);
     t->uploaded = uploaded;
     t->wakeups = 0;
     atomic_store(&slot->display, ~t->frames);
@@ -159,11 +203,12 @@ static TimingSlot *trace_frame(FrameTrace *t, uint64_t uploaded) {
     return slot;
 }
 
-static void trace_commit(FrameTrace *t, TimingSlot *slot, uint64_t start) {
+static void trace_commit(FrameTrace *t, TimingSlot *slot) {
     if (!slot) return;
     slot->row[IN_FLIGHT] = atomic_fetch_add(&t->in_flight, 1) + 1;
     slot->row[COMMIT_US] = trace_us();
-    trace_detect(t, slot->row[SEQ], start, slot->row[COMMIT_US]);
+    if (t->unseen) slot->row[PRESENT_RESULT] = PRESENT_UNSEEN;
+    trace_detect(t, slot->row[SEQ], slot->start, slot->row[COMMIT_US]);
 }
 
 // Each transition closes the preceding span. Sums may be discontiguous,
@@ -181,6 +226,19 @@ static void trace_detail(FrameTrace *t, unsigned kind, uint64_t now) {
     }
     t->detail_kind = kind <= 4 ? kind : 0;
     t->detail_start = now;
+}
+
+// The end of dispatch, update, layout or paint.
+static inline void trace_mark(FrameTrace *t, unsigned phase, uint64_t layout, uint64_t paint, uint64_t reuse) {
+    if (phase < DISPATCH_US || phase > PAINT_US) return;
+    uint64_t *row = t->pending;
+    row[phase] = trace_us();
+    if (phase == DISPATCH_US) trace_detail(t, 0, row[phase]);
+    if (phase == PAINT_US) {
+        row[LAYOUT_NODES] = layout;
+        row[PAINT_NODES] = paint;
+        row[REUSED_NODES] = reuse;
+    }
 }
 
 static int trace_stamp(unsigned j) {

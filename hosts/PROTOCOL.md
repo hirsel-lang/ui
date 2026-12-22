@@ -15,7 +15,7 @@ The native hosts (`ui_host_darwin`, `ui_host_linux`) separate window and GPU ope
 
 ## 8-word (`32 B`) scalar event record
 
-Word `0` is the tag, words `1`..`4` are `a0`..`a3`, word `5` carries wheel modifiers, gesture flags or the end of an IME replacement range. On macOS words `6` and `7` carry the low and high halves of the event uptime in microseconds, or zero when unavailable. The [interaction lab](../docs/interaction-lab.md) retains timings and event categories only. Positions and sizes are logical pixels with the origin at the top left of the content. The web host (`ui_host_web/protocol.hirsel`) carries the same events as typed `WebEvent` values, with the same key codes, buttons, modifier bits and click counts. It has no FrameTick, CloseRequest, Focus or WindowState event, its resize carries the scale factor, its IME events carry their text, and clipboard text arrives as an `EvPaste` event.
+Word `0` is the tag, words `1`..`4` are `a0`..`a3`, word `5` carries wheel modifiers, gesture flags or the end of an IME replacement range. On macOS words `6` and `7` carry the low and high halves of the event uptime in microseconds, or zero when unavailable. On Linux word `6` carries the compositor's time of a pointer, wheel or key event in milliseconds. The [interaction lab](../docs/interaction-lab.md) retains timings and event categories only. Positions and sizes are logical pixels with the origin at the top left of the content. The web host (`ui_host_web/protocol.hirsel`) carries the same events as typed `WebEvent` values, with the same key codes, buttons, modifier bits and click counts. It has no FrameTick, CloseRequest, Focus or WindowState event, its resize carries the scale factor, its IME events carry their text, and clipboard text arrives as an `EvPaste` event.
 
 | Tag | Event | `a0` | `a1` | `a2` | `a3` |
 |---|---|---|---|---|---|
@@ -24,7 +24,7 @@ Word `0` is the tag, words `1`..`4` are `a0`..`a3`, word `5` carries wheel modif
 | `3` | PointerUp | `x` | `y` | button | modifiers |
 | `4` | PointerWheel | `x` | `y` | `dx` (`f32` bits) | `dy` |
 | `5` | PointerLeave | | | | |
-| `6` | KeyDown | text codepoint, or `0` | key code | modifiers | auto-repeat on macOS |
+| `6` | KeyDown | text codepoint, or `0` | key code | modifiers | auto-repeat |
 | `7` | KeyUp | | key code | modifiers | |
 | `8` | Resize | width (`u32`) | height | | |
 | `9` | Scale | scale factor times 120 (`u32`) | | | |
