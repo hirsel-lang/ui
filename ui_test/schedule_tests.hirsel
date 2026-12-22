@@ -1,0 +1,683 @@
+// A page used while answers, input-method text and frame completions arrive late is, at every
+// step where no button is held, the page built from nothing in the same state. The schedule is
+// drawn from two scripted streams, what the person does and how late everything else is, so a
+// failure shrinks to the shortest schedule that shows it.
+
+type Cmd = Save(u64) | Veiled
+
+type Row {
+    key: u64,
+    rev: u64,
+}
+
+// Something that comes later than what caused it.
+type Late =
+    Stored(document: u64, text: String, revision: u64)
+    | Saved(u64)
+    | Removed(u64)
+    | Composed(String)
+    | Pasted(String)
+    | FrameDone
+
+type Mail {
+    due: u64,
+    late: Late,
+}
+
+type Fault: key = Healthy | StaleUpdate | LostCompletion
+
+type App {
+    rows: List[Row],
+    made: u64,
+    // Of each document: the text and revision that came back, and the last the field sent.
+    stored: List[String],
+    seen: List[u64],
+    sent: List[String],
+    newest: List[u64],
+    document: u64,
+    field: bool,
+    veil: u64,
+    slop: u64,
+    nudge: u64,
+    menu: bool,
+    dragged: Option[u64],
+    dragged_by: f32,
+}
+
+type Host {
+    now: u64,
+    mail: List[Mail],
+    held: bool,
+    drawing: bool,
+    wanted: bool,
+    shown: List[u32],
+}
+
+const DOCUMENTS: u64 = 2
+
+const STEPS: u64 = 32
+
+const KINDS: u64 = 20
+
+const FRAME_MS: u64 = 16
+
+const DRAWS: u64 = 96
+
+const CHOICES: u64 = 128
+
+fn same_cmd(a: Cmd, b: Cmd) -> bool {
+    match (a, b) {
+        (Save(x), Save(y)) => x == y,
+        (Veiled, Veiled) => true,
+        _ => false,
+    }
+}
+
+fn app_new() -> App {
+    let mut rows: List[Row] = list.new()
+    for key in 1u64 .. 7 {
+        list.push(mut rows, Row(key: key, rev: 0))
+    }
+    App(
+        rows: take rows,
+        made: 6,
+        stored: ["", "draft"],
+        seen: [0, 0],
+        sent: ["", "draft"],
+        newest: [0, 0],
+        document: 0,
+        field: true,
+        veil: 0,
+        slop: 0,
+        nudge: 0,
+        menu: false,
+        dragged: None,
+        dragged_by: 0.0,
+    )
+}
+
+fn row_at(a: App, key: u64) -> Option[u64] noalloc {
+    for i in 0 .. list.len(a.rows) {
+        if a.rows[i].key == key {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn tint(n: u64) -> ui_core.geom.Color {
+    let hues: List[u32] = [0x313244, 0x89B4FA, 0xF38BA8, 0xA6E3A1]
+    ui_core.geom.hex(hues[n % 4])
+}
+
+fn part(name: String) -> u64 {
+    ui_core.vnode.key_str(name)
+}
+
+fn label(take text: String) -> ui_core.vnode.Element[Cmd] {
+    ui_core.vnode.text_v(take text, [FontSize(10.0)])
+}
+
+// `settled`: the field is told the last text it sent rather than the last one stored.
+fn page(a: App, settled: bool) -> ui_core.vnode.Element[Cmd] {
+    let nudge: f32 = float.from_int(a.nudge) / 3.0f32
+    let mut rows: List[ui_core.vnode.Element[Cmd]] = list.new()
+    for r in a.rows {
+        let mut looks: List[
+            ui_core.style.StyleOp,
+        ] = [
+            H(15.0 + nudge),
+            Bg(tint(r.key + r.rev)),
+            Draggable,
+            HitSlop(x: 0.0, y: float.from_int(a.slop) * 2.5),
+        ]
+        if a.dragged == Some(r.key) {
+            list.push(mut looks, Offset(x: 0.0, y: a.dragged_by))
+            list.push(mut looks, Raise)
+        }
+        list.push(
+            mut rows,
+            ui_core.vnode.clickable(
+                ui_core.vnode.key_indexed("row", r.key),
+                looks,
+                [Bg(tint(r.key + 1))],
+                Save(r.key),
+                [label("row \(r.key) \(r.rev)")],
+            ),
+        )
+    }
+    let port = ui_core.vnode.scroll_free(
+        part("port"),
+        [W(120.0), H(56.0 + nudge), Radius(5.0)],
+        ui_core.vnode.col([AlignItems(AlignStretch), Gap(2.0)], take rows),
+    )
+    let thumb: ui_core.vnode.Element[
+        Cmd,
+    ] = ui_core.vnode.keyed_box(
+        part("thumb"),
+        [W(5.0), H(14.0), Bg(tint(2)), ThumbOf(scroll: part("port"), horizontal: false)],
+        [],
+    )
+    let track: ui_core.vnode.Element[
+        Cmd,
+    ] = ui_core.vnode.keyed_box(part("track"), [Col, H(56.0)], [take thumb])
+    // A strip over the rows, and on it a button of its own.
+    let mut strip: List[
+        ui_core.style.StyleOp,
+    ] = [W(110.0), H(26.0), Offset(x: nudge, y: 0.0 - 44.0)]
+    match a.veil {
+        0 => {},
+        1 => list.push(mut strip, NoPointerSelf),
+        2 => list.push(mut strip, NoPointer),
+        _ => list.push(mut strip, BlockMouse),
+    }
+    let veil = ui_core.vnode.keyed_box(
+        part("veil"),
+        strip,
+        [
+            ui_core.vnode.clickable(
+                part("on veil"),
+                [W(34.0), H(12.0), Bg(tint(1))],
+                [Bg(tint(3))],
+                Veiled,
+                [label("veil")],
+            ),
+        ],
+    )
+    let mut parts: List[ui_core.vnode.Element[Cmd]] = list.new()
+    list.push(mut parts, ui_core.vnode.row([Gap(3.0), Shrink(1.0)], [take port, take track]))
+    list.push(mut parts, take veil)
+    if a.field {
+        let (text, revision) = if settled {
+            (string.from(a.sent[a.document]), a.newest[a.document])
+        } else {
+            (string.from(a.stored[a.document]), a.seen[a.document])
+        }
+        list.push(
+            mut parts,
+            ui_core.vnode.edits_document(
+                ui_core.vnode.text_input(
+                    part("field"),
+                    take text,
+                    "Say something",
+                    [W(130.0), H(20.0), Pad(2.0), FontSize(11.0), Offset(x: 0.0, y: 0.0 - 22.0)],
+                    [Border(width: 1.0, color: tint(1))],
+                    None,
+                ),
+                a.document + 1,
+                Some(revision),
+            ),
+        )
+    }
+    if a.menu {
+        let mut place = ui_core.vnode.spec_inline(AnchorTopLeft, AnchorTopLeft, 40.0, 20.0)
+        place.layer = LayerTop
+        list.push(
+            mut parts,
+            ui_core.vnode.overlay(
+                part("menu"),
+                place,
+                [],
+                ui_core.vnode.clickable(
+                    part("in menu"),
+                    [W(50.0), H(18.0), Bg(tint(3))],
+                    [Bg(tint(0))],
+                    Veiled,
+                    [label("menu")],
+                ),
+            ),
+        )
+    }
+    ui_core.vnode.keyed_box(part("page"), [Col, Gap(4.0), Pad(5.0 + nudge)], take parts)
+}
+
+fn post(mut h: Host, mut late_by: std.sim.world.Plan, take late: Late) {
+    let after = (std.sim.world.pick(mut late_by, 6) + 1) * 11
+    list.push(mut h.mail, Mail(due: h.now + after, late: take late))
+}
+
+fn next_mail(mut h: Host) -> Option[Late] {
+    let mut first: Option[u64] = None
+    for i in 0 .. list.len(h.mail) {
+        if h.mail[i].due <= h.now {
+            match first {
+                Some(at) => {
+                    if h.mail[i].due < h.mail[at].due {
+                        first = Some(i)
+                    }
+                },
+                None => {
+                    first = Some(i)
+                },
+            }
+        }
+    }
+    let Some(at) = first else {
+        return None
+    }
+    let Mail(late: take late, ..) = list.remove(mut h.mail, at)
+    Some(take late)
+}
+
+// Hands the app what the root says happened. A drag is told of from its press to one end.
+fn hear(
+    mut rr: ui_core.root.RenderRoot[Cmd],
+    mut a: App,
+    mut h: Host,
+    mut late_by: std.sim.world.Plan,
+) -> Result[(), String] {
+    for take sig in ui_core.root.drain_signals(mut rr) {
+        match take sig {
+            SigAction(Save(key)) => post(mut h, mut late_by, Saved(key)),
+            SigTextChanged(value: take value, revision, ..) => {
+                a.sent[a.document] = string.from(value)
+                a.newest[a.document] = revision
+                post(
+                    mut h,
+                    mut late_by,
+                    Stored(document: a.document, text: take value, revision: revision),
+                )
+            },
+            SigPointerDrag(d) => {
+                let mut held: Option[u64] = None
+                for r in a.rows {
+                    if ui_core.vnode.key_indexed("row", r.key) == d.key {
+                        held = Some(r.key)
+                    }
+                }
+                match a.dragged {
+                    None => {
+                        a.dragged = Some(option.unwrap_or(held, 0))
+                        a.dragged_by = 0.0
+                    },
+                    Some(was) => {
+                        if option.is_some(held) && held != Some(was) {
+                            return Error("a drag of row \(was) went on to another row")
+                        }
+                        a.dragged_by += d.dy
+                    },
+                }
+            },
+            SigPointerDragEnd(cancelled, ..) => {
+                let Some(key) = a.dragged else {
+                    return Error("a drag ended twice")
+                }
+                a.dragged = None
+                if !cancelled {
+                    if let Some(at) = row_at(a, key) {
+                        let row = list.remove(mut a.rows, at)
+                        list.insert(mut a.rows, 0, take row)
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    Ok(())
+}
+
+fn receive(
+    mut rr: ui_core.root.RenderRoot[Cmd],
+    mut a: App,
+    mut h: Host,
+    fault: Fault,
+    take late: Late,
+) {
+    match take late {
+        Stored(document, text: take text, revision) => {
+            if revision > a.seen[document] {
+                a.stored[document] = take text
+                a.seen[document] = revision
+            }
+        },
+        Saved(key) => {
+            if let Some(at) = row_at(a, key) {
+                a.rows[at].rev += 1
+            }
+        },
+        Removed(key) => {
+            if let Some(at) = row_at(a, key) {
+                let _ = list.remove(mut a.rows, at)
+            }
+        },
+        Composed(take text) => {
+            ui_core.root.handle_ime_event(mut rr, ImeCommit(text: take text))
+        },
+        Pasted(take text) => ui_core.root.handle_paste(mut rr, text),
+        FrameDone => {
+            if fault != LostCompletion {
+                h.drawing = false
+            }
+        },
+    }
+}
+
+fn point(mut user: std.sim.world.Plan, rr: ui_core.root.RenderRoot[Cmd]) -> (f32, f32) {
+    let x: f32 = float.from_int(std.sim.world.pick(mut user, 32))
+    let y: f32 = float.from_int(std.sim.world.pick(mut user, 32))
+    (rr.viewport.w * x / 32.0 + 0.5, rr.viewport.h * y / 32.0 + 0.5)
+}
+
+fn key(mut rr: ui_core.root.RenderRoot[Cmd], codepoint: u32, key_code: u32) {
+    ui_core.root.handle_key_event(
+        mut rr,
+        KeyDown(codepoint: codepoint, key_code: key_code, mods: 0),
+    )
+}
+
+fn act(
+    mut rr: ui_core.root.RenderRoot[Cmd],
+    mut a: App,
+    mut h: Host,
+    mut user: std.sim.world.Plan,
+    mut late_by: std.sim.world.Plan,
+) -> String {
+    let button = ui_core.root.BUTTON_PRIMARY
+    match std.sim.world.pick(mut user, KINDS) {
+        0 => "wait",
+        1 | 2 => {
+            let (x, y) = point(mut user, rr)
+            ui_core.root.handle_pointer_event(mut rr, PointerMove(x: x, y: y))
+            "move \(x) \(y)"
+        },
+        // The one button goes down and up in turn.
+        3 | 4 | 5 | 6 => {
+            if h.held {
+                h.held = false
+                let p = rr.mouse_pos
+                ui_core.root.handle_pointer_event(
+                    mut rr,
+                    PointerUp(x: p.x, y: p.y, button: button, mods: 0),
+                )
+                return "release"
+            }
+            h.held = true
+            let (x, y) = point(mut user, rr)
+            let clicks: u32 = 1 + int.narrow(std.sim.world.pick(mut user, 3))
+            ui_core.root.handle_pointer_event(
+                mut rr,
+                PointerDown(x: x, y: y, button: button, mods: 0, clicks: clicks),
+            )
+            "press \(x) \(y) \(clicks)"
+        },
+        7 => {
+            let dy: f32 = 20.0f32 - float.from_int(std.sim.world.pick(mut user, 41))
+            ui_core.root.handle_pointer_event(
+                mut rr,
+                PointerWheel(x: 40.0, y: 30.0, dx: 0.0, dy: dy),
+            )
+            "wheel \(dy)"
+        },
+        8 => {
+            h.held = false
+            ui_core.root.handle_pointer_event(mut rr, PointerLeave)
+            "leave"
+        },
+        9 => {
+            let _ = ui_core.root.focus_key(mut rr, part("field"))
+            "focus the field"
+        },
+        10 => {
+            match std.sim.world.pick(mut user, 4) {
+                0 => key(mut rr, 0, ui_core.root.KEY_TAB),
+                1 => key(mut rr, 0, ui_core.root.KEY_ESCAPE),
+                2 => key(mut rr, 0, ui_core.root.KEY_BACKSPACE),
+                _ => key(mut rr, 0, ui_core.root.KEY_HOME),
+            }
+            "key"
+        },
+        11 => {
+            ui_core.root.handle_ime_event(
+                mut rr,
+                ImePreedit(text: "に", cursor_start: 3, cursor_end: 3),
+            )
+            "compose"
+        },
+        12 => {
+            if std.sim.world.pick(mut user, 2) == 0 {
+                post(mut h, mut late_by, Composed("日本"))
+                "commit"
+            } else {
+                post(mut h, mut late_by, Pasted("pasted"))
+                "paste"
+            }
+        },
+        13 => {
+            let focused = std.sim.world.pick(mut user, 2) == 1
+            h.held = h.held && (focused || !rr.window_focused)
+            ui_core.root.handle_window_focus(mut rr, focused)
+            "window focus \(focused)"
+        },
+        14 => {
+            let widths: List[f32] = [200.0, 151.0, 200.0, 233.3]
+            let heights: List[f32] = [130.0, 130.0, 88.5, 160.0]
+            let scales: List[f32] = [1.0, 2.0, 1.5, 1.25]
+            let size = std.sim.world.pick(mut user, 4)
+            let scale = std.sim.world.pick(mut user, 4)
+            ui_core.root.set_viewport(mut rr, widths[size], heights[size], scales[scale])
+            "resize \(widths[size]) at \(scales[scale])"
+        },
+        15 => {
+            let at = std.sim.world.pick(mut user, list.len(a.rows) + 1)
+            if at < list.len(a.rows) && std.sim.world.pick(mut user, 2) == 0 {
+                let gone = a.rows[at].key
+                post(mut h, mut late_by, Removed(gone))
+                "remove row \(gone) later"
+            } else {
+                a.made += 1
+                list.insert(mut a.rows, at, Row(key: a.made, rev: 0))
+                "insert at \(at)"
+            }
+        },
+        16 => {
+            let n = list.len(a.rows)
+            if n > 1 {
+                let row = list.remove(mut a.rows, std.sim.world.pick(mut user, n))
+                list.insert(mut a.rows, std.sim.world.pick(mut user, n), take row)
+            }
+            "reorder"
+        },
+        17 => {
+            a.veil = std.sim.world.pick(mut user, 4)
+            a.slop = std.sim.world.pick(mut user, 3)
+            "veil \(a.veil) slop \(a.slop)"
+        },
+        18 => {
+            a.nudge = std.sim.world.pick(mut user, 5)
+            "nudge \(a.nudge)"
+        },
+        _ => {
+            match std.sim.world.pick(mut user, 3) {
+                0 => {
+                    a.document = (a.document + 1) % DOCUMENTS
+                },
+                1 => {
+                    a.field = !a.field
+                },
+                _ => {
+                    a.menu = !a.menu
+                },
+            }
+            "document \(a.document) field \(a.field) menu \(a.menu)"
+        },
+    }
+}
+
+// The host draws when it is asked to and the frame before is done.
+fn present(mut rr: ui_core.root.RenderRoot[Cmd], mut h: Host, mut late_by: std.sim.world.Plan) {
+    h.wanted = h.wanted || ui_core.root.wants_frame(rr)
+    if h.wanted && !h.drawing {
+        ui_core.root.redraw(mut rr)
+        h.shown = clone(rr.scene.words)
+        h.wanted = false
+        h.drawing = true
+        post(mut h, mut late_by, FrameDone)
+    }
+}
+
+fn unlike_new(mut kept: ui_core.root.RenderRoot[Cmd], a: App) -> Option[String] {
+    let mut anew: ui_core.root.RenderRoot[
+        Cmd,
+    ] = ui_core.root.root_new(kept.viewport.w, kept.viewport.h, kept.scale_factor)
+    ui_core.root.set_view(mut anew, page(a, true))
+    fresh.follow(kept, mut anew)
+    match fresh.drift(mut kept, mut anew, 7.0, same_cmd) {
+        Some(d) => Some(fresh.describe(d)),
+        None => None,
+    }
+}
+
+fn holds(s: std.sim.world.Script, fault: Fault) -> Result[(), String] {
+    let mut user = std.sim.world.plan_from(s, 0)
+    let mut late_by = std.sim.world.plan_from(s, 1)
+    let mut a = app_new()
+    let mut h = Host(
+        now: 0,
+        mail: list.new(),
+        held: false,
+        drawing: false,
+        wanted: true,
+        shown: list.new(),
+    )
+    let mut rr: ui_core.root.RenderRoot[Cmd] = ui_core.root.root_new(200.0, 130.0, 1.0)
+    ui_core.root.set_view(mut rr, page(a, false))
+    let mut did = string.new()
+    let mut step: u64 = 0
+    // Past the last step everything late still arrives.
+    while step < STEPS || list.len(h.mail) > 0 || (h.wanted && !h.drawing) {
+        step += 1
+        h.now += FRAME_MS
+        ui_core.root.tick(mut rr, float.from_int(h.now) / 1000.0)
+        let mut idle = step > 1
+        if step <= STEPS {
+            let what = act(mut rr, mut a, mut h, mut user, mut late_by)
+            if what != "wait" {
+                idle = false
+                string.push(mut did, "\(step): \(what); ")
+            }
+            hear(mut rr, mut a, mut h, mut late_by)?
+            if fault != StaleUpdate || step % 8 != 0 {
+                ui_core.root.set_view(mut rr, page(a, false))
+            }
+        }
+        while let Some(take late) = next_mail(mut h) {
+            idle = false
+            receive(mut rr, mut a, mut h, fault, take late)
+            hear(mut rr, mut a, mut h, mut late_by)?
+        }
+        if fault != StaleUpdate || step % 8 != 0 {
+            ui_core.root.set_view(mut rr, page(a, false))
+        }
+        hear(mut rr, mut a, mut h, mut late_by)?
+        present(mut rr, mut h, mut late_by)
+        if idle {
+            continue
+        }
+        if !h.held {
+            if let Some(how) = unlike_new(mut rr, a) {
+                return Error("\(how) after \(did)")
+            }
+        }
+        if !h.wanted {
+            ui_core.root.redraw(mut rr)
+            if h.shown != rr.scene.words {
+                return Error("the picture changed and no frame was asked for after \(did)")
+            }
+        }
+    }
+    if h.wanted {
+        return Error("the last frame never came after \(did)")
+    }
+    Ok(())
+}
+
+fn words(mut s: std.prop.Source) -> List[u64] {
+    let mut out: List[u64] = list.new()
+    for _ in 0 .. DRAWS {
+        let word = std.prop.span(
+            mut s,
+            1,
+            fn(mut src: std.prop.Source) -> Option[u64] {
+                if std.prop.weighted(mut src, 63, 64) {
+                    Some(std.prop.below(mut src, CHOICES) << 57)
+                } else {
+                    None
+                }
+            },
+        )
+        match word {
+            Some(w) => list.push(mut out, w),
+            None => break,
+        }
+    }
+    take out
+}
+
+// `sim.world.script_gen` draws whole words, which take thousands of tries to shrink. Nothing
+// here picks among more than `CHOICES`, so the top bits of a word say all there is to say.
+fn scripts() -> std.prop.Gen[std.sim.world.Script] {
+    std.prop.make(
+        fn(mut s: std.prop.Source) -> std.sim.world.Script {
+            let user = words(mut s)
+            let late = words(mut s)
+            std.sim.world.Script(tail: None, streams: [take user, take late])
+        },
+        std.sim.world.show_script,
+    )
+}
+
+fn schedules(cases: u64) -> std.prop.Config {
+    let mut c = std.prop.config()
+    c.cases = cases
+    c.edge_cases = 0
+    c.max_shrinks = 80
+    c.gen_steps = 100000000
+    c.case_steps = 100000000000
+    c.case_bytes = 50331648
+    take c
+}
+
+@test
+fn a_page_used_while_answers_are_late_is_the_page_built_from_nothing(env: Env) -> Result[(), ()] {
+    let mut c = schedules(16)
+    c.seed = option.unwrap_or(std.sim.world.test_seed(env), 0)
+    let named: Option[fn(String) -> u64] = None
+    std.prop.check_corpus(
+        env,
+        std.prop.Corpus(generator: 1, label: named),
+        c,
+        scripts(),
+        fn(s: std.sim.world.Script) -> Result[(), String] {
+            holds(s, Healthy)
+        },
+    )
+}
+
+// The law sees an update that was dropped and a completion that was lost, and what it reports
+// can be run again.
+@test
+fn a_dropped_update_and_a_lost_completion_are_found_and_replayed() -> Result[(), ()] {
+    for fault in [StaleUpdate, LostCompletion] {
+        let law = fn(s: std.sim.world.Script) -> Result[(), String] {
+            holds(s, fault)
+        }
+        let mut c = schedules(8)
+        c.max_shrinks = 20
+        let Falsified(found) = std.prop.search(c, scripts(), law) else {
+            fail("a fault went unseen")
+        }
+        let mut token = string.new()
+        std.prop.token(found, mut token)
+        let again = std.prop.search(
+            std.prop.replay(schedules(1), token),
+            scripts(),
+            fn(s: std.sim.world.Script) -> Result[(), String] {
+                holds(s, fault)
+            },
+        )
+        let Falsified(_) = again else {
+            fail("the reported schedule passes")
+        }
+    }
+    Ok(())
+}

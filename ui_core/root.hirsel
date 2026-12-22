@@ -643,6 +643,9 @@ pub fn set_viewport[Msg](mut rr: RenderRoot[Msg], width: f32, height: f32, scale
         // What was drawn at another scale is not where it would be now.
         rr.frames += 1
     }
+    if !float.eq(scale_factor, rr.scale_factor) {
+        arena.mark_rescaled(mut rr.tree)
+    }
     rr.viewport = geom.size(width, height)
     rr.scale_factor = scale_factor
     if rr.tree.root != arena.NONE_NODE {
@@ -3490,7 +3493,7 @@ pub fn handle_pointer_event[Msg: plain](mut rr: RenderRoot[Msg], ev: PointerEven
         && rr.focused_node != arena.NONE_NODE {
         arena.mark_dirty_paint_only(mut rr.tree, rr.focused_node)
     }
-    rr.last_input_was_keyboard = false
+    let hover_hidden = replace(mut rr.last_input_was_keyboard, false)
     rr.focused_via_keyboard = false
     match ev {
         PointerMove(x, y) => {
@@ -3705,6 +3708,7 @@ pub fn handle_pointer_event[Msg: plain](mut rr: RenderRoot[Msg], ev: PointerEven
                         rr.tree.edits[fidx] = Some(take ed)
                         ensure_text_input_caret_visible(mut rr, clicked_focus)
                         arena.mark_dirty_paint_only(mut rr.tree, clicked_focus)
+                        arena.mark_dirty_a11y(mut rr.tree, clicked_focus)
                         sync_text_input_ime(mut rr, clicked_focus)
                     }
                 }
@@ -3743,6 +3747,11 @@ pub fn handle_pointer_event[Msg: plain](mut rr: RenderRoot[Msg], ev: PointerEven
             // Momentum can keep targeting a view after the pointer has left.
             // Only pointer events from the host update the hover position.
             rr.fling = None
+            // The turn may move nothing, and the hover the keyboard hid is due all the same.
+            if hover_hidden {
+                run_hit_test(mut rr)
+                run_rewrite_passes(mut rr)
+            }
             let taker = hit_test_wheel_taker(rr, geom.pt(x, y))
             if taker != arena.NONE_NODE {
                 send_wheel(mut rr, taker, x, y, dx, dy)

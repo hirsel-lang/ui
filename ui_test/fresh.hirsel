@@ -5,7 +5,7 @@
 
 pub type Drift =
 // The trees differ at this place in pre-order: another kind, key, place or clip.
-    DriftTree(at: u64)
+    DriftTree(at: u64, kept: ui_core.geom.Rect, fresh: ui_core.geom.Rect)
     | DriftPixels(count: u64, worst: u8, x: u64, y: u64)
     // A press here lands on another node.
     | DriftHit(x: f32, y: f32)
@@ -13,16 +13,18 @@ pub type Drift =
     | DriftCommand(at: u64)
     | DriftFocus
     // The accessible node at this place in reading order differs.
-    | DriftA11y(at: u64)
+    | DriftA11y(at: u64, what: String)
 
 pub fn describe(d: Drift) -> String {
     match d {
-        DriftTree(at) => "tree at \(at)",
+        DriftTree(at, kept: a, fresh: b) => {
+            "tree at \(at): \(a.x), \(a.y) \(a.w)x\(a.h) for \(b.x), \(b.y) \(b.w)x\(b.h)"
+        },
         DriftPixels(count, worst, x, y) => "\(count) pixels from \(x), \(y), worst by \(worst)",
         DriftHit(x, y) => "hit at \(x), \(y)",
         DriftCommand(at) => "command of \(at)",
         DriftFocus => "focus",
-        DriftA11y(at) => "accessible node \(at)",
+        DriftA11y(at, what) => "\(what) of accessible node \(at)",
     }
 }
 
@@ -80,6 +82,12 @@ pub fn follow[Msg: plain](
     if kept.focused_node != ui_core.arena.NONE_NODE {
         if let Some(ed) = kept.tree.edits[int.widen(kept.focused_node)] {
             if let Some(c) = ed.composition {
+                // A press may have moved the selection off the range being composed.
+                let at: u64 = int.widen(fresh.focused_node)
+                if let Some(mut to) = fresh.tree.edits[at] {
+                    to.anchor = c.start
+                    to.focus = c.end
+                }
                 ui_core.root.handle_ime_event(
                     mut fresh,
                     ImePreedit(
@@ -88,6 +96,12 @@ pub fn follow[Msg: plain](
                         cursor_end: c.cursor_end,
                     ),
                 )
+                if let Some(mut to) = fresh.tree.edits[at] {
+                    to.anchor = ed.anchor
+                    to.focus = ed.focus
+                }
+                // Composing brings its caret into view.
+                fresh.tree.scrolls[at] = kept.tree.scrolls[int.widen(kept.focused_node)]
             }
         }
     }
@@ -173,7 +187,8 @@ pub fn drift[Msg: plain](
     pre_order(kept.tree, kept.tree.root, mut a)
     pre_order(fresh.tree, fresh.tree.root, mut b)
     if list.len(a) != list.len(b) {
-        return Some(DriftTree(at: 0))
+        let none = ui_core.geom.rect(0.0, 0.0, 0.0, 0.0)
+        return Some(DriftTree(at: list.len(a), kept: none, fresh: none))
     }
     let pa = places_of(a)
     let pb = places_of(b)
@@ -183,7 +198,11 @@ pub fn drift[Msg: plain](
         if kept.tree.links[x].kind != fresh.tree.links[y].kind
             || kept.tree.links[x].key != fresh.tree.links[y].key
             || !rect_near(kept.tree.window_rects[x], fresh.tree.window_rects[y]) {
-            return Some(DriftTree(at: i))
+            return Some(DriftTree(
+                at: i,
+                kept: kept.tree.window_rects[x],
+                fresh: fresh.tree.window_rects[y],
+            ))
         }
         let does_same = match (kept.tree.clicks[x], fresh.tree.clicks[y]) {
             (None, None) => true,
@@ -214,11 +233,11 @@ pub fn drift[Msg: plain](
     let _ = ui_core.root.sync_a11y(mut fresh)
     let n = list.len(kept.a11y.nodes)
     if n != list.len(fresh.a11y.nodes) {
-        return Some(DriftA11y(at: n))
+        return Some(DriftA11y(at: n, what: "number"))
     }
     for i in 0 .. n {
-        if !a11y_same(kept.a11y.nodes[i], fresh.a11y.nodes[i], pa, pb) {
-            return Some(DriftA11y(at: i))
+        if let Some(what) = a11y_apart(kept.a11y.nodes[i], fresh.a11y.nodes[i], pa, pb) {
+            return Some(DriftA11y(at: i, what: what))
         }
     }
     let shown = picture(kept)
@@ -231,31 +250,38 @@ pub fn drift[Msg: plain](
     None
 }
 
-fn a11y_same(
+fn a11y_apart(
     a: ui_core.a11y.A11yNode,
     b: ui_core.a11y.A11yNode,
     pa: Map[u32, u64],
     pb: Map[u32, u64],
-) -> bool noalloc {
-    if ordinal(pa, a.node_id) != ordinal(pb, b.node_id)
-        || a.role != b.role
-        || !rect_near(a.bounds, b.bounds)
-        || a.label != b.label
-        || a.value != b.value
-        || a.focused != b.focused
+) -> Option[String] {
+    if ordinal(pa, a.node_id) != ordinal(pb, b.node_id) || a.role != b.role {
+        return Some("role")
+    }
+    if !rect_near(a.bounds, b.bounds) {
+        return Some("bounds")
+    }
+    if a.label != b.label || a.value != b.value {
+        return Some("text \(a.label) \(a.value) for \(b.label) \(b.value)")
+    }
+    if a.sel_anchor != b.sel_anchor || a.sel_focus != b.sel_focus {
+        return Some("selection \(a.sel_anchor)..\(a.sel_focus) for \(b.sel_anchor)..\(b.sel_focus)")
+    }
+    if a.focused != b.focused
         || a.disabled != b.disabled
         || a.clickable != b.clickable
         || a.multiline != b.multiline
-        || !ui_core.style.sem_eq(a.sem, b.sem)
-        || a.sel_anchor != b.sel_anchor
-        || a.sel_focus != b.sel_focus
-        || list.len(a.children) != list.len(b.children) {
-        return false
+        || !ui_core.style.sem_eq(a.sem, b.sem) {
+        return Some("state")
+    }
+    if list.len(a.children) != list.len(b.children) {
+        return Some("children")
     }
     for i in 0 .. list.len(a.children) {
         if ordinal(pa, a.children[i]) != ordinal(pb, b.children[i]) {
-            return false
+            return Some("order")
         }
     }
-    true
+    None
 }
