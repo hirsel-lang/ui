@@ -1,0 +1,440 @@
+// Finds the syllables of the scripts the Universal Shaping Engine describes, from Sinhala and
+// Javanese to NKo and Mongolian, and moves the letters that are drawn before others.
+//
+// The categories, the syllable grammar and the reordering are HarfBuzz 8.3.0's
+// (HarfBuzz-LICENSE.txt).
+
+const BASE: u32 = 1
+
+const NUMBER: u32 = 4
+
+const BASE_OTHER: u32 = 5
+
+const JOINER: u32 = 6
+
+const CONSONANT_SUB: u32 = 11
+
+const HALANT: u32 = 12
+
+const HALANT_NUMBER: u32 = 13
+
+const ZWNJ: u32 = 14
+
+const REPHA: u32 = 18
+
+const VOWEL_PRE: u32 = 22
+
+const MODIFIER_PRE: u32 = 23
+
+const FINAL_ABOVE: u32 = 24
+
+const FINAL_BELOW: u32 = 25
+
+const FINAL_POST: u32 = 26
+
+const MEDIAL_ABOVE: u32 = 27
+
+const MEDIAL_BELOW: u32 = 28
+
+const MEDIAL_POST: u32 = 29
+
+const MEDIAL_PRE: u32 = 30
+
+const CONSONANT_ABOVE: u32 = 31
+
+const CONSONANT_BELOW: u32 = 32
+
+const VOWEL_ABOVE: u32 = 33
+
+const VOWEL_BELOW: u32 = 34
+
+const VOWEL_POST: u32 = 35
+
+const MODIFIER_ABOVE: u32 = 37
+
+const MODIFIER_BELOW: u32 = 38
+
+const MODIFIER_POST: u32 = 39
+
+const SYMBOL_ABOVE: u32 = 41
+
+const SYMBOL_BELOW: u32 = 42
+
+const STACKER: u32 = 43
+
+const INVISIBLE_STACKER: u32 = 44
+
+const FINAL_MODIFIER_ABOVE: u32 = 45
+
+const FINAL_MODIFIER_BELOW: u32 = 46
+
+const FINAL_MODIFIER_POST: u32 = 47
+
+const SAKOT: u32 = 48
+
+const HIEROGLYPH: u32 = 49
+
+const HIEROGLYPH_JOINER: u32 = 50
+
+const SEGMENT_BEGIN: u32 = 51
+
+const SEGMENT_END: u32 = 52
+
+const HALANT_OR_MODIFIER: u32 = 53
+
+const HIEROGLYPH_MODIFIER: u32 = 54
+
+const HIEROGLYPH_MIRROR: u32 = 55
+
+const NOTHING: u32 = 63
+
+type Cluster: key = Letters | Symbol | Numbers | Hieroglyphs | Broken | Other
+
+fn code_of(kind: Cluster) -> u32 noalloc {
+    match kind {
+        Letters => 0,
+        Symbol => 1,
+        Broken => 2,
+        Numbers => 3,
+        Hieroglyphs => 4,
+        Other => 5,
+    }
+}
+
+const BROKEN: u32 = 2
+
+pub fn classify(mut b: otl.Buffer) noalloc {
+    for i in 0 .. list.len(b.info) {
+        b.info[i].cat = shapedata.cluster(b.info[i].cp)
+    }
+}
+
+// The grammar does not see joiners, nor a non-joiner before a mark.
+fn seen(info: List[otl.Info], i: u64) -> bool noalloc {
+    if info[i].cat == JOINER {
+        return false
+    }
+    if info[i].cat == ZWNJ {
+        for k in i + 1 .. list.len(info) {
+            if info[k].cat != JOINER {
+                return info[k].mark == 0
+            }
+        }
+    }
+    true
+}
+
+fn first_seen(info: List[otl.Info], from: u64) -> u64 noalloc {
+    let mut i = from
+    while i < list.len(info) && !seen(info, i) {
+        i += 1
+    }
+    i
+}
+
+fn cat_at(info: List[otl.Info], i: u64) -> u32 noalloc {
+    if i < list.len(info) {
+        info[i].cat
+    } else {
+        NOTHING
+    }
+}
+
+fn after(info: List[otl.Info], i: u64) -> u64 noalloc {
+    first_seen(info, i + 1)
+}
+
+fn after_all(info: List[otl.Info], from: u64, cat: u32) -> u64 noalloc {
+    let mut i = from
+    while cat_at(info, i) == cat {
+        i = after(info, i)
+    }
+    i
+}
+
+fn after_one(info: List[otl.Info], i: u64, cat: u32) -> u64 noalloc {
+    if cat_at(info, i) == cat {
+        after(info, i)
+    } else {
+        i
+    }
+}
+
+fn is_base(cat: u32) -> bool noalloc {
+    cat == BASE || cat == BASE_OTHER
+}
+
+fn after_consonants(info: List[otl.Info], from: u64) -> u64 noalloc {
+    let mut i = from
+    while true {
+        i = after_all(info, after_all(info, i, CONSONANT_ABOVE), CONSONANT_BELOW)
+        let cat = cat_at(info, i)
+        if cat == CONSONANT_SUB {
+            i = after(info, i)
+        } else if (
+            cat == HALANT || cat == HALANT_OR_MODIFIER || cat == INVISIBLE_STACKER || cat == SAKOT
+        )
+            && cat_at(info, after(info, i)) == BASE {
+            i = after(info, after(info, i))
+        } else {
+            break
+        }
+    }
+    i
+}
+
+fn after_vowels(info: List[otl.Info], from: u64) -> u64 noalloc {
+    let mut i = from
+    for cat in [MEDIAL_PRE, MEDIAL_ABOVE, MEDIAL_BELOW, MEDIAL_POST] {
+        i = after_one(info, i, cat)
+    }
+    if cat_at(info, i) == HALANT {
+        i = after(info, i)
+    } else {
+        for cat in [VOWEL_PRE, VOWEL_ABOVE, VOWEL_BELOW, VOWEL_POST] {
+            i = after_all(info, i, cat)
+        }
+    }
+    i = after_one(info, i, HALANT_OR_MODIFIER)
+    for cat in [MODIFIER_PRE, MODIFIER_ABOVE, MODIFIER_BELOW, MODIFIER_POST] {
+        i = after_all(info, i, cat)
+    }
+    while cat_at(info, i) == SAKOT && cat_at(info, after(info, i)) == BASE {
+        i = after(info, after(info, i))
+    }
+    i
+}
+
+// What may follow a base, or stand without one in a broken syllable.
+fn after_tail(info: List[otl.Info], from: u64) -> u64 noalloc {
+    let consonants = after_consonants(info, from)
+    if cat_at(info, consonants) == INVISIBLE_STACKER {
+        return after(info, consonants)
+    }
+    let mut i = after_vowels(info, consonants)
+    if cat_at(info, i) == SAKOT {
+        return after(info, i)
+    }
+    for cat in [FINAL_ABOVE, FINAL_BELOW, FINAL_POST] {
+        i = after_all(info, i, cat)
+    }
+    if cat_at(info, i) == FINAL_MODIFIER_POST {
+        after(info, i)
+    } else {
+        after_all(info, after_all(info, i, FINAL_MODIFIER_ABOVE), FINAL_MODIFIER_BELOW)
+    }
+}
+
+fn after_symbol_tail(info: List[otl.Info], from: u64) -> u64 noalloc {
+    std.order.max(
+        after_tail(info, from),
+        after_all(info, after_all(info, from, SYMBOL_ABOVE), SYMBOL_BELOW),
+    )
+}
+
+// Joined numbers, which may end in a joiner.
+fn after_numbers(info: List[otl.Info], from: u64) -> u64 noalloc {
+    let mut i = from
+    while cat_at(info, i) == HALANT_NUMBER {
+        i = after(info, i)
+        if cat_at(info, i) != NUMBER {
+            break
+        }
+        i = after(info, i)
+    }
+    i
+}
+
+fn after_hieroglyph(info: List[otl.Info], from: u64) -> u64 noalloc {
+    if cat_at(info, from) != HIEROGLYPH {
+        return from
+    }
+    let mut i = after_one(info, after(info, from), HIEROGLYPH_MIRROR)
+    i = after_one(info, i, HIEROGLYPH_MODIFIER)
+    after_all(info, i, SEGMENT_END)
+}
+
+// The longest syllable that starts at a glyph; of two as long, the first kind tried.
+fn cluster_at(info: List[otl.Info], from: u64) -> (u64, Cluster) noalloc {
+    let first = cat_at(info, from)
+    let mut end = from
+    let mut kind: Cluster = Other
+    let lead = if first == REPHA || first == STACKER {
+        after(info, from)
+    } else {
+        from
+    }
+    if is_base(cat_at(info, lead)) {
+        end = after_tail(info, after(info, lead))
+        kind = Letters
+    }
+    if first == NUMBER {
+        end = after_numbers(info, after(info, from))
+        kind = Numbers
+    }
+    if first == 0 || first == BASE_OTHER || first == SEGMENT_BEGIN {
+        let to = after_symbol_tail(info, after(info, from))
+        if to > end {
+            end = to
+            kind = Symbol
+        }
+    }
+    let opened = after_all(info, from, SEGMENT_BEGIN)
+    if cat_at(info, opened) == HIEROGLYPH {
+        let mut to = after_hieroglyph(info, opened)
+        while cat_at(info, to) == HIEROGLYPH_JOINER {
+            to = after_all(info, after(info, to), SEGMENT_BEGIN)
+            to = after_hieroglyph(info, to)
+        }
+        if to > end {
+            end = to
+            kind = Hieroglyphs
+        }
+    }
+    if end == from {
+        let start = after_one(info, from, REPHA)
+        end = std.order.max(after_symbol_tail(info, start), after_numbers(info, start))
+        if end > from || first == ZWNJ {
+            kind = Broken
+        }
+    }
+    if kind == Other {
+        return (after(info, from), kind)
+    }
+    (after_one(info, end, ZWNJ), kind)
+}
+
+// Marks the syllables. A script whose letters do not join by themselves gets the forms its
+// place in the word gives a syllable.
+pub fn find_syllables(mut b: otl.Buffer, joined: bool) noalloc {
+    let n = list.len(b.info)
+    let forms = shaper.ISOL | shaper.INIT | shaper.MEDI | shaper.FINA
+    let mut serial: u32 = 1
+    let mut i = first_seen(b.info, 0)
+    let mut before = i
+    let mut form: u32 = 0
+    while i < n {
+        let (end, kind) = cluster_at(b.info, i)
+        for k in i .. end {
+            b.info[k].syllable = serial << 4 | code_of(kind)
+        }
+        serial = if serial == 15 {
+            1
+        } else {
+            serial + 1
+        }
+        let reph: u64 = if b.info[i].cat == REPHA {
+            1
+        } else {
+            3
+        }
+        for k in i .. std.order.min(end, i + reph) {
+            b.info[k].mask |= indic.RPHF
+        }
+        if !joined {
+            if kind == Other || kind == Hieroglyphs {
+                form = 0
+            } else if form == shaper.ISOL || form == shaper.FINA {
+                let was = if form == shaper.ISOL {
+                    shaper.INIT
+                } else {
+                    shaper.MEDI
+                }
+                for k in before .. i {
+                    b.info[k].mask = b.info[k].mask & ~forms | was
+                }
+                form = shaper.FINA
+            } else {
+                form = shaper.ISOL
+            }
+            for k in i .. end {
+                b.info[k].mask = b.info[k].mask & ~forms | form
+            }
+        }
+        before = i
+        i = end
+    }
+}
+
+// Gives the first glyph of each syllable that the lookups before changed its new category.
+fn recategorize(mut b: otl.Buffer, mask: u32, cat: u32) noalloc {
+    let mut i: u64 = 0
+    while i < list.len(b.info) {
+        let end = indic.end_of(b.info, i)
+        for k in i .. end {
+            if b.info[k].mask & mask == 0 {
+                break
+            }
+            if otl.substituted(b.info[k]) {
+                b.info[k].cat = cat
+                break
+            }
+        }
+        i = end
+    }
+    forget_changes(mut b)
+}
+
+pub fn find_reph(mut b: otl.Buffer) noalloc {
+    recategorize(mut b, indic.RPHF, REPHA)
+}
+
+pub fn find_pre(mut b: otl.Buffer) noalloc {
+    recategorize(mut b, 0xFFFFFFFF, VOWEL_PRE)
+}
+
+pub fn forget_changes(mut b: otl.Buffer) noalloc {
+    for i in 0 .. list.len(b.info) {
+        otl.forget_change(mut b.info[i])
+    }
+}
+
+fn is_halant(g: otl.Info) -> bool noalloc {
+    (g.cat == HALANT || g.cat == HALANT_OR_MODIFIER || g.cat == INVISIBLE_STACKER)
+        && !otl.ligated(g)
+}
+
+fn is_after_base(cat: u32) -> bool noalloc {
+    cat >= VOWEL_PRE && cat <= MEDIAL_PRE
+        || cat >= VOWEL_ABOVE && cat <= MODIFIER_POST
+        || cat >= FINAL_MODIFIER_ABOVE && cat <= FINAL_MODIFIER_POST
+}
+
+// Moves the letters of every syllable to where they are drawn, once the font formed its
+// conjuncts.
+pub fn arrange(circle_gid: u32, mut b: otl.Buffer) {
+    indic.complete(mut b, circle_gid, BROKEN, BASE, REPHA)
+    let mut start: u64 = 0
+    while start < list.len(b.info) {
+        let end = indic.end_of(b.info, start)
+        if b.info[start].syllable != 0 && b.info[start].syllable & 15 <= BROKEN {
+            arrange_syllable(mut b, start, end)
+        }
+        start = end
+    }
+    for i in 0 .. list.len(b.info) {
+        b.info[i].syllable = 0
+    }
+}
+
+fn arrange_syllable(mut b: otl.Buffer, start: u64, end: u64) noalloc {
+    if b.info[start].cat == REPHA && end - start > 1 {
+        let mut to = start + 1
+        while to < end && !is_after_base(b.info[to].cat) && !is_halant(b.info[to]) {
+            to += 1
+        }
+        to -= 1
+        otl.merge(mut b, start, to + 1)
+        indic.move_glyph(mut b.info, start, to)
+    }
+    let mut to = start
+    for i in start .. end {
+        let g = b.info[i]
+        if is_halant(g) {
+            to = i + 1
+        } else if (g.cat == VOWEL_PRE || g.cat == MODIFIER_PRE) && otl.lig_comp(g) == 0 && to < i {
+            otl.merge(mut b, to, i + 1)
+            indic.move_glyph(mut b.info, i, to)
+        }
+    }
+}

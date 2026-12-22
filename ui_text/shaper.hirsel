@@ -5,19 +5,19 @@
 
 const ALL: u32 = 1
 
-const ISOL: u32 = 2
+pub const ISOL: u32 = 2
 
-const FINA: u32 = 4
+pub const FINA: u32 = 4
 
 const FIN2: u32 = 8
 
 const FIN3: u32 = 16
 
-const MEDI: u32 = 32
+pub const MEDI: u32 = 32
 
 const MED2: u32 = 64
 
-const INIT: u32 = 128
+pub const INIT: u32 = 128
 
 const UNMIRRORED: u32 = 256
 
@@ -28,13 +28,14 @@ const HYPHEN: u32 = 0x2010
 
 const NON_BREAKING_HYPHEN: u32 = 0x2011
 
-type Kind: key = Plain | Arabic | Joined | Hebrew | Thai | Indic
+type Kind: key = Plain | Arabic | Hebrew | Thai | Indic | Universal
 
 // Whether a feature looks past the joiners between two glyphs: past both, past the non-joiner alone,
 // or past neither.
 type Joiners: key = Skipped | JoinerKept | Kept
 
-type Then: key = Nothing | Arrange | Rearrange
+// What happens to the glyphs once a stage is done.
+type Then: key = Nothing | Arrange | Rearrange | Forget | FindReph | FindPre | ArrangeUniversal
 
 type Stage {
     end: u64,
@@ -44,6 +45,8 @@ type Stage {
 // What a font does with a script in one direction.
 pub type Plan {
     kind: Kind,
+    // Its letters take the forms of the joining scripts.
+    joined: bool,
     rtl: bool,
     gsub: List[otl.Step],
     stages: List[Stage],
@@ -51,6 +54,10 @@ pub type Plan {
     kern: Option[u64],
     zero_marks: bool,
     shift_marks: bool,
+    // The font does not say where marks go.
+    stack_marks: bool,
+    // The font has no places for Hebrew points, but may have letters drawn with them.
+    pointed: bool,
     indic: Option[indic.Setup],
 }
 
@@ -122,15 +129,15 @@ fn choose_script(d: Bytes, t: otl.Table, script: u32) -> Option[(u64, u32)] noal
         u32,
         6,
     ] = [
+        new & 0xFFFFFF00 | 0x33,
         new,
         old,
-        new & 0xFFFFFF00 | 0x33,
         tag('D', 'F', 'L', 'T'),
         tag('d', 'f', 'l', 't'),
         tag('l', 'a', 't', 'n'),
     ]
     for i in 0u64 .. 6 {
-        if new == 0 && (i == 0 || i == 2) {
+        if new == 0 && i < 2 {
             continue
         }
         if let Some(at) = otl.script_table(d, t, tags[i]) {
@@ -159,6 +166,8 @@ fn is_joined(script: u32) -> bool noalloc {
         || own == tag('a', 'd', 'l', 'm')
         || own == tag('r', 'o', 'h', 'g')
         || own == tag('s', 'o', 'g', 'd')
+        || own == tag('c', 'h', 'r', 's')
+        || own == tag('o', 'u', 'g', 'r')
 }
 
 fn kind_of(script: u32, chosen: u32) -> Kind noalloc {
@@ -178,13 +187,21 @@ fn kind_of(script: u32, chosen: u32) -> Kind noalloc {
         Plain
     } else if script == shapedata.SC_SYRIAC {
         Arabic
-    } else if is_joined(script) {
-        Joined
-    } else if script >= shapedata.SC_DEVANAGARI && script <= shapedata.SC_MALAYALAM {
-        Indic
+    } else if shapedata.universal(script) {
+        Universal
+    } else if newer_tag(script) != 0 {
+        if chosen & 0xFF == 0x33 {
+            Universal
+        } else {
+            Indic
+        }
     } else {
         Plain
     }
+}
+
+fn by_syllable(kind: Kind) -> bool noalloc {
+    kind == Indic || kind == Universal
 }
 
 pub fn plan_new(font: ttf.TtfFont, l: otl.Layout, script: u32, rtl: bool) -> Plan {
@@ -229,10 +246,17 @@ pub fn plan_new(font: ttf.TtfFont, l: otl.Layout, script: u32, rtl: bool) -> Pla
             pause(mut w, Nothing)
             want(mut w, "rclt liga clig mset", ALL, JoinerKept, false)
         }
-        Joined => {
-            want(mut w, "locl ccmp nukt", ALL, Skipped, false)
-            want(mut w, "akhn", ALL, JoinerKept, false)
+        Universal => {
             pause(mut w, Nothing)
+            want(mut w, "locl ccmp nukt", ALL, Skipped, true)
+            want(mut w, "akhn", ALL, JoinerKept, true)
+            pause(mut w, Forget)
+            want(mut w, "rphf", indic.RPHF, JoinerKept, true)
+            pause(mut w, FindReph)
+            want(mut w, "pref", ALL, JoinerKept, true)
+            pause(mut w, FindPre)
+            want(mut w, "rkrf abvf blwf half pstf vatu cjct", ALL, JoinerKept, true)
+            pause(mut w, ArrangeUniversal)
             want(mut w, "isol", ISOL, Skipped, false)
             want(mut w, "init", INIT, Skipped, false)
             want(mut w, "medi", MEDI, Skipped, false)
@@ -276,11 +300,6 @@ pub fn plan_new(font: ttf.TtfFont, l: otl.Layout, script: u32, rtl: bool) -> Pla
             want(mut w, "init", indic.INIT, Kept, true)
             want(mut w, "pres abvs blws psts haln", ALL, Kept, true)
         }
-        Plain => {
-            if shapedata.SCRIPT_TAG[int.widen(script)] == tag('t', 'i', 'b', 't') {
-                want(mut w, "abvs blws haln pres psts", ALL, Skipped, false)
-            }
-        }
         _ => {}
     }
     want(mut w, "abvm blwm ccmp locl", ALL, Skipped, false)
@@ -294,13 +313,16 @@ pub fn plan_new(font: ttf.TtfFont, l: otl.Layout, script: u32, rtl: bool) -> Pla
 
     let mut out = Plan(
         kind: kind,
+        joined: is_joined(script),
         rtl: rtl,
         gsub: list.new(),
         stages: list.new(),
         gpos: list.new(),
         kern: None,
-        zero_marks: kind != Indic,
+        zero_marks: !by_syllable(kind),
         shift_marks: false,
+        stack_marks: false,
+        pointed: false,
         indic: None,
     )
     let table = option.unwrap_or(gsub_script, otl.NOWHERE)
@@ -327,6 +349,13 @@ pub fn plan_new(font: ttf.TtfFont, l: otl.Layout, script: u32, rtl: bool) -> Pla
         out.kern = l.kern
     }
     out.shift_marks = !use_gpos && !rtl
+    out.stack_marks = !use_gpos && (kind == Plain || kind == Arabic || kind == Hebrew)
+    if kind == Hebrew {
+        out.pointed = match gpos_script {
+            Some(at) => option.is_none(otl.feature_index(d, l.gpos, at, tag('m', 'a', 'r', 'k'))),
+            None => true,
+        }
+    }
     if kind == Indic {
         let virama = ttf.glyph_index(font, indic.virama_of(script))
         out.indic = Some(indic.setup_new(d, l.gsub, table, script, gsub_tag & 0xFF != 0x32, virama))
@@ -457,16 +486,42 @@ fn splits(kind: Kind, cp: u32) -> Option[(u32, u32)] noalloc {
     shapedata.decompose(cp)
 }
 
-fn joins(kind: Kind, a: u32, b: u32) -> Option[u32] noalloc {
-    if kind == Indic {
-        if shapedata.mark(a) >> 8 != 0 {
-            return None
-        }
-        if a == 0x9AF && b == 0x9BC {
-            return Some(0x9DF)
-        }
+// Hebrew letters with their points, which normal forms always take apart.
+fn pointed_letter(a: u32, b: u32) -> Option[u32] noalloc {
+    match b {
+        0x5B4 if a == 0x5D9 => Some(0xFB1D),
+        0x5B7 if a == 0x5F2 => Some(0xFB1F),
+        0x5B7 if a == 0x5D0 => Some(0xFB2E),
+        0x5B8 if a == 0x5D0 => Some(0xFB2F),
+        0x5B9 if a == 0x5D5 => Some(0xFB4B),
+        0x5BC if a == 0xFB2A || a == 0xFB2B => Some(a + 2),
+        0x5BC if a >= 0x5D0 && a <= 0x5EA => match a {
+            // Het, final mem, final nun, ayin and final tsadi take no dagesh.
+            0x5D7 | 0x5DD | 0x5DF | 0x5E2 | 0x5E5 => None,
+            _ => Some(a - 0x5D0 + 0xFB30),
+        },
+        0x5BF if a == 0x5D1 => Some(0xFB4C),
+        0x5BF if a == 0x5DB => Some(0xFB4D),
+        0x5BF if a == 0x5E4 => Some(0xFB4E),
+        0x5C1 | 0x5C2 if a == 0x5E9 => Some(b - 0x5C1 + 0xFB2A),
+        0x5C1 | 0x5C2 if a == 0xFB49 => Some(b - 0x5C1 + 0xFB2C),
+        _ => None,
     }
-    shapedata.compose(a, b)
+}
+
+fn joins(plan: Plan, a: u32, b: u32) -> Option[u32] noalloc {
+    let kind = plan.kind
+    if by_syllable(kind) && shapedata.mark(a) >> 8 != 0 {
+        return None
+    }
+    if kind == Indic && a == 0x9AF && b == 0x9BC {
+        return Some(0x9DF)
+    }
+    let whole = shapedata.compose(a, b)
+    if plan.pointed && option.is_none(whole) {
+        return pointed_letter(a, b)
+    }
+    whole
 }
 
 // Whether a font can show a scalar, with a glyph of its own or in another way.
@@ -635,9 +690,10 @@ fn arrange_hebrew_marks(mut b: otl.Buffer, from: u64, end: u64) noalloc {
 
 // Finds a glyph for every scalar: letters and marks are taken apart, the marks put in order and
 // what the font has whole is put together again.
-fn glyphs_of(font: ttf.TtfFont, kind: Kind, mut b: otl.Buffer) {
+fn glyphs_of(font: ttf.TtfFont, plan: Plan, mut b: otl.Buffer) {
+    let kind = plan.kind
     let n = list.len(b.info)
-    let mut simple = kind != Indic
+    let mut simple = !by_syllable(kind)
     if simple {
         for i in 0 .. n {
             let gid = ttf.glyph_index(font, b.info[i].cp)
@@ -648,7 +704,7 @@ fn glyphs_of(font: ttf.TtfFont, kind: Kind, mut b: otl.Buffer) {
     if simple {
         return
     }
-    let shortest = kind != Indic
+    let shortest = !by_syllable(kind)
     let mut any_marks = false
     list.clear(mut b.out)
     let mut i: u64 = 0
@@ -724,7 +780,7 @@ fn glyphs_of(font: ttf.TtfFont, kind: Kind, mut b: otl.Buffer) {
         let g = b.info[k]
         let made = list.len(b.out)
         if made > 0 && g.mark != 0 && (starter == made - 1 || b.out[made - 1].ccc < g.ccc) {
-            if let Some(cp) = joins(kind, b.out[starter].cp, g.cp) {
+            if let Some(cp) = joins(plan, b.out[starter].cp, g.cp) {
                 let gid = ttf.glyph_index(font, cp)
                 if gid != 0 {
                     let mut byte = std.order.min(b.out[starter].byte, g.byte)
@@ -905,16 +961,20 @@ pub fn shape(font: ttf.TtfFont, l: otl.Layout, plan: Plan, mut b: otl.Buffer) {
     }
     if plan.kind == Thai {
         split_sara_am(mut b)
-    } else if plan.kind == Indic {
+    } else if by_syllable(plan.kind) {
         indic.part_vowels(mut b)
     }
-    glyphs_of(font, plan.kind, mut b)
+    glyphs_of(font, plan, mut b)
     if plan.kind == Indic {
         indic.classify(mut b)
+    } else if plan.kind == Universal {
+        universal.classify(mut b)
     }
     otl.begin(l, d, mut b)
     if plan.kind == Indic {
         indic.find_syllables(mut b)
+    } else if plan.kind == Universal {
+        universal.find_syllables(mut b, plan.joined)
     }
     let mut at: u64 = 0
     for s in 0 .. list.len(plan.stages) {
@@ -923,14 +983,19 @@ pub fn shape(font: ttf.TtfFont, l: otl.Layout, plan: Plan, mut b: otl.Buffer) {
             otl.apply(l, d, mut b, false, plan.rtl, plan.gsub[at])
             at += 1
         }
-        if stage.then != Nothing {
-            if let Some(setup) = view plan.indic {
+        match stage.then {
+            Nothing => {},
+            Forget => universal.forget_changes(mut b),
+            FindReph => universal.find_reph(mut b),
+            FindPre => universal.find_pre(mut b),
+            ArrangeUniversal => universal.arrange(ttf.glyph_index(font, 0x25CC), mut b),
+            Arrange | Rearrange => if let Some(setup) = view plan.indic {
                 if stage.then == Arrange {
                     indic.arrange(l, d, setup, ttf.glyph_index(font, 0x25CC), mut b)
                 } else {
                     indic.rearrange(setup, mut b)
                 }
-            }
+            },
         }
     }
     place(font, l, d, plan, mut b)
@@ -951,6 +1016,9 @@ fn place(font: ttf.TtfFont, l: otl.Layout, d: Bytes, plan: Plan, mut b: otl.Buff
             otl.Place(advance: advance, gap: 0, dx: 0, dy: 0, chain: 0, cursive: false),
         )
     }
+    if plan.kind == Universal {
+        otl.zero_marks(mut b, plan.shift_marks)
+    }
     for i in 0 .. list.len(plan.gpos) {
         otl.apply(l, d, mut b, true, plan.rtl, plan.gpos[i])
     }
@@ -970,6 +1038,9 @@ fn place(font: ttf.TtfFont, l: otl.Layout, d: Bytes, plan: Plan, mut b: otl.Buff
         }
     }
     otl.settle_all(mut b, plan.rtl)
+    if plan.stack_marks {
+        stack_marks(font, plan.rtl, mut b)
+    }
     if !hidden {
         return
     }
@@ -983,4 +1054,158 @@ fn place(font: ttf.TtfFont, l: otl.Layout, d: Bytes, plan: Plan, mut b: otl.Buff
     }
     list.truncate(mut b.info, kept)
     list.truncate(mut b.places, kept)
+}
+
+type Side: key = Below | Above | Inside
+
+type Edge: key = Left | Middle | Right | Across
+
+// Where a mark of a combining class goes, and whether it touches the letter.
+fn seat(ccc: u32) -> (Side, Edge, bool) noalloc {
+    match ccc {
+        // Sin dot and holam, then shin dot, then rafe.
+        11 | 14 => (Above, Left, false),
+        10 => (Above, Right, false),
+        13 => (Above, Middle, true),
+        15 | 16 | 17 | 18 | 19 | 20 | 21 | 22 | 23 | 24 | 25 => (Below, Middle, false),
+        // Kasratan and kasra among the Arabic vowels.
+        30 | 33 => (Below, Middle, false),
+        26 | 27 | 28 | 29 | 31 | 32 | 34 | 35 | 36 => (Above, Middle, false),
+        // The vowel signs of Tibetan.
+        129 | 131 => (Below, Middle, false),
+        132 => (Above, Middle, false),
+        200 => (Below, Left, true),
+        202 => (Below, Middle, true),
+        214 => (Above, Middle, true),
+        216 => (Above, Right, true),
+        218 => (Below, Left, false),
+        220 => (Below, Middle, false),
+        222 => (Below, Right, false),
+        228 => (Above, Left, false),
+        230 => (Above, Middle, false),
+        232 => (Above, Right, false),
+        233 => (Below, Across, false),
+        234 => (Above, Across, false),
+        _ => (Inside, Middle, true),
+    }
+}
+
+// Puts marks above and below their letters by the boxes of the glyphs, for a font that has no
+// places for them.
+fn stack_marks(font: ttf.TtfFont, rtl: bool, mut b: otl.Buffer) noalloc {
+    let n = list.len(b.info)
+    let mut i: u64 = 0
+    while i < n {
+        let base = i
+        i += 1
+        if b.info[base].mark != 0 {
+            continue
+        }
+        while i < n && b.info[i].mark != 0 {
+            i += 1
+        }
+        if i > base + 1 {
+            stack_on(font, rtl, mut b, base, i)
+        }
+    }
+}
+
+fn stack_on(font: ttf.TtfFont, rtl: bool, mut b: otl.Buffer, base: u64, end: u64) noalloc {
+    let letter = b.info[base]
+    let box = ttf.bounds(font, letter.gid)
+    let em: i32 = int.narrow(font.metrics.units_per_em)
+    let space = em / 16
+    let mut width = ttf.advance(font, letter.gid)
+    let mut left: i32 = 0
+    let mut top = box.top + b.places[base].dy
+    let mut bottom = box.bottom + b.places[base].dy
+    // From where the mark would be drawn back to where its letter is.
+    let mut back: i32 = if rtl {
+        0
+    } else {
+        -b.places[base].advance
+    }
+    let parts: i32 = int.narrow(otl.lig_parts(letter))
+    let whole = width
+    let mut last_part: i32 = -1
+    let nowhere = seat(0)
+    let mut last = nowhere
+    for i in base + 1 .. end {
+        let g = b.info[i]
+        if g.ccc == 0 {
+            if rtl {
+                back += b.places[i].advance
+            } else {
+                back -= b.places[i].advance
+            }
+            continue
+        }
+        if parts > 1 {
+            let mut part: i32 = int.narrow(otl.lig_comp(g))
+            part -= 1
+            if part < 0 || part >= parts || otl.lig_id(g) != otl.lig_id(letter) {
+                part = parts - 1
+            }
+            if part != last_part {
+                last_part = part
+                last = nowhere
+                width = whole / parts
+                left = if rtl {
+                    (parts - 1 - part) * whole / parts
+                } else {
+                    part * whole / parts
+                }
+            }
+        }
+        let (side, edge, touching) = seat(g.ccc)
+        if (side, edge, touching) != last {
+            // Marks that go to one place stack on each other.
+            last = (side, edge, touching)
+            top = box.top + b.places[base].dy
+            bottom = box.bottom + b.places[base].dy
+        }
+        let own = ttf.bounds(font, g.gid)
+        let own_width = own.right - own.left
+        let x = match edge {
+            Left => left,
+            Middle => left + (width - own_width) / 2,
+            Right => left + width - own_width,
+            Across => if rtl {
+                left - own_width / 2
+            } else {
+                left + width - own_width / 2
+            },
+        }
+        let gap = if touching {
+            0
+        } else {
+            space
+        }
+        let mut y: i32 = 0
+        match side {
+            Below => {
+                bottom -= gap
+                y = bottom - own.top
+                if y > 0 {
+                    bottom -= y
+                    y = 0
+                }
+                bottom -= own.top - own.bottom
+            },
+            Above => {
+                top += gap
+                y = top - own.bottom
+                if y <= 0 {
+                    let lift = -y / 2
+                    top += lift
+                    y += lift
+                }
+                top += own.top - own.bottom
+            },
+            Inside => {},
+        }
+        b.places[i].dx = x - own.left + back
+        b.places[i].dy = y
+        b.places[i].advance = 0
+    }
 }

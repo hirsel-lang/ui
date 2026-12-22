@@ -579,7 +579,11 @@ pub fn forget_history(mut g: Info) noalloc {
     g.props = g.props & ~(LIGATED | MULTIPLIED)
 }
 
-fn lig_id(g: Info) -> u32 noalloc {
+pub fn forget_change(mut g: Info) noalloc {
+    g.props = g.props & ~SUBSTITUTED
+}
+
+pub fn lig_id(g: Info) -> u32 noalloc {
     g.lig >> 5
 }
 
@@ -1882,15 +1886,15 @@ pub fn apply(l: Layout, d: Bytes, mut b: Buffer, positions: bool, rtl: bool, ste
     finish(mut b)
 }
 
-fn kern_value(d: Bytes, at: u64, left: u32, right: u32) -> i32 noalloc {
-    let format = read(d, at + 4) >> 8
+// `body` is where a kerning subtable goes on after its header.
+fn kern_value(d: Bytes, at: u64, body: u64, format: u32, left: u32, right: u32) -> i32 noalloc {
     if format == 0 {
         let key = left << 16 | right
         let mut lo: u64 = 0
-        let mut hi = count_at(d, at + 6)
+        let mut hi = count_at(d, body)
         while lo < hi {
             let mid = (lo + hi) / 2
-            let rec = at + 14 + mid * 6
+            let rec = body + 8 + mid * 6
             let pair = read_long(d, rec)
             if pair == key {
                 return read_signed(d, rec + 4)
@@ -1904,9 +1908,9 @@ fn kern_value(d: Bytes, at: u64, left: u32, right: u32) -> i32 noalloc {
         return 0
     }
     if format == 2 {
-        let left_table = at + count_at(d, at + 8)
-        let right_table = at + count_at(d, at + 10)
-        let array = count_at(d, at + 12)
+        let left_table = at + count_at(d, body + 2)
+        let right_table = at + count_at(d, body + 4)
+        let array = count_at(d, body + 6)
         let l0 = read(d, left_table)
         let r0 = read(d, right_table)
         let row = if left >= l0 && left - l0 < read(d, left_table + 2) {
@@ -1929,14 +1933,36 @@ fn kern_value(d: Bytes, at: u64, left: u32, right: u32) -> i32 noalloc {
 
 // Applies the old kerning table, whose pairs name the glyph on the left first.
 pub fn apply_kern(l: Layout, d: Bytes, mut b: Buffer, rtl: bool, at: u64) noalloc {
-    if read(d, at) != 0 {
+    // Apple's version of the table has wider headers and other flags.
+    let apple = read_long(d, at) == 0x10000
+    if !apple && read(d, at) != 0 {
         return
     }
     let mut sub = at + 4
-    for _ in 0 .. count_at(d, at + 2) {
-        let length = count_at(d, sub + 2)
-        // Horizontal, and neither a minimum nor across the line.
-        if read(d, sub + 4) & 7 == 1 {
+    let mut count = count_at(d, at + 2)
+    if apple {
+        sub = at + 8
+        count = int.widen(read_long(d, at + 4))
+    }
+    for _ in 0 .. count {
+        if sub + 8 > list.len(d) {
+            return
+        }
+        let mut length = count_at(d, sub + 2)
+        let mut body = sub + 6
+        let mut format = read(d, sub + 4) >> 8
+        // Horizontal, and neither a minimum, across the line nor for a variation.
+        let mut wanted = read(d, sub + 4) & 7 == 1
+        if apple {
+            length = int.widen(read_long(d, sub))
+            body = sub + 8
+            format = read(d, sub + 4) & 0xFF
+            wanted = read(d, sub + 4) & 0xE000 == 0
+        }
+        if length == 0 {
+            return
+        }
+        if wanted {
             let mut left: Option[u64] = None
             for i in 0 .. list.len(b.info) {
                 let g = b.info[i]
@@ -1945,9 +1971,9 @@ pub fn apply_kern(l: Layout, d: Bytes, mut b: Buffer, rtl: bool, at: u64) noallo
                 }
                 if let Some(k) = left {
                     let v = if rtl {
-                        kern_value(d, sub, g.gid, b.info[k].gid)
+                        kern_value(d, sub, body, format, g.gid, b.info[k].gid)
                     } else {
-                        kern_value(d, sub, b.info[k].gid, g.gid)
+                        kern_value(d, sub, body, format, b.info[k].gid, g.gid)
                     }
                     b.places[i].gap += v
                 }

@@ -200,6 +200,28 @@ fn looks_like_another(a: u32, b: u32) -> bool noalloc {
         0xD09 => b == 0xD57,
         0xD0E => b == 0xD46,
         0xD12 => b == 0xD3E || b == 0xD57,
+        0xD85 => b >= 0xDCF && b <= 0xDD1,
+        0xD8B => b == 0xDDF,
+        0xD8D => b == 0xDD8,
+        0xD8F => b == 0xDDF,
+        0xD91 => b == 0xDCA || b == 0xDD9 || b == 0xDDA || b >= 0xDDC && b <= 0xDDE,
+        0xD94 => b == 0xDDF,
+        0x11005 => b == 0x11038,
+        0x1100B => b == 0x1103E,
+        0x1100F => b == 0x11042,
+        0x11200 => b == 0x1122C || b == 0x11231 || b == 0x11233,
+        0x11206 => b == 0x1122C,
+        0x1122C => b == 0x11230 || b == 0x11231,
+        0x11240 => b == 0x1122E,
+        0x11481 => b == 0x114B0,
+        0x1148B => b == 0x114BA,
+        0x1148D => b == 0x114BA,
+        0x114AA => b == 0x114B5 || b == 0x114B6,
+        0x11600 => b == 0x11639 || b == 0x1163A,
+        0x11601 => b == 0x11639 || b == 0x1163A,
+        0x112B0 => b == 0x112E0 || b >= 0x112E5 && b <= 0x112E8,
+        0x11680 => b == 0x116AD || b == 0x116B4 || b == 0x116B5,
+        0x11686 => b == 0x116B2,
         _ => false,
     }
 }
@@ -207,7 +229,6 @@ fn looks_like_another(a: u32, b: u32) -> bool noalloc {
 fn circle(like: otl.Info) -> otl.Info noalloc {
     let mut g = otl.info_new(0x25CC, like.byte, like.mask, like.tie)
     g.syllable = like.syllable
-    g.cat = DOTTED_CIRCLE
     g.pos = AT_END
     g
 }
@@ -480,7 +501,7 @@ pub fn find_syllables(mut b: otl.Buffer) noalloc {
     }
 }
 
-fn end_of(info: List[otl.Info], from: u64) -> u64 noalloc {
+pub fn end_of(info: List[otl.Info], from: u64) -> u64 noalloc {
     let mut end = from + 1
     while end < list.len(info) && info[end].syllable == info[from].syllable {
         end += 1
@@ -513,7 +534,7 @@ fn reverse(mut info: List[otl.Info], start: u64, end: u64) noalloc {
 }
 
 // Moves one glyph to another place; the ones between make room.
-fn move_glyph(mut info: List[otl.Info], from: u64, to: u64) noalloc {
+pub fn move_glyph(mut info: List[otl.Info], from: u64, to: u64) noalloc {
     let own = info[from]
     let mut i = from
     while i < to {
@@ -567,37 +588,46 @@ fn consonant_place(l: otl.Layout, d: Bytes, s: Setup, gid: u32) -> u32 noalloc {
     }
 }
 
+// Puts a dotted circle where a syllable lacks its letter, after any Reph.
+pub fn complete(mut b: otl.Buffer, circle_gid: u32, broken: u32, own_cat: u32, reph: u32) {
+    let mut any = false
+    for i in 0 .. list.len(b.info) {
+        any = any || b.info[i].syllable & 15 == broken && b.info[i].syllable != 0
+    }
+    if !any || circle_gid == 0 {
+        return
+    }
+    let mut last: u32 = 0
+    otl.rewind(mut b)
+    while b.idx < list.len(b.info) {
+        let own = b.info[b.idx].syllable
+        if own != last && own & 15 == broken {
+            last = own
+            let mut g = circle(b.info[b.idx])
+            g.gid = circle_gid
+            g.cat = own_cat
+            while b.idx < list.len(b.info)
+                && b.info[b.idx].syllable == last
+                && b.info[b.idx].cat == reph {
+                otl.next(mut b)
+            }
+            otl.insert(mut b, g)
+        } else {
+            otl.next(mut b)
+        }
+    }
+    otl.finish(mut b)
+    otl.digest_add(mut b.digest, circle_gid)
+}
+
 // The first reordering: letters go where the font's lookups expect them.
 pub fn arrange(l: otl.Layout, d: Bytes, s: Setup, circle_gid: u32, mut b: otl.Buffer) {
-    let mut broken = false
     for i in 0 .. list.len(b.info) {
-        broken = broken || b.info[i].syllable & 15 == BROKEN
         if s.virama != 0 && b.info[i].pos == AT_BASE {
             b.info[i].pos = consonant_place(l, d, s, b.info[i].gid)
         }
     }
-    if broken && circle_gid != 0 {
-        let mut last: u32 = 0
-        otl.rewind(mut b)
-        while b.idx < list.len(b.info) {
-            let own = b.info[b.idx].syllable
-            if own != last && own & 15 == BROKEN {
-                last = own
-                let mut g = circle(b.info[b.idx])
-                g.gid = circle_gid
-                while b.idx < list.len(b.info)
-                    && b.info[b.idx].syllable == last
-                    && b.info[b.idx].cat == REPHA {
-                    otl.next(mut b)
-                }
-                otl.insert(mut b, g)
-            } else {
-                otl.next(mut b)
-            }
-        }
-        otl.finish(mut b)
-        otl.digest_add(mut b.digest, circle_gid)
-    }
+    complete(mut b, circle_gid, BROKEN, DOTTED_CIRCLE, REPHA)
     let mut i: u64 = 0
     while i < list.len(b.info) {
         let end = end_of(b.info, i)
