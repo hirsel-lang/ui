@@ -33,7 +33,8 @@ Every platform shares the same pure-Hirsel UI engine (`authority: []`), flat 128
 - **`ui_apple_darwin`** supplies optional [Photos, StoreKit 2, Keychain and Google Sign-In](docs/macos-apple-services.md) integrations and [device services](docs/macos-device-services.md) including camera, microphone, audio, screen recording, location, Bluetooth, contacts, calendar, Spotlight, iCloud and global shortcuts. Each has a separate grant.
 - **`ui_login_darwin`** adds an optional [system browser authorization flow](docs/macos-plugins.md#authentication) with PKCE and a registered callback.
 - **`examples/gpu_diff_darwin`**: The same scenes (`examples/gpu_scene`) through Metal: `ui_host_darwin.host.render_offscreen_rgba` renders offscreen and reads the pixels back for comparison with `ui_test.raster`. `hirsel build examples/gpu_diff_darwin -o target/gpu_diff_darwin && ./target/gpu_diff_darwin` writes `out/gpu_diff*_{cpu,gpu,heatmap}.png` and `out/gpu_diff*_status.txt`, and fails below 99% pixel parity in the golden scene or when any pixel of the edge scenes differs.
-- **`examples/bench`**: Cross-platform pure-Hirsel stress benchmark suite measuring a tree with its large part kept, 10,000-row `virtual_list` scrolling, 1,000-glyph `RichText` shaping, scene building, and 120 Hz spring stepping.
+- **`examples/grid_linux`**: The control grid of `examples/bench` in a window, with [every frame of a run recorded](docs/interaction-lab.md#record-a-whole-run).
+- **`examples/bench`**: Cross-platform pure-Hirsel stress benchmark suite measuring 576 cells of real controls, a tree with its large part kept, 10,000-row `virtual_list` scrolling, 1,000-glyph `RichText` shaping, scene building, and 120 Hz spring stepping.
 
 ## Chat examples
 
@@ -82,23 +83,26 @@ Measured with `hirsel build --release -o out/bench examples/bench && ./out/bench
 
 | Workload | Result |
 | --- | --- |
-| 1,200-node grid incremental update (grid kept) | 0.18 ms/frame (10-13 ms initial build) |
-| 10,000-row `virtual_list` (120-frame scroll sweep) | 0.32 ms/frame, 44 peak live arena nodes |
-| `RichText` shaping + wrapping (1,040 glyphs) | 0.66 ms |
-| Scene of 2,000 instances | 1.2 ms |
-| 50 concurrent springs x 240 frames at 120 Hz | 0.69 ms total (2.9 us/frame) |
-| 100,000 rows of differing height | 10-14 ms to make, 15 us for 100 in and out at the top, under 1 us for one row or a new width |
-| Semantics of 1,200 buttons | 1.6 ms to build, 0.06 ms after a scroll, 0.13 ms after one changed |
+| 1,200-node grid incremental update (grid kept) | 0.01 ms/frame (8 ms initial build) |
+| 10,000-row `virtual_list` (120-frame scroll sweep) | 0.23 ms/frame, 48 peak live arena nodes |
+| `RichText` shaping + wrapping (1,040 glyphs) | 0.20 ms |
+| Scene of 2,000 instances | 0.56 ms new, 0.25 ms filled again |
+| 50 concurrent springs x 240 frames at 120 Hz | 0.53 ms total (2.2 us/frame) |
+| 100,000 rows of differing height | 7 ms to make, 5 us for 100 in and out at the top, under 1 us for one row or a new width |
+| Semantics of 1,200 buttons | 0.7 ms to build, 0.01 ms after a scroll, 0.04 ms after one changed |
+| 576 cells of real controls, median frame: the pointer moves, one value changes, every control changes | 0.05, 0.6 and 4.0 ms with six kinds of control; 0.08, 0.3 and 12.8 ms with twelve others |
+
+[Record a whole run](docs/interaction-lab.md#record-a-whole-run) shows the last workload in a window.
 
 ## Commands
 
-Every package here needs Hirsel 0.6.0, whose toolchain is written in Hirsel and which has no release yet. Hirsel 0.5.2-pre refuses them. Until 0.6.0 is out, use the compiler seed CI pins, [bootstrap-3a13db20](https://github.com/hirsel-lang/hirsel/releases/tag/bootstrap-3a13db20). Unpack it, put its directory first on `PATH` and export `HIRSEL="$(command -v hirsel)"` for the build scripts. What was seen to work with it, on 2026-12-22:
+Every package here needs Hirsel 0.6.0, whose toolchain is written in Hirsel and which has no release yet. Hirsel 0.5.2-pre refuses them. Until 0.6.0 is out, use the compiler seed CI pins, [bootstrap-53d77cb7](https://github.com/hirsel-lang/hirsel/releases/tag/bootstrap-53d77cb7). Unpack it, put its directory first on `PATH` and export `HIRSEL="$(command -v hirsel)"` for the build scripts. What was seen to work with it, on 2026-12-22:
 
 | Target | State |
 | --- | --- |
-| Linux x86-64 | Checks, the native archives, release builds, windows and the GPU work. All tests pass but one, `the_hub_orders_operations_and_tells_every_viewer` in `examples/card_field_store`, where the test runner stops at a timed receive on the real clock. The program itself works. Earlier seeds do not link the system libraries a program declares, so a program with a window crashes at start, and they keep a core busy while a window is idle. |
-| Web | The compiler knows `wasm32-unknown-unknown`, but `hirsel sdk ts` refuses packages with Compute exports ("standalone hirsel does not build yet"), and all three web examples have them. Their `build.sh` scripts stop there and leave the last `dist/` in place. |
-| macOS | Not tried on a Mac. The Apple Silicon seed has no link recipe, which [Pyra](docs/macos-apps.md) needs, and `hirsel build` accepts neither of the ways Pyra could name its installed Exec policy: `Exec` takes only a relative path and `InstalledExec` is refused. |
+| Linux x86-64 | Checks, the native archives, release builds, windows, the GPU work and all tests. |
+| Web | `hirsel sdk ts` refuses packages with Compute exports ("standalone hirsel does not build yet"), and all three web examples have them. A compiler built from Hirsel main at `e16677f281` builds `chat_web` and `card_field_web`, and both run in Chrome. It stops at `workbench_web`, because a Compute export cannot parse or format a float yet. A `build.sh` that stops leaves the last `dist/` in place. |
+| macOS | The scroll tests of `ui_core` pass, and nothing else was tried. No app links: `hirsel build` refuses every archive that declares an Apple system library ("which is not a Linux system library"). The seed also has no link recipe, which [Pyra](docs/macos-apps.md) needs. |
 
 Run a package's deterministic tests (cached on repeat runs). A `--workspace` run stops at the first package without an archive for your system, so CI goes through the packages one at a time:
 
