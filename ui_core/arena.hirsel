@@ -567,6 +567,68 @@ pub fn in_top_layer[Msg](t: RetainedTree[Msg], id: u32) -> bool noalloc {
     }
 }
 
+// The look a node shows in the state it is in.
+pub fn effective_visual[Msg](t: RetainedTree[Msg], idx: u64) -> style.VisualStyle noalloc {
+    // A press is the most immediate state, so its look wins over focus and hover.
+    if t.flags[idx].active {
+        match t.pressed_visuals[idx] {
+            Some(pv) => {
+                return pv
+            },
+            None => {},
+        }
+    }
+    if t.flags[idx].focused {
+        match t.focus_visuals[idx] {
+            Some(fv) => fv,
+            None => if t.flags[idx].hovered {
+                match t.hover_visuals[idx] {
+                    Some(hv) => hv,
+                    None => t.visuals[idx],
+                }
+            } else {
+                t.visuals[idx]
+            },
+        }
+    } else if t.flags[idx].hovered {
+        match t.hover_visuals[idx] {
+            Some(hv) => hv,
+            None => t.visuals[idx],
+        }
+    } else {
+        t.visuals[idx]
+    }
+}
+
+// What is inside the node is cut to it.
+pub fn clips[Msg](t: RetainedTree[Msg], idx: u64) -> bool noalloc {
+    t.styles[idx].overflow_x != OverflowVisible
+        || t.styles[idx].overflow_y != OverflowVisible
+        || t.links[idx].kind == KindTextInput
+}
+
+// The shape a node that clips cuts its content to, looking as `vis` does: the inside of its
+// border, or a text input's padded box.
+pub fn clip_of[Msg](t: RetainedTree[Msg], idx: u64, vis: style.VisualStyle) -> geom.Clip noalloc {
+    let wr = t.window_rects[idx]
+    if t.links[idx].kind == KindTextInput {
+        let pad = t.styles[idx].pad
+        return geom
+            .clip_rect(geom.rect(
+            wr.x + pad.left,
+            wr.y + pad.top,
+            std.float.max_f32(0.0f32, wr.w - pad.left - pad.right),
+            std.float.max_f32(0.0f32, wr.h - pad.top - pad.bottom),
+        ))
+    }
+    let border = if geom.color_is_visible(vis.border_color) {
+        vis.border_width
+    } else {
+        0.0f32
+    }
+    geom.clip_inset(wr, vis.radii, border)
+}
+
 pub fn mark_dirty_layout[Msg](mut t: RetainedTree[Msg], id: u32) noalloc {
     let idx: u64 = int.widen(id)
     std.bitset.set(mut t.dirty_layout, idx)
@@ -591,6 +653,64 @@ pub fn mark_dirty_paint_only[Msg](mut t: RetainedTree[Msg], id: u32) noalloc {
     std.bitset.set(mut t.dirty_paint, idx)
     t.frag_ranges[idx].valid = false
     bubble_paint(mut t, id)
+}
+
+// The pointer came to rest on the node, or left it.
+pub fn set_hovered[Msg](mut t: RetainedTree[Msg], id: u32, on: bool) noalloc {
+    let was = effective_visual(t, int.widen(id))
+    t.flags[int.widen(id)].hovered = on
+    look_changed(mut t, id, was)
+}
+
+// The primary button went down on the node, or it is over.
+pub fn set_active[Msg](mut t: RetainedTree[Msg], id: u32, on: bool) noalloc {
+    let was = effective_visual(t, int.widen(id))
+    t.flags[int.widen(id)].active = on
+    look_changed(mut t, id, was)
+}
+
+// The node looked like `was` until now. A look with another border or other corners cuts what
+// is inside the node differently, for the pointer as well.
+fn look_changed[Msg](mut t: RetainedTree[Msg], id: u32, was: style.VisualStyle) noalloc {
+    let idx: u64 = int.widen(id)
+    let now = effective_visual(t, idx)
+    if visual_style_eq(was, now) {
+        return
+    }
+    if clips(t, idx) && !geom.clip_eq(clip_of(t, idx, was), clip_of(t, idx, now)) {
+        mark_dirty_compose_only(mut t, id)
+    }
+    mark_dirty_paint_only(mut t, id)
+}
+
+// The looks a view gives a node: at rest, and in the states that have one of their own.
+fn set_looks[Msg](
+    mut t: RetainedTree[Msg],
+    id: u32,
+    rest: style.VisualStyle,
+    hover: Option[style.ResolvedStyle],
+    pressed: Option[style.ResolvedStyle],
+    focus: Option[style.ResolvedStyle],
+) noalloc {
+    let idx: u64 = int.widen(id)
+    let was = effective_visual(t, idx)
+    // What the pointer rests on is a node with a hover look, so gaining or losing one can
+    // move the hover without the pointer moving.
+    if option.is_some(hover) != option.is_some(t.hover_visuals[idx]) {
+        mark_dirty_compose_only(mut t, id)
+    }
+    t.visuals[idx] = rest
+    t.hover_visuals[idx] = visual_of(hover)
+    t.pressed_visuals[idx] = visual_of(pressed)
+    t.focus_visuals[idx] = visual_of(focus)
+    look_changed(mut t, id, was)
+}
+
+fn visual_of(s: Option[style.ResolvedStyle]) -> Option[style.VisualStyle] noalloc {
+    match s {
+        Some(r) => Some(r.visual),
+        None => None,
+    }
 }
 
 pub fn mark_dirty_a11y[Msg](mut t: RetainedTree[Msg], id: u32) noalloc {
@@ -651,6 +771,8 @@ fn compact_style_eq(a: style.CompactStyle, b: style.CompactStyle) -> bool noallo
         && a.takes_wheel == b.takes_wheel
         && float.to_bits32(a.offset_x) == float.to_bits32(b.offset_x)
         && float.to_bits32(a.offset_y) == float.to_bits32(b.offset_y)
+        && a.sticky == b.sticky
+        && float.to_bits32(a.sticky_top) == float.to_bits32(b.sticky_top)
         && a.raised == b.raised
         && a.window_drag == b.window_drag
         && a.multiline == b.multiline
@@ -868,21 +990,10 @@ fn reconcile_node[Msg](
                 t.styles[idx] = rs.layout
                 mark_dirty_layout(mut t, id)
             }
-            if !visual_style_eq(t.visuals[idx], rs.visual) {
-                t.visuals[idx] = rs.visual
-                mark_dirty_paint_only(mut t, id)
-            }
-            t.hover_visuals[idx] = match hover_style {
-                Some(hs) => Some(hs.visual),
-                None => None,
-            }
-            t.pressed_visuals[idx] = match pressed_style {
-                Some(ps) => Some(ps.visual),
-                None => None,
-            }
-            let is_clickable = match oc {
-                Some(_) => true,
-                None => false,
+            set_looks(mut t, id, rs.visual, hover_style, pressed_style, None)
+            let is_clickable = option.is_some(oc)
+            if is_clickable != option.is_some(t.clicks[idx]) {
+                std.bitset.set(mut t.dirty_a11y, idx)
             }
             t.focus_meta[idx].focusable = is_clickable && !rs.layout.input_scope
             t.focus_meta[idx].tab_index = if rs.layout.tab_skip {
@@ -912,10 +1023,7 @@ fn reconcile_node[Msg](
                 mark_dirty_layout(mut t, id)
             }
             // BrushIndex indirection: color-only changes repaint without re-shaping text!
-            if !visual_style_eq(t.visuals[idx], rs.visual) {
-                t.visuals[idx] = rs.visual
-                mark_dirty_paint_only(mut t, id)
-            }
+            set_looks(mut t, id, rs.visual, None, None, None)
         },
         RichTextNode(key: _, spans: take spans, style: rs) => {
             set_sem(mut t, id, rs.sem, string.new(), string.new())
@@ -923,6 +1031,7 @@ fn reconcile_node[Msg](
                 || float.to_bits32(t.visuals[idx].line_height)
                     != float.to_bits32(rs.visual.line_height)
                 || t.visuals[idx].no_wrap != rs.visual.no_wrap
+                || t.visuals[idx].ellipsis != rs.visual.ellipsis
             let vis_changed = lay_changed || !rich_spans_visual_eq(t.rich_spans[idx], spans)
             if !compact_style_eq(t.styles[idx], rs.layout) || lay_changed {
                 t.styles[idx] = rs.layout
@@ -934,10 +1043,7 @@ fn reconcile_node[Msg](
                 t.rich_spans[idx] = take spans
                 mark_dirty_paint_only(mut t, id)
             }
-            if !visual_style_eq(t.visuals[idx], rs.visual) {
-                t.visuals[idx] = rs.visual
-                mark_dirty_paint_only(mut t, id)
-            }
+            set_looks(mut t, id, rs.visual, None, None, None)
         },
         TextInputNode(
             key: _,
@@ -963,6 +1069,8 @@ fn reconcile_node[Msg](
             }
             let font_changed = t.visuals[idx].font_id != rs.visual.font_id
                 || float.to_bits32(t.visuals[idx].font_size) != float.to_bits32(rs.visual.font_size)
+                || float.to_bits32(t.visuals[idx].line_height)
+                    != float.to_bits32(rs.visual.line_height)
             if !compact_style_eq(t.styles[idx], rs.layout)
                 || value_changed
                 || ph_changed
@@ -971,14 +1079,7 @@ fn reconcile_node[Msg](
                 t.text_layouts[idx] = None
                 mark_dirty_layout(mut t, id)
             }
-            if !visual_style_eq(t.visuals[idx], rs.visual) {
-                t.visuals[idx] = rs.visual
-                mark_dirty_paint_only(mut t, id)
-            }
-            t.focus_visuals[idx] = match focus_style {
-                Some(fs) => Some(fs.visual),
-                None => None,
-            }
+            set_looks(mut t, id, rs.visual, None, None, focus_style)
             t.submits[idx] = take os
             t.focus_meta[idx].focusable = true
             if t.focus_meta[idx].context_tag == 0 {
@@ -1000,10 +1101,7 @@ fn reconcile_node[Msg](
                 t.styles[idx] = rs.layout
                 mark_dirty_layout(mut t, id)
             }
-            if !visual_style_eq(t.visuals[idx], rs.visual) {
-                t.visuals[idx] = rs.visual
-                mark_dirty_paint_only(mut t, id)
-            }
+            set_looks(mut t, id, rs.visual, None, None, None)
             for i in 0 .. list.len(t.surfaces) {
                 if t.surfaces[i].0 == id {
                     t.surfaces[i] = (id, take content)
@@ -1046,10 +1144,7 @@ fn reconcile_node[Msg](
                 t.styles[idx] = rs.layout
                 mark_dirty_layout(mut t, id)
             }
-            if !visual_style_eq(t.visuals[idx], rs.visual) {
-                t.visuals[idx] = rs.visual
-                mark_dirty_paint_only(mut t, id)
-            }
+            set_looks(mut t, id, rs.visual, None, None, None)
             // `vnode.scroll_free` leaves the offsets to the wheel.
             let kept = float.to_bits32(scroll_x) == float.to_bits32(vnode.SCROLL_KEEP)
             if kept != t.scrolls[idx].retained {
@@ -1082,10 +1177,7 @@ fn reconcile_node[Msg](
                 t.styles[idx] = rs.layout
                 mark_dirty_layout(mut t, id)
             }
-            if !visual_style_eq(t.visuals[idx], rs.visual) {
-                t.visuals[idx] = rs.visual
-                mark_dirty_paint_only(mut t, id)
-            }
+            set_looks(mut t, id, rs.visual, None, None, None)
             // An overlay is sized and (inline) placed during layout, so a moved or re-anchored
             // one must be laid out again even when its style is unchanged (an animated offset,
             // for example).

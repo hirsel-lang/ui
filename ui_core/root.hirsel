@@ -169,8 +169,13 @@ pub type SpringTrack {
 pub type Hitbox {
     node_id: u32,
     bounds: geom.Rect,
-    clip: geom.Rect,
+    // Everything outside this is cut away, by the same clip the node is painted under.
+    clip: geom.Clip,
     behavior: style.HitBehavior,
+}
+
+fn hit_contains(hb: Hitbox, p: geom.Point) -> bool noalloc {
+    geom.rect_contains(hb.bounds, p) && geom.clip_contains(hb.clip, p)
 }
 
 // A top-layer overlay as the last compose pass ordered it, bottom first.
@@ -746,6 +751,47 @@ fn update_focusable_pass[Msg](mut t: arena.RetainedTree[Msg], id: u32) -> bool n
     any
 }
 
+// No scroll view around a node: it is above every sticky margin.
+const NO_PORT: f32 = -1.0e30
+
+// The next sibling of `id` that sticks as it does.
+fn next_sticky[Msg](t: arena.RetainedTree[Msg], id: u32) -> u32 noalloc {
+    let mut cur = t.links[int.widen(id)].next_sibling
+    while cur != arena.NONE_NODE
+        && (!t.styles[int.widen(cur)].sticky || arena.in_top_layer(t, cur)) {
+        cur = t.links[int.widen(cur)].next_sibling
+    }
+    cur
+}
+
+// How far down from its place the sticky node `id` is held, its parent's content starting at
+// `oy`: to its margin below `port_top`, but not into `next`, nor out of the parent.
+fn sticky_shift[Msg](
+    t: arena.RetainedTree[Msg],
+    id: u32,
+    next: u32,
+    oy: f32,
+    port_top: f32,
+) -> f32 noalloc {
+    let idx: u64 = int.widen(id)
+    let lr = t.local_rects[idx]
+    let st = t.styles[idx]
+    let top = oy + lr.y + st.offset_y
+    let want = port_top + st.sticky_top - top
+    if float.le(want, 0.0f32) {
+        return 0.0
+    }
+    let pidx: u64 = int.widen(t.links[idx].parent)
+    let end = if next != arena.NONE_NODE {
+        t.local_rects[int.widen(next)].y
+    } else if t.links[pidx].kind == KindScroll {
+        t.scrolls[pidx].content_h
+    } else {
+        t.local_rects[pidx].h
+    }
+    std.float.min_f32(want, std.float.max_f32(0.0f32, oy + end - lr.h - top))
+}
+
 // Compose pass: recomputes window_rects, clipped BVH bounding_boxes, and collects hitboxes
 // WITHOUT marking dirty_paint (so scrolling/transform animation skips widget repaint!).
 fn compose_pass[Msg](
@@ -756,7 +802,9 @@ fn compose_pass[Msg](
     id: u32,
     parent_ox: f32,
     parent_oy: f32,
-    clip: geom.Rect,
+    // The top edge of the scroll view around the node (`NO_PORT` without one).
+    port_top: f32,
+    clip: geom.Clip,
 ) -> (geom.Rect, u64) {
     if id == arena.NONE_NODE {
         return (geom.rect_zero(), 0)
@@ -775,7 +823,7 @@ fn compose_pass[Msg](
     std.bitset.clear(mut t.dirty_compose, idx)
     std.bitset.clear(mut t.needs_compose, idx)
 
-    let vis_rect = geom.rect_intersect(wr, clip)
+    let vis_rect = geom.rect_intersect(wr, clip.rect)
     let hit_from = list.len(hitboxes)
     if !geom.rect_is_empty(vis_rect) {
         // Expand only a visible node's own hitbox. Children, paint and clipping
@@ -793,10 +841,15 @@ fn compose_pass[Msg](
         )
     }
 
-    let child_clip = if st.overflow_x != OverflowVisible || st.overflow_y != OverflowVisible {
-        vis_rect
+    let child_clip = if arena.clips(t, idx) {
+        geom.clip_intersect(clip, arena.clip_of(t, idx, arena.effective_visual(t, idx)))
     } else {
         clip
+    }
+    let child_port = if t.links[idx].kind == KindScroll {
+        wr.y
+    } else {
+        port_top
     }
 
     let (scroll_dx, scroll_dy) = if t.links[idx].kind == KindScroll {
@@ -816,11 +869,17 @@ fn compose_pass[Msg](
 
     let mut bbox = vis_rect
     let mut visited: u64 = 1
+    let mut sticky = arena.NONE_NODE
     let mut ch = t.links[idx].first_child
     while ch != arena.NONE_NODE {
         let next = t.links[int.widen(ch)].next_sibling
         if arena.in_top_layer(t, ch) {
             list.push(mut deferred, ch)
+        } else if t.styles[int.widen(ch)].sticky {
+            // Over its siblings, so after them.
+            if sticky == arena.NONE_NODE {
+                sticky = ch
+            }
         } else {
             let (
                 cb,
@@ -832,12 +891,33 @@ fn compose_pass[Msg](
                 ch,
                 wr.x + scroll_dx,
                 wr.y + scroll_dy,
+                child_port,
                 child_clip,
             )
             bbox = geom.rect_union(bbox, cb)
             visited += cnt
         }
         ch = next
+    }
+    while sticky != arena.NONE_NODE {
+        let next = next_sticky(t, sticky)
+        let oy = wr.y + scroll_dy
+        let (
+            cb,
+            cnt,
+        ) = compose_pass(
+            mut t,
+            mut hitboxes,
+            mut deferred,
+            sticky,
+            wr.x + scroll_dx,
+            oy + sticky_shift(t, sticky, next, oy, child_port),
+            child_port,
+            child_clip,
+        )
+        bbox = geom.rect_union(bbox, cb)
+        visited += cnt
+        sticky = next
     }
     // A `NoPointer` node gives up its hitbox and those of everything composed inside it.
     if st.hit_behavior == HitNone {
@@ -897,7 +977,16 @@ fn compose_top_layers[Msg](
             let (
                 _,
                 cnt,
-            ) = compose_pass(mut rr.tree, mut rr.hitboxes, mut rest, id, pr.x + sx, pr.y + sy, vp)
+            ) = compose_pass(
+                mut rr.tree,
+                mut rr.hitboxes,
+                mut rest,
+                id,
+                pr.x + sx,
+                pr.y + sy,
+                NO_PORT,
+                geom.clip_rect(vp),
+            )
             visited += cnt
             list.push(
                 mut rr.top_layers,
@@ -945,7 +1034,8 @@ fn compose_top_layers[Msg](
                 id,
                 placed.x - lr.x,
                 placed.y - lr.y,
-                vp,
+                NO_PORT,
+                geom.clip_rect(vp),
             )
             visited += cnt
             list.push(
@@ -1153,15 +1243,12 @@ fn sync_pressed[Msg](mut rr: RenderRoot[Msg]) {
     if rr.pressed_node != arena.NONE_NODE {
         let old_idx: u64 = int.widen(rr.pressed_node)
         if old_idx < list.len(rr.tree.flags) {
-            rr.tree.flags[old_idx].active = false
-            arena.mark_dirty_paint_only(mut rr.tree, rr.pressed_node)
+            arena.set_active(mut rr.tree, rr.pressed_node, false)
         }
     }
     rr.pressed_node = want
     if want != arena.NONE_NODE {
-        let new_idx: u64 = int.widen(want)
-        rr.tree.flags[new_idx].active = true
-        arena.mark_dirty_paint_only(mut rr.tree, want)
+        arena.set_active(mut rr.tree, want, true)
     }
 }
 
@@ -1191,8 +1278,7 @@ fn run_hit_test[Msg](mut rr: RenderRoot[Msg]) {
         while i > floor {
             i -= 1
             let hb = rr.hitboxes[i]
-            let eff = geom.rect_intersect(hb.bounds, hb.clip)
-            if geom.rect_contains(eff, rr.mouse_pos) {
+            if hit_contains(hb, rr.mouse_pos) {
                 if new_hover == arena.NONE_NODE {
                     new_hover = hb.node_id
                     rr.hovered_hit = i
@@ -1230,15 +1316,12 @@ fn run_hit_test[Msg](mut rr: RenderRoot[Msg]) {
         if rr.hover_styled_node != arena.NONE_NODE {
             let old_idx: u64 = int.widen(rr.hover_styled_node)
             if old_idx < list.len(rr.tree.flags) {
-                rr.tree.flags[old_idx].hovered = false
-                arena.mark_dirty_paint_only(mut rr.tree, rr.hover_styled_node)
+                arena.set_hovered(mut rr.tree, rr.hover_styled_node, false)
             }
         }
         rr.hover_styled_node = styled
         if styled != arena.NONE_NODE {
-            let new_idx: u64 = int.widen(styled)
-            rr.tree.flags[new_idx].hovered = true
-            arena.mark_dirty_paint_only(mut rr.tree, styled)
+            arena.set_hovered(mut rr.tree, styled, true)
         }
     }
     sync_pressed(mut rr)
@@ -1324,7 +1407,8 @@ pub fn run_rewrite_passes[Msg](mut rr: RenderRoot[Msg]) {
                 root_id,
                 0.0f32,
                 0.0f32,
-                vp_rect,
+                NO_PORT,
+                geom.clip_rect(vp_rect),
             )
             rr.stats.compose_nodes += cnt
             let top_cnt = compose_top_layers(mut rr, take deferred, vp_rect)
@@ -1367,6 +1451,19 @@ fn find_scroll_ancestor[Msg](rr: RenderRoot[Msg], start: u32) -> u32 noalloc {
     arena.NONE_NODE
 }
 
+// The node a press at `p` would land on, or NONE_NODE.
+pub fn node_at[Msg](rr: RenderRoot[Msg], p: geom.Point) -> u32 noalloc {
+    let floor = modal_floor(rr)
+    let mut i = list.len(rr.hitboxes)
+    while i > floor {
+        i -= 1
+        if hit_contains(rr.hitboxes[i], p) {
+            return rr.hitboxes[i].node_id
+        }
+    }
+    arena.NONE_NODE
+}
+
 fn hit_test_scroll_target[Msg](rr: RenderRoot[Msg], p: geom.Point) -> u32 noalloc {
     let n = list.len(rr.hitboxes)
     let floor = modal_floor(rr)
@@ -1374,8 +1471,7 @@ fn hit_test_scroll_target[Msg](rr: RenderRoot[Msg], p: geom.Point) -> u32 noallo
     while i > floor {
         i -= 1
         let hb = rr.hitboxes[i]
-        let eff = geom.rect_intersect(hb.bounds, hb.clip)
-        if geom.rect_contains(eff, p) {
+        if hit_contains(hb, p) {
             let scroll_id = find_scroll_ancestor(rr, hb.node_id)
             if scroll_id != arena.NONE_NODE {
                 return scroll_id
@@ -1633,7 +1729,7 @@ pub fn native_placement[Msg](rr: RenderRoot[Msg], key: u64) -> Option[(geom.Rect
             continue
         }
         let frame = rr.tree.window_rects[int.widen(node)]
-        let visible = geom.rect_intersect(frame, hit.clip)
+        let visible = geom.rect_intersect(frame, hit.clip.rect)
         if geom.rect_is_empty(visible) {
             return None
         }
@@ -1814,8 +1910,7 @@ fn hit_test_wheel_taker[Msg](rr: RenderRoot[Msg], p: geom.Point) -> u32 noalloc 
     while i > floor {
         i -= 1
         let hb = rr.hitboxes[i]
-        let eff = geom.rect_intersect(hb.bounds, hb.clip)
-        if geom.rect_contains(eff, p) {
+        if hit_contains(hb, p) {
             let mut cur = hb.node_id
             while cur != arena.NONE_NODE {
                 let idx: u64 = int.widen(cur)
@@ -2725,8 +2820,7 @@ fn wheel_scroll[Msg](mut rr: RenderRoot[Msg], x: f32, y: f32, dx: f32, dy: f32) 
     while hi > wheel_floor {
         hi -= 1
         let hb = rr.hitboxes[hi]
-        let eff = geom.rect_intersect(hb.bounds, hb.clip)
-        if geom.rect_contains(eff, geom.pt(x, y)) {
+        if hit_contains(hb, geom.pt(x, y)) {
             let idx: u64 = int.widen(hb.node_id)
             if rr.tree.links[idx].kind == KindTextInput && rr.tree.styles[idx].multiline {
                 let st = rr.tree.styles[idx]
@@ -3460,38 +3554,6 @@ pub fn handle_key_event[Msg: plain](mut rr: RenderRoot[Msg], ev: KeyEvent) {
 // Lazy 3-fragment paint pass (reuses cached fragments across compose-only scrolls!)
 // ============================================================================
 
-fn effective_visual[Msg](t: arena.RetainedTree[Msg], idx: u64) -> style.VisualStyle noalloc {
-    // A press is the most immediate state, so its look wins over focus and hover.
-    if t.flags[idx].active {
-        match t.pressed_visuals[idx] {
-            Some(pv) => {
-                return pv
-            },
-            None => {},
-        }
-    }
-    if t.flags[idx].focused {
-        match t.focus_visuals[idx] {
-            Some(fv) => fv,
-            None => if t.flags[idx].hovered {
-                match t.hover_visuals[idx] {
-                    Some(hv) => hv,
-                    None => t.visuals[idx],
-                }
-            } else {
-                t.visuals[idx]
-            },
-        }
-    } else if t.flags[idx].hovered {
-        match t.hover_visuals[idx] {
-            Some(hv) => hv,
-            None => t.visuals[idx],
-        }
-    } else {
-        t.visuals[idx]
-    }
-}
-
 // The fill behind the selected bytes of a text or rich text node (`TextSel`).
 // Whether the fill `g` carries on where a fill that began as `f` has reached `x1`: on the
 // same line, starting where that one ends, in the same colour.
@@ -3688,7 +3750,7 @@ fn paint_node_into_fragment[Msg](
 ) {
     let idx: u64 = int.widen(id)
     let wr = t.window_rects[idx]
-    let vis = effective_visual(t, idx)
+    let vis = arena.effective_visual(t, idx)
     let is_group_layer = t.links[idx].first_child != arena.NONE_NODE
         && float.lt(vis.opacity, 0.999f32)
     let eff_opacity = if is_group_layer {
@@ -4267,7 +4329,7 @@ fn stitch_paint_tree[Msg](mut rr: RenderRoot[Msg], id: u32) {
     let dx = wr.x - fr.cached_origin_x
     let dy = wr.y - fr.cached_origin_y
 
-    let vis = effective_visual(rr.tree, idx)
+    let vis = arena.effective_visual(rr.tree, idx)
     let is_group_layer = rr.tree.links[idx].first_child != arena.NONE_NODE
         && float.lt(vis.opacity, 0.999f32)
     let layer_bounds = rr.tree.bounding_boxes[idx]
@@ -4286,40 +4348,9 @@ fn stitch_paint_tree[Msg](mut rr: RenderRoot[Msg], id: u32) {
     )
 
     let st = rr.tree.styles[idx]
-    let is_ti = rr.tree.links[idx].kind == KindTextInput
-    let clips = st.overflow_x != OverflowVisible || st.overflow_y != OverflowVisible || is_ti
+    let clips = arena.clips(rr.tree, idx)
     if clips {
-        if is_ti {
-            let clip_r = geom.rect(
-                wr.x + st.pad.left,
-                wr.y + st.pad.top,
-                std.float.max_f32(0.0f32, wr.w - st.pad.left - st.pad.right),
-                std.float.max_f32(0.0f32, wr.h - st.pad.top - st.pad.bottom),
-            )
-            scene.scene_push_clip(mut rr.scene, clip_r)
-        } else {
-            // Children are clipped to the node's shape inside its border: the rect inset by
-            // the border width, with each corner radius less the border width.
-            let bw = if geom.color_is_visible(vis.border_color) {
-                std.float.max_f32(vis.border_width, 0.0f32)
-            } else {
-                0.0f32
-            }
-            let clip_r = geom.rect(
-                wr.x + bw,
-                wr.y + bw,
-                std.float.max_f32(0.0f32, wr.w - bw * 2.0),
-                std.float.max_f32(0.0f32, wr.h - bw * 2.0),
-            )
-            let max_r = std.float.min_f32(clip_r.w, clip_r.h) * 0.5
-            let inner = geom.Corners(
-                tl: std.float.clamp(vis.radii.tl - bw, 0.0f32, max_r),
-                tr: std.float.clamp(vis.radii.tr - bw, 0.0f32, max_r),
-                br: std.float.clamp(vis.radii.br - bw, 0.0f32, max_r),
-                bl: std.float.clamp(vis.radii.bl - bw, 0.0f32, max_r),
-            )
-            scene.scene_push_rounded_clip(mut rr.scene, clip_r, inner)
-        }
+        scene.scene_push_clip(mut rr.scene, arena.clip_of(rr.tree, idx, vis))
     }
 
     // Content paint + children (clipped).
@@ -4332,14 +4363,24 @@ fn stitch_paint_tree[Msg](mut rr: RenderRoot[Msg], id: u32) {
         dy,
     )
 
+    let mut sticky = arena.NONE_NODE
     let mut ch = rr.tree.links[idx].first_child
     while ch != arena.NONE_NODE {
         let next = rr.tree.links[int.widen(ch)].next_sibling
         // Top-layer overlays and raised nodes are painted after the whole tree (`redraw`).
         if !arena.in_top_layer(rr.tree, ch) {
-            stitch_paint_tree(mut rr, ch)
+            if !rr.tree.styles[int.widen(ch)].sticky {
+                stitch_paint_tree(mut rr, ch)
+            } else if sticky == arena.NONE_NODE {
+                sticky = ch
+            }
         }
         ch = next
+    }
+    while sticky != arena.NONE_NODE {
+        let next = next_sticky(rr.tree, sticky)
+        stitch_paint_tree(mut rr, sticky)
+        sticky = next
     }
 
     if clips {
@@ -4421,8 +4462,8 @@ fn focus_ring_of[Msg](rr: RenderRoot[Msg], idx: u64, id: u32) -> PendingRing {
         }
     }
     let r = rr.tree.window_rects[src]
-    let vis = effective_visual(rr.tree, src)
-    let clip = rr.scene.current_clip
+    let vis = arena.effective_visual(rr.tree, src)
+    let clip = rr.scene.current_clip.rect
     let out = vis.focus_ring_gap + 2.0
     let outer = geom.rect(r.x - out, r.y - out, r.w + out * 2.0, r.h + out * 2.0)
     let inset = vis.focus_ring_inset || (rect_within(r, clip) && !rect_within(outer, clip))
@@ -4543,7 +4584,7 @@ pub fn transition_frame[Msg](mut rr: RenderRoot[Msg], opacity: f32, dx: f32, dy:
 
 fn replay_frame(mut sc: scene.Scene, frame: Transition) {
     let n: u32 = int.narrow(list.len(frame.words) / scene.INSTANCE_WORDS)
-    scene.scene_push_clip(mut sc, frame.area)
+    scene.scene_push_clip(mut sc, geom.clip_rect(frame.area))
     scene.scene_push_layer_begin(mut sc, frame.area, frame.opacity, arena.NONE_NODE)
     scene.scene_append_translated(mut sc, frame.words, 0, n, frame.dx, frame.dy)
     scene.scene_push_layer_end(mut sc, frame.area, arena.NONE_NODE)

@@ -1,0 +1,194 @@
+// A view that has been through changes, scrolling and pointing is the view built from nothing.
+
+type Cmd = Press(u64)
+
+fn same_cmd(a: Cmd, b: Cmd) -> bool {
+    let Press(x) = a
+    let Press(y) = b
+    x == y
+}
+
+// Every field a step can change, each a small number.
+type Look {
+    knobs: Inline[u64, 16],
+}
+
+const KNOBS: u64 = 16
+
+fn shade(n: u64) -> ui_core.geom.Color {
+    let hues: List[u32] = [0x313244, 0x89B4FA, 0xF38BA8, 0xA6E3A1]
+    ui_core.geom.hex(hues[n % 4])
+}
+
+fn px(n: u64) -> f32 {
+    float.from_int(n)
+}
+
+fn part(name: String) -> u64 {
+    ui_core.vnode.key_str(name)
+}
+
+fn page(l: Look) -> ui_core.vnode.Element[Cmd] {
+    let k = l.knobs
+    let label: ui_core.vnode.Element[
+        Cmd,
+    ] = ui_core.vnode.text_v("Run", [FontSize(12.0), TextColor(shade(k[1] + 1))])
+    // A control whose looks and command come and go.
+    let base: List[ui_core.style.StyleOp] = [W(90.0), H(24.0), Bg(shade(k[0])), Radius(4.0)]
+    let control: ui_core.vnode.Element[Cmd] = match k[2] {
+        0 => ui_core.vnode.keyed_box(part("control"), base, [take label]),
+        1 => ui_core.vnode.clickable(
+            part("control"),
+            base,
+            [Bg(shade(k[3])), Border(width: px(k[4]), color: shade(2))],
+            Press(k[5]),
+            [take label],
+        ),
+        _ => ui_core.vnode.clickable_states(
+            part("control"),
+            base,
+            [Bg(shade(k[3] + 1))],
+            [Bg(shade(k[4]))],
+            Press(k[5] + 10),
+            [take label],
+        ),
+    }
+    let mut words: List[ui_core.style.StyleOp] = [W(100.0), FontSize(12.0), NoWrap]
+    if k[6] == 1 {
+        list.push(mut words, Ellipsis)
+    }
+    if k[7] > 0 {
+        list.push(mut words, LineHeight(14.0 + px(k[7]) * 4.0))
+    }
+    let input: ui_core.vnode.Element[
+        Cmd,
+    ] = ui_core.vnode.text_input(
+        part("input"),
+        "typed",
+        "Search",
+        [W(110.0), H(22.0), Pad(2.0), FontSize(12.0), Border(width: 1.0, color: shade(k[8]))],
+        [Border(width: 2.0, color: shade(k[9]))],
+        None,
+    )
+    let mut rows: List[ui_core.vnode.Element[Cmd]] = list.new()
+    for s in 0u64 .. 3 {
+        list.push(
+            mut rows,
+            ui_core.vnode.clickable(
+                ui_core.vnode.key_indexed("head", s),
+                [H(20.0), Bg(shade(s + k[10])), StickyTop(px(k[11]) * 3.0)],
+                [Bg(shade(s + 2))],
+                Press(100 + s),
+                [ui_core.vnode.text_v("Section \(s)", [FontSize(11.0)])],
+            ),
+        )
+        for i in 0u64 .. 2 + k[12] {
+            list.push(
+                mut rows,
+                ui_core.vnode.clickable(
+                    ui_core.vnode.key_indexed("row", s * 10 + i),
+                    [H(18.0), Bg(shade(i))],
+                    [Bg(shade(i + 1))],
+                    Press(200 + s * 10 + i),
+                    [ui_core.vnode.text_v("Row \(i)", [FontSize(11.0)])],
+                ),
+            )
+        }
+    }
+    let port = ui_core.vnode.scroll_free(
+        part("port"),
+        [
+            W(130.0),
+            H(80.0),
+            Radius(px(k[13]) * 9.0),
+            Border(width: px(k[14]) * 2.0, color: shade(3)),
+        ],
+        ui_core.vnode.col([AlignItems(AlignStretch)], take rows),
+    )
+    ui_core.vnode.row(
+        [W(260.0), H(130.0), Pad(6.0), Gap(6.0)],
+        [
+            ui_core.vnode.col(
+                [Gap(4.0)],
+                [
+                    take control,
+                    ui_core.vnode.rich_text(
+                        [
+                            ui_core.vnode.span("a long line ", 0, 12.0, shade(k[15]), false),
+                            ui_core.vnode.span("that is cut", 0, 12.0, shade(1), k[1] == 0),
+                        ],
+                        take words,
+                    ),
+                    take input,
+                ],
+            ),
+            take port,
+        ],
+    )
+}
+
+fn next(mut seed: u64, below: u64) -> u64 noalloc {
+    seed = int.wrapping_add(int.wrapping_mul(seed, 6364136223846793005u64), 1442695040888963407u64)
+    (seed >> 33) % below
+}
+
+fn root() -> ui_core.root.RenderRoot[Cmd] {
+    ui_core.root.root_new(260.0f32, 130.0f32, 1.0f32)
+}
+
+fn changed_views_match(from: u64, steps: u64) {
+    let mut seed = from
+    let mut look = Look(knobs: [0u64; 16])
+    let mut kept = root()
+    ui_core.root.set_view(mut kept, page(look))
+    for step in 0 .. steps {
+        let what = next(mut seed, 8)
+        match what {
+            0 => {
+                ui_core.root.handle_pointer_event(
+                    mut kept,
+                    PointerMove(x: px(next(mut seed, 260)), y: px(next(mut seed, 130))),
+                )
+            },
+            1 => {
+                ui_core.root.handle_pointer_event(
+                    mut kept,
+                    PointerWheel(
+                        x: 200.0f32,
+                        y: 40.0f32,
+                        dx: 0.0f32,
+                        dy: 60.0f32 - px(next(mut seed, 120)),
+                    ),
+                )
+            },
+            2 => {
+                ui_core.root.handle_key_event(
+                    mut kept,
+                    KeyDown(codepoint: 0, key_code: ui_core.root.KEY_TAB, mods: 0),
+                )
+            },
+            _ => {
+                look.knobs[next(mut seed, KNOBS)] = next(mut seed, 3)
+                ui_core.root.set_view(mut kept, page(look))
+            },
+        }
+        if next(mut seed, 3) == 0 {
+            ui_core.root.redraw(mut kept)
+        }
+        let mut anew = root()
+        ui_core.root.set_view(mut anew, page(look))
+        fresh.follow(kept, mut anew)
+        if let Some(d) = fresh.drift(mut kept, mut anew, 7.0, same_cmd) {
+            let how = fresh.describe(d)
+            fail("seed \(from) step \(step) after \(what): \(how)")
+        }
+    }
+}
+
+@test
+fn a_view_changed_scrolled_and_pointed_at_is_the_view_built_from_nothing() -> Result[(), ()] {
+    for seed in 1u64 .. 13 {
+        changed_views_match(seed * 7919, 25)
+    }
+    Ok(())
+}

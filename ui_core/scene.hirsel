@@ -89,70 +89,6 @@ pub fn clip_radii_unpack(word: u32) -> geom.Corners noalloc {
     geom.Corners(tl: tl * 0.5f32, tr: tr * 0.5f32, br: br * 0.5f32, bl: bl * 0.5f32)
 }
 
-fn near(a: f32, b: f32) -> bool noalloc {
-    float.lt(float.abs(a - b), 0.01f32)
-}
-
-// The packed radii of `src` (a clip with radii `src_radii`) for the corners of `r` that sit
-// on a corner of `src`. A corner that an intersection moved off `src`'s corner is square.
-fn clip_radii_kept(r: geom.Rect, src: geom.Rect, src_radii: u32) -> u32 noalloc {
-    if src_radii == 0 {
-        return 0
-    }
-    let left = near(r.x, src.x)
-    let top = near(r.y, src.y)
-    let right = near(r.x + r.w, src.x + src.w)
-    let bottom = near(r.y + r.h, src.y + src.h)
-    let mut out: u32 = 0
-    if top && left {
-        out = out | (src_radii & (CLIP_RADIUS_BITS << 4))
-    }
-    if top && right {
-        out = out | (src_radii & (CLIP_RADIUS_BITS << 11))
-    }
-    if bottom && right {
-        out = out | (src_radii & (CLIP_RADIUS_BITS << 18))
-    }
-    if bottom && left {
-        out = out | (src_radii & (CLIP_RADIUS_BITS << 25))
-    }
-    out
-}
-
-// The rounder of the two packed radii at each corner.
-fn clip_radii_max(a: u32, b: u32) -> u32 noalloc {
-    let mut out: u32 = 0
-    for shift in [4u32, 11u32, 18u32, 25u32] {
-        let ra = clip_radius_at(a, shift)
-        let rb = clip_radius_at(b, shift)
-        out = out
-            | (
-                (
-                    if ra > rb {
-                        ra
-                    } else {
-                        rb
-                    }
-                )
-                    << shift
-            )
-    }
-    out
-}
-
-// The radii of the clip `r`, the intersection of clips `a` and `b`: each corner keeps the
-// radius of whichever of them it sits on. Rounding only the innermost corners that survive
-// is exact for nested clips that share corners and a close match where one cuts another.
-fn clip_radii_merge(
-    r: geom.Rect,
-    a: geom.Rect,
-    a_radii: u32,
-    b: geom.Rect,
-    b_radii: u32,
-) -> u32 noalloc {
-    clip_radii_max(clip_radii_kept(r, a, a_radii), clip_radii_kept(r, b, b_radii))
-}
-
 // A flags word under a clip with packed radii `radii`. Under a rounded clip an instance is
 // drawn blended, since the opaque pre-pass writes whole pixels and cannot round its corners.
 fn flags_under_clip(flags: u32, radii: u32) -> u32 noalloc {
@@ -315,19 +251,14 @@ pub type VisualLayer {
     opacity: f32,
 }
 
-// A clip and its packed corner radii, saved while a nested clip is in force.
-type SavedClip {
-    rect: geom.Rect,
-    radii: u32,
-}
-
 pub type Scene {
     // Flat 32-word (128-byte) instance records ready for zero-copy FFI-5 upload.
     words: List[u32],
     layers: List[VisualLayer],
     bounds_tree: BoundsTree,
-    clip_stack: List[SavedClip],
-    current_clip: geom.Rect,
+    // The clips outside the current one.
+    clip_stack: List[geom.Clip],
+    current_clip: geom.Clip,
     // The current clip's corner radii, packed as in the flags word (0 when it is square).
     current_clip_radii: u32,
     opaque_count: u32,
@@ -337,13 +268,13 @@ pub type Scene {
 pub fn scene_new(viewport: geom.Rect) -> Scene {
     let words: List[u32] = list.new()
     let layers: List[VisualLayer] = list.new()
-    let clip_stack: List[SavedClip] = list.new()
+    let clip_stack: List[geom.Clip] = list.new()
     Scene(
         words: take words,
         layers: take layers,
         bounds_tree: bounds_tree_new(),
         clip_stack: take clip_stack,
-        current_clip: viewport,
+        current_clip: geom.clip_rect(viewport),
         current_clip_radii: 0,
         opaque_count: 0,
         track_draw_order: true,
@@ -355,7 +286,7 @@ pub fn scene_reset(mut sc: Scene, viewport: geom.Rect) {
     list.clear(mut sc.layers)
     bounds_tree_clear(mut sc.bounds_tree)
     list.clear(mut sc.clip_stack)
-    sc.current_clip = viewport
+    sc.current_clip = geom.clip_rect(viewport)
     sc.current_clip_radii = 0
     sc.opaque_count = 0
 }
@@ -364,25 +295,22 @@ pub fn scene_instance_count(sc: Scene) -> u32 noalloc {
     int.narrow(list.len(sc.words) / INSTANCE_WORDS)
 }
 
-pub fn scene_push_clip(mut sc: Scene, r: geom.Rect) {
-    scene_push_rounded_clip(mut sc, r, geom.corners_zero())
-}
-
-// Clips what follows to `r` with its corners rounded by `radii`, inside the current clip.
-pub fn scene_push_rounded_clip(mut sc: Scene, r: geom.Rect, radii: geom.Corners) {
-    let prev = sc.current_clip
-    let prev_radii = sc.current_clip_radii
-    list.push(mut sc.clip_stack, SavedClip(rect: prev, radii: prev_radii))
-    let next = geom.rect_intersect(prev, r)
-    sc.current_clip = next
-    sc.current_clip_radii = clip_radii_merge(next, r, clip_radii_pack(radii), prev, prev_radii)
+// Clips what follows to `c`, inside the current clip.
+pub fn scene_push_clip(mut sc: Scene, c: geom.Clip) {
+    list.push(mut sc.clip_stack, sc.current_clip)
+    let next = geom.clip_intersect(sc.current_clip, c)
+    set_clip(mut sc, next)
 }
 
 pub fn scene_pop_clip(mut sc: Scene) {
     if let Some(prev) = list.pop(mut sc.clip_stack) {
-        sc.current_clip = prev.rect
-        sc.current_clip_radii = prev.radii
+        set_clip(mut sc, prev)
     }
+}
+
+fn set_clip(mut sc: Scene, c: geom.Clip) noalloc {
+    sc.current_clip = c
+    sc.current_clip_radii = clip_radii_pack(c.radii)
 }
 
 pub fn scene_push_raw(
@@ -404,7 +332,7 @@ pub fn scene_push_raw(
     aux2: u32,
     aux3: u32,
 ) {
-    let clipped = geom.rect_intersect(r, sc.current_clip)
+    let clipped = geom.rect_intersect(r, sc.current_clip.rect)
     if geom.rect_is_empty(clipped) && kind != KIND_LAYER && kind != KIND_LAYER_END {
         return
     }
@@ -450,10 +378,11 @@ pub fn scene_push_raw(
     list.push(mut sc.words, float.to_bits32(u1))
     list.push(mut sc.words, float.to_bits32(v1))
     // 24..28: pre-intersected clip
-    list.push(mut sc.words, float.to_bits32(sc.current_clip.x))
-    list.push(mut sc.words, float.to_bits32(sc.current_clip.y))
-    list.push(mut sc.words, float.to_bits32(sc.current_clip.x + sc.current_clip.w))
-    list.push(mut sc.words, float.to_bits32(sc.current_clip.y + sc.current_clip.h))
+    let clip = sc.current_clip.rect
+    list.push(mut sc.words, float.to_bits32(clip.x))
+    list.push(mut sc.words, float.to_bits32(clip.y))
+    list.push(mut sc.words, float.to_bits32(clip.x + clip.w))
+    list.push(mut sc.words, float.to_bits32(clip.y + clip.h))
     // 28..32: aux
     let flags = flags_under_clip(aux2, sc.current_clip_radii)
     list.push(mut sc.words, aux0)
@@ -948,7 +877,7 @@ fn push_field_data(
 
 // Emits the field and the data records it reads: its waves, then its digit outlines.
 pub fn scene_push_card_field(mut sc: Scene, f: CardField) {
-    let clipped = geom.rect_intersect(f.rect, sc.current_clip)
+    let clipped = geom.rect_intersect(f.rect, sc.current_clip.rect)
     if geom.rect_is_empty(clipped) || !float.gt(f.pitch, 0.0f32) {
         return
     }
@@ -1058,6 +987,15 @@ pub fn scene_push_glyph(
     )
 }
 
+// The packed radii of an instance's own clip `src` (its corners in `flags`) inside `outer`.
+fn instance_clip_radii(src: geom.Rect, flags: u32, outer: geom.Clip) -> u32 noalloc {
+    if (flags & CLIP_RADII_MASK) == 0 && geom.corners_square(outer.radii) {
+        return 0
+    }
+    let own = geom.Clip(rect: src, radii: clip_radii_unpack(flags))
+    clip_radii_pack(geom.clip_intersect(own, outer).radii)
+}
+
 // Re-appends a cached fragment slice with an (dx, dy) translation for zero-repaint compose.
 pub fn scene_append_translated(
     mut dst: Scene,
@@ -1070,7 +1008,7 @@ pub fn scene_append_translated(
     let start_u64: u64 = int.widen(start_inst)
     let count_u64: u64 = int.widen(count)
     let no_shift = float.to_bits32(dx) == 0 && float.to_bits32(dy) == 0
-    let cclip = dst.current_clip
+    let cclip = dst.current_clip.rect
     let ccx1 = cclip.x + cclip.w
     let ccy1 = cclip.y + cclip.h
 
@@ -1119,12 +1057,10 @@ pub fn scene_append_translated(
             list.push(mut dst.words, float.to_bits32(ny0))
             list.push(mut dst.words, float.to_bits32(nx1))
             list.push(mut dst.words, float.to_bits32(ny1))
-            let radii = clip_radii_merge(
-                geom.rect(nx0, ny0, nx1 - nx0, ny1 - ny0),
+            let radii = instance_clip_radii(
                 geom.rect(ocx0, ocy0, ocx1 - ocx0, ocy1 - ocy0),
-                src_flags & CLIP_RADII_MASK,
-                cclip,
-                dst.current_clip_radii,
+                src_flags,
+                dst.current_clip,
             )
             let flags = flags_under_clip(src_flags, radii)
             list.push(mut dst.words, src_words[base + 28])
@@ -1175,19 +1111,13 @@ pub fn scene_append_translated(
         let ocx1 = float.from_bits32(src_words[base + 26]) + dx
         let ocy1 = float.from_bits32(src_words[base + 27]) + dy
         let src_clip = geom.rect(ocx0, ocy0, ocx1 - ocx0, ocy1 - ocy0)
-        let merged = geom.rect_intersect(src_clip, dst.current_clip)
+        let merged = geom.rect_intersect(src_clip, cclip)
         list.push(mut dst.words, float.to_bits32(merged.x))
         list.push(mut dst.words, float.to_bits32(merged.y))
         list.push(mut dst.words, float.to_bits32(merged.x + merged.w))
         list.push(mut dst.words, float.to_bits32(merged.y + merged.h))
         let src_flags = src_words[base + 30]
-        let radii = clip_radii_merge(
-            merged,
-            src_clip,
-            src_flags & CLIP_RADII_MASK,
-            dst.current_clip,
-            dst.current_clip_radii,
-        )
+        let radii = instance_clip_radii(src_clip, src_flags, dst.current_clip)
         let flags = flags_under_clip(src_flags, radii)
         list.push(mut dst.words, src_words[base + 28])
         list.push(mut dst.words, src_words[base + 29])

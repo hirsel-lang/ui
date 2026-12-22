@@ -1,5 +1,5 @@
 // The data widgets, each in a card to try: a 100,000-row log of mixed row heights with pinned
-// section headers (`vrows`, `sticky`), two tables (`table`) and a command palette over them
+// section headers (`vrows`), two tables (`table`) and a command palette over them
 // (`palette_cmd`, Ctrl+K or Cmd+K).
 //
 // The first table has 3,000 rows: its columns resize (a double press on a handle fits one to
@@ -88,8 +88,6 @@ const CMD_FILLER: u32 = 100
 
 pub type Demo {
     log: ui_widgets.vrows.Rows,
-    // The rows of the log that are section headers.
-    log_headers: List[u64],
     // The row last jumped to.
     log_target: Option[u64],
     log_jumps: u64,
@@ -209,6 +207,7 @@ pub fn demo_new() -> Demo {
     let mut log = ui_widgets.vrows.rows_new(LOG_ROWS, 30.0, 3)
     // Rows scrolled to land under the pinned section header, not behind it.
     ui_widgets.vrows.set_lead(mut log, HEADER_H)
+    ui_widgets.vrows.set_headers(mut log, take headers)
     let mut grid = ui_widgets.table.table_new(take cols, 26.0)
     ui_widgets.table.set_row_count(mut grid, TABLE_ROWS)
     ui_widgets.table.set_reorderable(mut grid, true)
@@ -246,7 +245,6 @@ pub fn demo_new() -> Demo {
     ui_widgets.table.set_select(mut wide, PickCells)
     Demo(
         log: take log,
-        log_headers: take headers,
         log_target: None,
         log_jumps: 0u64,
         tail_at: 0.0f64,
@@ -358,7 +356,14 @@ fn log_cell[Msg](
 
 fn log_row[Msg](th: ui_widgets.theme.Theme, d: Demo, i: u64) -> ui_core.vnode.Element[Msg] {
     if i % SECTION == 0 {
-        return log_header(th, i, 0.0f32)
+        // The one that holds at the top takes the log's corners, or the rounded clip would cut
+        // its border away there.
+        let top_r = if ui_widgets.vrows.header_at(d.log) == Some(i) {
+            th.radius_sm
+        } else {
+            0.0f32
+        }
+        return log_header(th, i, top_r)
     }
     let level = log_level(i)
     let tint = if level == 2 {
@@ -425,9 +430,7 @@ fn log_row[Msg](th: ui_widgets.theme.Theme, d: Demo, i: u64) -> ui_core.vnode.El
     )
 }
 
-// The header of the section starting at row `i`, its top corners rounded by `top_r`: the
-// copy pinned over the top of the log takes the log's corners, or the rounded clip would cut
-// its border away there.
+// The header of the section starting at row `i`, its top corners rounded by `top_r`.
 fn log_header[Msg](th: ui_widgets.theme.Theme, i: u64, top_r: f32) -> ui_core.vnode.Element[Msg] {
     let mut text = "Section "
     string.push(mut text, "\(i / SECTION + 1)")
@@ -918,10 +921,10 @@ pub fn tick(mut d: Demo, now: f64, dt_s: f32) -> bool {
     }
     d.tail_at = now
     let n = ui_widgets.vrows.row_count(d.log)
-    if n % SECTION == 0 {
-        list.push(mut d.log_headers, n)
-    }
     ui_widgets.vrows.set_count(mut d.log, n + 1)
+    if n % SECTION == 0 {
+        list.push(mut d.log.headers, n)
+    }
     true
 }
 
@@ -1066,28 +1069,15 @@ fn log_card(th: ui_widgets.theme.Theme, d: Demo, w: f32, h: f32) -> ui_core.vnod
     let inner_h = std.float.max_f32(h - CARD_PAD * 2.0 - CARD_HEAD - 8.0, 40.0f32)
     let win = ui_widgets.vrows.window(d.log)
     let mut rows: List[ui_core.vnode.Element[DemoMsg]] = list.new()
-    for i in win.start .. win.end {
+    for i in ui_widgets.vrows.built(win) {
         list.push(mut rows, log_row(th, d, i))
     }
-    let scroller = ui_widgets.vrows.rows_view(
+    let body = ui_widgets.vrows.rows_view(
         log_key(),
-        [W(inner_w), H(inner_h)],
-        win,
+        [W(inner_w), H(inner_h), Radius(th.radius_sm), Bg(th.bg)],
+        d.log,
         "Log",
         take rows,
-    )
-    let pin = ui_widgets.vrows.pinned_header(d.log, d.log_headers)
-    let header: ui_core.vnode.Element[DemoMsg] = match pin {
-        Some(p) => log_header(th, d.log_headers[p.section], th.radius_sm),
-        None => ui_core.vnode.empty(),
-    }
-    let body = ui_widgets.sticky.sticky_view(
-        ui_core.vnode.key_str("data_log_box"),
-        [W(inner_w), H(inner_h), Radius(th.radius_sm), Bg(th.bg)],
-        inner_w,
-        pin,
-        take scroller,
-        take header,
     )
     let mut count = string.new()
     string.push(mut count, "\(ui_widgets.vrows.row_count(d.log))")
@@ -1447,11 +1437,8 @@ fn data_log_jumps_under_its_pinned_header_and_follows_its_tail() -> Result[(), (
     assert(ui_widgets.vrows.row_count(d.log) == 100000)
     assert(live_nodes(rr) < 1000)
     let port = rect_of(rr, log_key())
-    // At the top the first section's header is pinned over itself.
-    let pin0 = rect_of(
-        rr,
-        ui_core.vnode.key_indexed("sticky_pin", ui_core.vnode.key_str("data_log_box")),
-    )
+    // At the top the first section's header is where it was laid out.
+    let pin0 = rect_of(rr, ui_widgets.vrows.row_key(log_key(), 0))
     assert(close_to(pin0.y, port.y) && close_to(pin0.w, port.w))
 
     // Jump: the row lands just under the pinned header of its own section.
@@ -1464,18 +1451,7 @@ fn data_log_jumps_under_its_pinned_header_and_follows_its_tail() -> Result[(), (
     assert(to > 1000)
     let row = rect_of(rr, ui_widgets.vrows.row_key(log_key(), to))
     assert(close_to(row.y, port.y + HEADER_H))
-    match ui_widgets.vrows.pinned_header(d.log, d.log_headers) {
-        Some(p) => {
-            assert(p.section == to / SECTION)
-        },
-        None => {
-            assert(false)
-        },
-    }
-    let pin = rect_of(
-        rr,
-        ui_core.vnode.key_indexed("sticky_pin", ui_core.vnode.key_str("data_log_box")),
-    )
+    let pin = rect_of(rr, ui_widgets.vrows.row_key(log_key(), to - to % SECTION))
     assert(close_to(pin.y, port.y) && close_to(pin.h, HEADER_H))
     assert(live_nodes(rr) < 1000)
 
@@ -1486,7 +1462,7 @@ fn data_log_jumps_under_its_pinned_header_and_follows_its_tail() -> Result[(), (
     assert(!tick(mut d, 2.1, 0.1))
     assert(tick(mut d, 2.5, 0.4))
     frame(mut rr, mut d, 1000.0, 600.0, 2.5)
-    assert(ui_widgets.vrows.row_count(d.log) == 100001 && list.len(d.log_headers) == 201)
+    assert(ui_widgets.vrows.row_count(d.log) == 100001 && list.len(d.log.headers) == 201)
     let newest = rect_of(rr, ui_widgets.vrows.row_key(log_key(), 100000))
     assert(close_to(newest.y + newest.h, port.y + port.h))
 
@@ -1821,7 +1797,7 @@ fn data_demo_fits_a_small_pane() -> Result[(), ()] {
     let mut rr: ui_core.root.RenderRoot[DemoMsg] = ui_core.root.root_new(700.0f32, 420.0f32, 1.0f32)
     let mut d = demo_new()
     frame(mut rr, mut d, 700.0, 420.0, 0.0)
-    let log = rect_of(rr, ui_core.vnode.key_str("data_log_box"))
+    let log = rect_of(rr, log_key())
     let grid = rect_of(rr, grid_key())
     assert(
         float.ge(log.x, 0.0f32) && float.le(log.y + log.h, 420.0f32) && float.gt(log.h, 200.0f32),

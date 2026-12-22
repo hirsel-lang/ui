@@ -171,3 +171,146 @@ pub fn color_is_opaque(c: Color) -> bool noalloc {
 pub fn color_is_visible(c: Color) -> bool noalloc {
     float.gt(c.a, 1.0e-4f32)
 }
+
+// ============================================================================
+// Clips
+// ============================================================================
+
+// The largest corner radius a clip has: the instance format packs one into 7 bits of half
+// points (`scene.clip_radii_pack`), and what is hit must be what is drawn.
+pub const CLIP_RADIUS_MAX: f32 = 63.5
+
+// A rectangle with rounded corners that paint, pointer input and native views are cut to.
+pub type Clip {
+    rect: Rect,
+    radii: Corners,
+}
+
+pub fn clip_rect(r: Rect) -> Clip noalloc {
+    Clip(rect: r, radii: corners_zero())
+}
+
+// The clip a `r` with corner `radii` makes of what is inside its border, `border` wide.
+pub fn clip_inset(r: Rect, radii: Corners, border: f32) -> Clip noalloc {
+    let b = std.float.max_f32(border, 0.0f32)
+    let inner = Rect(
+        x: r.x + b,
+        y: r.y + b,
+        w: std.float.max_f32(0.0f32, r.w - b * 2.0),
+        h: std.float.max_f32(0.0f32, r.h - b * 2.0),
+    )
+    let max_r = std.float.min_f32(std.float.min_f32(inner.w, inner.h) * 0.5, CLIP_RADIUS_MAX)
+    Clip(
+        rect: inner,
+        radii: Corners(
+            tl: std.float.clamp(radii.tl - b, 0.0f32, max_r),
+            tr: std.float.clamp(radii.tr - b, 0.0f32, max_r),
+            br: std.float.clamp(radii.br - b, 0.0f32, max_r),
+            bl: std.float.clamp(radii.bl - b, 0.0f32, max_r),
+        ),
+    )
+}
+
+pub fn corners_square(c: Corners) -> bool noalloc {
+    float.le(c.tl, 0.0f32)
+        && float.le(c.tr, 0.0f32)
+        && float.le(c.br, 0.0f32)
+        && float.le(c.bl, 0.0f32)
+}
+
+fn near(a: f32, b: f32) -> bool noalloc {
+    float.lt(float.abs(a - b), 0.01f32)
+}
+
+// The radii of `src` at the corners of `r` that sit on its own.
+fn corners_kept(r: Rect, src: Clip) -> Corners noalloc {
+    if corners_square(src.radii) {
+        return corners_zero()
+    }
+    let left = near(r.x, src.rect.x)
+    let top = near(r.y, src.rect.y)
+    let right = near(r.x + r.w, src.rect.x + src.rect.w)
+    let bottom = near(r.y + r.h, src.rect.y + src.rect.h)
+    Corners(
+        tl: if top && left {
+            src.radii.tl
+        } else {
+            0.0
+        },
+        tr: if top && right {
+            src.radii.tr
+        } else {
+            0.0
+        },
+        br: if bottom && right {
+            src.radii.br
+        } else {
+            0.0
+        },
+        bl: if bottom && left {
+            src.radii.bl
+        } else {
+            0.0
+        },
+    )
+}
+
+// What both clips let through. Each corner keeps the radius of whichever of them it sits on,
+// the rounder when it sits on both: exact for nested clips that share corners, and a close
+// match where one cuts another's round corner off.
+pub fn clip_intersect(a: Clip, b: Clip) -> Clip noalloc {
+    let r = rect_intersect(a.rect, b.rect)
+    if corners_square(a.radii) && corners_square(b.radii) {
+        return clip_rect(r)
+    }
+    let ka = corners_kept(r, a)
+    let kb = corners_kept(r, b)
+    Clip(
+        rect: r,
+        radii: Corners(
+            tl: std.float.max_f32(ka.tl, kb.tl),
+            tr: std.float.max_f32(ka.tr, kb.tr),
+            br: std.float.max_f32(ka.br, kb.br),
+            bl: std.float.max_f32(ka.bl, kb.bl),
+        ),
+    )
+}
+
+pub fn clip_eq(a: Clip, b: Clip) -> bool noalloc {
+    float.to_bits32(a.rect.x) == float.to_bits32(b.rect.x)
+        && float.to_bits32(a.rect.y) == float.to_bits32(b.rect.y)
+        && float.to_bits32(a.rect.w) == float.to_bits32(b.rect.w)
+        && float.to_bits32(a.rect.h) == float.to_bits32(b.rect.h)
+        && float.to_bits32(a.radii.tl) == float.to_bits32(b.radii.tl)
+        && float.to_bits32(a.radii.tr) == float.to_bits32(b.radii.tr)
+        && float.to_bits32(a.radii.br) == float.to_bits32(b.radii.br)
+        && float.to_bits32(a.radii.bl) == float.to_bits32(b.radii.bl)
+}
+
+// `p` is inside the clip, round corners included.
+pub fn clip_contains(c: Clip, p: Point) -> bool noalloc {
+    if !rect_contains(c.rect, p) {
+        return false
+    }
+    if corners_square(c.radii) {
+        return true
+    }
+    let left = p.x - c.rect.x
+    let right = c.rect.x + c.rect.w - p.x
+    let top = p.y - c.rect.y
+    let bottom = c.rect.y + c.rect.h - p.y
+    corner_holds(left, top, c.radii.tl)
+        && corner_holds(right, top, c.radii.tr)
+        && corner_holds(right, bottom, c.radii.br)
+        && corner_holds(left, bottom, c.radii.bl)
+}
+
+// `dx` and `dy` in from the two edges of a corner rounded by `r` is on the inside of its arc.
+fn corner_holds(dx: f32, dy: f32, r: f32) -> bool noalloc {
+    if float.ge(dx, r) || float.ge(dy, r) {
+        return true
+    }
+    let x = r - dx
+    let y = r - dy
+    float.le(x * x + y * y, r * r)
+}

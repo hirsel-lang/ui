@@ -4789,3 +4789,87 @@ fn scroll_edge_margin_reveals_a_row_and_leaves_an_oversize_row_stable() -> Resul
     assert(!root.scroll_into_view(mut rr, 7000, 7002))
     Ok(())
 }
+
+fn clicks_at(mut rr: root.RenderRoot[TestMsg], x: f32, y: f32) -> u64 {
+    root.handle_pointer_event(mut rr, PointerMove(x: x, y: y))
+    root.handle_pointer_event(mut rr, PointerDown(x: x, y: y, button: 0, mods: 0u32, clicks: 1u32))
+    root.handle_pointer_event(mut rr, PointerUp(x: x, y: y, button: 0, mods: 0u32))
+    list.len(clicked_values(mut rr))
+}
+
+@test
+fn a_press_reaches_what_a_rounded_clip_shows_and_nothing_it_cuts_away() -> Result[(), ()] {
+    let mut rr: root.RenderRoot[TestMsg] = root.root_new(100.0f32, 100.0f32, 1.0f32)
+    let none: List[vnode.Element[TestMsg]] = list.new()
+    let button = vnode.clickable(
+        8001,
+        [W(100.0), H(100.0), Shrink(0.0), Bg(geom.hex(0x45475A))],
+        [],
+        Clicked(1u32),
+        take none,
+    )
+    root.set_view(
+        mut rr,
+        vnode.box_v(
+            [W(100.0), H(100.0), Radius(50.0), Border(width: 8.0, color: geom.hex(0x89B4FA)), Clip],
+            [take button],
+        ),
+    )
+    root.redraw(mut rr)
+    // Inside the border the clip is a disc of radius 42 about (50, 50).
+    assert(clicks_at(mut rr, 2.0, 2.0) == 0)
+    assert(clicks_at(mut rr, 5.0, 50.0) == 0)
+    assert(clicks_at(mut rr, 16.0, 16.0) == 0)
+    assert(clicks_at(mut rr, 24.0, 24.0) == 1)
+    assert(clicks_at(mut rr, 10.0, 50.0) == 1)
+    assert(clicks_at(mut rr, 50.0, 50.0) == 1)
+    Ok(())
+}
+
+@test
+fn a_sticky_header_holds_and_is_pushed_out_by_a_scroll_that_paints_nothing() -> Result[(), ()] {
+    // Three sections 200 high, each with a header 30 high.
+    let mut rr: root.RenderRoot[TestMsg] = root.root_new(100.0f32, 100.0f32, 1.0f32)
+    let mut kids: List[vnode.Element[TestMsg]] = list.new()
+    for s in 0u64 .. 3 {
+        list.push(
+            mut kids,
+            vnode.keyed_box(
+                8100 + s,
+                [H(30.0), Bg(geom.hex(0x313244)), StickyTop(0.0)],
+                [vnode.text_v("Section \(s)", [FontSize(12.0)])],
+            ),
+        )
+        list.push(mut kids, vnode.keyed_box(8200 + s, [H(170.0), Bg(geom.hex(0x181825))], []))
+    }
+    root.set_view(mut rr, vnode.scroll_free(8000, [W(100.0), H(100.0)], vnode.col([], take kids)))
+    root.redraw(mut rr)
+    let sid = root.node_of_key(rr, 8000)
+    for (
+        y,
+        section,
+        top,
+    ) in [
+        (0.0f32, 0u64, 0.0f32),
+        (150.0f32, 0u64, 0.0f32),
+        (185.0f32, 0u64, -15.0f32),
+        (200.0f32, 1u64, 0.0f32),
+        (399.0f32, 1u64, -29.0f32),
+        (500.0f32, 2u64, 0.0f32),
+    ] {
+        root.reset_stats(mut rr)
+        root.set_scroll(mut rr, sid, 0.0f32, y)
+        root.redraw(mut rr)
+        assert(rr.stats.layout_nodes == 0 && rr.stats.painted_nodes == 0)
+        let _ = root.sync_a11y(mut rr)
+        let r = option.unwrap(root.rect_of_key(rr, 8100 + section))
+        assert(float.eq(r.y, top) && float.eq(r.h, 30.0))
+        // What is under the pointer is the header itself for as long as it shows.
+        let header = root.node_of_key(rr, 8100 + section)
+        let under = root.node_at(rr, geom.Point(x: 10.0f32, y: 0.5f32))
+        assert(under == header || rr.tree.links[int.widen(under)].parent == header)
+        let told = option.unwrap(a11y_find(rr, RoleLabel, "Section \(section)"))
+        assert(float.eq(rr.a11y.nodes[told].bounds.y, top))
+    }
+    Ok(())
+}

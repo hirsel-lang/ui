@@ -1,0 +1,209 @@
+// The oracle for everything a view keeps between frames: a view that has been changed,
+// scrolled and pointed at must be the view built from nothing in the same state. `drift`
+// compares the two: what is drawn, what each point hits, what each node does when pressed,
+// where the keyboard focus is and what assistive technology is told.
+
+pub type Drift =
+// The trees differ at this place in pre-order: another kind, key, place or clip.
+    DriftTree(at: u64)
+    | DriftPixels(count: u64, worst: u8)
+    // A press here lands on another node.
+    | DriftHit(x: f32, y: f32)
+    // The node at this place in pre-order does something else when pressed.
+    | DriftCommand(at: u64)
+    | DriftFocus
+    // The accessible node at this place in reading order differs.
+    | DriftA11y(at: u64)
+
+pub fn describe(d: Drift) -> String {
+    match d {
+        DriftTree(at) => "tree at \(at)",
+        DriftPixels(count, worst) => "\(count) pixels, worst by \(worst)",
+        DriftHit(x, y) => "hit at \(x), \(y)",
+        DriftCommand(at) => "command of \(at)",
+        DriftFocus => "focus",
+        DriftA11y(at) => "accessible node \(at)",
+    }
+}
+
+fn pre_order[Msg](t: ui_core.arena.RetainedTree[Msg], id: u32, mut out: List[u32]) {
+    if id == ui_core.arena.NONE_NODE {
+        return
+    }
+    list.push(mut out, id)
+    let mut ch = t.links[int.widen(id)].first_child
+    while ch != ui_core.arena.NONE_NODE {
+        pre_order(t, ch, mut out)
+        ch = t.links[int.widen(ch)].next_sibling
+    }
+}
+
+// Puts `fresh`, which shows the same view as `kept`, in the state the user left `kept` in:
+// what they scrolled, the keyboard focus and where the pointer is.
+pub fn follow[Msg: plain](
+    kept: ui_core.root.RenderRoot[Msg],
+    mut fresh: ui_core.root.RenderRoot[Msg],
+) {
+    let mut a: List[u32] = list.new()
+    let mut b: List[u32] = list.new()
+    pre_order(kept.tree, kept.tree.root, mut a)
+    pre_order(fresh.tree, fresh.tree.root, mut b)
+    if list.len(a) != list.len(b) {
+        return
+    }
+    ui_core.root.redraw(mut fresh)
+    for i in 0 .. list.len(a) {
+        let k: u64 = int.widen(a[i])
+        if kept.tree.links[k].kind == KindScroll && kept.tree.scrolls[k].retained {
+            let s = kept.tree.scrolls[k]
+            ui_core.root.set_scroll(mut fresh, b[i], s.offset_x, s.offset_y)
+        }
+        if a[i] == kept.focused_node {
+            ui_core.root.set_focus(mut fresh, b[i])
+        }
+    }
+    // The keyboard hides the hover until the pointer moves again.
+    if kept.mouse_inside && !kept.last_input_was_keyboard {
+        ui_core.root.handle_pointer_event(
+            mut fresh,
+            PointerMove(x: kept.mouse_pos.x, y: kept.mouse_pos.y),
+        )
+    }
+    fresh.focused_via_keyboard = kept.focused_via_keyboard
+}
+
+fn near(a: f32, b: f32) -> bool noalloc {
+    float.lt(float.abs(a - b), 0.01f32)
+}
+
+fn rect_near(a: ui_core.geom.Rect, b: ui_core.geom.Rect) -> bool noalloc {
+    near(a.x, b.x) && near(a.y, b.y) && near(a.w, b.w) && near(a.h, b.h)
+}
+
+fn ordinal(places: Map[u32, u64], id: u32) -> u64 noalloc {
+    match map.get(places, id) {
+        Some(at) => at,
+        None => 0xFFFFFFFF,
+    }
+}
+
+fn places_of(order: List[u32]) -> Map[u32, u64] {
+    let mut out: Map[u32, u64] = map.new()
+    for i in 0 .. list.len(order) {
+        let _ = map.insert(mut out, order[i], i)
+    }
+    out
+}
+
+fn picture[Msg](rr: ui_core.root.RenderRoot[Msg]) -> raster.FrameBuffer {
+    let w: Result[u32, FloatError] = float.to_int(float.round(rr.viewport.w * rr.scale_factor))
+    let h: Result[u32, FloatError] = float.to_int(float.round(rr.viewport.h * rr.scale_factor))
+    raster.render_scene_with_images(
+        rr.scene,
+        rr.fonts.outlines,
+        rr.images,
+        result.unwrap(w),
+        result.unwrap(h),
+        rr.scale_factor,
+        ui_core.geom.hex(0x11111B),
+    )
+}
+
+// The first way `kept` differs from `fresh`, or None. `same` says whether two messages are
+// one; `step` is how far apart the points it presses are.
+pub fn drift[Msg: plain](
+    mut kept: ui_core.root.RenderRoot[Msg],
+    mut fresh: ui_core.root.RenderRoot[Msg],
+    step: f32,
+    same: fn(Msg, Msg) -> bool,
+) -> Option[Drift] {
+    ui_core.root.redraw(mut kept)
+    ui_core.root.redraw(mut fresh)
+    let mut a: List[u32] = list.new()
+    let mut b: List[u32] = list.new()
+    pre_order(kept.tree, kept.tree.root, mut a)
+    pre_order(fresh.tree, fresh.tree.root, mut b)
+    if list.len(a) != list.len(b) {
+        return Some(DriftTree(at: 0))
+    }
+    let pa = places_of(a)
+    let pb = places_of(b)
+    for i in 0 .. list.len(a) {
+        let x: u64 = int.widen(a[i])
+        let y: u64 = int.widen(b[i])
+        if kept.tree.links[x].kind != fresh.tree.links[y].kind
+            || kept.tree.links[x].key != fresh.tree.links[y].key
+            || !rect_near(kept.tree.window_rects[x], fresh.tree.window_rects[y]) {
+            return Some(DriftTree(at: i))
+        }
+        let does_same = match (kept.tree.clicks[x], fresh.tree.clicks[y]) {
+            (None, None) => true,
+            (Some(m), Some(n)) => same(m, n),
+            _ => false,
+        }
+        if !does_same {
+            return Some(DriftCommand(at: i))
+        }
+    }
+    if ordinal(pa, kept.focused_node) != ordinal(pb, fresh.focused_node) {
+        return Some(DriftFocus)
+    }
+    let mut y = step * 0.5
+    while float.lt(y, kept.viewport.h) {
+        let mut x = step * 0.5
+        while float.lt(x, kept.viewport.w) {
+            let p = ui_core.geom.pt(x, y)
+            if ordinal(pa, ui_core.root.node_at(kept, p))
+                != ordinal(pb, ui_core.root.node_at(fresh, p)) {
+                return Some(DriftHit(x: x, y: y))
+            }
+            x += step
+        }
+        y += step
+    }
+    let _ = ui_core.root.sync_a11y(mut kept)
+    let _ = ui_core.root.sync_a11y(mut fresh)
+    let n = list.len(kept.a11y.nodes)
+    if n != list.len(fresh.a11y.nodes) {
+        return Some(DriftA11y(at: n))
+    }
+    for i in 0 .. n {
+        if !a11y_same(kept.a11y.nodes[i], fresh.a11y.nodes[i], pa, pb) {
+            return Some(DriftA11y(at: i))
+        }
+    }
+    let d = raster.diff_framebuffers(picture(kept), picture(fresh), 2)
+    if d.mismatched_pixels > 0 {
+        return Some(DriftPixels(count: d.mismatched_pixels, worst: d.max_channel_delta))
+    }
+    None
+}
+
+fn a11y_same(
+    a: ui_core.a11y.A11yNode,
+    b: ui_core.a11y.A11yNode,
+    pa: Map[u32, u64],
+    pb: Map[u32, u64],
+) -> bool noalloc {
+    if ordinal(pa, a.node_id) != ordinal(pb, b.node_id)
+        || a.role != b.role
+        || !rect_near(a.bounds, b.bounds)
+        || a.label != b.label
+        || a.value != b.value
+        || a.focused != b.focused
+        || a.disabled != b.disabled
+        || a.clickable != b.clickable
+        || a.multiline != b.multiline
+        || !ui_core.style.sem_eq(a.sem, b.sem)
+        || a.sel_anchor != b.sel_anchor
+        || a.sel_focus != b.sel_focus
+        || list.len(a.children) != list.len(b.children) {
+        return false
+    }
+    for i in 0 .. list.len(a.children) {
+        if ordinal(pa, a.children[i]) != ordinal(pb, b.children[i]) {
+            return false
+        }
+    }
+    true
+}
