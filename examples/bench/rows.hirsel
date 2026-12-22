@@ -1,0 +1,372 @@
+// The row lists of Rune's `perf-bench`: 50,000 rows rebuilt, 10,000 rows in a window that
+// changes width, and 10,000 rows that come, go, trade places and change.
+//
+// After examples/perf-bench/src/lists.rs of anomalyco/rune at
+// 1d6ebfb311180ac2d591df58555df4571419e1d6, Copyright (c) 2026 Anomaly, MIT.
+
+pub const HEIGHT: f32 = 760.0
+
+pub const WIDTH: f32 = 1120.0
+
+pub const NARROW: f32 = 960.0
+
+const WIDE: f32 = 1280.0
+
+const ROW_H: f32 = 34.0
+
+// Rune builds three quarters of a window beyond the one on screen: at the top, the first forty
+// rows. This many makes `vlist` build the same ones.
+const OVERSCAN: u64 = 10
+
+const BUILT: u64 = 40
+
+pub type Act: key + plain =
+    Rebuild
+    | Resize
+    | Churn
+    // One change in a frame, of a kind and in a place the seed says.
+    | Edits(seed: u64)
+
+pub type Msg: key + plain = Never
+
+type Item {
+    id: u64,
+    title: String,
+    // The revision of a churned row.
+    rev: u64,
+}
+
+pub type Page {
+    rr: ui_core.root.RenderRoot[Msg],
+    faces: page.Faces,
+    act: Act,
+    // Only the rows on screen are in the view.
+    virtual: bool,
+    items: List[Item],
+    rows: ui_widgets.vlist.VList,
+    next_id: u64,
+    tick: u64,
+    now: f64,
+    dice: std.rand.Pcg,
+    // The row changed last.
+    at: u64,
+}
+
+fn list_key() -> u64 noalloc {
+    ui_core.vnode.key_str("rows")
+}
+
+fn row_key(id: u64) -> u64 noalloc {
+    ui_core.vnode.key_indexed("row", id)
+}
+
+fn white(a: f32) -> ui_core.geom.Color noalloc {
+    ui_core.geom.rgba(1.0, 1.0, 1.0, a)
+}
+
+fn accent(a: f32) -> ui_core.geom.Color noalloc {
+    ui_core.geom.rgba(0.30, 0.58, 0.98, a)
+}
+
+// `n` with zeros before it, five digits in all.
+fn five(n: u64) -> String {
+    let digits = "\(n)"
+    let mut out = string.new()
+    for _ in string.byte_len(digits) .. 5 {
+        string.push(mut out, "0")
+    }
+    string.push(mut out, digits)
+    out
+}
+
+fn items_of(act: Act, count: u64) -> List[Item] {
+    let mut out: List[Item] = list.with_capacity(count)
+    for i in 0 .. count {
+        let number = five(i)
+        list.push(
+            mut out,
+            Item(
+                id: i,
+                title: if act != Rebuild && act != Resize {
+                    "Event stream record \(number) ready"
+                } else {
+                    "Item \(number) - amber lantern orchard quiet harbor"
+                },
+                rev: 0,
+            ),
+        )
+    }
+    out
+}
+
+fn row_view(p: Page, i: u64) -> ui_core.vnode.Element[Msg] {
+    let it = p.items[i]
+    let (back, note, note_color, note_face, gap) = match p.act {
+        Churn | Edits(..) => (
+            white(
+                if it.rev % 2 == 0 {
+                    0.03
+                } else {
+                    0.06
+                },
+            ), "r\(it.rev)",
+            accent(1.0),
+            p.faces.strong,
+            8.0f32,
+        ),
+        Rebuild => (
+            if i == p.tick % list.len(p.items) {
+                accent(0.16)
+            } else {
+                white(0.03)
+            }, "slot-\(it.id % 97) #\(p.tick)",
+            white(0.65),
+            p.faces.regular,
+            10.0,
+        ),
+        Resize => (white(0.03), "slot-\(it.id % 97)", white(0.65), p.faces.regular, 10.0),
+    }
+    ui_core.vnode.keyed_box(
+        row_key(it.id),
+        [
+            Row,
+            WPct(1.0),
+            H(ROW_H),
+            PadXY(x: 12.0, y: 0.0),
+            Gap(gap),
+            AlignItems(AlignCenter),
+            Bg(back),
+        ],
+        [
+            ui_core.vnode.text_v(
+                string.from(it.title),
+                [
+                    WGrow(1.0),
+                    Shrink(1.0),
+                    MinW(0.0),
+                    NoWrap,
+                    Ellipsis,
+                    FontId(
+                        if p.act == Rebuild || p.act == Resize {
+                            p.faces.strong
+                        } else {
+                            p.faces.regular
+                        },
+                    ),
+                    FontSize(13.0),
+                    TextColor(white(1.0)),
+                ],
+            ),
+            ui_core.vnode.text_v(
+                take note,
+                [FontId(note_face), FontSize(12.0), TextColor(note_color)],
+            ),
+        ],
+    )
+}
+
+fn page_view(p: Page) -> ui_core.vnode.Element[Msg] {
+    let port: List[ui_core.style.StyleOp] = [WPct(1.0), HGrow(1.0), MinH(0.0)]
+    let content = if p.virtual {
+        let win = ui_widgets.vlist.window(p.rows)
+        let mut kids: List[ui_core.vnode.Element[Msg]] = list.with_capacity(win.end - win.start)
+        for i in win.start .. win.end {
+            list.push(mut kids, row_view(p, i))
+        }
+        ui_core.vnode.scroll(
+            list_key(),
+            port,
+            0.0,
+            win.scroll_y,
+            ui_core.vnode.col([WPct(1.0)], ui_widgets.vlist.stacked(list_key(), win, take kids)),
+        )
+    } else {
+        let mut kids: List[ui_core.vnode.Element[Msg]] = list.with_capacity(list.len(p.items))
+        for i in 0 .. list.len(p.items) {
+            list.push(mut kids, row_view(p, i))
+        }
+        ui_core.vnode.scroll_free(list_key(), port, ui_core.vnode.col([WPct(1.0)], take kids))
+    }
+    ui_core.vnode.col(
+        [WPct(1.0), HPct(1.0), Bg(ui_core.geom.rgba(0.015, 0.017, 0.022, 1.0))],
+        [take content],
+    )
+}
+
+fn show(mut p: Page) {
+    let shown = page_view(p)
+    ui_core.root.set_view(mut p.rr, take shown)
+    if p.virtual && ui_widgets.vlist.sync(mut p.rows, p.rr, list_key()) {
+        let again = page_view(p)
+        ui_core.root.set_view(mut p.rr, take again)
+    }
+    page.draw_if_due(mut p.rr)
+}
+
+fn page_of(act: Act, virtual: bool, take items: List[Item], w: f32, files: page.Files) -> Page {
+    let mut rr: ui_core.root.RenderRoot[Msg] = ui_core.root.root_new(w, HEIGHT, 2.0)
+    let faces = page.faces_in(mut rr, files)
+    let count = list.len(items)
+    let seed: u64 = match act {
+        Edits(seed) => seed,
+        _ => 0,
+    }
+    Page(
+        rr: take rr,
+        faces: faces,
+        act: act,
+        virtual: virtual,
+        items: take items,
+        rows: ui_widgets.vlist.list_new(count, ROW_H, HEIGHT, OVERSCAN),
+        next_id: count,
+        tick: 0,
+        now: 1.0,
+        dice: std.rand.new(seed, 0x9E3779B97F4A7C15),
+        at: 1,
+    )
+}
+
+pub fn open(act: Act, count: u64, virtual: bool, files: page.Files) -> Page {
+    let w = if act == Resize {
+        NARROW
+    } else {
+        WIDTH
+    }
+    let mut p = page_of(act, virtual, items_of(act, count), w, files)
+    show(mut p)
+    p
+}
+
+fn width_at(n: u64) -> f32 noalloc {
+    if n % 2 == 0 {
+        WIDE
+    } else {
+        NARROW
+    }
+}
+
+fn mutate(mut p: Page, at: u64) {
+    p.items[at].rev += 1
+    let name = p.items[at].id
+    let rev = p.items[at].rev
+    p.items[at].title = "Mutated record c-\(name) rev \(rev)"
+    p.at = at
+}
+
+fn put_in(mut p: Page, at: u64, n: u64) {
+    let id = p.next_id
+    p.next_id += 1
+    let number = five(id)
+    std.list.insert(
+        mut p.items,
+        at,
+        Item(id: id, title: "Inserted stream record \(number) at step \(n)", rev: 1),
+    )
+    p.at = at
+}
+
+// The rows a page change can touch: those on screen.
+const SHOWN: u64 = 22
+
+fn edit(mut p: Page, n: u64) {
+    let at = std.rand.next(mut p.dice) % SHOWN
+    let other = std.rand.next(mut p.dice) % SHOWN
+    match std.rand.next(mut p.dice) % 4 {
+        0 => {
+            let _ = std.list.remove(mut p.items, at)
+            put_in(mut p, list.len(p.items), n)
+            p.at = at
+        },
+        1 => {
+            let _ = std.list.remove(mut p.items, list.len(p.items) - 1)
+            put_in(mut p, at, n)
+        },
+        2 => {
+            list.swap(mut p.items, at, other)
+            p.at = at
+        },
+        _ => mutate(mut p, at),
+    }
+}
+
+pub fn step(mut p: Page, n: u64) {
+    p.now += 1.0 / 120.0
+    ui_core.root.tick(mut p.rr, p.now)
+    match p.act {
+        Edits(..) => {
+            edit(mut p, n)
+            show(mut p)
+        },
+        Rebuild => {
+            p.tick += 1
+            show(mut p)
+        },
+        Resize => {
+            ui_core.root.set_viewport(mut p.rr, width_at(n), HEIGHT, 2.0)
+            page.draw_if_due(mut p.rr)
+        },
+        Churn => {
+            let _ = std.list.remove(mut p.items, 3)
+            put_in(mut p, 1, n)
+            list.swap(mut p.items, 0, 5)
+            mutate(mut p, n * 3 % 12)
+            show(mut p)
+        },
+    }
+}
+
+fn text_of(p: Page, i: u64) -> Option[String] {
+    let node = ui_core.root.node_of_key(p.rr, row_key(p.items[i].id))
+    if node == ui_core.arena.NONE_NODE {
+        return None
+    }
+    let title = p.rr.tree.links[int.widen(node)].first_child
+    if title == ui_core.arena.NONE_NODE {
+        return None
+    }
+    Some(string.from(p.rr.tree.texts[int.widen(title)]))
+}
+
+pub fn wrong(mut p: Page, n: u64) -> Option[String] {
+    for i in 0 .. SHOWN {
+        let Some(r) = ui_core.root.rect_of_key(p.rr, row_key(p.items[i].id)) else {
+            return Some("row \(i) is not shown")
+        }
+        let top: f32 = float.from_int(i * 34)
+        if float.gt(float.abs(r.y - top), 0.01) {
+            return Some("row \(i) is at \(r.y)")
+        }
+        if p.act == Resize && float.gt(float.abs(r.w - width_at(n)), 0.01) {
+            return Some("row \(i) is \(r.w) wide")
+        }
+    }
+    for i in BUILT - 1 .. BUILT + 1 {
+        let there = ui_core.root.node_of_key(p.rr, row_key(p.items[i].id))
+            != ui_core.arena.NONE_NODE
+        if there != (!p.virtual || i < BUILT) {
+            return Some("row \(i) is built: \(there)")
+        }
+    }
+    let at = p.at
+    if text_of(p, at) != Some(string.from(p.items[at].title)) {
+        return Some("row \(at) does not say \(p.items[at].title)")
+    }
+    None
+}
+
+pub fn finish(mut p: Page, files: page.Files) -> Option[String] {
+    let mut items: List[Item] = list.with_capacity(list.len(p.items))
+    for it in p.items {
+        list.push(mut items, Item(id: it.id, title: string.from(it.title), rev: it.rev))
+    }
+    let mut anew = page_of(p.act, p.virtual, take items, p.rr.viewport.w, files)
+    anew.tick = p.tick
+    show(mut anew)
+    page.apart(
+        mut p.rr,
+        mut anew.rr,
+        fn(_: Msg, _: Msg) -> bool {
+            true
+        },
+    )
+}

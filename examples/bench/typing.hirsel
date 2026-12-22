@@ -1,0 +1,229 @@
+// Typing one letter into the middle of a long text and taking it back, as Rune's
+// `editor_typing` does: a frame after each.
+//
+// After examples/perf-bench/src/editor.rs of anomalyco/rune at
+// 1d6ebfb311180ac2d591df58555df4571419e1d6, Copyright (c) 2026 Anomaly, MIT.
+
+pub const WIDTH: f32 = 820.0
+
+pub const HEIGHT: f32 = 900.0
+
+pub type Msg: key + plain = Never
+
+pub type Act: key + plain =
+// A letter is typed and taken back.
+    Letter
+    // An input method shows a syllable that is not in the text yet, and drops it.
+    | Compose
+
+pub type Page {
+    rr: ui_core.root.RenderRoot[Msg],
+    faces: page.Faces,
+    act: Act,
+    now: f64,
+    text: String,
+    // Where the letter goes, and the text without it.
+    caret: u64,
+    start: String,
+}
+
+// Forty-eight paragraphs, each of three of the four sentences.
+pub fn document() -> String {
+    let sentences = [
+        "Amber lantern orchard quiet harbor, copper meadow signal drift under a steady wind.",
+        "Pebble willow ember tide along the breakwater while the layout engine shapes paragraphs.",
+        "Juniper kestrel lumen and nimbus opal prism remain crisp at high refresh rates.",
+        "Deterministic prose keeps wrapping widths and line counts identical across every run.",
+    ]
+    let mut out = string.new()
+    for p in 0u64 .. 48 {
+        let a = sentences[p % 4]
+        let b = sentences[(p + 1) % 4]
+        let c = sentences[(p + 2) % 4]
+        string.push(mut out, "Paragraph \(p + 1): \(a) \(b) \(c)\n")
+        if p < 47 {
+            string.push(mut out, "\n")
+        }
+    }
+    out
+}
+
+fn editor_key() -> u64 noalloc {
+    ui_core.vnode.key_str("editor")
+}
+
+fn page_view(p: Page) -> ui_core.vnode.Element[Msg] {
+    let ink = ui_core.geom.rgba(1.0, 1.0, 1.0, 1.0)
+    ui_core.vnode.col(
+        [WPct(1.0), HPct(1.0), Bg(ui_core.geom.rgba(0.012, 0.014, 0.018, 1.0))],
+        [
+            ui_core.vnode.scroll_free(
+                scroll_key(),
+                [WPct(1.0), HGrow(1.0), MinH(0.0)],
+                ui_core.vnode.col(
+                    [WPct(1.0), PadXY(x: 28.0, y: 20.0)],
+                    [
+                        ui_core.vnode.named(
+                            ui_core.vnode.text_area(
+                                editor_key(),
+                                string.from(p.text),
+                                "",
+                                [
+                                    WPct(1.0),
+                                    FontId(p.faces.regular),
+                                    FontSize(15.0),
+                                    LineHeight(22.0),
+                                    TextColor(ink),
+                                ],
+                                [],
+                                None,
+                            ),
+                            "Text",
+                        ),
+                    ],
+                ),
+            ),
+        ],
+    )
+}
+
+fn scroll_key() -> u64 noalloc {
+    ui_core.vnode.key_str("editor_scroll")
+}
+
+// How far the caret is outside the window: below it above zero, above it below.
+fn outside(p: Page) -> f32 noalloc {
+    let Some(r) = p.rr.last_ime_rect else {
+        return 0.0
+    }
+    if float.lt(r.y, 0.0) {
+        r.y
+    } else if float.gt(r.y + r.h, HEIGHT) {
+        r.y + r.h - HEIGHT
+    } else {
+        0.0
+    }
+}
+
+fn frame(mut p: Page) {
+    let mut changed = false
+    let signals = ui_core.root.drain_signals(mut p.rr)
+    for take s in take signals {
+        if let SigTextChanged(value: take v, ..) = take s {
+            p.text = take v
+            changed = true
+        }
+    }
+    if changed {
+        let shown = page_view(p)
+        ui_core.root.set_view(mut p.rr, take shown)
+    }
+    page.draw_if_due(mut p.rr)
+    let by = outside(p)
+    if !float.eq(by, 0.0) {
+        let id = ui_core.root.node_of_key(p.rr, scroll_key())
+        let y = p.rr.tree.scrolls[int.widen(id)].offset_y
+        ui_core.root.set_scroll(mut p.rr, id, 0.0, y + by)
+        page.draw_if_due(mut p.rr)
+    }
+}
+
+pub fn open(act: Act, files: page.Files) -> Page {
+    let mut rr: ui_core.root.RenderRoot[Msg] = ui_core.root.root_new(WIDTH, HEIGHT, 2.0)
+    let faces = page.faces_in(mut rr, files)
+    let start = document()
+    let half = string.byte_len(start) / 2
+    let caret = match std.string.rfind(string.slice(start, 0, half), " ") {
+        Some(at) => at + 1,
+        None => 0,
+    }
+    let mut p = Page(
+        rr: take rr,
+        faces: faces,
+        act: act,
+        now: 1.0,
+        text: string.from(start),
+        caret: caret,
+        start: take start,
+    )
+    let shown = page_view(p)
+    ui_core.root.set_view(mut p.rr, take shown)
+    let _ = ui_core.root.focus_key(mut p.rr, editor_key())
+    let _ = ui_core.root.select_in_editor(mut p.rr, editor_key(), caret, caret)
+    for _ in 0u64 .. 30 {
+        frame(mut p)
+        if !ui_core.root.wants_frame(p.rr) {
+            break
+        }
+    }
+    p
+}
+
+pub fn step(mut p: Page, n: u64) {
+    let op = n % 2
+    p.now += 1.0 / 120.0
+    ui_core.root.tick(mut p.rr, p.now)
+    if p.act == Compose {
+        let text = if op == 0 {
+            "\u{306b}"
+        } else {
+            ""
+        }
+        let end = string.byte_len(text)
+        ui_core.root.handle_ime_event(
+            mut p.rr,
+            ImePreedit(text: string.from(text), cursor_start: end, cursor_end: end),
+        )
+    } else if op == 0 {
+        ui_core.root.handle_ime_event(mut p.rr, ImeCommit(text: "a"))
+    } else {
+        ui_core.root.handle_key_event(
+            mut p.rr,
+            KeyDown(codepoint: 0, key_code: ui_core.root.KEY_BACKSPACE, mods: 0),
+        )
+    }
+    frame(mut p)
+}
+
+pub fn wrong(p: Page, n: u64) -> Option[String] {
+    let op = n % 2
+    let id: u64 = int.widen(ui_core.root.node_of_key(p.rr, editor_key()))
+    let Some(ed) = p.rr.tree.edits[id] else {
+        return Some("there is no editor")
+    }
+    let top = p.rr.tree.window_rects[id].y
+    if !option.is_some(p.rr.last_ime_rect) || !float.eq(outside(p), 0.0) || float.ge(top, 0.0) {
+        return Some("the caret is not on screen, with the text at \(top)")
+    }
+    if p.act == Compose {
+        if p.text != p.start || option.is_some(ed.composition) != (op == 0) {
+            return Some("the syllable is not shown as one being typed")
+        }
+        return None
+    }
+    let (caret, wanted) = if op == 0 {
+        let before = string.slice(p.start, 0, p.caret)
+        let after = string.slice(p.start, p.caret, string.byte_len(p.start))
+        (p.caret + 1, "\(before)a\(after)")
+    } else {
+        (p.caret, string.from(p.start))
+    }
+    if p.text != wanted || ed.text != wanted {
+        return Some("the text is not the one typed")
+    }
+    if ed.focus != caret || ed.anchor != caret {
+        return Some("the caret is at \(ed.focus) for \(caret)")
+    }
+    None
+}
+
+pub fn finish(mut p: Page, files: page.Files) -> Option[String] {
+    let mut anew = open(p.act, files)
+    page.apart(
+        mut p.rr,
+        mut anew.rr,
+        fn(_: Msg, _: Msg) -> bool {
+            true
+        },
+    )
+}

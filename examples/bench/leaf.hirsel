@@ -1,0 +1,130 @@
+// One line of text that changes each frame in a page of `count` lines of which the window
+// always shows the same few: what a change costs as the page around it grows.
+
+pub const WIDTH: f32 = 800.0
+
+pub const HEIGHT: f32 = 600.0
+
+const LINE_H: f32 = 20.0
+
+// Lines in one kept region.
+const BLOCK: u64 = 50
+
+pub type Msg: key + plain = Never
+
+pub type Page {
+    rr: ui_core.root.RenderRoot[Msg],
+    face: u32,
+    count: u64,
+    // Blocks of lines that did not change are kept, not built again.
+    kept: bool,
+    said: u64,
+}
+
+fn changing() -> u64 noalloc {
+    ui_core.vnode.key_str("leaf")
+}
+
+fn line(face: u32, i: u64, said: u64) -> ui_core.vnode.Element[Msg] {
+    let text = if i == 7 {
+        "Line \(i) says \(said % 10)"
+    } else {
+        "Line \(i)"
+    }
+    let ops: List[
+        ui_core.style.StyleOp,
+    ] = [H(LINE_H), FontId(face), FontSize(12.0), TextColor(ui_core.geom.hex(0xCDD6F4))]
+    if i == 7 {
+        ui_core.vnode.text_keyed(changing(), take text, ops)
+    } else {
+        ui_core.vnode.text_v(take text, ops)
+    }
+}
+
+fn block(face: u32, from: u64, to: u64, said: u64) -> ui_core.vnode.Element[Msg] {
+    let mut kids: List[ui_core.vnode.Element[Msg]] = list.with_capacity(to - from)
+    for i in from .. to {
+        list.push(mut kids, line(face, i, said))
+    }
+    ui_core.vnode.col([], take kids)
+}
+
+fn page_view(mut held: ui_core.reuse.Regions, p: Page) -> ui_core.vnode.Element[Msg] {
+    let mut kids: List[ui_core.vnode.Element[Msg]] = list.with_capacity(p.count / BLOCK + 1)
+    let mut from: u64 = 0
+    while from < p.count {
+        let to = std.order.min(from + BLOCK, p.count)
+        let said = if from == 0 {
+            p.said
+        } else {
+            0
+        }
+        list.push(
+            mut kids,
+            if p.kept {
+                let start = from
+                ui_core.reuse.keep(
+                    mut held,
+                    ui_core.vnode.key_indexed("block", from),
+                    ui_core.reuse.of((from, to, said)),
+                    fn(mut _: ui_core.reuse.Regions) -> ui_core.vnode.Element[Msg] {
+                        block(p.face, start, to, said)
+                    },
+                )
+            } else {
+                block(p.face, from, to, said)
+            },
+        )
+        from = to
+    }
+    ui_core.vnode.scroll_free(
+        ui_core.vnode.key_str("lines"),
+        [W(WIDTH), H(HEIGHT), Bg(ui_core.geom.hex(0x1E1E2E))],
+        ui_core.vnode.col([], take kids),
+    )
+}
+
+fn show(mut p: Page) {
+    let mut held = replace(mut p.rr.tree.regions, ui_core.reuse.regions_new())
+    let shown = page_view(mut held, p)
+    p.rr.tree.regions = take held
+    ui_core.root.set_view(mut p.rr, take shown)
+    page.draw_if_due(mut p.rr)
+}
+
+fn page_of(count: u64, kept: bool, said: u64, files: page.Files) -> Page {
+    let mut rr: ui_core.root.RenderRoot[Msg] = ui_core.root.root_new(WIDTH, HEIGHT, 1.0)
+    let faces = page.faces_in(mut rr, files)
+    let mut p = Page(rr: take rr, face: faces.regular, count: count, kept: kept, said: said)
+    show(mut p)
+    p
+}
+
+pub fn open(count: u64, kept: bool, files: page.Files) -> Page {
+    page_of(count, kept, 0, files)
+}
+
+pub fn step(mut p: Page) {
+    p.said += 1
+    show(mut p)
+}
+
+pub fn wrong(p: Page) -> Option[String] {
+    let said = p.said % 10
+    let line = ui_core.root.text_value(p.rr, changing())
+    if line != Some("Line 7 says \(said)") {
+        return Some("line 7 does not say \(said)")
+    }
+    None
+}
+
+pub fn finish(mut p: Page, files: page.Files) -> Option[String] {
+    let mut anew = page_of(p.count, p.kept, p.said, files)
+    page.apart(
+        mut p.rr,
+        mut anew.rr,
+        fn(_: Msg, _: Msg) -> bool {
+            true
+        },
+    )
+}

@@ -1,0 +1,417 @@
+// The commands. File names are relative to `out/`.
+
+pub type Failed: key =
+    BadArguments
+    | NotWritten
+    | NotRead
+    // A page did not show what it should, or a comparison found more work.
+    | Wrong
+    // The two sides cannot be compared.
+    | Refused
+
+fn usage() -> List[String] {
+    [
+        "bench list",
+        "bench check [WORKLOAD] [seed=N]",
+        "    every workload briefly, twice: what it shows and what it counts",
+        "bench run WORKLOAD [key=value]...",
+        "    measures; the last line is the record",
+        "    to=FILE adds the record to a file; samples=N rounds=N seed=N; font=FILE strong=FILE",
+        "    rev= toolchain= profile= host= say where the record came from",
+        "bench compare BASE CANDIDATE [slack=PERCENT] [noise=FILE]",
+        "bench import PEER RAW... to=FILE",
+        "bench pair OURS PEERS",
+        "WORKLOAD is a name from the list, the start of some, or all.",
+    ]
+}
+
+const FILE_LIMIT: u64 = 67108864
+
+type Options {
+    // Words that are not `key=value`, after the command.
+    words: List[String],
+    pairs: List[(String, String)],
+}
+
+fn options(argv: Args) -> Options {
+    let mut o = Options(words: list.new(), pairs: list.new())
+    for i in 1 .. args.len(argv) {
+        if let Some(word) = args.get(argv, i) {
+            match string.split_once(word, "=") {
+                Some(
+                    (key, value),
+                ) => list.push(mut o.pairs, (string.from(key), string.from(value))),
+                None => list.push(mut o.words, string.from(word)),
+            }
+        }
+    }
+    o
+}
+
+fn known_keys(o: Options, keys: List[String]) -> bool {
+    for (key, _) in o.pairs {
+        if !list.contains(keys, key) {
+            return false
+        }
+    }
+    true
+}
+
+fn value(o: Options, key: String) -> Option[String] {
+    for (k, v) in o.pairs {
+        if k == key {
+            return Some(string.from(v))
+        }
+    }
+    None
+}
+
+fn number(o: Options, key: String, otherwise: u64) -> Result[u64, Failed] {
+    match value(o, key) {
+        Some(word) => match std.int.parse_uint(word, 10) {
+            Ok(n) => Ok(n),
+            Error(_) => Error(BadArguments),
+        },
+        None => Ok(otherwise),
+    }
+}
+
+fn say(out: Stdout, text: String) -> Result[(), Failed] waits {
+    match stdout.write(out, text) {
+        Ok(_) => Ok(()),
+        Error(_) => Error(NotWritten),
+    }
+}
+
+fn bytes_of(d: Dir, name: String) -> Result[Bytes, Failed] waits {
+    let mut raw: Bytes = list.new()
+    match std.file.read_bounded(d, mut raw, name, FILE_LIMIT) {
+        Ok(()) => Ok(take raw),
+        Error(_) => Error(NotRead),
+    }
+}
+
+fn text_of(d: Dir, name: String) -> Result[String, Failed] waits {
+    match string.from_utf8(bytes_of(d, name)?) {
+        Ok(take text) => Ok(take text),
+        Error(_) => Error(NotRead),
+    }
+}
+
+// Adds a line to a file, which need not be there yet.
+fn append(d: Dir, name: String, line: String) -> Result[(), Failed] waits {
+    let mut text = match text_of(d, name) {
+        Ok(take t) => take t,
+        Error(_) => string.new(),
+    }
+    string.push(mut text, line)
+    string.push(mut text, "\n")
+    match std.file.write(d, name, string.as_bytes(text)) {
+        Ok(()) => Ok(()),
+        Error(_) => Error(NotWritten),
+    }
+}
+
+fn chosen(specs: List[stage.Spec], name: String) -> List[u64] {
+    let mut at: List[u64] = list.new()
+    for i in 0 .. list.len(specs) {
+        if specs[i].name == name {
+            return [i]
+        }
+        if name == "all" || string.starts_with(specs[i].name, name) {
+            list.push(mut at, i)
+        }
+    }
+    at
+}
+
+fn font_name(raw: Bytes) -> String {
+    if list.is_empty(raw) {
+        "built-in"
+    } else {
+        std.sha256.hex(raw)
+    }
+}
+
+fn measured(
+    clk: Clock,
+    s: stage.Spec,
+    seed: u64,
+    files: page.Files,
+    take origin: record.Origin,
+) -> record.Record {
+    let Taken(
+        frame: take frame,
+        ns: take ns,
+        work,
+        held_first,
+        held_last,
+        picture: take picture,
+        faults: take faults,
+    ) = stage.take_samples(clk, s, files)
+    record.Record(
+        schema: record.SCHEMA,
+        workload: string.from(s.name),
+        version: stage.VERSION,
+        seed: seed,
+        boundary: stage.BOUNDARY,
+        renderer: stage.NO_RENDERER,
+        clock: stage.CLOCK,
+        inputs: record.Inputs(
+            width: s.width,
+            height: s.height,
+            scale: s.scale,
+            fonts: [font_name(files.regular), font_name(files.strong)],
+            warmup: s.warmup,
+            samples: s.samples,
+            ops: s.ops,
+        ),
+        origin: take origin,
+        frame: take frame,
+        ns: take ns,
+        work: work,
+        held_first: held_first,
+        held_last: held_last,
+        picture: take picture,
+        faults: take faults,
+        unavailable: record.unseen(),
+    )
+}
+
+fn nowhere() -> record.Origin {
+    record.Origin(revision: None, toolchain: None, profile: None, host: None)
+}
+
+// Enough samples to see every page change and go back.
+const BRIEF: u64 = 12
+
+pub fn check(clk: Clock, s: stage.Spec, seed: u64) -> compare.Verdict {
+    let whole = match s.kind {
+        Mail(..) => true,
+        _ => false,
+    }
+    let mut short = clone(s)
+    if !whole {
+        short.warmup = std.order.min(s.warmup, BRIEF)
+        short.samples = std.order.min(s.samples, BRIEF)
+    }
+    let files = page.no_files()
+    let one = measured(clk, short, seed, files, nowhere())
+    let two = measured(clk, short, seed, files, nowhere())
+    if let Some(what) = record.unsound(one) {
+        return compare.Verdict(
+            lines: ["WRONG \(what)\n    again with: bench check \(s.name) seed=\(seed)"],
+            refused: 1,
+            worse: 0,
+        )
+    }
+    let said = record.brief(one)
+    let mut v = compare.compare([take one], [take two], list.new(), 0)
+    v.lines = if v.refused + v.worse == 0 {
+        [take said]
+    } else {
+        clone(v.lines)
+    }
+    v
+}
+
+fn run_check(clk: Clock, out: Stdout, o: Options) -> Result[(), Failed] waits {
+    if !known_keys(o, [string.from("seed")]) || list.len(o.words) > 1 {
+        return Error(BadArguments)
+    }
+    let seed = number(o, "seed", 1)?
+    let specs = stage.all(seed)
+    let name = if list.is_empty(o.words) {
+        "all"
+    } else {
+        string.from(o.words[0])
+    }
+    let at = chosen(specs, name)
+    if list.is_empty(at) {
+        return Error(BadArguments)
+    }
+    let mut bad: u64 = 0
+    for i in at {
+        let v = check(clk, specs[i], seed)
+        for l in v.lines {
+            say(out, "\(std.string.trim(l))\n")?
+        }
+        bad += v.refused + v.worse
+    }
+    say(out, "\(list.len(at)) workloads, \(bad) wrong\n")?
+    if bad == 0 {
+        Ok(())
+    } else {
+        Error(Wrong)
+    }
+}
+
+fn run_measure(clk: Clock, out: Stdout, d: Dir, o: Options) -> Result[(), Failed] waits {
+    let keys: List[
+        String,
+    ] = ["to", "samples", "rounds", "seed", "font", "strong", "rev", "toolchain", "profile", "host"]
+    if !known_keys(o, keys) || list.len(o.words) != 1 {
+        return Error(BadArguments)
+    }
+    let seed = number(o, "seed", 1)?
+    let specs = stage.all(seed)
+    let at = chosen(specs, o.words[0])
+    let to = value(o, "to")
+    let rounds = number(o, "rounds", 1)?
+    if list.is_empty(at) || rounds == 0 {
+        return Error(BadArguments)
+    }
+    let files = page.Files(
+        regular: match value(o, "font") {
+            Some(name) => bytes_of(d, name)?,
+            None => list.new(),
+        },
+        strong: match value(o, "strong") {
+            Some(name) => bytes_of(d, name)?,
+            None => list.new(),
+        },
+    )
+    let mut bad: u64 = 0
+    for _ in 0 .. rounds {
+        for i in at {
+            let mut s = clone(specs[i])
+            s.samples = number(o, "samples", s.samples)?
+            let origin = record.Origin(
+                revision: value(o, "rev"),
+                toolchain: value(o, "toolchain"),
+                profile: value(o, "profile"),
+                host: value(o, "host"),
+            )
+            let r = measured(clk, s, seed, files, take origin)
+            say(out, record.brief(r))?
+            if !list.is_empty(r.faults) {
+                bad += 1
+            }
+            let line = record.line(r)
+            match to {
+                Some(name) => append(d, name, line)?,
+                None => say(out, "\(line)\n")?,
+            }
+        }
+    }
+    if bad == 0 {
+        Ok(())
+    } else {
+        Error(Wrong)
+    }
+}
+
+fn records_in(out: Stdout, d: Dir, name: String) -> Result[List[record.Record], Failed] waits {
+    match record.read(text_of(d, name)?) {
+        Ok(take rs) => Ok(take rs),
+        Error(what) => {
+            say(out, "\(name): REFUSED, \(what)\n")?
+            Error(Refused)
+        },
+    }
+}
+
+fn run_compare(out: Stdout, d: Dir, o: Options) -> Result[(), Failed] waits {
+    if !known_keys(o, ["slack", "noise"]) || list.len(o.words) != 2 {
+        return Error(BadArguments)
+    }
+    let slack = number(o, "slack", 0)?
+    let base = records_in(out, d, o.words[0])?
+    let cand = records_in(out, d, o.words[1])?
+    let noise = match value(o, "noise") {
+        Some(name) => records_in(out, d, name)?,
+        None => list.new(),
+    }
+    let v = compare.compare(base, cand, noise, slack)
+    for l in v.lines {
+        say(out, "\(l)\n")?
+    }
+    if v.refused > 0 {
+        Error(Refused)
+    } else if v.worse > 0 {
+        Error(Wrong)
+    } else {
+        Ok(())
+    }
+}
+
+fn run_import(out: Stdout, d: Dir, o: Options) -> Result[(), Failed] waits {
+    let Some(to) = value(o, "to") else {
+        return Error(BadArguments)
+    }
+    if !known_keys(o, ["to"]) || list.len(o.words) < 2 {
+        return Error(BadArguments)
+    }
+    let mut p = match peer.parse(text_of(d, o.words[0])?) {
+        Ok(take p) => take p,
+        Error(what) => {
+            say(out, "\(o.words[0]): \(what)\n")?
+            return Error(Refused)
+        },
+    }
+    for i in 1 .. list.len(o.words) {
+        let raw = bytes_of(d, o.words[i])?
+        if let Error(what) = peer.import(mut p, o.words[i], raw) {
+            say(out, "\(o.words[i]): \(what)\n")?
+            return Error(Refused)
+        }
+    }
+    append(d, to, peer.line(p))
+}
+
+fn run_pair(out: Stdout, d: Dir, o: Options) -> Result[(), Failed] waits {
+    if !list.is_empty(o.pairs) || list.len(o.words) != 2 {
+        return Error(BadArguments)
+    }
+    let ours = records_in(out, d, o.words[0])?
+    let text = text_of(d, o.words[1])?
+    let mut at: u64 = 0
+    let mut refused: u64 = 0
+    while let Some((line, next)) = std.string.next_line(text, at) {
+        at = next
+        match peer.parse(line) {
+            Ok(p) => {
+                let (said, whole) = peer.pair(ours, p)
+                say(out, said)?
+                if !whole {
+                    refused += 1
+                }
+            },
+            Error(what) => {
+                say(out, "\(o.words[1]): \(what)\n")?
+                refused += 1
+            },
+        }
+    }
+    if refused == 0 {
+        Ok(())
+    } else {
+        Error(Refused)
+    }
+}
+
+pub fn command(clk: Clock, out: Stdout, d: Dir, argv: Args) -> Result[(), Failed] waits {
+    let o = options(argv)
+    let done = match args.get(argv, 0) {
+        Some("list") => {
+            for s in stage.all(1) {
+                say(
+                    out, "\(s.name): \(s.width)x\(s.height) at \(s.scale), \(s.warmup) + \(s.samples) samples of \(s.ops)\n",
+                )?
+            }
+            Ok(())
+        },
+        Some("check") => run_check(clk, out, o),
+        Some("run") => run_measure(clk, out, d, o),
+        Some("compare") => run_compare(out, d, o),
+        Some("import") => run_import(out, d, o),
+        Some("pair") => run_pair(out, d, o),
+        _ => Error(BadArguments),
+    }
+    if done == Error(BadArguments) {
+        for l in usage() {
+            say(out, "\(l)\n")?
+        }
+    }
+    done
+}

@@ -1,0 +1,101 @@
+// The 576 controls of `control_grid` under its runs, and with the keyboard going from one to
+// the next.
+
+pub type Page {
+    rr: ui_core.root.RenderRoot[control_grid.grid.Msg],
+    g: control_grid.grid.Grid,
+    // The Tab key moves instead of the pointer.
+    keys: bool,
+    run: control_grid.grid.Run,
+    mix: control_grid.grid.Mix,
+    focus: u64,
+}
+
+pub fn open(mix: control_grid.grid.Mix, run: control_grid.grid.Run, keys: bool) -> Page {
+    let mut p = Page(
+        rr: ui_core.root.root_new(control_grid.grid.WIDTH, control_grid.grid.HEIGHT, 1.0),
+        g: control_grid.grid.grid_new(mix),
+        keys: keys,
+        run: run,
+        mix: mix,
+        focus: 0,
+    )
+    control_grid.grid.frame(mut p.rr, mut p.g, run, 0)
+    p
+}
+
+pub fn step(mut p: Page, n: u64) {
+    if p.keys {
+        p.focus = ui_core.root.focused_key(p.rr)
+        ui_core.root.handle_key_event(
+            mut p.rr,
+            KeyDown(codepoint: 0, key_code: ui_core.root.KEY_TAB, mods: 0),
+        )
+        page.draw_if_due(mut p.rr)
+    } else {
+        control_grid.grid.frame(mut p.rr, mut p.g, p.run, n)
+    }
+}
+
+pub fn wrong(p: Page, n: u64, w: page.Work) -> Option[String] {
+    if p.keys {
+        let at = ui_core.root.focused_key(p.rr)
+        if at == 0 || at == p.focus {
+            return Some("the keyboard stayed at \(at)")
+        }
+        return None
+    }
+    let cell = n % control_grid.grid.CELLS
+    let key = control_grid.grid.control_key(cell)
+    if let Some(r) = ui_core.root.rect_of_key(p.rr, key) {
+        let at = control_grid.grid.pointer(n)
+        let over = float.ge(at.x, r.x)
+            && float.lt(at.x, r.x + r.w)
+            && float.ge(at.y, r.y)
+            && float.lt(at.y, r.y + r.h)
+        if ui_core.root.hover_within(p.rr, key) != over {
+            return Some("control \(cell) is under the pointer: \(over)")
+        }
+    }
+    match p.run {
+        OneEdit => {
+            let edited = n * 7 % control_grid.grid.CELLS
+            if w.views == 0 {
+                return Some("control \(edited) was changed and the view was not built")
+            }
+            // The one under the pointer shows that instead.
+            let hidden = ui_core.root.hover_within(p.rr, control_grid.grid.control_key(edited))
+            if tells(p.mix, edited) && !hidden && w.painted_nodes == 0 {
+                return Some("control \(edited) was changed and nothing was painted")
+            }
+        },
+        Everything => if w.sent_records < control_grid.grid.CELLS {
+            return Some("only \(w.sent_records) records changed")
+        },
+        _ => {},
+    }
+    None
+}
+
+// Whether control `i` looks different when it is turned the other way.
+fn tells(mix: control_grid.grid.Mix, i: u64) -> bool noalloc {
+    match mix {
+        Plain => i % 6 != 5,
+        Mixed => i % 12 < 3 || i % 12 == 5 || i % 12 > 9,
+    }
+}
+
+pub fn finish(mut p: Page) -> Option[String] {
+    let mut anew: ui_core.root.RenderRoot[
+        control_grid.grid.Msg,
+    ] = ui_core.root.root_new(control_grid.grid.WIDTH, control_grid.grid.HEIGHT, 1.0)
+    let shown = control_grid.grid.grid_view(mut anew.tree.regions, p.g)
+    ui_core.root.set_view(mut anew, take shown)
+    page.apart(
+        mut p.rr,
+        mut anew,
+        fn(a: control_grid.grid.Msg, b: control_grid.grid.Msg) -> bool {
+            a == b
+        },
+    )
+}

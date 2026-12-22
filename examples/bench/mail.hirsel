@@ -1,0 +1,65 @@
+// The inbox under its recorded input at 60 frames a second: rows of many heights thrown and
+// scrolled, rows that come above them, a reply composed and a window made narrow.
+
+pub type Page {
+    lane: review_inbox.replay.Lane,
+    cues: List[review_inbox.replay.Cue],
+}
+
+const NEAR_ROWS: u64 = 1000
+
+const FAR_ROWS: u64 = 100000
+
+pub fn open(far: bool) -> Page {
+    let fonts = review_inbox.inbox.Fonts(regular: 0, bold: 0, mono: 0)
+    let (count, cues) = if far {
+        (FAR_ROWS, review_inbox.replay.far_script())
+    } else {
+        (NEAR_ROWS, review_inbox.replay.script())
+    }
+    Page(
+        lane: review_inbox.replay.lane_new(count, fonts, review_inbox.replay.blank_session()),
+        cues: take cues,
+    )
+}
+
+// Frames until the script ends.
+pub fn frames(far: bool) -> u64 noalloc {
+    if far {
+        360
+    } else {
+        570
+    }
+}
+
+pub fn step(mut p: Page, n: u64) {
+    let ticks: f64 = float.from_int(n)
+    let _ = review_inbox.replay.frame(mut p.lane, p.cues, ticks / 60.0)
+}
+
+pub fn wrong(mut p: Page) -> Option[String] {
+    if list.is_empty(p.lane.faults) {
+        None
+    } else {
+        Some(string.from(p.lane.faults[0]))
+    }
+}
+
+pub fn finish(mut p: Page) -> Option[String] {
+    if p.lane.cue != list.len(p.cues) {
+        return Some("\(p.lane.cue) of \(list.len(p.cues)) events were played")
+    }
+    let w = p.lane.sess.root.viewport.w
+    let h = p.lane.sess.root.viewport.h
+    let mut anew: ui_core.root.RenderRoot[review_inbox.inbox.Msg] = ui_core.root.root_new(w, h, 1.0)
+    ui_core.root.tick(mut anew, p.lane.sess.root.now)
+    let shown = review_inbox.inbox.render(mut anew.tree.regions, p.lane.st, w, h)
+    ui_core.root.set_view(mut anew, take shown)
+    page.apart(
+        mut p.lane.sess.root,
+        mut anew,
+        fn(a: review_inbox.inbox.Msg, b: review_inbox.inbox.Msg) -> bool {
+            a == b
+        },
+    )
+}

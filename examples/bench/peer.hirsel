@@ -1,0 +1,346 @@
+// What another toolkit's own benchmark measured, and when it may stand beside ours.
+
+pub const SCHEMA: String = "hirsel.ui.peer/1"
+
+// One run of the peer's binary: the file it wrote, by its hash, and what the file says.
+pub type Round: key + codec {
+    raw_sha256: String,
+    median_ns: u64,
+}
+
+pub type Peer: codec {
+    schema: String,
+    peer: String,
+    license: String,
+    // The benchmark's source at the revision, the case in it, and the binary that ran.
+    source: String,
+    revision: String,
+    benchmark: String,
+    binary_sha256: String,
+    // Our workload that does the same.
+    workload: String,
+    host: String,
+    renderer: String,
+    boundary: String,
+    clock: String,
+    inputs: record.Inputs,
+    // What is known not to be the same and does not show in the above. While there is any, there
+    // is no ratio.
+    differences: List[String],
+    rounds: List[Round],
+}
+
+type RuneCase: codec {
+    name: String,
+    runs: u64,
+    opsPerRun: u64,
+    medianNs: f64,
+}
+
+type RuneFile: codec {
+    schema: String,
+    binaryRev: String,
+    binaryProfile: String,
+    results: List[RuneCase],
+}
+
+// Criterion's `sample.json`: how often the step ran in each sample, and how long that took.
+type CriterionFile: codec {
+    iters: List[f64],
+    times: List[f64],
+}
+
+// A workload here that does what a case of a peer's benchmark does, step for step, at the
+// revision its source was read at.
+type Case {
+    workload: String,
+    peer: String,
+    benchmark: String,
+    revision: String,
+    boundary: String,
+}
+
+const RUNE: String = "1d6ebfb311180ac2d591df58555df4571419e1d6"
+
+fn case_of(workload: String) -> Option[Case] {
+    let same: List[
+        (String, String),
+    ] = [
+        ("rune.dynamic_list_churn_virt", "dynamic_list_churn_virt"),
+        ("rune.editor_typing", "editor_typing"),
+        ("rune.rebuild_50k_virt", "rebuild_50k_virt"),
+        ("rune.rebuild_50k_eager", "rebuild_50k_eager"),
+        ("rune.resize_10k_virt", "resize_10k_virt"),
+        ("rune.resize_10k_eager", "resize_10k_eager"),
+    ]
+    for (ours, theirs) in same {
+        if ours == workload {
+            return Some(Case(
+                workload: string.from(ours),
+                peer: "rune",
+                benchmark: string.from(theirs),
+                revision: RUNE,
+                boundary: stage.BOUNDARY,
+            ))
+        }
+    }
+    None
+}
+
+// Rounds each side needs before a ratio.
+const ROUNDS: u64 = 3
+
+const LIMIT: u64 = 67108864
+
+fn format() -> std.json.Format[Peer] {
+    result.unwrap(std.json.interop(RejectUnknown))
+}
+
+pub fn line(p: Peer) -> String {
+    let mut out = string.new()
+    let mut scratch: Bytes = list.new()
+    match std.json.push_typed(mut out, format(), p, mut scratch) {
+        Ok(()) => out,
+        Error(_) => fail("a peer record is JSON"),
+    }
+}
+
+pub fn parse(text: String) -> Result[Peer, String] {
+    match std.json.from_string(format(), text, LIMIT) {
+        Ok(take p) => Ok(take p),
+        Error(_) => Error("not a whole peer record"),
+    }
+}
+
+fn whole(v: f64) -> Result[u64, String] {
+    if !float.gt(v, 0.0) {
+        return Error("a time that is not above zero")
+    }
+    let n: Result[u64, FloatError] = float.to_int(float.round(v))
+    match n {
+        Ok(n) => Ok(n),
+        Error(_) => Error("a time that is not a number"),
+    }
+}
+
+fn rune_median(p: Peer, text: String) -> Result[u64, String] {
+    let how: std.json.Format[RuneFile] = result.unwrap(std.json.interop(IgnoreUnknown))
+    let file = match std.json.from_string(how, text, LIMIT) {
+        Ok(take f) => take f,
+        Error(_) => return Error("not a whole rune.bench.v1 file"),
+    }
+    if file.schema != "rune.bench.v1" {
+        return Error("the schema is \(file.schema)")
+    }
+    if string.byte_len(file.binaryRev) < 7 || !string.starts_with(p.revision, file.binaryRev) {
+        return Error("the binary is of revision \(file.binaryRev), not \(p.revision)")
+    }
+    if file.binaryProfile != "perf" {
+        return Error("the binary was built with profile \(file.binaryProfile)")
+    }
+    for c in file.results {
+        if c.name == p.benchmark {
+            if c.runs != p.inputs.samples || c.opsPerRun != p.inputs.ops {
+                return Error("\(c.runs) samples of \(c.opsPerRun) operations")
+            }
+            return whole(c.medianNs)
+        }
+    }
+    Error("there is no \(p.benchmark) in it")
+}
+
+fn criterion_median(p: Peer, text: String) -> Result[u64, String] {
+    let how: std.json.Format[CriterionFile] = result.unwrap(std.json.interop(IgnoreUnknown))
+    let file = match std.json.from_string(how, text, LIMIT) {
+        Ok(take f) => take f,
+        Error(_) => return Error("not a whole Criterion sample.json"),
+    }
+    let n = list.len(file.iters)
+    if n != p.inputs.samples || list.len(file.times) != n {
+        return Error("\(n) samples and \(list.len(file.times)) times")
+    }
+    let mut each: List[u64] = list.new()
+    for i in 0 .. n {
+        if !float.gt(file.iters[i], 0.0) {
+            return Error("a sample of nothing")
+        }
+        list.push(mut each, whole(file.times[i] / file.iters[i])?)
+    }
+    Ok(median(each))
+}
+
+// The mean of the middle two, as both peers take it.
+pub fn median(values: List[u64]) -> u64 {
+    let s = ui_test.cost.in_order(values)
+    let n = list.len(s)
+    if n == 0 {
+        0
+    } else if n % 2 == 1 {
+        s[n / 2]
+    } else {
+        (s[n / 2 - 1] + s[n / 2]) / 2
+    }
+}
+
+// Adds a round from a file the peer's benchmark wrote. `name` is where it lies: Criterion's file
+// does not say of which case it is, but its directory does.
+pub fn import(mut p: Peer, name: String, raw: Bytes) -> Result[(), String] {
+    let Some(text) = string.view_utf8(raw) else {
+        return Error("not text")
+    }
+    let ns = match p.peer {
+        "rune" => rune_median(p, text)?,
+        "gpui" => {
+            if !string.ends_with(name, "/\(p.benchmark)/base/sample.json") {
+                return Error("it does not lie where Criterion puts \(p.benchmark)")
+            }
+            criterion_median(p, text)?
+        },
+        _ => return Error("no reader for the files of \(p.peer)"),
+    }
+    let hash = std.sha256.hex(raw)
+    for r in p.rounds {
+        if r.raw_sha256 == hash {
+            return Error("the same file twice")
+        }
+    }
+    list.push(mut p.rounds, Round(raw_sha256: take hash, median_ns: ns))
+    Ok(())
+}
+
+fn is_hash(s: String, digits: u64) -> bool noalloc {
+    if string.byte_len(s) != digits {
+        return false
+    }
+    for b in string.as_bytes(s) {
+        if !(b >= 48 && b <= 57 || b >= 97 && b <= 102) {
+            return false
+        }
+    }
+    true
+}
+
+// Why `ours` and `p` cannot be put into one ratio; nothing when they can.
+pub fn apart(ours: List[record.Record], p: Peer) -> List[String] {
+    let mut why: List[String] = list.new()
+    if p.schema != SCHEMA {
+        list.push(mut why, "the schema is \(p.schema)")
+    }
+    match case_of(p.workload) {
+        Some(c) => {
+            if c.peer != p.peer || c.benchmark != p.benchmark {
+                list.push(
+                    mut why, "\(p.workload) does what \(c.peer) \(c.benchmark) does, not \(p.peer) \(p.benchmark)",
+                )
+            }
+            if c.revision != p.revision {
+                list.push(
+                    mut why, "\(p.workload) follows revision \(c.revision), not \(p.revision)",
+                )
+            }
+            if c.boundary != p.boundary {
+                list.push(mut why, "timed to \"\(p.boundary)\" and not to \"\(c.boundary)\"")
+            }
+        },
+        None => list.push(mut why, "no peer does what \(p.workload) does"),
+    }
+    if !is_hash(p.binary_sha256, 64) {
+        list.push(mut why, "the binary is not named")
+    }
+    for d in p.differences {
+        list.push(mut why, string.from(d))
+    }
+    if list.len(p.rounds) < ROUNDS {
+        list.push(mut why, "\(list.len(p.rounds)) rounds of the peer for \(ROUNDS)")
+    }
+    let mut raws: List[String] = list.new()
+    for r in p.rounds {
+        if !is_hash(r.raw_sha256, 64) || r.median_ns == 0 {
+            list.push(mut why, "a round of the peer without its file")
+        } else if list.contains(raws, r.raw_sha256) {
+            list.push(mut why, "the same round of the peer twice")
+        }
+        list.push(mut raws, string.from(r.raw_sha256))
+    }
+    let at = compare.rounds_of(ours, p.workload)
+    if list.len(at) < ROUNDS {
+        list.push(mut why, "\(list.len(at)) rounds here for \(ROUNDS)")
+    }
+    if list.is_empty(at) {
+        return why
+    }
+    for i in 0 .. list.len(at) {
+        for j in 0 .. i {
+            if ours[at[i]].ns == ours[at[j]].ns {
+                list.push(mut why, "the same round here twice")
+            }
+        }
+    }
+    if let Some(what) = compare.steady(ours, at) {
+        list.push(mut why, "rounds here differ: \(what)")
+    }
+    for i in at {
+        if let Some(what) = record.unsound(ours[i]) {
+            list.push(mut why, "ours cannot be used: \(what)")
+        }
+    }
+    let r = ours[at[0]]
+    if r.version != stage.VERSION {
+        list.push(mut why, "ours is of version \(r.version) of the workload")
+    }
+    if r.inputs != p.inputs {
+        list.push(mut why, "other inputs: size, scale, fonts, warmup, samples or operations")
+    }
+    if r.boundary != p.boundary {
+        list.push(mut why, "timed to \"\(p.boundary)\" there and \"\(r.boundary)\" here")
+    }
+    if r.renderer != p.renderer {
+        list.push(mut why, "drawn by \"\(p.renderer)\" there and \"\(r.renderer)\" here")
+    }
+    if r.clock != p.clock {
+        list.push(mut why, "a sample is \"\(p.clock)\" there and \"\(r.clock)\" here")
+    }
+    if r.origin.host != Some(string.from(p.host)) {
+        list.push(mut why, "another host, or one not recorded")
+    }
+    if r.origin.profile != Some("release")
+        || r.origin.revision == None
+        || r.origin.toolchain == None {
+        list.push(mut why, "ours is not a release build of a recorded revision and toolchain")
+    }
+    why
+}
+
+// Both sides, and their ratio when there may be one.
+pub fn pair(ours: List[record.Record], p: Peer) -> (String, bool) {
+    let mut out = "\(p.workload) and \(p.peer) \(p.benchmark)\n"
+    let why = apart(ours, p)
+    if !list.is_empty(why) {
+        for w in why {
+            string.push(mut out, "    NO RATIO: \(w)\n")
+        }
+        return (take out, false)
+    }
+    let mut theirs: List[u64] = list.new()
+    for r in p.rounds {
+        list.push(mut theirs, r.median_ns)
+    }
+    let mut mine: List[u64] = list.new()
+    for i in compare.rounds_of(ours, p.workload) {
+        list.push(mut mine, median(ours[i].ns) / ours[i].inputs.ops)
+    }
+    let a = median(mine)
+    let b = median(theirs)
+    let hundredths = a * 100 / b
+    let part = hundredths % 100
+    string.push(mut out, "    ours \(span(mine))\n    \(p.peer) \(span(theirs))\n")
+    string.push(
+        mut out, "    ours takes \(hundredths / 100).\(part / 10)\(part % 10) of the time\n",
+    )
+    (take out, true)
+}
+
+fn span(rounds: List[u64]) -> String {
+    let s = ui_test.cost.in_order(rounds)
+    "median \(median(s)) ns, \(list.len(s)) rounds from \(s[0]) to \(s[list.len(s) - 1])"
+}

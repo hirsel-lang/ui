@@ -1,0 +1,616 @@
+// The named workloads, and the loop that measures them.
+
+pub type Kind: key =
+    Controls(mix: control_grid.grid.Mix, run: control_grid.grid.Run)
+    | Focus(mix: control_grid.grid.Mix)
+    | Leaf(count: u64, kept: bool)
+    | Motion(motion.Act)
+    | Table(act: dashboard.Act, rows: u64)
+    | Rows(act: rows.Act, count: u64, virtual: bool)
+    | Typing(typing.Act)
+    | Talk(talk.Act)
+    | Mail(far: bool)
+    | Phrases(phrases.Kind)
+
+pub type Spec: key {
+    name: String,
+    kind: Kind,
+    // Samples that are taken and thrown away, and those that are kept.
+    warmup: u64,
+    samples: u64,
+    // Frames in a sample.
+    ops: u64,
+    width: u64,
+    height: u64,
+    scale: u64,
+}
+
+// Raised when a workload does other work under the same name.
+pub const VERSION: u64 = 1
+
+// Where the clock stops.
+pub const BOUNDARY: String = "cpu: input to draw list"
+
+pub const NO_RENDERER: String = "none"
+
+pub const CLOCK: String = "elapsed time of a sample divided by its operations"
+
+pub type Taken {
+    // The step each sample began with, and the nanoseconds of its frames.
+    frame: List[u64],
+    ns: List[u64],
+    work: page.Work,
+    held_first: page.Held,
+    held_last: page.Held,
+    picture: String,
+    faults: List[String],
+}
+
+fn spec(
+    take name: String,
+    take kind: Kind,
+    counts: (u64, u64, u64),
+    size: (u64, u64, u64),
+) -> Spec noalloc {
+    Spec(
+        name: take name,
+        kind: take kind,
+        warmup: counts.0,
+        samples: counts.1,
+        ops: counts.2,
+        width: size.0,
+        height: size.1,
+        scale: size.2,
+    )
+}
+
+pub fn all(seed: u64) -> List[Spec] {
+    let mut out: List[Spec] = list.new()
+    let grid = (1440u64, 900u64, 1u64)
+    let mixes: List[
+        (String, control_grid.grid.Mix),
+    ] = [(string.from("plain"), Plain), (string.from("mixed"), Mixed)]
+    for (mix_name, mix) in mixes {
+        let runs: List[
+            (String, control_grid.grid.Run),
+        ] = [
+            (string.from("pointing"), Pointing),
+            (string.from("changing"), Changing),
+            (string.from("one_edit"), OneEdit),
+            (string.from("everything"), Everything),
+        ]
+        for (run_name, run) in runs {
+            list.push(
+                mut out,
+                spec(
+                    "controls.\(mix_name).\(run_name)",
+                    Controls(mix: mix, run: run),
+                    (576, 576, 1),
+                    grid,
+                ),
+            )
+        }
+        list.push(mut out, spec("controls.\(mix_name).focus", Focus(mix), (4, 240, 1), grid))
+    }
+    for count in [100u64, 1000u64, 10000u64] {
+        let lines = (800u64, 600u64, 1u64)
+        list.push(
+            mut out,
+            spec("leaf.\(count).kept", Leaf(count: count, kept: true), (5, 120, 1), lines),
+        )
+        list.push(
+            mut out,
+            spec("leaf.\(count).built", Leaf(count: count, kept: false), (5, 120, 1), lines),
+        )
+    }
+    let motions: List[
+        (String, motion.Act),
+    ] = [
+        (string.from("idle"), Rest),
+        (string.from("motion.spring"), Spring),
+        (string.from("semantics.scroll"), Read),
+        (string.from("semantics.one_edit"), Reword),
+    ]
+    for (name, act) in motions {
+        list.push(mut out, spec(string.from(name), Motion(act), (2, 120, 1), (400, 420, 1)))
+    }
+    let table = (1280u64, 800u64, 2u64)
+    list.push(mut out, spec("window.first_frame", Table(act: First, rows: 30), (3, 60, 1), table))
+    list.push(mut out, spec("window.remount", Table(act: Mount, rows: 300), (4, 120, 1), table))
+    list.push(mut out, spec("inbox.near", Mail(far: false), (0, 570, 1), (1100, 720, 1)))
+    list.push(mut out, spec("inbox.far", Mail(far: true), (0, 360, 1), (1100, 720, 1)))
+    list.push(mut out, spec("chat.stream", Talk(Stream), (10, 240, 1), table))
+    list.push(mut out, spec("chat.select", Talk(Select), (2, 120, 1), table))
+    list.push(mut out, spec("editor.compose", Typing(Compose), (5, 60, 2), (820, 900, 2)))
+    list.push(
+        mut out,
+        spec(
+            "rows.edits",
+            Rows(act: Edits(seed), count: 10000, virtual: true),
+            (3, 240, 1),
+            (1120, 760, 2),
+        ),
+    )
+    let phrases: List[
+        (String, phrases.Kind),
+    ] = [
+        (string.from("ascii"), Ascii),
+        (string.from("accented"), Accented),
+        (string.from("combining"), Combining),
+        (string.from("cjk"), Cjk),
+        (string.from("mixed"), Mixed),
+    ]
+    for (name, kind) in phrases {
+        list.push(mut out, spec("wrap.\(name)", Phrases(kind), (1, 20, 1), (832, 0, 1)))
+    }
+    for rows in [30u64, 300u64, 3000u64] {
+        let acts: List[
+            (String, dashboard.Act),
+        ] = [
+            (string.from("refresh"), Refresh),
+            (string.from("repaint"), Repaint),
+            (string.from("hover"), Hover),
+            (string.from("scroll"), Scroll),
+        ]
+        for (name, act) in acts {
+            let samples: u64 = if rows == 3000 {
+                20
+            } else {
+                60
+            }
+            list.push(
+                mut out,
+                spec(
+                    "gpui.dashboard.\(name)-\(rows)",
+                    Table(act: act, rows: rows),
+                    (5, samples, 1),
+                    table,
+                ),
+            )
+        }
+    }
+    let rune = (1120u64, 760u64, 2u64)
+    list.push(
+        mut out,
+        spec(
+            "rune.dynamic_list_churn_virt",
+            Rows(act: Churn, count: 10000, virtual: true),
+            (3, 11, 1),
+            rune,
+        ),
+    )
+    list.push(mut out, spec("rune.editor_typing", Typing(Letter), (5, 11, 2), (820, 900, 2)))
+    for virtual in [true, false] {
+        let mode = if virtual {
+            "virt"
+        } else {
+            "eager"
+        }
+        list.push(
+            mut out,
+            spec(
+                "rune.rebuild_50k_\(mode)",
+                Rows(act: Rebuild, count: 50000, virtual: virtual),
+                (2, 11, 1),
+                rune,
+            ),
+        )
+        list.push(
+            mut out,
+            spec(
+                "rune.resize_10k_\(mode)",
+                Rows(act: Resize, count: 10000, virtual: virtual),
+                (2, 11, 1),
+                (960, 760, 2),
+            ),
+        )
+    }
+    out
+}
+
+// The steps of a page. `begin` is not timed, and gives the frames drawn so far.
+type Hooks[P] {
+    begin: fn(mut P) -> u64,
+    step: fn(mut P, u64),
+    work: fn(P, u64) -> page.Work,
+    wrong: fn(mut P, u64, page.Work) -> Option[String],
+    held: fn(P) -> page.Held,
+    // The frames drawn, and the last of them as a renderer takes it.
+    shown: fn(P) -> (u64, List[u32]),
+    picture: fn(P) -> String,
+    finish: fn(mut P, page.Files) -> Option[String],
+}
+
+type Timed {
+    ns: List[u64],
+    shown: (u64, List[u32]),
+}
+
+// Faults that are written down; a page that is wrong is wrong in most of its frames.
+const FAULTS: u64 = 4
+
+fn note(mut faults: List[String], take what: String) {
+    if list.len(faults) < FAULTS {
+        list.push(mut faults, take what)
+    }
+}
+
+// Nothing but the steps of a sample is between its two readings of the clock, and nothing looks
+// at the page between samples.
+fn timed[P](clk: Clock, s: Spec, h: Hooks[P], take start: P) -> Timed {
+    let mut p = take start
+    let mut ns: List[u64] = list.with_capacity(s.samples)
+    for i in 0 .. s.warmup + s.samples {
+        let _ = (h.begin)(mut p)
+        let from = i * s.ops
+        let t = host.mono_ns(clk)
+        for op in 0 .. s.ops {
+            (h.step)(mut p, from + op)
+        }
+        let spent = host.mono_ns(clk) - t
+        if i >= s.warmup {
+            list.push(mut ns, spent)
+        }
+    }
+    let shown = (h.shown)(p)
+    Timed(ns: take ns, shown: take shown)
+}
+
+// Takes the same steps on a page of its own, counts what each did and looks at what it shows.
+fn verified[P](s: Spec, h: Hooks[P], files: page.Files, take t: Timed, take start: P) -> Taken {
+    let mut p = take start
+    let Timed(ns: take ns, shown: take shown) = take t
+    let mut faults: List[String] = list.new()
+    let mut frame: List[u64] = list.with_capacity(s.samples)
+    let mut work = page.no_work()
+    let mut first = (h.held)(p)
+    for i in 0 .. s.warmup + s.samples {
+        if i == s.warmup {
+            first = (h.held)(p)
+        }
+        if i >= s.warmup {
+            list.push(mut frame, i * s.ops)
+        }
+        for op in 0 .. s.ops {
+            let n = i * s.ops + op
+            let frames = (h.begin)(mut p)
+            (h.step)(mut p, n)
+            let w = (h.work)(p, frames)
+            if let Some(what) = (h.wrong)(mut p, n, w) {
+                note(mut faults, "step \(n): \(what)")
+            }
+            if i >= s.warmup {
+                page.add(mut work, w)
+            }
+        }
+    }
+    if (h.shown)(p) != shown {
+        note(mut faults, "the page that was timed ended on another frame")
+    }
+    let last = (h.held)(p)
+    let picture = (h.picture)(p)
+    if let Some(what) = (h.finish)(mut p, files) {
+        note(mut faults, "at the end: \(what)")
+    }
+    Taken(
+        frame: take frame,
+        ns: take ns,
+        work: work,
+        held_first: first,
+        held_last: last,
+        picture: take picture,
+        faults: take faults,
+    )
+}
+
+fn begun[Msg](mut rr: ui_core.root.RenderRoot[Msg]) -> u64 {
+    ui_core.root.reset_stats(mut rr)
+    rr.frames
+}
+
+pub fn take_samples(clk: Clock, s: Spec, files: page.Files) -> Taken {
+    match s.kind {
+        Controls(
+            mix,
+            run,
+        ) => on_controls(
+            clk,
+            s,
+            files,
+            controls.open(mix, run, false),
+            controls.open(mix, run, false),
+        ),
+        Focus(
+            mix,
+        ) => on_controls(
+            clk,
+            s,
+            files,
+            controls.open(mix, Pointing, true),
+            controls.open(mix, Pointing, true),
+        ),
+        Leaf(count, kept) => {
+            let h = Hooks(
+                begin: fn(mut p: leaf.Page) -> u64 {
+                    begun(mut p.rr)
+                },
+                step: fn(mut p: leaf.Page, _: u64) {
+                    leaf.step(mut p)
+                },
+                work: fn(p: leaf.Page, frames: u64) -> page.Work {
+                    page.work_since(p.rr, frames)
+                },
+                wrong: fn(mut p: leaf.Page, _: u64, _: page.Work) -> Option[String] {
+                    leaf.wrong(p)
+                },
+                held: fn(p: leaf.Page) -> page.Held {
+                    page.held_by(p.rr)
+                },
+                shown: fn(p: leaf.Page) -> (u64, List[u32]) {
+                    page.shown_by(p.rr)
+                },
+                picture: fn(p: leaf.Page) -> String {
+                    page.picture(p.rr)
+                },
+                finish: fn(mut p: leaf.Page, files: page.Files) -> Option[String] {
+                    leaf.finish(mut p, files)
+                },
+            )
+            let t = timed(clk, s, h, leaf.open(count, kept, files))
+            verified(s, h, files, take t, leaf.open(count, kept, files))
+        },
+        Motion(act) => {
+            let h = Hooks(
+                begin: fn(mut p: motion.Page) -> u64 {
+                    begun(mut p.rr)
+                },
+                step: fn(mut p: motion.Page, n: u64) {
+                    motion.step(mut p, n)
+                },
+                work: fn(p: motion.Page, frames: u64) -> page.Work {
+                    page.work_since(p.rr, frames)
+                },
+                wrong: fn(mut p: motion.Page, n: u64, w: page.Work) -> Option[String] {
+                    motion.wrong(p, n, w)
+                },
+                held: fn(p: motion.Page) -> page.Held {
+                    page.held_by(p.rr)
+                },
+                shown: fn(p: motion.Page) -> (u64, List[u32]) {
+                    page.shown_by(p.rr)
+                },
+                picture: fn(p: motion.Page) -> String {
+                    page.picture(p.rr)
+                },
+                finish: fn(mut p: motion.Page, files: page.Files) -> Option[String] {
+                    motion.finish(mut p, files)
+                },
+            )
+            let t = timed(clk, s, h, motion.open(act, files))
+            verified(s, h, files, take t, motion.open(act, files))
+        },
+        Table(act, rows) => {
+            let h = Hooks(
+                begin: fn(mut p: dashboard.Page) -> u64 {
+                    if p.act == First {
+                        dashboard.close(mut p)
+                    }
+                    begun(mut p.rr)
+                },
+                step: fn(mut p: dashboard.Page, n: u64) {
+                    dashboard.step(mut p, n)
+                },
+                work: fn(p: dashboard.Page, frames: u64) -> page.Work {
+                    page.work_since(p.rr, frames)
+                },
+                wrong: fn(mut p: dashboard.Page, n: u64, _: page.Work) -> Option[String] {
+                    dashboard.wrong(mut p, n)
+                },
+                held: fn(p: dashboard.Page) -> page.Held {
+                    page.held_by(p.rr)
+                },
+                shown: fn(p: dashboard.Page) -> (u64, List[u32]) {
+                    page.shown_by(p.rr)
+                },
+                picture: fn(p: dashboard.Page) -> String {
+                    page.picture(p.rr)
+                },
+                finish: fn(mut p: dashboard.Page, _: page.Files) -> Option[String] {
+                    dashboard.finish(mut p)
+                },
+            )
+            let t = timed(clk, s, h, dashboard.open(act, rows, files))
+            verified(s, h, files, take t, dashboard.open(act, rows, files))
+        },
+        Rows(act, count, virtual) => {
+            let h = Hooks(
+                begin: fn(mut p: rows.Page) -> u64 {
+                    begun(mut p.rr)
+                },
+                step: fn(mut p: rows.Page, n: u64) {
+                    rows.step(mut p, n)
+                },
+                work: fn(p: rows.Page, frames: u64) -> page.Work {
+                    page.work_since(p.rr, frames)
+                },
+                wrong: fn(mut p: rows.Page, n: u64, _: page.Work) -> Option[String] {
+                    rows.wrong(mut p, n)
+                },
+                held: fn(p: rows.Page) -> page.Held {
+                    page.held_by(p.rr)
+                },
+                shown: fn(p: rows.Page) -> (u64, List[u32]) {
+                    page.shown_by(p.rr)
+                },
+                picture: fn(p: rows.Page) -> String {
+                    page.picture(p.rr)
+                },
+                finish: fn(mut p: rows.Page, files: page.Files) -> Option[String] {
+                    rows.finish(mut p, files)
+                },
+            )
+            let t = timed(clk, s, h, rows.open(act, count, virtual, files))
+            verified(s, h, files, take t, rows.open(act, count, virtual, files))
+        },
+        Typing(act) => {
+            let h = Hooks(
+                begin: fn(mut p: typing.Page) -> u64 {
+                    begun(mut p.rr)
+                },
+                step: fn(mut p: typing.Page, n: u64) {
+                    typing.step(mut p, n)
+                },
+                work: fn(p: typing.Page, frames: u64) -> page.Work {
+                    page.work_since(p.rr, frames)
+                },
+                wrong: fn(mut p: typing.Page, n: u64, _: page.Work) -> Option[String] {
+                    typing.wrong(p, n)
+                },
+                held: fn(p: typing.Page) -> page.Held {
+                    page.held_by(p.rr)
+                },
+                shown: fn(p: typing.Page) -> (u64, List[u32]) {
+                    page.shown_by(p.rr)
+                },
+                picture: fn(p: typing.Page) -> String {
+                    page.picture(p.rr)
+                },
+                finish: fn(mut p: typing.Page, files: page.Files) -> Option[String] {
+                    typing.finish(mut p, files)
+                },
+            )
+            let t = timed(clk, s, h, typing.open(act, files))
+            verified(s, h, files, take t, typing.open(act, files))
+        },
+        Talk(act) => {
+            let h = Hooks(
+                begin: fn(mut p: talk.Page) -> u64 {
+                    begun(mut p.rr)
+                },
+                step: fn(mut p: talk.Page, n: u64) {
+                    talk.step(mut p, n)
+                },
+                work: fn(p: talk.Page, frames: u64) -> page.Work {
+                    page.work_since(p.rr, frames)
+                },
+                wrong: fn(mut p: talk.Page, _: u64, _: page.Work) -> Option[String] {
+                    talk.wrong(p)
+                },
+                held: fn(p: talk.Page) -> page.Held {
+                    page.held_by(p.rr)
+                },
+                shown: fn(p: talk.Page) -> (u64, List[u32]) {
+                    page.shown_by(p.rr)
+                },
+                picture: fn(p: talk.Page) -> String {
+                    page.picture(p.rr)
+                },
+                finish: fn(mut p: talk.Page, files: page.Files) -> Option[String] {
+                    talk.finish(mut p, files)
+                },
+            )
+            let t = timed(clk, s, h, talk.open(act, chat_app.chat.SEED_TURNS, files))
+            verified(s, h, files, take t, talk.open(act, chat_app.chat.SEED_TURNS, files))
+        },
+        Mail(far) => {
+            let h = Hooks(
+                begin: fn(mut p: mail.Page) -> u64 {
+                    begun(mut p.lane.sess.root)
+                },
+                step: fn(mut p: mail.Page, n: u64) {
+                    mail.step(mut p, n)
+                },
+                work: fn(p: mail.Page, frames: u64) -> page.Work {
+                    page.work_since(p.lane.sess.root, frames)
+                },
+                wrong: fn(mut p: mail.Page, _: u64, _: page.Work) -> Option[String] {
+                    mail.wrong(mut p)
+                },
+                held: fn(p: mail.Page) -> page.Held {
+                    page.held_by(p.lane.sess.root)
+                },
+                shown: fn(p: mail.Page) -> (u64, List[u32]) {
+                    page.shown_by(p.lane.sess.root)
+                },
+                picture: fn(p: mail.Page) -> String {
+                    page.picture(p.lane.sess.root)
+                },
+                finish: fn(mut p: mail.Page, _: page.Files) -> Option[String] {
+                    mail.finish(mut p)
+                },
+            )
+            let t = timed(clk, s, h, mail.open(far))
+            verified(s, h, files, take t, mail.open(far))
+        },
+        Phrases(kind) => {
+            let h = Hooks(
+                begin: fn(mut p: phrases.Page) -> u64 {
+                    p.shaped = p.fonts.shaped
+                    0
+                },
+                step: fn(mut p: phrases.Page, _: u64) {
+                    phrases.step(mut p)
+                },
+                work: fn(p: phrases.Page, _: u64) -> page.Work {
+                    let mut w = page.no_work()
+                    w.shaped_glyphs = p.fonts.shaped - p.shaped
+                    w
+                },
+                wrong: fn(mut p: phrases.Page, _: u64, _: page.Work) -> Option[String] {
+                    phrases.wrong(p)
+                },
+                held: fn(_: phrases.Page) -> page.Held {
+                    page.Held(slots: 0, live_nodes: 0, paint_words: 0)
+                },
+                shown: fn(p: phrases.Page) -> (u64, List[u32]) {
+                    (0, list.new())
+                },
+                picture: fn(p: phrases.Page) -> String {
+                    phrases.picture(p)
+                },
+                finish: fn(mut _: phrases.Page, _: page.Files) -> Option[String] {
+                    None
+                },
+            )
+            let t = timed(clk, s, h, phrases.open(kind, files))
+            verified(s, h, files, take t, phrases.open(kind, files))
+        },
+    }
+}
+
+fn on_controls(
+    clk: Clock,
+    s: Spec,
+    files: page.Files,
+    take p: controls.Page,
+    take again: controls.Page,
+) -> Taken {
+    let h = Hooks(
+        begin: fn(mut p: controls.Page) -> u64 {
+            begun(mut p.rr)
+        },
+        step: fn(mut p: controls.Page, n: u64) {
+            controls.step(mut p, n)
+        },
+        work: fn(p: controls.Page, frames: u64) -> page.Work {
+            page.work_since(p.rr, frames)
+        },
+        wrong: fn(mut p: controls.Page, n: u64, w: page.Work) -> Option[String] {
+            controls.wrong(p, n, w)
+        },
+        held: fn(p: controls.Page) -> page.Held {
+            page.held_by(p.rr)
+        },
+        shown: fn(p: controls.Page) -> (u64, List[u32]) {
+            page.shown_by(p.rr)
+        },
+        picture: fn(p: controls.Page) -> String {
+            page.picture(p.rr)
+        },
+        finish: fn(mut p: controls.Page, _: page.Files) -> Option[String] {
+            controls.finish(mut p)
+        },
+    )
+    let t = timed(clk, s, h, take p)
+    verified(s, h, files, take t, take again)
+}

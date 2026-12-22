@@ -1,0 +1,391 @@
+// The eager table of GPUI's `DashboardTable` benchmark, row for row: every row is in the view,
+// on screen or not.
+//
+// After crates/gpui_platform/benches/dashboard_table.rs of zed-industries/gpui at
+// 2bb35aa7117c7b0ff138026fa4c451ed7e654ab6, Copyright Zed Industries, Inc., Apache-2.0.
+
+pub const WIDTH: f32 = 1280.0
+
+pub const HEIGHT: f32 = 800.0
+
+const HEADER_H: f32 = 40.0
+
+const ROW_H: f32 = 44.0
+
+pub type Act: key + plain =
+// The app says its state changed, and every row is built again.
+    Refresh
+    // And every node is laid out and painted again as well.
+    | Repaint
+    | Hover
+    | Scroll
+    // A window that did not exist shows the table, its font files read.
+    | First
+    // The table comes, and goes again, in a window that stays.
+    | Mount
+
+pub type Msg: key + plain = Sort | Pick(row: u64)
+
+type Row {
+    number: String,
+    customer: String,
+    initials: String,
+    status: String,
+    amount: String,
+    progress: f32,
+    avatar: u32,
+}
+
+pub type Page {
+    rr: ui_core.root.RenderRoot[Msg],
+    faces: page.Faces,
+    act: Act,
+    count: u64,
+    files: page.Files,
+    // What the window holds once the table has been there and gone.
+    empty: Option[page.Held],
+    rows: List[Row],
+    picked: Option[u64],
+    sorted: bool,
+}
+
+fn rows_of(count: u64) -> List[Row] {
+    let names = ["Ada Lovelace", "Grace Hopper", "Alan Turing", "Edsger Dijkstra"]
+    let initials = ["AL", "GH", "AT", "ED"]
+    let statuses = ["Paid", "Pending", "Refunded", "Shipped"]
+    let avatars: List[u32] = [0x6366F1, 0xF59E0B, 0x10B981, 0xEF4444]
+    let mut out: List[Row] = list.with_capacity(count)
+    for i in 0 .. count {
+        let cents = i % 100
+        let part: f32 = float.from_int(i * 13 % 100)
+        list.push(
+            mut out,
+            Row(
+                number: "#\(10000 + i)",
+                customer: string.from(names[i % 4]),
+                initials: string.from(initials[i % 4]),
+                status: string.from(statuses[i % 4]),
+                amount: "$\(20 + i * 7 % 900).\(cents / 10)\(cents % 10)",
+                progress: part / 100.0,
+                avatar: avatars[i % 4],
+            ),
+        )
+    }
+    out
+}
+
+fn header_key() -> u64 noalloc {
+    ui_core.vnode.key_str("table_header")
+}
+
+fn scroll_key() -> u64 noalloc {
+    ui_core.vnode.key_str("table_scroll")
+}
+
+fn row_key(i: u64) -> u64 noalloc {
+    ui_core.vnode.key_indexed("table_row", i)
+}
+
+fn words(
+    take s: String,
+    face: u32,
+    size: f32,
+    color: ui_core.geom.Color,
+) -> ui_core.vnode.Element[Msg] {
+    ui_core.vnode.text_v(take s, [FontId(face), FontSize(size), TextColor(color)])
+}
+
+fn block(w: f32, h: f32, r: f32, color: u32) -> ui_core.vnode.Element[Msg] {
+    let none: List[ui_core.vnode.Element[Msg]] = list.new()
+    ui_core.vnode.box_v([W(w), H(h), Radius(r), Bg(ui_core.geom.hex(color))], take none)
+}
+
+fn row_view(f: page.Faces, i: u64, r: Row) -> ui_core.vnode.Element[Msg] {
+    let ink = ui_core.geom.hex(0x111827)
+    let avatar = ui_core.vnode.box_v(
+        [
+            W(28.0),
+            H(28.0),
+            Radius(14.0),
+            Bg(ui_core.geom.hex(r.avatar)),
+            AlignItems(AlignCenter),
+            JustifyContent(JustifyCenter),
+        ],
+        [words(string.from(r.initials), f.strong, 11.0, ui_core.geom.hex(0xFFFFFF))],
+    )
+    let pill = ui_core.vnode.col(
+        [H(22.0), PadXY(x: 10.0, y: 0.0), Radius(11.0), Bg(ui_core.geom.hex(0xE0F2FE))],
+        [words(string.from(r.status), f.strong, 12.0, ui_core.geom.hex(0x0369A1))],
+    )
+    let track = ui_core.vnode.row(
+        [W(160.0), H(6.0), Radius(3.0), Bg(ui_core.geom.hex(0xE5E7EB))],
+        [block(160.0 * r.progress, 6.0, 3.0, 0x6366F1)],
+    )
+    ui_core.vnode.clickable(
+        row_key(i),
+        [
+            Row,
+            WPct(1.0),
+            H(ROW_H),
+            PadXY(x: 16.0, y: 0.0),
+            AlignItems(AlignCenter),
+            Clip,
+            Bg(ui_core.geom.hex(0xFFFFFF)),
+            Stroke(y0: ROW_H - 0.5, y1: ROW_H - 0.5, width: 1.0, color: ui_core.geom.hex(0xEEEEEE)),
+        ],
+        [Bg(ui_core.geom.hex(0xF5F5FF))],
+        Pick(row: i),
+        [
+            ui_core.vnode.row(
+                [W(120.0)],
+                [words(string.from(r.number), f.regular, 14.0, ui_core.geom.hex(0x777777))],
+            ),
+            ui_core.vnode.row(
+                [W(260.0), Gap(10.0), AlignItems(AlignCenter)],
+                [avatar, words(string.from(r.customer), f.regular, 14.0, ink)],
+            ),
+            ui_core.vnode.col([W(140.0)], [pill]),
+            ui_core.vnode.row([W(200.0)], [track]),
+            ui_core.vnode.row(
+                [Grow, JustifyContent(JustifyEnd)],
+                [words(string.from(r.amount), f.strong, 14.0, ink)],
+            ),
+        ],
+    )
+}
+
+fn page_view(p: Page) -> ui_core.vnode.Element[Msg] {
+    let mut kids: List[ui_core.vnode.Element[Msg]] = list.with_capacity(list.len(p.rows) + 1)
+    list.push(
+        mut kids,
+        ui_core.vnode.clickable(
+            header_key(),
+            [
+                Row,
+                WPct(1.0),
+                H(HEADER_H),
+                PadXY(x: 16.0, y: 0.0),
+                AlignItems(AlignCenter),
+                Clip,
+                Bg(ui_core.geom.hex(0xF1F5F9)),
+            ],
+            [],
+            Sort,
+            [
+                words(
+                    "Order  Customer  Status  Progress  Amount",
+                    p.faces.regular,
+                    14.0,
+                    ui_core.geom.hex(0x111827),
+                ),
+            ],
+        ),
+    )
+    for i in 0 .. list.len(p.rows) {
+        list.push(mut kids, row_view(p.faces, i, p.rows[i]))
+    }
+    ui_core.vnode.scroll_free(
+        scroll_key(),
+        [WPct(1.0), HPct(1.0), Bg(ui_core.geom.hex(0xF8FAFC))],
+        ui_core.vnode.col([WPct(1.0)], take kids),
+    )
+}
+
+pub fn open(act: Act, rows: u64, files: page.Files) -> Page {
+    let mut rr: ui_core.root.RenderRoot[Msg] = ui_core.root.root_new(WIDTH, HEIGHT, 2.0)
+    let faces = page.faces_in(mut rr, files)
+    let mut p = Page(
+        rr: take rr,
+        faces: faces,
+        act: act,
+        count: rows,
+        files: page.Files(regular: clone(files.regular), strong: clone(files.strong)),
+        empty: None,
+        rows: rows_of(rows),
+        picked: None,
+        sorted: false,
+    )
+    show(mut p)
+    p
+}
+
+fn show(mut p: Page) {
+    let shown = page_view(p)
+    ui_core.root.set_view(mut p.rr, take shown)
+    ui_core.root.redraw(mut p.rr)
+}
+
+fn pointer(row: u64) -> ui_core.geom.Point noalloc {
+    let n: f32 = float.from_int(row)
+    ui_core.geom.pt(400.0, HEADER_H + ROW_H * n + 22.0)
+}
+
+fn hovered_row(n: u64) -> u64 noalloc {
+    2 + (n + 1) % 2
+}
+
+pub fn step(mut p: Page, n: u64) {
+    match p.act {
+        Refresh => show(mut p),
+        Repaint => {
+            for id in 0 .. list.len(p.rr.tree.links) {
+                if p.rr.tree.links[id].alive {
+                    ui_core.arena.mark_dirty_layout(mut p.rr.tree, int.narrow(id))
+                }
+            }
+            show(mut p)
+        },
+        Hover => {
+            let at = pointer(hovered_row(n))
+            ui_core.root.handle_pointer_event(mut p.rr, PointerMove(x: at.x, y: at.y))
+            frame(mut p)
+        },
+        Scroll => {
+            let dy: f32 = if (n + 1) / 4 % 2 == 0 {
+                -10.0
+            } else {
+                10.0
+            }
+            ui_core.root.handle_pointer_event(
+                mut p.rr,
+                PointerWheel(x: 400.0, y: 400.0, dx: 0.0, dy: dy),
+            )
+            frame(mut p)
+        },
+        First => {
+            let again = open(First, p.count, p.files)
+            p = take again
+        },
+        Mount => if n % 2 == 0 {
+            let none: List[ui_core.vnode.Element[Msg]] = list.new()
+            ui_core.root.set_view(mut p.rr, ui_core.vnode.col([], take none))
+            ui_core.root.redraw(mut p.rr)
+        } else {
+            show(mut p)
+        },
+    }
+}
+
+// What an app does with a turn: takes its messages, and builds its view again if they changed
+// anything.
+fn frame(mut p: Page) {
+    let mut changed = false
+    let signals = ui_core.root.drain_signals(mut p.rr)
+    for take s in take signals {
+        if let SigAction(m) = s {
+            match m {
+                Sort => {
+                    p.sorted = !p.sorted
+                },
+                Pick(row) => {
+                    p.picked = Some(row)
+                },
+            }
+            changed = true
+        }
+    }
+    if changed {
+        let shown = page_view(p)
+        ui_core.root.set_view(mut p.rr, take shown)
+    }
+    page.draw_if_due(mut p.rr)
+}
+
+// How far the table is scrolled once frame `n` is drawn, when it is taller than the window.
+fn scrolled(n: u64) -> f32 noalloc {
+    let mut y: f32 = 0.0
+    for i in 0 .. n + 1 {
+        y = if (i + 1) / 4 % 2 == 0 {
+            y + 10.0
+        } else {
+            std.float.max_f32(0.0, y - 10.0)
+        }
+    }
+    y
+}
+
+// Lets go of the last window, so that its end is not part of what opening the next one costs.
+pub fn close(mut p: Page) {
+    p.rr = ui_core.root.root_new(1.0, 1.0, 1.0)
+}
+
+// What the frame after `step(p, n)` ought to show and does not.
+pub fn wrong(mut p: Page, n: u64) -> Option[String] {
+    match p.act {
+        Refresh | Repaint => {
+            if p.rr.stats.view_calls == 0 {
+                return Some("the view was not built again")
+            }
+            if p.rr.stats.painted_nodes == 0 && p.act == Repaint {
+                return Some("nothing was painted again")
+            }
+        },
+        Hover => {
+            let row = hovered_row(n)
+            if !ui_core.root.hover_within(p.rr, row_key(row)) {
+                return Some("row \(row) is not under the pointer")
+            }
+        },
+        Scroll => {
+            let Some(r) = ui_core.root.rect_of_key(p.rr, header_key()) else {
+                return Some("the header is gone")
+            }
+            let y = scrolled(n)
+            if float.gt(float.abs(r.y + y), 0.01) {
+                return Some("scrolled to \(0.0 - r.y) for \(y)")
+            }
+        },
+        First => if p.rr.frames != 2 || p.rr.fonts.shaped < 100 {
+            return Some("\(p.rr.frames - 1) frames and \(p.rr.fonts.shaped) glyphs of a new window")
+        },
+        Mount => {
+            let shown = option.is_some(ui_core.root.rect_of_key(p.rr, header_key()))
+            if shown != (n % 2 == 1) {
+                return Some("the table is shown: \(shown)")
+            }
+            if n % 2 == 0 {
+                let now = page.held_by(p.rr)
+                if let Some(was) = p.empty {
+                    if now != was {
+                        return Some(
+                            "\(now.slots) slots, \(now.live_nodes) nodes and \(now.paint_words) words are held for \(was.slots), \(was.live_nodes) and \(was.paint_words)",
+                        )
+                    }
+                }
+                p.empty = Some(now)
+            }
+        },
+    }
+    None
+}
+
+// A press on the sixth row picks it, and the table is what it is when built from nothing.
+pub fn finish(mut p: Page) -> Option[String] {
+    if p.act == Mount {
+        show(mut p)
+    }
+    if p.act != Scroll {
+        let at = pointer(5)
+        ui_core.root.handle_pointer_event(mut p.rr, PointerMove(x: at.x, y: at.y))
+        ui_core.root.handle_pointer_event(
+            mut p.rr,
+            PointerDown(x: at.x, y: at.y, button: 0, mods: 0, clicks: 1),
+        )
+        ui_core.root.handle_pointer_event(mut p.rr, PointerUp(x: at.x, y: at.y, button: 0, mods: 0))
+        frame(mut p)
+        if p.picked != Some(5u64) {
+            return Some("a press on the sixth row did not pick it")
+        }
+    }
+    if p.rr.fonts.shaped < 100 {
+        return Some("only \(p.rr.fonts.shaped) glyphs were shaped")
+    }
+    let mut anew = open(p.act, p.count, p.files)
+    page.apart(
+        mut p.rr,
+        mut anew.rr,
+        fn(a: Msg, b: Msg) -> bool {
+            a == b
+        },
+    )
+}

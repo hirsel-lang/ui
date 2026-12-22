@@ -1,0 +1,157 @@
+// Pages of buttons that are read, moved and left alone.
+
+pub const WIDTH: f32 = 400.0
+
+pub const HEIGHT: f32 = 420.0
+
+pub type Act: key + plain =
+// Nothing happens but time.
+    Rest
+    // A press starts a drawer that a spring brings in, and out again.
+    | Spring
+    // The page scrolls and is read by assistive technology.
+    | Read
+    // One button says something else, and the page is read.
+    | Reword
+
+pub type Msg: key + plain = Press(u64)
+
+pub type Page {
+    rr: ui_core.root.RenderRoot[Msg],
+    face: u32,
+    act: Act,
+    said: u64,
+    x: f32,
+    now: f64,
+}
+
+const COUNT: u64 = 1200
+
+fn port_key() -> u64 noalloc {
+    ui_core.vnode.key_str("read")
+}
+
+fn button_key(i: u64) -> u64 noalloc {
+    ui_core.vnode.key_indexed("read", i)
+}
+
+fn page_view(p: Page) -> ui_core.vnode.Element[Msg] {
+    let mut rows: List[ui_core.vnode.Element[Msg]] = list.with_capacity(COUNT)
+    for i in 0 .. COUNT {
+        let said = if i == 7 {
+            p.said
+        } else {
+            0
+        }
+        list.push(
+            mut rows,
+            ui_core.vnode.clickable(
+                button_key(i),
+                if i == 3 {
+                    [H(24.0), Offset(x: p.x, y: 0.0)]
+                } else {
+                    [H(24.0)]
+                },
+                [],
+                Press(i),
+                [ui_core.vnode.text_v("Row \(i) \(said)", [FontId(p.face), FontSize(12.0)])],
+            ),
+        )
+    }
+    ui_core.vnode.scroll_free(port_key(), [W(WIDTH), H(HEIGHT)], ui_core.vnode.col([], take rows))
+}
+
+fn show(mut p: Page) {
+    let shown = page_view(p)
+    ui_core.root.set_view(mut p.rr, take shown)
+}
+
+pub fn open(act: Act, files: page.Files) -> Page {
+    let mut rr: ui_core.root.RenderRoot[Msg] = ui_core.root.root_new(WIDTH, HEIGHT, 1.0)
+    let faces = page.faces_in(mut rr, files)
+    let mut p = Page(rr: take rr, face: faces.regular, act: act, said: 0, x: 0.0, now: 1.0)
+    show(mut p)
+    ui_core.root.redraw(mut p.rr)
+    let _ = ui_core.root.sync_a11y(mut p.rr)
+    p
+}
+
+fn goal(n: u64) -> f32 noalloc {
+    if n / 60 % 2 == 0 {
+        100.0
+    } else {
+        0.0
+    }
+}
+
+pub fn step(mut p: Page, n: u64) {
+    p.now += 1.0 / 60.0
+    ui_core.root.tick(mut p.rr, p.now)
+    match p.act {
+        Rest => {},
+        Spring => {
+            let x = ui_core.root.animate_spring(mut p.rr, button_key(3), 0.0, goal(n), 280.0, 26.0)
+            if float.gt(float.abs(x - p.x), 0.0) {
+                p.x = x
+                show(mut p)
+            }
+        },
+        Read => {
+            let port = ui_core.root.node_of_key(p.rr, port_key())
+            ui_core.root.set_scroll(mut p.rr, port, 0.0, float.from_int((n + 1) % 1000 * 10))
+        },
+        Reword => {
+            p.said = n + 1
+            show(mut p)
+        },
+    }
+    page.draw_if_due(mut p.rr)
+    if p.act == Read || p.act == Reword {
+        let _ = ui_core.root.sync_a11y(mut p.rr)
+    }
+}
+
+pub fn wrong(p: Page, n: u64, w: page.Work) -> Option[String] {
+    match p.act {
+        Rest => if w != page.no_work() {
+            return Some("a frame was drawn while nothing happened")
+        },
+        Spring => if n % 60 == 59 && float.gt(float.abs(p.x - goal(n)), 1.0) {
+            return Some("the drawer is at \(p.x)")
+        },
+        Read => {
+            let y: f32 = float.from_int((n + 1) % 1000 * 10)
+            let Some(r) = ui_core.root.rect_of_key(p.rr, button_key(0)) else {
+                return Some("the first button is gone")
+            }
+            if float.gt(float.abs(r.y + y), 0.01) {
+                return Some("scrolled to \(0.0 - r.y) for \(y)")
+            }
+        },
+        Reword => {
+            let name = "Row 7 \(n + 1)"
+            let mut heard = false
+            for node in p.rr.a11y.nodes {
+                heard = heard || node.label == name
+            }
+            if !heard {
+                return Some("no button is read as \(name)")
+            }
+        },
+    }
+    None
+}
+
+pub fn finish(mut p: Page, files: page.Files) -> Option[String] {
+    let mut anew = open(p.act, files)
+    anew.said = p.said
+    anew.x = p.x
+    show(mut anew)
+    page.apart(
+        mut p.rr,
+        mut anew.rr,
+        fn(a: Msg, b: Msg) -> bool {
+            a == b
+        },
+    )
+}

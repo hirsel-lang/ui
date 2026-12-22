@@ -1,0 +1,164 @@
+// What every measured page shares: its fonts, what a frame cost and whether it shows what the
+// same state shows when built from nothing.
+
+// Font files as they were read. An empty one stands for the built-in face.
+pub type Files {
+    regular: Bytes,
+    strong: Bytes,
+}
+
+pub type Faces: key + plain {
+    regular: u32,
+    strong: u32,
+}
+
+pub fn no_files() -> Files {
+    Files(regular: list.new(), strong: list.new())
+}
+
+fn face(mut fonts: ui_text.text.FontRegistry, raw: Bytes) -> u32 {
+    if list.is_empty(raw) {
+        0
+    } else {
+        result.unwrap_or(ui_text.text.register_ttf(mut fonts, clone(raw)), 0u32)
+    }
+}
+
+pub fn faces_in[Msg](mut rr: ui_core.root.RenderRoot[Msg], files: Files) -> Faces {
+    Faces(regular: face(mut rr.fonts, files.regular), strong: face(mut rr.fonts, files.strong))
+}
+
+// What frames cost, in counts that are the same on every machine.
+pub type Work: key + plain + codec {
+    frames: u64,
+    views: u64,
+    layout_nodes: u64,
+    compose_nodes: u64,
+    painted_nodes: u64,
+    reused_fragments: u64,
+    shaped_glyphs: u64,
+    scene_records: u64,
+    // Records of the scene a renderer that holds the last frame does not have yet.
+    sent_records: u64,
+}
+
+pub fn no_work() -> Work noalloc {
+    Work(
+        frames: 0,
+        views: 0,
+        layout_nodes: 0,
+        compose_nodes: 0,
+        painted_nodes: 0,
+        reused_fragments: 0,
+        shaped_glyphs: 0,
+        scene_records: 0,
+        sent_records: 0,
+    )
+}
+
+pub fn add(mut sum: Work, w: Work) noalloc {
+    sum.frames += w.frames
+    sum.views += w.views
+    sum.layout_nodes += w.layout_nodes
+    sum.compose_nodes += w.compose_nodes
+    sum.painted_nodes += w.painted_nodes
+    sum.reused_fragments += w.reused_fragments
+    sum.shaped_glyphs += w.shaped_glyphs
+    sum.scene_records += w.scene_records
+    sum.sent_records += w.sent_records
+}
+
+// The work since `reset_stats`, when `frames` frames had been drawn.
+pub fn work_since[Msg](rr: ui_core.root.RenderRoot[Msg], frames: u64) -> Work noalloc {
+    let s = rr.stats
+    let drawn = rr.frames - frames
+    let mut sent: u64 = 0
+    if drawn > 0 {
+        if let Some(before) = rr.last_words {
+            sent = ui_test.cost.changed_records(before, rr.scene.words)
+        }
+    }
+    Work(
+        frames: drawn,
+        views: s.view_calls,
+        layout_nodes: s.layout_nodes,
+        compose_nodes: s.compose_nodes,
+        painted_nodes: s.painted_nodes,
+        reused_fragments: s.reused_fragments,
+        shaped_glyphs: rr.fonts.shaped - s.shaped_before,
+        scene_records: if drawn > 0 {
+            list.len(rr.scene.words) / ui_core.scene.INSTANCE_WORDS
+        } else {
+            0
+        },
+        sent_records: sent,
+    )
+}
+
+// What a page keeps between frames.
+pub type Held: key + plain + codec {
+    slots: u64,
+    live_nodes: u64,
+    paint_words: u64,
+}
+
+pub fn held_by[Msg](rr: ui_core.root.RenderRoot[Msg]) -> Held noalloc {
+    let mut live: u64 = 0
+    for link in rr.tree.links {
+        if link.alive {
+            live += 1
+        }
+    }
+    Held(
+        slots: list.len(rr.tree.links),
+        live_nodes: live,
+        paint_words: list.len(rr.tree.fragments.words),
+    )
+}
+
+pub fn draw_if_due[Msg](mut rr: ui_core.root.RenderRoot[Msg]) {
+    if ui_core.root.wants_frame(rr) {
+        ui_core.root.redraw(mut rr)
+    }
+}
+
+// The frames drawn, and the last of them as a renderer takes it.
+pub fn shown_by[Msg](rr: ui_core.root.RenderRoot[Msg]) -> (u64, List[u32]) {
+    (rr.frames, clone(rr.scene.words))
+}
+
+fn pixels(v: f32) -> u32 {
+    let n: Result[u32, FloatError] = float.to_int(float.round(v))
+    result.unwrap_or(n, 1u32)
+}
+
+// The SHA-256 of the pixels of the frame last drawn.
+pub fn picture[Msg](rr: ui_core.root.RenderRoot[Msg]) -> String {
+    let fb = ui_test.raster.render_scene_with_images(
+        rr.scene,
+        rr.fonts.outlines,
+        rr.images,
+        pixels(rr.viewport.w * rr.scale_factor),
+        pixels(rr.viewport.h * rr.scale_factor),
+        rr.scale_factor,
+        ui_core.geom.hex(0),
+    )
+    std.sha256.hex(fb.pixels)
+}
+
+// How `kept` differs from `fresh`, a new root that was given the same view.
+pub fn apart[Msg: plain](
+    mut kept: ui_core.root.RenderRoot[Msg],
+    mut fresh: ui_core.root.RenderRoot[Msg],
+    same: fn(Msg, Msg) -> bool,
+) -> Option[String] {
+    ui_test.fresh.follow(kept, mut fresh)
+    match ui_test.fresh.drift(mut kept, mut fresh, 61.0, same) {
+        Some(d) => Some(ui_test.fresh.describe(d)),
+        None => None,
+    }
+}
+
+pub fn faded(c: ui_core.geom.Color, a: f32) -> ui_core.geom.Color noalloc {
+    ui_core.geom.rgba(c.r, c.g, c.b, a)
+}

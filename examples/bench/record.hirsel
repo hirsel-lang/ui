@@ -1,0 +1,172 @@
+// What one run of a workload was and did, as a line of JSON.
+
+pub const SCHEMA: String = "hirsel.ui.bench/1"
+
+// Two runs are of the same work when all of this is the same.
+pub type Inputs: key + codec {
+    width: u64,
+    height: u64,
+    scale: u64,
+    // SHA-256 of the regular and the strong font file; "built-in" for the face in the package.
+    fonts: List[String],
+    warmup: u64,
+    samples: u64,
+    ops: u64,
+}
+
+// Where a run came from, as whoever ran it said. What was not said is null.
+pub type Origin: key + codec {
+    revision: Option[String],
+    toolchain: Option[String],
+    profile: Option[String],
+    host: Option[String],
+}
+
+pub type Record: codec {
+    schema: String,
+    workload: String,
+    version: u64,
+    seed: u64,
+    boundary: String,
+    // The device and driver that drew, or "none" when the clock stops before one.
+    renderer: String,
+    clock: String,
+    inputs: Inputs,
+    origin: Origin,
+    frame: List[u64],
+    ns: List[u64],
+    work: page.Work,
+    held_first: page.Held,
+    held_last: page.Held,
+    picture: String,
+    faults: List[String],
+    // What a run without a window cannot see.
+    unavailable: List[String],
+}
+
+pub fn unseen() -> List[String] {
+    [
+        "process start",
+        "allocations",
+        "resident memory",
+        "upload",
+        "drawable wait",
+        "gpu completion",
+        "presentation",
+    ]
+}
+
+fn format() -> std.json.Format[Record] {
+    result.unwrap(std.json.interop(RejectUnknown))
+}
+
+pub fn line(r: Record) -> String {
+    let mut out = string.new()
+    let mut scratch: Bytes = list.new()
+    match std.json.push_typed(mut out, format(), r, mut scratch) {
+        Ok(()) => out,
+        Error(_) => fail("a record is JSON"),
+    }
+}
+
+// Bytes a record may take in memory while it is read.
+const LIMIT: u64 = 67108864
+
+// The records of a file, one to a line. A file that was cut short, or holds anything else, is
+// not read.
+pub fn read(text: String) -> Result[List[Record], String] {
+    let how = format()
+    let mut out: List[Record] = list.new()
+    let mut number: u64 = 0
+    if !string.ends_with(text, "\n") {
+        return Error("the last line is not whole")
+    }
+    let mut at: u64 = 0
+    while let Some((part, next)) = std.string.next_line(text, at) {
+        at = next
+        number += 1
+        match std.json.from_string(how, part, LIMIT) {
+            Ok(take r) => {
+                if let Some(what) = unsound(r) {
+                    return Error("line \(number): \(what)")
+                }
+                list.push(mut out, take r)
+            },
+            Error(_) => return Error("line \(number) is not a whole record"),
+        }
+    }
+    if list.is_empty(out) {
+        return Error("there are no records")
+    }
+    Ok(take out)
+}
+
+// Why a record cannot be what a whole run wrote.
+pub fn unsound(r: Record) -> Option[String] {
+    if r.schema != SCHEMA {
+        return Some("the schema is \(r.schema)")
+    }
+    let i = clone(r.inputs)
+    if i.samples == 0 || i.ops == 0 {
+        return Some("nothing was measured")
+    }
+    if list.len(r.frame) != i.samples || list.len(r.ns) != i.samples {
+        return Some("\(list.len(r.frame)) samples and \(list.len(r.ns)) times for \(i.samples)")
+    }
+    for at in 0 .. i.samples {
+        let due = (i.warmup + at) * i.ops
+        if r.frame[at] != due {
+            return Some("sample \(at) began at step \(r.frame[at]) for \(due)")
+        }
+    }
+    if !list.is_empty(r.faults) {
+        return Some("\(r.workload) was wrong: \(r.faults[0])")
+    }
+    None
+}
+
+// Nanoseconds of one operation at `p` hundredths, or nothing when there are too few samples to
+// tell it from the worst one.
+pub fn percentile(r: Record, p: u64) -> Option[u64] {
+    let needed: u64 = if p <= 50 {
+        1
+    } else if p <= 95 {
+        20
+    } else {
+        100
+    }
+    if list.len(r.ns) < needed {
+        return None
+    }
+    Some(ui_test.cost.percentile(ui_test.cost.in_order(r.ns), p) / r.inputs.ops)
+}
+
+fn us(v: Option[u64]) -> String {
+    match v {
+        Some(ns) => "\(ns / 1000).\(ns / 100 % 10)",
+        None => "-",
+    }
+}
+
+fn over(r: Record, budget: u64) -> u64 noalloc {
+    let mut n: u64 = 0
+    for ns in r.ns {
+        if ns / r.inputs.ops > budget {
+            n += 1
+        }
+    }
+    n
+}
+
+pub fn brief(r: Record) -> String {
+    let ops = r.inputs.samples * r.inputs.ops
+    let w = r.work
+    let mut out = "\(r.workload): p50 \(us(percentile(r, 50))) p95 \(us(percentile(r, 95))) p99 \(us(percentile(r, 99))) worst \(us(Some(ui_test.cost.percentile(ui_test.cost.in_order(r.ns), 100) / r.inputs.ops))) us; over 8.3 ms \(over(r, 8333333)), over 16.7 ms \(over(r, 16666667)) of \(r.inputs.samples)\n"
+    string.push(
+        mut out, "    a frame: \(w.views / ops) views, \(w.layout_nodes / ops) laid out, \(w.compose_nodes / ops) composed, \(w.painted_nodes / ops) painted, \(w.shaped_glyphs / ops) glyphs, \(w.sent_records / ops) of \(w.scene_records / ops) records changed; \(w.frames) drawn\n",
+    )
+    for f in r.faults {
+        string.push(mut out, "    WRONG \(f)\n")
+    }
+    out
+}

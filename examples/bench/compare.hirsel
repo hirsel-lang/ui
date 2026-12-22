@@ -1,0 +1,235 @@
+// Two files of records of the same workloads, before and after a change.
+
+pub type Verdict {
+    lines: List[String],
+    // Pairs that are not of the same work, and those that did more of it.
+    refused: u64,
+    worse: u64,
+}
+
+pub fn rounds_of(from: List[record.Record], workload: String) -> List[u64] {
+    let mut at: List[u64] = list.new()
+    for i in 0 .. list.len(from) {
+        if from[i].workload == workload {
+            list.push(mut at, i)
+        }
+    }
+    at
+}
+
+fn names(from: List[record.Record]) -> List[String] {
+    let mut out: List[String] = list.new()
+    for r in from {
+        if !list.contains(out, r.workload) {
+            list.push(mut out, string.from(r.workload))
+        }
+    }
+    out
+}
+
+// Why two records are not of the same work.
+pub fn unlike(a: record.Record, b: record.Record) -> Option[String] {
+    if a.version != b.version {
+        return Some("versions \(a.version) and \(b.version) of the workload")
+    }
+    if a.seed != b.seed {
+        return Some("seeds \(a.seed) and \(b.seed)")
+    }
+    if a.boundary != b.boundary || a.clock != b.clock {
+        return Some("timed to another point")
+    }
+    if a.renderer != b.renderer {
+        return Some("drawn by \(a.renderer) and by \(b.renderer)")
+    }
+    if a.inputs != b.inputs {
+        return Some("other inputs")
+    }
+    if a.picture != b.picture {
+        return Some("other pixels at the end")
+    }
+    None
+}
+
+// What is counted in a run, for less of it to be better.
+fn counts(r: record.Record) -> List[(String, u64)] {
+    [
+        (string.from("frames drawn"), r.work.frames),
+        (string.from("views built"), r.work.views),
+        (string.from("nodes laid out"), r.work.layout_nodes),
+        (string.from("nodes composed"), r.work.compose_nodes),
+        (string.from("nodes painted"), r.work.painted_nodes),
+        (string.from("glyphs shaped"), r.work.shaped_glyphs),
+        (string.from("scene records"), r.work.scene_records),
+        (string.from("changed records"), r.work.sent_records),
+        (string.from("slots held"), r.held_last.slots),
+        (string.from("nodes held"), r.held_last.live_nodes),
+        (string.from("paint words held"), r.held_last.paint_words),
+    ]
+}
+
+fn say(mut v: Verdict, take what: String) {
+    list.push(mut v.lines, take what)
+}
+
+// Rounds of one build must have done the same: what they count does not depend on the clock.
+pub fn steady(from: List[record.Record], at: List[u64]) -> Option[String] {
+    let first = at[0]
+    for i in at {
+        if let Some(what) = unlike(from[first], from[i]) {
+            return Some(take what)
+        }
+        if counts(from[first]) != counts(from[i]) {
+            return Some("other counts from one round to the next")
+        }
+        if from[first].origin != from[i].origin {
+            return Some("rounds of different builds or hosts")
+        }
+    }
+    None
+}
+
+// The median of each round, in order.
+fn medians(from: List[record.Record], at: List[u64]) -> List[u64] {
+    let mut out: List[u64] = list.new()
+    for i in at {
+        list.push(mut out, option.unwrap_or(record.percentile(from[i], 50), 0))
+    }
+    ui_test.cost.in_order(out)
+}
+
+// `b` against `a` in tenths of a percent, and whether it is more.
+fn change(a: u64, b: u64) -> (u64, bool) noalloc {
+    let base = std.order.max(a, 1)
+    if b >= a {
+        ((b - a) * 1000 / base, true)
+    } else {
+        ((a - b) * 1000 / base, false)
+    }
+}
+
+fn signed(c: (u64, bool)) -> String {
+    let sign = if c.1 {
+        "+"
+    } else {
+        "-"
+    }
+    "\(sign)\(c.0 / 10).\(c.0 % 10)%"
+}
+
+fn known(o: record.Origin) -> bool noalloc {
+    option.is_some(o.host) && option.is_some(o.profile)
+}
+
+fn times(
+    mut v: Verdict,
+    base: List[record.Record],
+    a: List[u64],
+    cand: List[record.Record],
+    b: List[u64],
+    noise: List[record.Record],
+    name: String,
+) {
+    let from = base[a[0]].origin
+    let to = cand[b[0]].origin
+    if !known(from) || !known(to) {
+        say(mut v, "    times not compared: the host or the build profile was not recorded")
+        return
+    }
+    if from.host != to.host || from.profile != to.profile {
+        say(mut v, "    times not compared: other hosts or build profiles")
+        return
+    }
+    let was = medians(base, a)
+    let now = medians(cand, b)
+    let old = ui_test.cost.percentile(was, 50)
+    let new = ui_test.cost.percentile(now, 50)
+    let moved = change(old, new)
+    let again = rounds_of(noise, name)
+    let mut sure = "no A/A run to judge it by"
+    if !list.is_empty(again)
+        && unlike(base[a[0]], noise[again[0]]) == None
+        && noise[again[0]].origin.host == from.host {
+        let twin = medians(noise, again)
+        // The widest that two runs of the same build came apart.
+        let mut band: u64 = 0
+        for m in twin {
+            band = std.order.max(band, change(old, m).0)
+        }
+        for m in was {
+            band = std.order.max(band, change(old, m).0)
+        }
+        sure = if moved.0 > band {
+            "beyond the A/A spread of \(band / 10).\(band % 10)%"
+        } else {
+            "within the A/A spread of \(band / 10).\(band % 10)%"
+        }
+    }
+    let last_was = list.len(was) - 1
+    let last_now = list.len(now) - 1
+    say(
+        mut v, "    median \(old) ns (\(was[0])-\(was[last_was]), \(last_was + 1) rounds) to \(new) ns (\(now[0])-\(now[last_now]), \(last_now + 1) rounds): \(signed(moved)), \(sure)",
+    )
+}
+
+// `slack` is how much more of anything counted is let through, in hundredths. Times are told,
+// not judged.
+pub fn compare(
+    base: List[record.Record],
+    cand: List[record.Record],
+    noise: List[record.Record],
+    slack: u64,
+) -> Verdict {
+    let mut v = Verdict(lines: list.new(), refused: 0, worse: 0)
+    for name in names(cand) {
+        if list.is_empty(rounds_of(base, name)) {
+            say(mut v, "\(name): REFUSED, the baseline does not have it")
+            v.refused += 1
+        }
+    }
+    for name in names(base) {
+        let a = rounds_of(base, name)
+        let b = rounds_of(cand, name)
+        if list.is_empty(b) {
+            say(mut v, "\(name): REFUSED, the candidate does not have it")
+            v.refused += 1
+            continue
+        }
+        let mut why = steady(base, a)
+        if why == None {
+            why = steady(cand, b)
+        }
+        if why == None {
+            why = unlike(base[a[0]], cand[b[0]])
+        }
+        if let Some(what) = why {
+            say(mut v, "\(name): REFUSED, \(what)")
+            v.refused += 1
+            continue
+        }
+        let was = counts(base[a[0]])
+        let now = counts(cand[b[0]])
+        let mut more: List[String] = list.new()
+        let mut less: List[String] = list.new()
+        for i in 0 .. list.len(was) {
+            if now[i].1 * 100 > was[i].1 * (100 + slack) {
+                list.push(mut more, "    MORE \(was[i].0): \(was[i].1) to \(now[i].1)")
+            } else if now[i].1 < was[i].1 {
+                list.push(mut less, "    less \(was[i].0): \(was[i].1) to \(now[i].1)")
+            }
+        }
+        if list.is_empty(more) {
+            say(mut v, "\(name): ok")
+        } else {
+            say(mut v, "\(name): WORSE")
+            v.worse += 1
+        }
+        for take l in take more {
+            say(mut v, take l)
+        }
+        for take l in take less {
+            say(mut v, take l)
+        }
+        times(mut v, base, a, cand, b, noise, name)
+    }
+    v
+}

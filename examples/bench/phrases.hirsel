@@ -1,0 +1,74 @@
+// Paragraphs of one kind of text broken into lines at 32 widths, as the reflow cases of GPUI's
+// `LineLayout` benchmark do, and shaped once at one width.
+//
+// After crates/gpui_platform/benches/line_layout.rs of zed-industries/gpui at
+// 2bb35aa7117c7b0ff138026fa4c451ed7e654ab6, Copyright Zed Industries, Inc., Apache-2.0.
+
+pub type Kind: key + plain = Ascii | Accented | Combining | Cjk | Mixed
+
+pub type Page {
+    fonts: ui_text.text.FontRegistry,
+    face: u32,
+    text: String,
+    lines: List[u64],
+    // Glyphs shaped before the step.
+    shaped: u64,
+}
+
+fn word(kind: Kind) -> String {
+    match kind {
+        Ascii => "cafe au lait ",
+        Accented => "caf\u{e9} au lait ",
+        Combining => "cafe\u{301} au lait ",
+        Cjk => "春眠不覺曉處處聞啼鳥夜來風",
+        Mixed => "cafe\u{301} שלום 123 春眠不覺曉 नमस्ते مرحبا 👩‍👩‍👧 ",
+    }
+}
+
+pub fn open(kind: Kind, files: page.Files) -> Page {
+    let mut fonts = ui_text.text.registry_new()
+    let face = if list.is_empty(files.regular) {
+        0
+    } else {
+        result.unwrap_or(ui_text.text.register_ttf(mut fonts, clone(files.regular)), 0u32)
+    }
+    let once = word(kind)
+    let mut text = string.new()
+    for _ in 0u64 .. 256 {
+        string.push(mut text, once)
+    }
+    Page(fonts: take fonts, face: face, text: take text, lines: list.new(), shaped: 0)
+}
+
+pub fn step(mut p: Page) {
+    list.clear(mut p.lines)
+    for i in 0u64 .. 32 {
+        let wide: f32 = float.from_int(320 + i * 16)
+        let lay = ui_text.text.layout_text(mut p.fonts, p.text, p.face, 12.0, 0, Some(wide))
+        list.push(mut p.lines, list.len(lay.lines))
+    }
+}
+
+pub fn wrong(p: Page) -> Option[String] {
+    if list.len(p.lines) != 32 {
+        return Some("\(list.len(p.lines)) widths")
+    }
+    for i in 0u64 .. 32 {
+        if p.lines[i] < 2 {
+            return Some("the text did not wrap at width \(i)")
+        }
+        if i > 0 && p.lines[i] > p.lines[i - 1] {
+            return Some("more lines at the wider width \(i)")
+        }
+    }
+    None
+}
+
+// What stands for a picture of it: how many lines each width gave.
+pub fn picture(p: Page) -> String {
+    let mut out: Bytes = list.new()
+    for n in p.lines {
+        std.codec.put_u64(mut out, n)
+    }
+    std.sha256.hex(out)
+}

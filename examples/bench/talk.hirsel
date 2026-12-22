@@ -1,0 +1,140 @@
+// The chat example answering: a message is typed and sent, and its reply arrives a little each
+// frame. When it is whole, the next is sent.
+
+pub const WIDTH: f32 = 1280.0
+
+pub const HEIGHT: f32 = 800.0
+
+pub type Act: key + plain =
+    Stream
+    // A press in the transcript is dragged over it.
+    | Select
+
+pub type Page {
+    rr: ui_core.root.RenderRoot[chat_app.chat.Msg],
+    st: chat_app.chat.State,
+    act: Act,
+    now: f64,
+    sent: u64,
+    turns: u64,
+    // Bytes of the reply there were before the frame, and whether it was arriving.
+    had: u64,
+    arriving: bool,
+}
+
+fn fonts_of(f: page.Faces) -> chat_app.content.Fonts noalloc {
+    chat_app.content.Fonts(regular: f.regular, bold: f.strong, italic: f.regular, mono: f.regular)
+}
+
+fn frame(mut p: Page) {
+    let signals = ui_core.root.drain_signals(mut p.rr)
+    for take s in take signals {
+        let _ = chat_app.chat.on_signal(mut p.st, mut p.rr, take s, p.now)
+    }
+    let _ = chat_app.chat.sync(mut p.st, mut p.rr, p.now)
+    for _ in 0u64 .. 8 {
+        let shown = chat_app.chat.render(mut p.rr.tree.regions, p.st, WIDTH, HEIGHT)
+        ui_core.root.set_view(mut p.rr, take shown)
+        if !chat_app.chat.sync(mut p.st, mut p.rr, p.now) {
+            break
+        }
+    }
+    ui_core.root.redraw(mut p.rr)
+}
+
+pub fn open(act: Act, turns: u64, files: page.Files) -> Page {
+    let mut rr: ui_core.root.RenderRoot[
+        chat_app.chat.Msg,
+    ] = ui_core.root.root_new(WIDTH, HEIGHT, 2.0)
+    let faces = page.faces_in(mut rr, files)
+    let st = chat_app.chat.init(turns, fonts_of(faces))
+    let turns = chat_app.chat.turn_count(st)
+    let mut p = Page(
+        rr: take rr,
+        st: take st,
+        act: act,
+        now: 1.0,
+        sent: 0,
+        turns: turns,
+        had: 0,
+        arriving: false,
+    )
+    frame(mut p)
+    let _ = ui_core.root.focus_key(mut p.rr, chat_app.chat.composer_key())
+    frame(mut p)
+    if act == Select {
+        ui_core.root.handle_pointer_event(mut p.rr, PointerMove(x: 640.0, y: 200.0))
+        ui_core.root.handle_pointer_event(
+            mut p.rr,
+            PointerDown(x: 640.0, y: 200.0, button: 0, mods: 0, clicks: 1),
+        )
+        frame(mut p)
+    }
+    p
+}
+
+pub fn step(mut p: Page, n: u64) {
+    p.had = p.st.stream_sent
+    p.arriving = p.st.streaming
+    p.now += 1.0 / 60.0
+    ui_core.root.tick(mut p.rr, p.now)
+    if p.act == Select {
+        let x: f32 = float.from_int(480 + n * 37 % 320)
+        let y: f32 = float.from_int(240 + n * 29 % 300)
+        ui_core.root.handle_pointer_event(mut p.rr, PointerMove(x: x, y: y))
+    } else if !p.st.streaming {
+        p.sent += 1
+        ui_core.root.handle_key_event(mut p.rr, KeyDown(codepoint: 104, key_code: 104, mods: 0))
+        frame(mut p)
+        ui_core.root.handle_key_event(
+            mut p.rr,
+            KeyDown(codepoint: 0, key_code: ui_core.root.KEY_ENTER, mods: 0),
+        )
+    }
+    frame(mut p)
+}
+
+pub fn wrong(p: Page) -> Option[String] {
+    if p.act == Select {
+        if string.is_empty(chat_app.chat.selected_text(p.st, false)) {
+            return Some("nothing is selected")
+        }
+        return None
+    }
+    if p.arriving && p.st.stream_sent <= p.had {
+        return Some("no more of the reply came")
+    }
+    let turns = chat_app.chat.turn_count(p.st)
+    if turns != p.turns + p.sent * 3 {
+        return Some("\(turns) turns after \(p.sent) messages")
+    }
+    None
+}
+
+pub fn finish(mut p: Page, files: page.Files) -> Option[String] {
+    if p.act == Select {
+        return None
+    }
+    for _ in 0u64 .. 240 {
+        if !ui_core.root.wants_frame(p.rr) && !ui_core.root.in_motion(p.rr) && !p.st.streaming {
+            break
+        }
+        p.now += 1.0 / 60.0
+        ui_core.root.tick(mut p.rr, p.now)
+        frame(mut p)
+    }
+    let mut anew: ui_core.root.RenderRoot[
+        chat_app.chat.Msg,
+    ] = ui_core.root.root_new(WIDTH, HEIGHT, 2.0)
+    let _ = page.faces_in(mut anew, files)
+    ui_core.root.tick(mut anew, p.now)
+    let shown = chat_app.chat.render(mut anew.tree.regions, p.st, WIDTH, HEIGHT)
+    ui_core.root.set_view(mut anew, take shown)
+    page.apart(
+        mut p.rr,
+        mut anew,
+        fn(a: chat_app.chat.Msg, b: chat_app.chat.Msg) -> bool {
+            a == b
+        },
+    )
+}
