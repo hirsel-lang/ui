@@ -303,7 +303,8 @@ static void stores_send_what_was_added(void) {
 }
 
 static void picture(LinuxGpuState *st, uint64_t len, uint8_t *out) {
-    CHECK(hling_render_offscreen(st, scene, len, 1.0f, 0x102030ffu, out, W * H * 4u) == 0);
+    CHECK(draw_frame(st, VK_FALSE, scene, len, (float)W, (float)H, 1.0f, 0x102030ffu) == VK_SUCCESS);
+    CHECK(hling_read_frame(st, out, W * H * 4u) == 0);
 }
 
 // After any loss the next frame or the one after it is shown, with everything in it.
@@ -353,6 +354,45 @@ static void losses_end_in_a_whole_frame(void) {
     CHECK(rc < 0);
     inject(AT_NONE, VK_SUCCESS, 0u);
     hling_destroy(st);
+}
+
+static LinuxGpuState *open_without_window(uint32_t w, uint32_t h) {
+    LinuxGpuState *st = (LinuxGpuState *)hling_create(0u, 0u, vert, vert_len, frag, frag_len);
+    CHECK(st && hling_resize(st, w, h) == 0);
+    return st;
+}
+
+// Without a window the last of several frames is what is read, at the size it was drawn, and it is
+// what a renderer that never drew another one gives.
+static void frames_without_a_window_can_be_read(void) {
+    static uint8_t want[W * H * 4u], got[W * H * 4u];
+    for (uint32_t round = 0; round < 6u; round++) {
+        LinuxGpuState *st = open_without_window(W, H);
+        CHECK(hling_read_frame(st, got, sizeof(got)) < 0);
+        uint32_t w = W, h = H;
+        uint64_t len = 0;
+        for (uint32_t i = 0; i < 12u; i++) {
+            if (i % 5u == 4u) {
+                w = 64u + rnd(W - 64u);
+                h = 64u + rnd(H - 64u);
+                CHECK(hling_resize(st, w, h) == 0);
+            }
+            len = (1u + rnd(200)) * INSTANCE_WORDS;
+            for (uint64_t at = 0; at < len; at += INSTANCE_WORDS) random_rect(scene + at);
+            CHECK(hling_submit_frame(st, scene, len, (float)w, (float)h, 1.0f, 0x102030ffu) == HLING_SHOWN);
+            if (i % 4u == 3u) CHECK(hling_read_frame(st, got, sizeof(got)) == 0);
+        }
+        inject(AT_SUBMIT, VK_ERROR_DEVICE_LOST, 1u);
+        CHECK(hling_submit_frame(st, scene, len, (float)w, (float)h, 1.0f, 0x102030ffu) < 0);
+        inject(AT_NONE, VK_SUCCESS, 0u);
+        hling_destroy(st);
+
+        st = open_without_window(w, h);
+        CHECK(hling_submit_frame(st, scene, len, (float)w, (float)h, 1.0f, 0x102030ffu) == HLING_SHOWN);
+        CHECK(hling_read_frame(st, want, sizeof(want)) == 0);
+        hling_destroy(st);
+        CHECK(memcmp(want, got, (size_t)w * h * 4u) == 0);
+    }
 }
 
 // Layers and blurs draw into targets both frames in flight share, and a resize replaces them.
@@ -449,6 +489,7 @@ int main(int argc, char **argv) {
     unchanged_instances_are_not_sent();
     stores_send_what_was_added();
     losses_end_in_a_whole_frame();
+    frames_without_a_window_can_be_read();
     effects_survive_resizing();
     recorded_frames_keep_their_times();
     printf(failures ? "%d failures\n" : "gpu_test: ok\n", failures);

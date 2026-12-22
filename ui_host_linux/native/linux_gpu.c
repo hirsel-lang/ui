@@ -13,6 +13,7 @@
 
 #define _GNU_SOURCE
 #include <stdint.h>
+#include <stdio.h>
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
@@ -85,6 +86,8 @@ typedef void   (*PFN_vkVoidFunction)(void);
 #define VK_STRUCTURE_TYPE_FENCE_CREATE_INFO                        8u
 #define VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO                   11u
 #define VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO                1000184000u
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2              1000059001u
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES         1000196000u
 #define VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO                    9u
 #define VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO                       12u
 #define VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO                        14u
@@ -929,9 +932,11 @@ typedef struct {
     uint32_t specVersion;
 } VkExtensionProperties;
 
-// Only the one limit that is read has a name.
+// Only what is read has a name.
 typedef struct {
-    uint64_t before[90];
+    uint32_t ids[5];
+    char deviceName[256];
+    uint32_t before[111];
     float timestampPeriod;
     uint32_t after[25];
 } VkPhysicalDeviceProperties;
@@ -947,6 +952,21 @@ typedef VkResult (*PFN_vkGetCalibratedTimestamps)(VkDevice, uint32_t, const VkCa
 typedef VkResult (*PFN_vkGetPhysicalDeviceCalibrateableTimeDomains)(VkPhysicalDevice, uint32_t *, uint32_t *);
 typedef VkResult (*PFN_vkEnumerateDeviceExtensionProperties)(VkPhysicalDevice, const char *, uint32_t *, VkExtensionProperties *);
 typedef void (*PFN_vkGetPhysicalDeviceProperties)(VkPhysicalDevice, VkPhysicalDeviceProperties *);
+
+typedef struct {
+    uint32_t sType;
+    void *pNext;
+    VkPhysicalDeviceProperties properties;
+} VkPhysicalDeviceProperties2;
+typedef struct {
+    uint32_t sType;
+    void *pNext;
+    uint32_t driverID;
+    char driverName[256];
+    char driverInfo[256];
+    uint8_t conformanceVersion[4];
+} VkPhysicalDeviceDriverProperties;
+typedef void (*PFN_vkGetPhysicalDeviceProperties2)(VkPhysicalDevice, VkPhysicalDeviceProperties2 *);
 
 typedef void (*PFN_vkCmdCopyImage)(VkCommandBuffer, VkImage, uint32_t, VkImage, uint32_t, uint32_t, const VkImageCopy *);
 typedef void (*PFN_vkCmdCopyImageToBuffer)(VkCommandBuffer, VkImage, uint32_t, VkBuffer, uint32_t, const VkBufferImageCopy *);
@@ -1018,6 +1038,7 @@ typedef struct {
     Spirv frag_spv;
     uint32_t losses;
     uint64_t uploaded_bytes;
+    uint64_t waited_frames; // that no window shows, and that had to wait for an earlier one
     FrameTrace *trace;
     TimingSlot *timing; // of the frame being submitted
     // The compositor's last word on the screen's pace, and when it came.
@@ -1049,6 +1070,13 @@ typedef struct {
     VkImage depth_image;
     VkDeviceMemory depth_mem;
     VkImageView depth_view;
+
+    // What a frame that no window shows is drawn into. It is kept from one to the next.
+    OffscreenTarget still;
+    VkImage still_depth;
+    VkDeviceMemory still_depth_mem;
+    VkImageView still_depth_view;
+    VkExtent2D still_extent;
 
     VkShaderModule vert_mod;
     VkShaderModule frag_mod;
@@ -1178,7 +1206,7 @@ static VkResult grow_mapped_buffer(LinuxGpuState *st, MappedBuffer *mb, VkDevice
     VkBufferCreateInfo bci = {0};
     bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
     bci.size = cap;
-    bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     VkResult r = st->pfn_create_buffer(st->device, &bci, NULL, &mb->buffer);
     if (r != VK_SUCCESS) return r;
@@ -1551,7 +1579,8 @@ static void destroy_post_targets(LinuxGpuState *st) {
     st->post_format = 0;
 }
 
-static int create_offscreen_target(LinuxGpuState *st, OffscreenTarget *t, uint32_t w, uint32_t h, uint32_t fmt) {
+// An image that can be drawn into and copied from. The caller destroys what a failure left behind.
+static VkResult create_color_target(LinuxGpuState *st, OffscreenTarget *t, uint32_t w, uint32_t h, uint32_t fmt) {
     VkImageCreateInfo ici = {0};
     ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
     ici.imageType = VK_IMAGE_TYPE_2D;
@@ -1567,16 +1596,18 @@ static int create_offscreen_target(LinuxGpuState *st, OffscreenTarget *t, uint32
               | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    if (st->pfn_create_image(st->device, &ici, NULL, &t->image) != VK_SUCCESS) return -1;
+    VkResult r = st->pfn_create_image(st->device, &ici, NULL, &t->image);
+    if (r != VK_SUCCESS) return r;
 
     VkMemoryRequirements req = {0};
     st->pfn_img_mem_req(st->device, t->image, &req);
     int32_t mt = find_memory_type(st, req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     if (mt < 0) mt = find_memory_type(st, req.memoryTypeBits, 0);
-    if (mt < 0) return -2;
+    if (mt < 0) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     VkMemoryAllocateInfo mai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, req.size, (uint32_t)mt };
-    if (st->pfn_alloc_mem(st->device, &mai, NULL, &t->memory) != VK_SUCCESS) return -3;
-    if (st->pfn_bind_img_mem(st->device, t->image, t->memory, 0) != VK_SUCCESS) return -4;
+    r = st->pfn_alloc_mem(st->device, &mai, NULL, &t->memory);
+    if (r == VK_SUCCESS) r = st->pfn_bind_img_mem(st->device, t->image, t->memory, 0);
+    if (r != VK_SUCCESS) return r;
 
     VkImageViewCreateInfo ivci = {0};
     ivci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
@@ -1586,7 +1617,11 @@ static int create_offscreen_target(LinuxGpuState *st, OffscreenTarget *t, uint32
     ivci.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
     ivci.subresourceRange.levelCount = 1u;
     ivci.subresourceRange.layerCount = 1u;
-    if (st->pfn_create_view(st->device, &ivci, NULL, &t->view) != VK_SUCCESS) return -5;
+    return st->pfn_create_view(st->device, &ivci, NULL, &t->view);
+}
+
+static int create_offscreen_target(LinuxGpuState *st, OffscreenTarget *t, uint32_t w, uint32_t h, uint32_t fmt) {
+    if (create_color_target(st, t, w, h, fmt) != VK_SUCCESS) return -1;
 
     VkDescriptorSetAllocateInfo dsai = {0};
     dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
@@ -1884,9 +1919,11 @@ static void record_scene_passes(
 
     barrier_image(st, cmd, root_img, VK_IMAGE_ASPECT_COLOR_BIT,
         VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-        VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, 0, // where the acquire semaphore is waited on
+        // Also where the acquire semaphore is waited on.
+        VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
         VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
-    // The depth and post targets are shared, so the frame before this one has to be done with them.
+    // The depth, post and windowless targets are shared, so the frame before this one has to be done
+    // with them.
     barrier_image(st, cmd, depth_img, VK_IMAGE_ASPECT_DEPTH_BIT,
         VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
         VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT, VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
@@ -2337,6 +2374,30 @@ static VkResult open_slot(LinuxGpuState *st, FrameSlot *slot) {
     return VK_SUCCESS;
 }
 
+static void destroy_still(LinuxGpuState *st) {
+    destroy_offscreen_target(st, &st->still);
+    if (st->still_depth_view) st->pfn_destroy_view(st->device, st->still_depth_view, NULL);
+    if (st->still_depth) st->pfn_destroy_image(st->device, st->still_depth, NULL);
+    if (st->still_depth_mem) st->pfn_free_mem(st->device, st->still_depth_mem, NULL);
+    st->still_depth_view = 0;
+    st->still_depth = 0;
+    st->still_depth_mem = 0;
+}
+
+static VkResult ensure_still(LinuxGpuState *st) {
+    VkExtent2D ext = { st->width, st->height };
+    if (st->still_depth_view && st->still_extent.width == ext.width && st->still_extent.height == ext.height) {
+        return VK_SUCCESS;
+    }
+    VkResult r = st->pfn_wait_idle(st->device);
+    if (r != VK_SUCCESS) return r;
+    destroy_still(st);
+    st->still_extent = ext;
+    r = create_color_target(st, &st->still, ext.width, ext.height, st->swap_format);
+    if (r != VK_SUCCESS) return r;
+    return create_depth_target(st, ext, &st->still_depth, &st->still_depth_mem, &st->still_depth_view);
+}
+
 // Records when the GPU drew the frame in `slot`, once it is done with it.
 static void trace_finished(LinuxGpuState *st, FrameSlot *slot) {
     if (!slot->traced || st->pfn_fence_status(st->device, slot->retired) != VK_SUCCESS) return;
@@ -2365,6 +2426,7 @@ static void close_device(LinuxGpuState *st) {
     VkDevice d = st->device;
     st->pfn_wait_idle(d);
     destroy_post_targets(st);
+    destroy_still(st);
     destroy_swapchain_resources(st);
     if (st->pipe_post_copy) st->pfn_destroy_pipe(d, st->pipe_post_copy, NULL);
     if (st->pipe_post_blend) st->pfn_destroy_pipe(d, st->pipe_post_blend, NULL);
@@ -2503,8 +2565,8 @@ void hling_destroy(void *gpu) {
 
 // Opens a device and builds every pipeline from the caller's SPIR-V, or the shaders in this
 // archive for the ones the caller leaves empty. They are kept to build the pipelines again after
-// a lost device. Null when there is no device that can draw to the surface. A zero
-// `wl_surface_ptr` makes a renderer for `hling_render_offscreen` only.
+// a lost device. Null when there is no device that can draw to the surface. With a zero
+// `wl_surface_ptr` there is no window, and a lost device is final.
 void *hling_create(
     uint64_t wl_display_ptr, uint64_t wl_surface_ptr,
     const uint8_t *vert_spv_ptr, uint64_t vert_spv_len,
@@ -2585,24 +2647,28 @@ uint64_t hling_uploaded_bytes(void *gpu) {
     return st ? st->uploaded_bytes : 0u;
 }
 
+// Submits a frame for the window, or without one into `still`, which nothing waits for.
 static VkResult draw_frame(
-    LinuxGpuState *st,
+    LinuxGpuState *st, VkBool32 windowed,
     const uint32_t *instances_ptr, uint64_t instances_len,
     float viewport_w, float viewport_h, float scale_factor,
     uint32_t bg_rgba)
 {
     FrameSlot *slot = &st->slots[st->frame_slot];
-    VkResult r = st->pfn_wait_fences(st->device, 1, &slot->retired, VK_TRUE, ~0ULL);
+    VkResult r = windowed ? VK_SUCCESS : ensure_still(st);
+    if (r != VK_SUCCESS) return r;
+    if (!windowed && st->pfn_fence_status(st->device, slot->retired) == VK_NOT_READY) st->waited_frames++;
+    r = st->pfn_wait_fences(st->device, 1, &slot->retired, VK_TRUE, ~0ULL);
     if (r == VK_SUCCESS) trace_finished(st, slot);
     if (r == VK_SUCCESS) r = write_instances(st, slot, instances_ptr, instances_len);
     if (r != VK_SUCCESS) return r;
-    if (!st->timing) st->timing = trace_frame(st->trace, st->uploaded_bytes);
-    TimingSlot *timing = st->timing;
+    if (windowed && !st->timing) st->timing = trace_frame(st->trace, st->uploaded_bytes);
+    TimingSlot *timing = windowed ? st->timing : NULL;
     if (timing) timing->row[ACQUIRE_START_US] = trace_us();
 
     // A window nobody can see may never give an image back, and input still has to be read.
     uint32_t img = 0;
-    VkResult acquired = st->pfn_acquire_next(
+    VkResult acquired = !windowed ? VK_SUCCESS : st->pfn_acquire_next(
         st->device, st->swapchain, ACQUIRE_TIMEOUT_NS, slot->img_avail, 0, &img);
     if (timing) timing->row[DRAWABLE_US] = trace_us();
     if (acquired == VK_SUBOPTIMAL_KHR) st->swap_stale = VK_TRUE;
@@ -2619,12 +2685,12 @@ static VkResult draw_frame(
     }
     record_scene_passes(
         st, cmd, slot->desc_set,
-        st->swap_images[img], st->swap_views[img],
-        st->depth_image, st->depth_view,
-        st->swap_extent, st->swap_format,
+        windowed ? st->swap_images[img] : st->still.image, windowed ? st->swap_views[img] : st->still.view,
+        windowed ? st->depth_image : st->still_depth, windowed ? st->depth_view : st->still_depth_view,
+        windowed ? st->swap_extent : st->still_extent, st->swap_format,
         instances_ptr, (uint32_t)(instances_len / INSTANCE_WORDS),
         viewport_w, viewport_h, scale_factor, bg_rgba);
-    barrier_image(st, cmd, st->swap_images[img], VK_IMAGE_ASPECT_COLOR_BIT,
+    if (windowed) barrier_image(st, cmd, st->swap_images[img], VK_IMAGE_ASPECT_COLOR_BIT,
         VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
         VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
         VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, 0);
@@ -2636,12 +2702,12 @@ static VkResult draw_frame(
     VkFlags wait_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
     VkSubmitInfo si = {0};
     si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-    si.waitSemaphoreCount = 1;
+    si.waitSemaphoreCount = windowed ? 1u : 0u;
     si.pWaitSemaphores = &slot->img_avail;
     si.pWaitDstStageMask = &wait_stage;
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cmd;
-    si.signalSemaphoreCount = 1;
+    si.signalSemaphoreCount = windowed ? 1u : 0u;
     si.pSignalSemaphores = &st->render_done[img];
     if (timing) {
         timing->row[PRESENTATION_MODE] = st->present_mode == VK_PRESENT_MODE_FIFO_KHR ? 1u : 2u;
@@ -2657,6 +2723,7 @@ static VkResult draw_frame(
     r = st->pfn_queue_submit(st->queue, 1, &si, slot->retired);
     if (r != VK_SUCCESS) return r;
     st->frame_slot = (st->frame_slot + 1u) % MAX_FRAMES_IN_FLIGHT;
+    if (!windowed) return VK_SUCCESS;
 
     VkPresentInfoKHR pi = {0};
     pi.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
@@ -2696,7 +2763,7 @@ static int32_t try_frame(
             if (r == VK_SUCCESS) r = create_swapchain_resources(st);
         }
         if (r == VK_SUCCESS) {
-            r = draw_frame(st, instances_ptr, instances_len, viewport_w, viewport_h, scale_factor, bg_rgba);
+            r = draw_frame(st, VK_TRUE, instances_ptr, instances_len, viewport_w, viewport_h, scale_factor, bg_rgba);
         }
         if (r == VK_SUCCESS) {
             st->losses = 0;
@@ -2722,7 +2789,8 @@ static int32_t try_frame(
     return HLING_NOT_SHOWN;
 }
 
-// Draws the scene and hands it to the compositor. HLING_NOT_SHOWN means that it did not get there
+// Draws the scene and hands it to the compositor, or leaves it for `hling_read_frame` when there is
+// no window. HLING_NOT_SHOWN means that it did not get there
 // but the next frame can: the caller keeps the scene due, and uploads its outlines and images
 // again first because a lost device took them along. A negative result is final.
 int32_t hling_submit_frame(
@@ -2732,7 +2800,10 @@ int32_t hling_submit_frame(
     uint32_t bg_rgba)
 {
     LinuxGpuState *st = (LinuxGpuState *)gpu;
-    if (!st || !st->device || !st->surface) return -1;
+    if (!st || !st->device) return -1;
+    if (!st->surface) {
+        return draw_frame(st, VK_FALSE, instances_ptr, instances_len, viewport_w, viewport_h, scale_factor, bg_rgba);
+    }
     st->timing = NULL;
     int32_t shown = try_frame(st, instances_ptr, instances_len, viewport_w, viewport_h, scale_factor, bg_rgba);
     // A frame that got nowhere can be a hitch too.
@@ -2837,167 +2908,84 @@ uint32_t hling_trace_read(void *gpu, uint8_t *out, uint64_t cap, uint32_t frozen
     for (uint32_t i = 0; st->device && i < MAX_FRAMES_IN_FLIGHT; i++) trace_finished(st, &st->slots[i]);
     return trace_dump(st->trace, out, cap, (int)frozen);
 }
-int32_t hling_render_offscreen(
-    void *gpu,
-    const uint32_t *instances_ptr, uint64_t instances_len,
-    float scale_factor,
-    uint32_t bg_rgba,
-    uint8_t *out_rgba_ptr, uint64_t out_rgba_len)
-{
+
+// Waits for the frame last drawn without a window, and copies it out.
+int32_t hling_read_frame(void *gpu, uint8_t *out_rgba_ptr, uint64_t out_rgba_len) {
     LinuxGpuState *st = (LinuxGpuState *)gpu;
-    if (!st || !out_rgba_ptr) return -1;
-    uint32_t width = st->width;
-    uint32_t height = st->height;
-    uint64_t byte_len = (uint64_t)width * (uint64_t)height * 4u;
+    if (!st || !st->device || !st->still_depth_view) return -1;
+    VkExtent2D ext = st->still_extent;
+    uint64_t byte_len = (uint64_t)ext.width * (uint64_t)ext.height * 4u;
     if (out_rgba_len < byte_len) return -2;
 
-    if (!st->device) return -3;
-    if (st->pfn_wait_idle(st->device) != VK_SUCCESS) return -4;
-    FrameSlot *slot = &st->slots[0];
-    if (write_instances(st, slot, instances_ptr, instances_len) != VK_SUCCESS) return -5;
-    uint32_t inst_count = (uint32_t)(instances_len / INSTANCE_WORDS);
-    uint32_t color_fmt = st->swap_format;
-    VkImage color_img = 0, depth_img = 0;
-    VkDeviceMemory color_mem = 0, depth_mem = 0, stage_mem = 0;
-    VkImageView color_view = 0, depth_view = 0;
-    VkBuffer stage_buf = 0;
-    VkFence fence = 0;
-    int32_t rc = 0;
+    MappedBuffer stage = {0};
+    VkResult r = st->pfn_wait_idle(st->device);
+    if (r == VK_SUCCESS) r = grow_mapped_buffer(st, &stage, byte_len);
+    if (r != VK_SUCCESS) return r;
 
-    VkImageCreateInfo cci = {0};
-    cci.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-    cci.imageType = VK_IMAGE_TYPE_2D;
-    cci.format = color_fmt;
-    cci.extent.width = width;
-    cci.extent.height = height;
-    cci.extent.depth = 1u;
-    cci.mipLevels = 1u;
-    cci.arrayLayers = 1u;
-    cci.samples = VK_SAMPLE_COUNT_1_BIT;
-    cci.tiling = VK_IMAGE_TILING_OPTIMAL;
-    cci.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-    cci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    cci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    if (st->pfn_create_image(st->device, &cci, NULL, &color_img) != VK_SUCCESS) { rc = -10; goto cleanup; }
-
-    VkMemoryRequirements creq = {0};
-    st->pfn_img_mem_req(st->device, color_img, &creq);
-    int32_t cmt = find_memory_type(st, creq.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-    if (cmt < 0) cmt = find_memory_type(st, creq.memoryTypeBits, 0);
-    if (cmt < 0) { rc = -11; goto cleanup; }
-    VkMemoryAllocateInfo cmai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, creq.size, (uint32_t)cmt };
-    if (st->pfn_alloc_mem(st->device, &cmai, NULL, &color_mem) != VK_SUCCESS) { rc = -12; goto cleanup; }
-    if (st->pfn_bind_img_mem(st->device, color_img, color_mem, 0) != VK_SUCCESS) { rc = -13; goto cleanup; }
-
-    VkImageViewCreateInfo cvci = {0};
-    cvci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-    cvci.image = color_img;
-    cvci.viewType = VK_IMAGE_VIEW_TYPE_2D;
-    cvci.format = color_fmt;
-    cvci.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-    cvci.subresourceRange.levelCount = 1u;
-    cvci.subresourceRange.layerCount = 1u;
-    if (st->pfn_create_view(st->device, &cvci, NULL, &color_view) != VK_SUCCESS) { rc = -14; goto cleanup; }
-
-    VkExtent2D ext = { width, height };
-    if (create_depth_target(st, ext, &depth_img, &depth_mem, &depth_view) != VK_SUCCESS) { rc = -15; goto cleanup; }
-
-    VkBufferCreateInfo bci = {0};
-    bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-    bci.size = (VkDeviceSize)byte_len;
-    bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-    bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    if (st->pfn_create_buffer(st->device, &bci, NULL, &stage_buf) != VK_SUCCESS) { rc = -20; goto cleanup; }
-
-    VkMemoryRequirements breq = {0};
-    st->pfn_buf_mem_req(st->device, stage_buf, &breq);
-    int32_t smt = find_memory_type(st, breq.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-    if (smt < 0) { rc = -21; goto cleanup; }
-    VkMemoryAllocateInfo smai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, breq.size, (uint32_t)smt };
-    if (st->pfn_alloc_mem(st->device, &smai, NULL, &stage_mem) != VK_SUCCESS) { rc = -22; goto cleanup; }
-    if (st->pfn_bind_buf_mem(st->device, stage_buf, stage_mem, 0) != VK_SUCCESS) { rc = -23; goto cleanup; }
-
-    VkFenceCreateInfo fci = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, NULL, 0u };
-    if (st->pfn_create_fence(st->device, &fci, NULL, &fence) != VK_SUCCESS) { rc = -24; goto cleanup; }
-
+    FrameSlot *slot = &st->slots[st->frame_slot];
     VkCommandBuffer cmd = slot->cmd;
     VkCommandBufferBeginInfo cbbi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, NULL, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, NULL };
-    st->pfn_begin_cb(cmd, &cbbi);
-
-    float logical_w = (float)width / (scale_factor > 0.25f ? scale_factor : 1.0f);
-    float logical_h = (float)height / (scale_factor > 0.25f ? scale_factor : 1.0f);
-    record_scene_passes(
-        st, cmd, slot->desc_set,
-        color_img, color_view,
-        depth_img, depth_view,
-        ext, color_fmt,
-        instances_ptr, inst_count,
-        logical_w, logical_h, scale_factor, bg_rgba);
-
-    VkImageMemoryBarrier2 to_copy = {0};
-    to_copy.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
-    to_copy.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
-    to_copy.srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
-    to_copy.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
-    to_copy.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
-    to_copy.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-    to_copy.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-    to_copy.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    to_copy.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    to_copy.image = color_img;
-    to_copy.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-    to_copy.subresourceRange.levelCount = 1u;
-    to_copy.subresourceRange.layerCount = 1u;
-
-    VkDependencyInfo copy_dep = {0};
-    copy_dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
-    copy_dep.imageMemoryBarrierCount = 1u;
-    copy_dep.pImageMemoryBarriers = &to_copy;
-    st->pfn_cmd_barrier2(cmd, &copy_dep);
-
-    VkBufferImageCopy reg = {0};
-    reg.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-    reg.imageSubresource.layerCount = 1u;
-    reg.imageExtent.width = width;
-    reg.imageExtent.height = height;
-    reg.imageExtent.depth = 1u;
-    st->pfn_cmd_copy_img_to_buf(cmd, color_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, stage_buf, 1u, &reg);
-    st->pfn_end_cb(cmd);
-
+    r = st->pfn_begin_cb(cmd, &cbbi);
+    if (r == VK_SUCCESS) {
+        barrier_image(st, cmd, st->still.image, VK_IMAGE_ASPECT_COLOR_BIT,
+            VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+            VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+        VkBufferImageCopy reg = {0};
+        reg.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        reg.imageSubresource.layerCount = 1u;
+        reg.imageExtent.width = ext.width;
+        reg.imageExtent.height = ext.height;
+        reg.imageExtent.depth = 1u;
+        st->pfn_cmd_copy_img_to_buf(cmd, st->still.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, stage.buffer, 1u, &reg);
+        barrier_image(st, cmd, st->still.image, VK_IMAGE_ASPECT_COLOR_BIT,
+            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            VK_PIPELINE_STAGE_2_TRANSFER_BIT, 0,
+            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+        r = st->pfn_end_cb(cmd);
+    }
+    if (r == VK_SUCCESS) r = st->pfn_reset_fences(st->device, 1, &slot->retired);
     VkSubmitInfo si = {0};
     si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     si.commandBufferCount = 1u;
     si.pCommandBuffers = &cmd;
-    if (st->pfn_queue_submit(st->queue, 1u, &si, fence) != VK_SUCCESS) { rc = -25; goto cleanup; }
-    if (st->pfn_wait_fences(st->device, 1u, &fence, VK_TRUE, ~0ULL) != VK_SUCCESS) { rc = -26; goto cleanup; }
+    if (r == VK_SUCCESS) r = st->pfn_queue_submit(st->queue, 1u, &si, slot->retired);
+    if (r == VK_SUCCESS) r = st->pfn_wait_fences(st->device, 1u, &slot->retired, VK_TRUE, ~0ULL);
+    if (r == VK_SUCCESS) memcpy(out_rgba_ptr, stage.mapped, (size_t)byte_len);
+    destroy_mapped_buffer(st, &stage);
+    if (r != VK_SUCCESS) return r;
 
-    void *mapped = NULL;
-    if (st->pfn_map_mem(st->device, stage_mem, 0, (VkDeviceSize)byte_len, 0, &mapped) != VK_SUCCESS || !mapped) {
-        rc = -27;
-        goto cleanup;
-    }
-    memcpy(out_rgba_ptr, mapped, (size_t)byte_len);
-    st->pfn_unmap_mem(st->device, stage_mem);
-
-    if (color_fmt == VK_FORMAT_B8G8R8A8_UNORM || color_fmt == VK_FORMAT_B8G8R8A8_SRGB) {
+    if (st->swap_format == VK_FORMAT_B8G8R8A8_UNORM || st->swap_format == VK_FORMAT_B8G8R8A8_SRGB) {
         for (uint64_t i = 0; i < byte_len; i += 4u) {
             uint8_t tmp = out_rgba_ptr[i];
             out_rgba_ptr[i] = out_rgba_ptr[i + 2u];
             out_rgba_ptr[i + 2u] = tmp;
         }
     }
+    return 0;
+}
 
-cleanup:
-    if (fence) st->pfn_destroy_fence(st->device, fence, NULL);
-    if (stage_buf) st->pfn_destroy_buffer(st->device, stage_buf, NULL);
-    if (stage_mem) st->pfn_free_mem(st->device, stage_mem, NULL);
-    if (depth_view) st->pfn_destroy_view(st->device, depth_view, NULL);
-    if (depth_img) st->pfn_destroy_image(st->device, depth_img, NULL);
-    if (depth_mem) st->pfn_free_mem(st->device, depth_mem, NULL);
-    if (color_view) st->pfn_destroy_view(st->device, color_view, NULL);
-    if (color_img) st->pfn_destroy_image(st->device, color_img, NULL);
-    if (color_mem) st->pfn_free_mem(st->device, color_mem, NULL);
-    return rc;
+// How many frames without a window found both copies of the scene still in use by the GPU.
+uint64_t hling_waited_frames(void *gpu) {
+    LinuxGpuState *st = (LinuxGpuState *)gpu;
+    return st ? st->waited_frames : 0u;
+}
+
+// Writes the names of the device and its driver, and says how long they are.
+uint32_t hling_describe(void *gpu, uint8_t *out, uint64_t cap) {
+    LinuxGpuState *st = (LinuxGpuState *)gpu;
+    PFN_vkGetPhysicalDeviceProperties2 pfn_props = !st || !st->phys ? NULL
+        : (PFN_vkGetPhysicalDeviceProperties2)vkGetInstanceProcAddr(st->instance, "vkGetPhysicalDeviceProperties2");
+    if (!pfn_props) return 0u;
+    VkPhysicalDeviceDriverProperties driver = {0};
+    driver.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES;
+    VkPhysicalDeviceProperties2 props = {0};
+    props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+    props.pNext = &driver;
+    pfn_props(st->phys, &props);
+    int n = snprintf((char *)out, (size_t)cap, "%s, %s %s", props.properties.deviceName, driver.driverName, driver.driverInfo);
+    if (n < 0 || cap == 0u) return 0u;
+    return (uint64_t)n < cap ? (uint32_t)n : (uint32_t)(cap - 1u);
 }
 
 int32_t hling_wake_pump(uint64_t wake_fd) {
