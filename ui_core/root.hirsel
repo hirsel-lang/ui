@@ -201,8 +201,11 @@ pub type Hitbox {
     behavior: style.HitBehavior,
 }
 
-fn hit_contains(hb: Hitbox, p: geom.Point) -> bool noalloc {
-    hb.behavior != HitChildren && geom.rect_contains(hb.bounds, p) && geom.clip_contains(hb.clip, p)
+// Read in place: most of the hitboxes a point is looked up in are somewhere else.
+fn hit_contains(hits: List[Hitbox], i: u64, p: geom.Point) -> bool noalloc {
+    geom.rect_contains(hits[i].bounds, p)
+        && hits[i].behavior != HitChildren
+        && geom.clip_contains(hits[i].clip, p)
 }
 
 // A top-layer overlay as the last compose pass ordered it, bottom first.
@@ -306,6 +309,9 @@ pub type RenderRoot[Msg] {
     // same slot is a different node.
     focused_gen: u32,
     hitboxes: List[Hitbox],
+    // The hitboxes of the compose pass before, and the scale it was made at.
+    last_hitboxes: List[Hitbox],
+    composed_scale: f32,
     hover_hitbox_count: u64,
     // Index in `hitboxes` of the one `hovered_node` was found at.
     hovered_hit: u64,
@@ -401,6 +407,7 @@ pub fn root_checked[Msg](width: f32, height: f32, scale_factor: f32) -> RenderRo
 
 pub fn root_new[Msg](width: f32, height: f32, scale_factor: f32) -> RenderRoot[Msg] {
     let hitboxes: List[Hitbox] = list.new()
+    let last_hitboxes: List[Hitbox] = list.new()
     let signals: List[RenderRootSignal[Msg]] = list.new()
     let springs: List[SpringTrack] = list.new()
     RenderRoot(
@@ -447,6 +454,8 @@ pub fn root_new[Msg](width: f32, height: f32, scale_factor: f32) -> RenderRoot[M
         focused_node: arena.NONE_NODE,
         focused_gen: 0u32,
         hitboxes: take hitboxes,
+        last_hitboxes: take last_hitboxes,
+        composed_scale: 0.0,
         hover_hitbox_count: 0,
         hovered_hit: 0,
         top_layers: list.new(),
@@ -1029,18 +1038,38 @@ fn place[Msg](
     )
 }
 
+const NO_HITS: u64 = 0xFFFFFFFFFFFFFFFF
+
+// The parent a node is composed in, and where the parent's hitboxes start: in this pass, and
+// in the one before (`NO_HITS` where they cannot be copied).
+type Inside {
+    parent: u32,
+    now: u64,
+    was: u64,
+}
+
+const OUTSIDE: Inside = Inside(parent: arena.NONE_NODE, now: 0, was: NO_HITS)
+
+fn same_f32(a: f32, b: f32) -> bool noalloc {
+    float.to_bits32(a) == float.to_bits32(b)
+}
+
 // Compose pass: recomputes window_rects, clipped BVH bounding_boxes, and collects hitboxes
 // WITHOUT marking dirty_paint (so scrolling/transform animation skips widget repaint!).
 // A scroll and an `Offset` move by whole device pixels, whatever fraction their value has:
 // what was painted before the move is then what would be painted after it, text included.
+// Nothing changed in a subtree without a `needs_compose`, so one that is given the place, clip
+// and port it had is as it was, and its hitboxes are copied from `was`.
 fn compose_pass[Msg](
     mut t: arena.RetainedTree[Msg],
+    was: List[Hitbox],
     mut hitboxes: List[Hitbox],
     // Top-layer overlays met on the way: composed afterwards, above everything else.
     mut deferred: List[u32],
     // Device pixels in one of the view's.
     scale: f32,
     id: u32,
+    inside: Inside,
     parent_ox: f32,
     parent_oy: f32,
     // The top edge of the scroll view around the node (`NO_PORT` without one).
@@ -1054,19 +1083,44 @@ fn compose_pass[Msg](
     if t.flags[idx].stashed {
         std.bitset.clear(mut t.dirty_compose, idx)
         std.bitset.clear(mut t.needs_compose, idx)
+        t.composed[idx] = arena.composed_none()
         return (geom.rect_zero(), 0)
     }
 
     let lr = t.local_rects[idx]
-    let st = t.styles[idx]
     let at = place(t, id, scale, parent_ox, parent_oy)
     let wr = geom.rect(at.x, at.y, lr.w, lr.h)
+    let had = t.composed[idx]
+    let known = inside.was != NO_HITS && had.parent == inside.parent
+    let hit_from = list.len(hitboxes)
+    if known
+        && !had.loose
+        && !std.bitset.get(t.needs_compose, idx)
+        && !std.bitset.get(t.dirty_compose, idx)
+        && geom.rect_eq(t.window_rects[idx], wr)
+        && geom.clip_eq(had.clip, clip)
+        && same_f32(had.port_top, port_top) {
+        let from = inside.was + int.widen(had.hits_at)
+        list.append(mut hitboxes, list.slice(was, from, from + int.widen(had.hits)))
+        t.composed[idx].hits_at = int.narrow(hit_from - inside.now)
+        return (t.bounding_boxes[idx], 0)
+    }
+    let within = Inside(
+        parent: id,
+        now: hit_from,
+        was: if known && !had.cut {
+            inside.was + int.widen(had.hits_at)
+        } else {
+            NO_HITS
+        },
+    )
+    let st = t.styles[idx]
+    let mut loose = st.thumb_of != 0
     t.window_rects[idx] = wr
     std.bitset.clear(mut t.dirty_compose, idx)
     std.bitset.clear(mut t.needs_compose, idx)
 
     let vis_rect = geom.rect_intersect(wr, clip.rect)
-    let hit_from = list.len(hitboxes)
     if !geom.rect_is_empty(vis_rect) {
         // Expand only a visible node's own hitbox. Children, paint and clipping
         // still follow the measured rectangle, including inside scroll views.
@@ -1117,6 +1171,7 @@ fn compose_pass[Msg](
         let next = t.links[int.widen(ch)].next_sibling
         if arena.in_top_layer(t, ch) {
             list.push(mut deferred, ch)
+            loose = true
         } else if t.styles[int.widen(ch)].sticky {
             // Over its siblings, so after them.
             if sticky == arena.NONE_NODE {
@@ -1128,15 +1183,18 @@ fn compose_pass[Msg](
                 cnt,
             ) = compose_pass(
                 mut t,
+                was,
                 mut hitboxes,
                 mut deferred,
                 scale,
                 ch,
+                within,
                 wr.x + scroll_dx,
                 wr.y + scroll_dy,
                 child_port,
                 child_clip,
             )
+            loose = loose || t.composed[int.widen(ch)].loose
             bbox = geom.rect_union(bbox, cb)
             visited += cnt
         }
@@ -1150,15 +1208,18 @@ fn compose_pass[Msg](
             cnt,
         ) = compose_pass(
             mut t,
+            was,
             mut hitboxes,
             mut deferred,
             scale,
             sticky,
+            within,
             wr.x + scroll_dx,
             oy + sticky_shift(t, sticky, next, oy, child_port),
             child_port,
             child_clip,
         )
+        loose = loose || t.composed[int.widen(sticky)].loose
         bbox = geom.rect_union(bbox, cb)
         visited += cnt
         sticky = next
@@ -1169,6 +1230,17 @@ fn compose_pass[Msg](
             let _ = list.pop(mut hitboxes)
         }
     }
+    t.composed[
+        idx
+    ] = arena.Composed(
+        parent: inside.parent,
+        port_top: port_top,
+        clip: clip,
+        hits_at: int.narrow(hit_from - inside.now),
+        hits: int.narrow(list.len(hitboxes) - hit_from),
+        loose: loose,
+        cut: st.hit_behavior == HitNone,
+    )
     t.bounding_boxes[idx] = bbox
     (bbox, visited)
 }
@@ -1212,10 +1284,12 @@ fn compose_top_layers[Msg](mut rr: RenderRoot[Msg], vp: geom.Rect) -> u64 {
                 cnt,
             ) = compose_pass(
                 mut rr.tree,
+                rr.last_hitboxes,
                 mut rr.hitboxes,
                 mut rr.deferred,
                 rr.scale_factor,
                 id,
+                OUTSIDE,
                 pr.x + sx,
                 pr.y + sy,
                 NO_PORT,
@@ -1263,10 +1337,12 @@ fn compose_top_layers[Msg](mut rr: RenderRoot[Msg], vp: geom.Rect) -> u64 {
                 cnt,
             ) = compose_pass(
                 mut rr.tree,
+                rr.last_hitboxes,
                 mut rr.hitboxes,
                 mut rr.deferred,
                 rr.scale_factor,
                 id,
+                OUTSIDE,
                 placed.x - lr.x,
                 placed.y - lr.y,
                 NO_PORT,
@@ -1514,8 +1590,8 @@ fn run_hit_test[Msg](mut rr: RenderRoot[Msg]) {
         let mut i = n
         while i > floor {
             i -= 1
-            let hb = rr.hitboxes[i]
-            if hit_contains(hb, rr.mouse_pos) {
+            if hit_contains(rr.hitboxes, i, rr.mouse_pos) {
+                let hb = rr.hitboxes[i]
                 if new_hover == arena.NONE_NODE {
                     new_hover = hb.node_id
                     rr.hovered_hit = i
@@ -1633,17 +1709,32 @@ pub fn run_rewrite_passes[Msg](mut rr: RenderRoot[Msg]) {
         }
 
         if need_lay || need_comp {
+            let spare = replace(mut rr.last_hitboxes, list.new())
+            rr.last_hitboxes = replace(mut rr.hitboxes, take spare)
             list.clear(mut rr.hitboxes)
             list.clear(mut rr.deferred)
+            // Places are rounded to the pixels of a scale.
+            let top = Inside(
+                parent: arena.NONE_NODE,
+                now: 0,
+                was: if same_f32(rr.composed_scale, rr.scale_factor) {
+                    0
+                } else {
+                    NO_HITS
+                },
+            )
+            rr.composed_scale = rr.scale_factor
             let (
                 _,
                 cnt,
             ) = compose_pass(
                 mut rr.tree,
+                rr.last_hitboxes,
                 mut rr.hitboxes,
                 mut rr.deferred,
                 rr.scale_factor,
                 root_id,
+                top,
                 0.0f32,
                 0.0f32,
                 NO_PORT,
@@ -1692,7 +1783,7 @@ pub fn node_at[Msg](rr: RenderRoot[Msg], p: geom.Point) -> u32 noalloc {
     let mut i = list.len(rr.hitboxes)
     while i > floor {
         i -= 1
-        if hit_contains(rr.hitboxes[i], p) {
+        if hit_contains(rr.hitboxes, i, p) {
             return rr.hitboxes[i].node_id
         }
     }
@@ -1705,8 +1796,8 @@ fn hit_test_scroll_target[Msg](rr: RenderRoot[Msg], p: geom.Point) -> u32 noallo
     let mut i = n
     while i > floor {
         i -= 1
-        let hb = rr.hitboxes[i]
-        if hit_contains(hb, p) {
+        if hit_contains(rr.hitboxes, i, p) {
+            let hb = rr.hitboxes[i]
             let scroll_id = find_scroll_ancestor(rr, hb.node_id)
             if scroll_id != arena.NONE_NODE {
                 return scroll_id
@@ -2174,8 +2265,8 @@ fn hit_test_wheel_taker[Msg](rr: RenderRoot[Msg], p: geom.Point) -> u32 noalloc 
     let mut i = list.len(rr.hitboxes)
     while i > floor {
         i -= 1
-        let hb = rr.hitboxes[i]
-        if hit_contains(hb, p) {
+        if hit_contains(rr.hitboxes, i, p) {
+            let hb = rr.hitboxes[i]
             let mut cur = hb.node_id
             while cur != arena.NONE_NODE {
                 let idx: u64 = int.widen(cur)
@@ -3034,8 +3125,8 @@ fn text_under[Msg](rr: RenderRoot[Msg], p: geom.Point) -> u32 noalloc {
     let mut hi = list.len(rr.hitboxes)
     while hi > floor {
         hi -= 1
-        let hb = rr.hitboxes[hi]
-        if hit_contains(hb, p) {
+        if hit_contains(rr.hitboxes, hi, p) {
+            let hb = rr.hitboxes[hi]
             if float.gt(text_room(rr, hb.node_id), 0.0f32) {
                 return hb.node_id
             }

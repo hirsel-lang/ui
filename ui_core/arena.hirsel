@@ -131,6 +131,20 @@ pub type EditorUnderlines {
     color: geom.Color,
 }
 
+// What the last compose pass that came to a node gave it, and which hitboxes it got from it.
+pub type Composed {
+    parent: u32,
+    port_top: f32,
+    clip: geom.Clip,
+    // Where the hitboxes of the node and all it holds start, counted from its parent's.
+    hits_at: u32,
+    hits: u32,
+    // Something it holds stands where a node outside it says, or is composed after the tree.
+    loose: bool,
+    // The hitboxes of what it holds were dropped.
+    cut: bool,
+}
+
 pub type RetainedTree[Msg] {
     root: u32,
     // Sparse so pure UI trees pay no per-node storage cost. Retained
@@ -179,6 +193,7 @@ pub type RetainedTree[Msg] {
     measure_caches: List[MeasureCache],
     local_rects: List[geom.Rect],
     window_rects: List[geom.Rect],
+    composed: List[Composed],
     bounding_boxes: List[geom.Rect],
     frag_ranges: List[FragmentRange],
     // The painted fragments, one after another: every repaint of a node adds one, and leaves
@@ -207,6 +222,18 @@ pub type RetainedTree[Msg] {
     needs_layout: std.bitset.BitSet,
     needs_compose: std.bitset.BitSet,
     needs_paint: std.bitset.BitSet,
+}
+
+pub fn composed_none() -> Composed noalloc {
+    Composed(
+        parent: NONE_NODE,
+        port_top: 0.0,
+        clip: geom.clip_rect(geom.rect_zero()),
+        hits_at: 0,
+        hits: 0,
+        loose: true,
+        cut: true,
+    )
 }
 
 fn empty_measure_entry() -> MeasureEntry noalloc {
@@ -262,6 +289,7 @@ pub fn tree_new[Msg]() -> RetainedTree[Msg] {
     let measure_caches: List[MeasureCache] = list.new()
     let local_rects: List[geom.Rect] = list.new()
     let window_rects: List[geom.Rect] = list.new()
+    let composed: List[Composed] = list.new()
     let bounding_boxes: List[geom.Rect] = list.new()
     let frag_ranges: List[FragmentRange] = list.new()
     let free_list: List[u32] = list.new()
@@ -301,6 +329,7 @@ pub fn tree_new[Msg]() -> RetainedTree[Msg] {
         measure_caches: take measure_caches,
         local_rects: take local_rects,
         window_rects: take window_rects,
+        composed: take composed,
         bounding_boxes: take bounding_boxes,
         frag_ranges: take frag_ranges,
         // Nothing is cut away until a fragment is placed in a scene.
@@ -417,6 +446,7 @@ pub fn alloc_node[Msg](mut t: RetainedTree[Msg], kind: NodeKind, key: u64, paren
         t.measure_caches[idx] = measure_cache_empty()
         t.local_rects[idx] = geom.rect_zero()
         t.window_rects[idx] = geom.rect_zero()
+        t.composed[idx] = composed_none()
         t.bounding_boxes[idx] = geom.rect_zero()
         t.frag_ranges[idx] = frag_range_empty()
         t.runs[idx] = run_none()
@@ -489,6 +519,7 @@ pub fn alloc_node[Msg](mut t: RetainedTree[Msg], kind: NodeKind, key: u64, paren
     list.push(mut t.measure_caches, measure_cache_empty())
     list.push(mut t.local_rects, geom.rect_zero())
     list.push(mut t.window_rects, geom.rect_zero())
+    list.push(mut t.composed, composed_none())
     list.push(mut t.bounding_boxes, geom.rect_zero())
     list.push(mut t.frag_ranges, frag_range_empty())
     list.push(mut t.runs, run_none())
