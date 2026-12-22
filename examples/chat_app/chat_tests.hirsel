@@ -23,7 +23,8 @@ fn settle(mut a: App) {
             let _ = chat.on_signal(mut a.st, mut a.rr, take s, a.now)
         }
         let _ = chat.sync(mut a.st, mut a.rr, a.now)
-        ui_core.root.set_view(mut a.rr, chat.render(a.st, W, H))
+        let shown = chat.render(mut a.rr.tree.regions, a.st, W, H)
+        ui_core.root.set_view(mut a.rr, take shown)
         ui_core.root.redraw(mut a.rr)
         let _ = chat.sync(mut a.st, mut a.rr, a.now)
     }
@@ -637,10 +638,11 @@ fn a_thousand_turns_mount_only_the_ones_on_screen() -> Result[(), ()] {
     // The tree is no larger for being deep in the thread.
     assert(live_nodes(a) < nodes_at_top + 400)
 
-    // A frame with nothing changed rebuilds no turn: every one is kept by its memo.
-    let skips = a.rr.tree.memo_skips
-    ui_core.root.set_view(mut a.rr, chat.render(a.st, W, H))
-    assert(a.rr.tree.memo_skips >= skips + deep)
+    // A frame with nothing changed rebuilds no turn: every one is kept.
+    let kept = a.rr.tree.regions.kept
+    let shown = chat.render(mut a.rr.tree.regions, a.st, W, H)
+    ui_core.root.set_view(mut a.rr, take shown)
+    assert(a.rr.tree.regions.kept == kept + deep)
 
     // Sending goes to the end of all of it.
     assert(click_key(mut a, chat.composer_key()))
@@ -848,5 +850,62 @@ fn a_drag_selects_text_across_turns_and_the_shortcuts_copy_it() -> Result[(), ()
     assert(a.st.sel.on)
     press(mut a, ui_core.root.KEY_ESCAPE)
     assert(!a.st.sel.on)
+    Ok(())
+}
+
+// ============================================================================
+// Turns kept from frame to frame
+// ============================================================================
+
+fn same_msg(a: chat.Msg, b: chat.Msg) -> bool {
+    a == b
+}
+
+// Fails unless the window is the one built from nothing in the same state.
+fn expect_fresh(mut a: App, after: String) {
+    wait(mut a)
+    let mut anew: ui_core.root.RenderRoot[chat.Msg] = ui_core.root.root_new(W, H, 1.0)
+    let shown = chat.render(mut anew.tree.regions, a.st, W, H)
+    ui_core.root.set_view(mut anew, take shown)
+    ui_test.fresh.follow(a.rr, mut anew)
+    if let Some(d) = ui_test.fresh.drift(mut a.rr, mut anew, 24.0, same_msg) {
+        let how = ui_test.fresh.describe(d)
+        fail("after \(after): \(how)")
+    }
+}
+
+@test
+fn a_kept_turn_is_the_turn_built_from_nothing_whatever_changed() -> Result[(), ()] {
+    let mut a = app_new(chat.SEED_TURNS)
+    expect_fresh(mut a, "the first frame")
+    chat.update(mut a.st, ToggleFold(1), a.now)
+    expect_fresh(mut a, "a fold opened")
+    chat.update(mut a.st, OpenFind, a.now)
+    settle(mut a)
+    type_text(mut a, "gpui")
+    expect_fresh(mut a, "a search")
+    chat.update(mut a.st, FindNext, a.now)
+    expect_fresh(mut a, "the next match")
+    chat.update(mut a.st, CloseFind, a.now)
+    expect_fresh(mut a, "the search closed")
+    ui_widgets.md_select.select_all(mut a.st.sel, 0, 5, ui_widgets.markdown.parse("ab"))
+    expect_fresh(mut a, "a selection")
+    ui_widgets.md_select.clear(mut a.st.sel)
+    wheel(mut a, -100000.0)
+    expect_fresh(mut a, "the end of the thread")
+    chat.update(mut a.st, Copy, a.now)
+    expect_fresh(mut a, "a copy")
+    chat.update(mut a.st, ThumbUp, a.now)
+    expect_fresh(mut a, "a good mark")
+    chat.update(mut a.st, Share, a.now)
+    expect_fresh(mut a, "a note")
+    assert(click_key(mut a, chat.composer_key()))
+    type_text(mut a, "more")
+    press(mut a, ui_core.root.KEY_ENTER)
+    expect_fresh(mut a, "a reply")
+    chat.update(mut a.st, Retry, a.now)
+    expect_fresh(mut a, "a retry")
+    chat.update(mut a.st, Collapse, a.now)
+    expect_fresh(mut a, "a wider column")
     Ok(())
 }

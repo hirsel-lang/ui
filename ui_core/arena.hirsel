@@ -15,7 +15,7 @@ pub type NodeKind: key =
     | KindScroll
     | KindOverlay
     | KindFocusable
-    | KindMemo
+    | KindRegion
     | KindSurface
 
 pub type TreeLinks {
@@ -99,7 +99,7 @@ pub type EditorUnderlines {
 pub type RetainedTree[Msg] {
     root: u32,
     // Sparse so pure UI trees pay no per-node storage cost. Retained
-    // alongside the nodes so a memo skip cannot unmount an OS view.
+    // alongside the nodes so a kept region cannot unmount an OS view.
     surfaces: List[(u32, vnode.Surface)],
     links: List[TreeLinks],
     styles: List[style.CompactStyle],
@@ -145,8 +145,7 @@ pub type RetainedTree[Msg] {
     bounding_boxes: List[geom.Rect],
     frag_ranges: List[FragmentRange],
     frag_words: List[u32],
-    memo_hashes: List[u64],
-    memo_skips: u64,
+    regions: reuse.Regions,
     // How many times a text or rich text node was shaped and broken into lines: what a
     // change of colour, selection or position must not add to.
     text_shapes: u64,
@@ -219,7 +218,6 @@ pub fn tree_new[Msg]() -> RetainedTree[Msg] {
     let bounding_boxes: List[geom.Rect] = list.new()
     let frag_ranges: List[FragmentRange] = list.new()
     let frag_words: List[u32] = list.new()
-    let memo_hashes: List[u64] = list.new()
     let free_list: List[u32] = list.new()
     RetainedTree(
         root: NONE_NODE,
@@ -260,8 +258,7 @@ pub fn tree_new[Msg]() -> RetainedTree[Msg] {
         bounding_boxes: take bounding_boxes,
         frag_ranges: take frag_ranges,
         frag_words: take frag_words,
-        memo_hashes: take memo_hashes,
-        memo_skips: 0,
+        regions: reuse.regions_new(),
         text_shapes: 0,
         layout_pass: 0,
         free_list: take free_list,
@@ -295,6 +292,9 @@ fn ensure_bitset_capacity[Msg](mut t: RetainedTree[Msg], min_len: u64) {
 }
 
 pub fn alloc_node[Msg](mut t: RetainedTree[Msg], kind: NodeKind, key: u64, parent: u32) -> u32 {
+    if kind == KindRegion {
+        reuse.mounted(mut t.regions, key)
+    }
     if let Some(id) = list.pop(mut t.free_list) {
         let idx: u64 = int.widen(id)
         let prev_gen = t.links[idx].generation
@@ -365,7 +365,6 @@ pub fn alloc_node[Msg](mut t: RetainedTree[Msg], kind: NodeKind, key: u64, paren
         t.window_rects[idx] = geom.rect_zero()
         t.bounding_boxes[idx] = geom.rect_zero()
         t.frag_ranges[idx] = frag_range_empty()
-        t.memo_hashes[idx] = 0
         mark_dirty_all(mut t, id)
         return id
     }
@@ -428,7 +427,6 @@ pub fn alloc_node[Msg](mut t: RetainedTree[Msg], kind: NodeKind, key: u64, paren
     list.push(mut t.window_rects, geom.rect_zero())
     list.push(mut t.bounding_boxes, geom.rect_zero())
     list.push(mut t.frag_ranges, frag_range_empty())
-    list.push(mut t.memo_hashes, 0)
     mark_dirty_all(mut t, id)
     id
 }
@@ -440,6 +438,10 @@ pub fn free_subtree[Msg](mut t: RetainedTree[Msg], id: u32) {
     let idx: u64 = int.widen(id)
     if !t.links[idx].alive {
         return
+    }
+    if t.links[idx].kind == KindRegion {
+        set_aside(mut t, id)
+        reuse.unmounted(mut t.regions, t.links[idx].key, id)
     }
     let mut ch = t.links[idx].first_child
     while ch != NONE_NODE {
@@ -467,6 +469,33 @@ pub fn free_subtree[Msg](mut t: RetainedTree[Msg], id: u32) {
     let cleared_spans: List[vnode.RichSpan] = list.new()
     t.rich_spans[idx] = take cleared_spans
     list.push(mut t.free_list, id)
+}
+
+// Moves the children of `from` to `to`, which has none.
+fn move_children[Msg](mut t: RetainedTree[Msg], from: u32, to: u32) noalloc {
+    let f: u64 = int.widen(from)
+    let i: u64 = int.widen(to)
+    t.links[i].first_child = t.links[f].first_child
+    t.links[i].child_count = t.links[f].child_count
+    t.links[f].first_child = NONE_NODE
+    t.links[f].child_count = 0
+    let mut ch = t.links[i].first_child
+    while ch != NONE_NODE {
+        t.links[int.widen(ch)].parent = to
+        ch = t.links[int.widen(ch)].next_sibling
+    }
+}
+
+// The view keeps the content of this region node but has something else in its place. The
+// content waits outside the tree until the pass comes to where the region went.
+fn set_aside[Msg](mut t: RetainedTree[Msg], id: u32) {
+    let key = t.links[int.widen(id)].key
+    if reuse.kept_node(t.regions, key) == Some(id) {
+        let holder = alloc_node(mut t, KindEmpty, 0, NONE_NODE)
+        move_children(mut t, id, holder)
+        reuse.place_at(mut t.regions, key, holder)
+        list.push(mut t.regions.moving, reuse.Moving(key: key, holder: holder))
+    }
 }
 
 // Bubbles `needs_*` flags up to the root and invalidates ancestor MeasurementCaches.
@@ -901,7 +930,8 @@ fn view_kind[Msg](v: vnode.Element[Msg]) -> NodeKind noalloc {
         ScrollNode(..) => KindScroll,
         OverlayNode(..) => KindOverlay,
         FocusableNode(..) => KindFocusable,
-        MemoNode(..) => KindMemo,
+        RegionNode(..) => KindRegion,
+        KeptNode(..) => KindRegion,
         SurfaceNode(..) => KindSurface,
     }
 }
@@ -918,7 +948,8 @@ fn view_key[Msg](v: vnode.Element[Msg]) -> u64 noalloc {
         ScrollNode(key, ..) => key,
         OverlayNode(key, ..) => key,
         FocusableNode(key, ..) => key,
-        MemoNode(key, ..) => key,
+        RegionNode(key, ..) => key,
+        KeptNode(key) => key,
         SurfaceNode(key, ..) => key,
     }
 }
@@ -956,6 +987,12 @@ pub fn reconcile_root[Msg](mut t: RetainedTree[Msg], take v: vnode.Element[Msg])
     let old_root = t.root
     let next_root = reconcile_node(mut t, old_root, NONE_NODE, take v)
     t.root = next_root
+    let moved = replace(mut t.regions.moving, list.new())
+    for m in moved {
+        free_subtree(mut t, m.holder)
+        reuse.forget_unmounted(mut t.regions, m.key)
+    }
+    t.regions.pass += 1
     session.settle(mut t)
 }
 
@@ -1201,35 +1238,23 @@ fn reconcile_node[Msg](
             let mut one_kid: List[vnode.Element[Msg]] = [box.unbox(take ch)]
             reconcile_children(mut t, id, take one_kid)
         },
-        MemoNode(key: _, memo_hash, child: take ch) => {
-            if t.links[idx].first_child != NONE_NODE && t.memo_hashes[idx] == memo_hash {
-                t.memo_skips += 1
-            } else {
-                t.memo_hashes[idx] = memo_hash
-                let existing_child = t.links[idx].first_child
-                let extra = if existing_child != NONE_NODE {
-                    let eidx: u64 = int.widen(existing_child)
-                    let nxt = t.links[eidx].next_sibling
-                    t.links[eidx].next_sibling = NONE_NODE
-                    nxt
-                } else {
-                    NONE_NODE
+        RegionNode(key: _, input, child: take ch) => {
+            set_aside(mut t, id)
+            reuse.set_input(mut t.regions, want_key, input)
+            reuse.place_at(mut t.regions, want_key, id)
+            t.regions.built += 1
+            let outer = replace(mut t.regions.inside, want_key)
+            let mut one_kid: List[vnode.Element[Msg]] = [box.unbox(take ch)]
+            reconcile_children(mut t, id, take one_kid)
+            t.regions.inside = outer
+        },
+        KeptNode(key: _) => {
+            if let Some(from) = reuse.kept_node(t.regions, want_key) {
+                if from != id {
+                    move_children(mut t, from, id)
+                    mark_dirty_all(mut t, id)
                 }
-                t.links[idx].first_child = NONE_NODE
-                t.links[idx].child_count = 0
-                let cid = reconcile_node(mut t, existing_child, id, box.unbox(take ch))
-                append_child(mut t, id, cid)
-                let mut rem = extra
-                while rem != NONE_NODE {
-                    let ridx: u64 = int.widen(rem)
-                    let nxt = t.links[ridx].next_sibling
-                    t.links[ridx].next_sibling = NONE_NODE
-                    free_subtree(mut t, rem)
-                    rem = nxt
-                }
-                if cid != existing_child || extra != NONE_NODE {
-                    mark_dirty_layout(mut t, id)
-                }
+                reuse.place_at(mut t.regions, want_key, id)
             }
         },
     }

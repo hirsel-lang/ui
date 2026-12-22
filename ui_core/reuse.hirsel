@@ -1,0 +1,218 @@
+// Scoped reuse: a part of a view that is built again only when its input changes.
+
+pub type Region {
+    // Where the region is mounted, or NONE_NODE.
+    node: u32,
+    // More than one when a view uses the key twice. Neither is then ever kept.
+    mounts: u32,
+    // The key of the region around this one, or 0.
+    outer: u64,
+    // The exact encoding of the input its content was built from.
+    input: Bytes,
+    // The pass that keeps the region, and the pass that keeps one inside it.
+    kept: u64,
+    opened: u64,
+}
+
+pub type Moving {
+    key: u64,
+    holder: u32,
+}
+
+pub type Regions {
+    live: Map[u64, Region],
+    pass: u64,
+    // The region being mounted.
+    inside: u64,
+    // Content of regions on its way to another container.
+    moving: List[Moving],
+    kept: u64,
+    built: u64,
+}
+
+pub fn regions_new() -> Regions {
+    Regions(live: map.new(), pass: 1, inside: 0, moving: list.new(), kept: 0, built: 0)
+}
+
+// What a region is built from, written down exactly: equal inputs have equal encodings and
+// different ones do not.
+pub type Input {
+    encoded: Bytes,
+    exact: bool,
+}
+
+pub fn input() -> Input {
+    Input(encoded: list.new(), exact: true)
+}
+
+pub fn add[T: codec](mut i: Input, x: T) {
+    let c: std.codec.Codec[T] = std.codec.of()
+    if result.is_err(std.codec.encode(c, mut i.encoded, x)) {
+        i.exact = false
+    }
+}
+
+pub fn of[T: codec](x: T) -> Input {
+    let mut i = input()
+    add(mut i, x)
+    i
+}
+
+// Everything already in `more`.
+pub fn add_input(mut i: Input, more: Input) {
+    list.append(mut i.encoded, more.encoded)
+    i.exact = i.exact && more.exact
+}
+
+// The view `build` makes of `input`. While the window shows this region with an equal input,
+// its nodes stay and `build` is not called, so everything `build` shows or sends must be in
+// `input`: for data too large to compare, a revision its owner counts. `held` is
+// `rr.tree.regions` of the window the view goes to, and `key` names one region in it.
+pub fn keep[Msg](
+    mut held: Regions,
+    key: u64,
+    take input: Input,
+    build: scoped fn(mut Regions) -> vnode.Element[Msg],
+) -> vnode.Element[Msg] {
+    let Input(encoded: take encoded, exact) = take input
+    if exact && claim(mut held, key, encoded) {
+        return KeptNode(key: key)
+    }
+    let child = build(mut held)
+    RegionNode(key: key, input: take encoded, child: box.new(take child))
+}
+
+// True when the region is mounted with this input and no other part of the view being built
+// has taken it, or a region around it or inside it.
+fn claim(mut held: Regions, key: u64, input: Bytes) -> bool {
+    let pass = held.pass
+    let mut outer = match map.get(held.live, key) {
+        Some(
+            r,
+        ) => if r.mounts != 1
+            || r.node == arena.NONE_NODE
+            || r.kept == pass
+            || r.opened == pass
+            || r.input != input {
+            return false
+        } else {
+            r.outer
+        },
+        None => {
+            return false
+        },
+    }
+    let mut around: List[u64] = list.new()
+    while outer != 0 {
+        match map.get(held.live, outer) {
+            Some(r) => {
+                if r.mounts != 1 || r.node == arena.NONE_NODE || r.kept == pass {
+                    return false
+                }
+                list.push(mut around, outer)
+                outer = r.outer
+            },
+            None => {
+                return false
+            },
+        }
+    }
+    for o in around {
+        let _ = map.update(
+            mut held.live,
+            o,
+            fn(mut r: Region) {
+                r.opened = pass
+            },
+        )
+    }
+    let _ = map.update(
+        mut held.live,
+        key,
+        fn(mut r: Region) {
+            r.kept = pass
+        },
+    )
+    held.kept += 1
+    true
+}
+
+// A node for the region was made.
+pub fn mounted(mut held: Regions, key: u64) {
+    if option.is_some(map.update(
+        mut held.live,
+        key,
+        fn(mut r: Region) {
+            r.mounts += 1
+        },
+    )) {
+        return
+    }
+    map.insert(
+        mut held.live,
+        key,
+        Region(node: arena.NONE_NODE, mounts: 1, outer: 0, input: list.new(), kept: 0, opened: 0),
+    )
+}
+
+pub fn unmounted(mut held: Regions, key: u64, node: u32) {
+    let _ = map.update(
+        mut held.live,
+        key,
+        fn(mut r: Region) {
+            r.mounts -= 1
+            if r.node == node {
+                r.node = arena.NONE_NODE
+            }
+        },
+    )
+    if option.is_none(kept_node(held, key)) {
+        forget_unmounted(mut held, key)
+    }
+}
+
+pub fn forget_unmounted(mut held: Regions, key: u64) {
+    let gone = match map.get(held.live, key) {
+        Some(r) => r.mounts == 0,
+        None => false,
+    }
+    if gone {
+        let _ = map.remove(mut held.live, key)
+    }
+}
+
+// The node of a region that this pass keeps.
+pub fn kept_node(held: Regions, key: u64) -> Option[u32] {
+    match map.get(held.live, key) {
+        Some(r) => if r.kept == held.pass {
+            Some(r.node)
+        } else {
+            None
+        },
+        None => None,
+    }
+}
+
+// The region's content is under `node` now, inside the region being mounted.
+pub fn place_at(mut held: Regions, key: u64, node: u32) {
+    let outer = held.inside
+    let _ = map.update(
+        mut held.live,
+        key,
+        fn(mut r: Region) {
+            r.node = node
+            r.outer = outer
+        },
+    )
+}
+
+pub fn set_input(mut held: Regions, key: u64, input: Bytes) {
+    let _ = map.update(
+        mut held.live,
+        key,
+        fn(mut r: Region) {
+            list.clear(mut r.input)
+            list.append(mut r.input, input)
+        },
+    )
+}

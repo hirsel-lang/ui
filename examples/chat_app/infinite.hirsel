@@ -961,7 +961,12 @@ pub fn message_key(index: u64) -> u64 noalloc {
     ui_core.vnode.key_indexed("infinite_message", index)
 }
 
-fn message_row(st: State, m: Message, w: f32) -> ui_core.vnode.Element[Msg] {
+fn message_row(
+    mut held: ui_core.reuse.Regions,
+    st: State,
+    m: Message,
+    w: f32,
+) -> ui_core.vnode.Element[Msg] {
     let text_w = text_width(w)
     let avatar: ui_core.vnode.Element[
         Msg,
@@ -1018,6 +1023,7 @@ fn message_row(st: State, m: Message, w: f32) -> ui_core.vnode.Element[Msg] {
         [
             take head,
             content.body_view_linked(
+                mut held,
                 theme(),
                 st.fonts,
                 ui_core.vnode.key_indexed("infinite_body", m.index),
@@ -1031,17 +1037,10 @@ fn message_row(st: State, m: Message, w: f32) -> ui_core.vnode.Element[Msg] {
         [Gap(AVATAR_GAP), AlignItems(AlignStart)],
         [take avatar, take body],
     )
-    let row = ui_core.vnode.keyed_box(
+    ui_core.vnode.keyed_box(
         message_key(m.index),
         [Row, W(w), JustifyContent(JustifyCenter), PadXY(x: ROW_PAD_X, y: 12.0)],
         [take inner],
-    )
-    // A row shows nothing but its message at this width, so it is built anew only for those.
-    let w_bits: u64 = int.widen(float.to_bits32(w))
-    ui_core.vnode.memo(
-        ui_core.vnode.key_indexed("infinite_memo", m.index),
-        (w_bits << 32) ^ m.index,
-        take row,
     )
 }
 
@@ -1091,7 +1090,12 @@ pub fn route_pill_key() -> u64 noalloc {
 }
 
 // The window `w` by `h`: a header with the address, and the list under it.
-pub fn render(st: State, w: f32, h: f32) -> ui_core.vnode.Element[Msg] {
+pub fn render(
+    mut held: ui_core.reuse.Regions,
+    st: State,
+    w: f32,
+    h: f32,
+) -> ui_core.vnode.Element[Msg] {
     let header: ui_core.vnode.Element[
         Msg,
     ] = ui_core.vnode.row(
@@ -1115,13 +1119,25 @@ pub fn render(st: State, w: f32, h: f32) -> ui_core.vnode.Element[Msg] {
     let list_h = std.float.max_f32(0.0f32, h - HEADER_H)
     let win = ui_widgets.vrows.window(st.rows)
     let lead = lead_rows(st)
-    let held = list.len(st.msgs)
+    let count = list.len(st.msgs)
     let mut rows: List[ui_core.vnode.Element[Msg]] = list.with_capacity(win.end - win.start)
     for i in ui_widgets.vrows.built(win) {
         if i < lead {
             list.push(mut rows, edge_row(st, true, w))
-        } else if i - lead < held {
-            list.push(mut rows, message_row(st, st.msgs[i - lead], w))
+        } else if i - lead < count {
+            // A message is never changed, so its number says all that its row shows.
+            let m = st.msgs[i - lead]
+            let row: ui_core.vnode.Element[
+                Msg,
+            ] = ui_core.reuse.keep(
+                mut held,
+                ui_core.vnode.key_indexed("infinite_row", m.index),
+                ui_core.reuse.of((m.index, w, st.fonts)),
+                fn(mut held: ui_core.reuse.Regions) -> ui_core.vnode.Element[Msg] {
+                    message_row(mut held, st, m, w)
+                },
+            )
+            list.push(mut rows, take row)
         } else {
             list.push(mut rows, edge_row(st, false, w))
         }

@@ -36,10 +36,14 @@ fn body_key() -> u64 {
 }
 
 // One body, `width` wide, in the window.
-fn one(b: content.Body, width: f32) -> ui_core.vnode.Element[BMsg] {
+fn one(
+    mut held: ui_core.reuse.Regions,
+    b: content.Body,
+    width: f32,
+) -> ui_core.vnode.Element[BMsg] {
     let body: ui_core.vnode.Element[
         BMsg,
-    ] = content.body_view(ui_widgets.theme.theme_dark(), fonts(), body_key(), b, width)
+    ] = content.body_view(mut held, ui_widgets.theme.theme_dark(), fonts(), body_key(), b, width)
     ui_core.vnode.col(
         [AlignItems(AlignStart)],
         [ui_core.vnode.keyed_box(ui_core.vnode.key_str("frame"), [Col], [take body])],
@@ -67,7 +71,8 @@ fn each_kind_of_body_is_prepared_once_and_drawn_as_tall_as_it_says() -> Result[(
 
     let md = content.body_markdown(sample_markdown())
     assert(md.kind == BodyMarkdown && md.text == sample_markdown() && md.lang == "")
-    show(mut rr, one(md, 520.0))
+    let shown = one(mut rr.tree.regions, md, 520.0)
+    show(mut rr, take shown)
     assert(list.len(ui_core.a11y.audit(rr.a11y)) == 0)
     assert(has(rr, RoleHeading, "Plan"))
     assert(has(rr, RoleTable, "Table: Step, Cost"))
@@ -79,6 +84,7 @@ fn each_kind_of_body_is_prepared_once_and_drawn_as_tall_as_it_says() -> Result[(
     let linked: ui_core.vnode.Element[
         BMsg,
     ] = content.body_view_linked(
+        mut rr.tree.regions,
         ui_widgets.theme.theme_dark(),
         fonts(),
         body_key(),
@@ -94,7 +100,8 @@ fn each_kind_of_body_is_prepared_once_and_drawn_as_tall_as_it_says() -> Result[(
     let src = "fn area(w: f32, h: f32) -> f32 {\n    w * h\n}"
     let cb = content.body_code("rust", string.from(src))
     assert(cb.kind == BodyCode && cb.lang == "rust" && cb.text == src)
-    show(mut rr, one(cb, 520.0))
+    let shown = one(mut rr.tree.regions, cb, 520.0)
+    show(mut rr, take shown)
     assert(list.len(ui_core.a11y.audit(rr.a11y)) == 0)
     assert(has(rr, RoleGroup, "rust code"))
     assert(float.lt(float.abs(frame_height(rr) - content.body_height_estimate(cb, 520.0)), 0.51f32))
@@ -102,7 +109,8 @@ fn each_kind_of_body_is_prepared_once_and_drawn_as_tall_as_it_says() -> Result[(
 
     let pb = content.body_patch(sample_patch())
     assert(pb.kind == BodyPatch && pb.text == sample_patch())
-    show(mut rr, one(pb, 520.0))
+    let shown = one(mut rr.tree.regions, pb, 520.0)
+    show(mut rr, take shown)
     assert(list.len(ui_core.a11y.audit(rr.a11y)) == 0)
     assert(has(rr, RoleList, "Changes to src/lib.rs"))
     assert(has(rr, RoleListItem, "removed line 2:     old();"))
@@ -111,7 +119,8 @@ fn each_kind_of_body_is_prepared_once_and_drawn_as_tall_as_it_says() -> Result[(
     // A patch that cannot be read is shown as the text it is.
     let odd = content.body_patch("not a patch at all")
     assert(odd.kind == BodyPatch)
-    show(mut rr, one(odd, 520.0))
+    let shown = one(mut rr.tree.regions, odd, 520.0)
+    show(mut rr, take shown)
     assert(has(rr, RoleGroup, "Code"))
     assert(float.lt(
         float.abs(frame_height(rr) - content.body_height_estimate(odd, 520.0)),
@@ -148,12 +157,16 @@ fn mixed(n: u64) -> List[content.Body] {
     out
 }
 
-fn all_of(bodies: List[content.Body]) -> ui_core.vnode.Element[BMsg] {
+fn all_of(
+    mut held: ui_core.reuse.Regions,
+    bodies: List[content.Body],
+) -> ui_core.vnode.Element[BMsg] {
     let mut kids: List[ui_core.vnode.Element[BMsg]] = list.with_capacity(list.len(bodies))
     for i in 0 .. list.len(bodies) {
         list.push(
             mut kids,
             content.body_view(
+                mut held,
                 ui_widgets.theme.theme_dark(),
                 fonts(),
                 ui_core.vnode.key_indexed("turn", i),
@@ -178,7 +191,8 @@ fn all_of(bodies: List[content.Body]) -> ui_core.vnode.Element[BMsg] {
 fn a_thousand_mixed_bodies_lay_out_in_one_root_with_few_nodes_each() -> Result[(), ()] {
     let mut rr: ui_core.root.RenderRoot[BMsg] = ui_core.root.root_new(600.0f32, 800.0f32, 1.0f32)
     let bodies = mixed(1000)
-    ui_core.root.set_view(mut rr, all_of(bodies))
+    let shown = all_of(mut rr.tree.regions, bodies)
+    ui_core.root.set_view(mut rr, take shown)
     ui_core.root.redraw(mut rr)
     let first = live_nodes(rr)
     // Text is one node per paragraph or code block, not one per word or character: the
@@ -189,7 +203,8 @@ fn a_thousand_mixed_bodies_lay_out_in_one_root_with_few_nodes_each() -> Result[(
     let sc = rr.tree.scrolls[int.widen(ui_core.root.node_of_key(rr, ui_core.vnode.key_str("all")))]
     assert(float.gt(sc.content_h, 1000.0 * 60.0))
     // Drawn again from the same prepared bodies, the tree is the same size.
-    ui_core.root.set_view(mut rr, all_of(bodies))
+    let shown = all_of(mut rr.tree.regions, bodies)
+    ui_core.root.set_view(mut rr, take shown)
     ui_core.root.redraw(mut rr)
     assert(live_nodes(rr) == first)
     Ok(())

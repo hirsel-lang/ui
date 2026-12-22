@@ -2,7 +2,7 @@
 // the turn is made (the Markdown parsed, the code coloured, the patch read), and drawn from
 // the prepared form on every frame.
 
-pub type Fonts {
+pub type Fonts: codec {
     regular: u32,
     bold: u32,
     // 0 where there is no italic face: emphasis is then drawn muted.
@@ -27,16 +27,30 @@ pub type Body {
     lang: String,
     text: String,
     prepared: Prepared,
+    // Counts what `body_push` and `body_finish` did to it.
+    revision: u64,
 }
 
 pub fn body_markdown(take src: String) -> Body {
     let doc = ui_widgets.markdown.parse(src)
-    Body(kind: BodyMarkdown, lang: string.new(), text: take src, prepared: PrepDoc(doc: take doc))
+    Body(
+        kind: BodyMarkdown,
+        lang: string.new(),
+        text: take src,
+        prepared: PrepDoc(doc: take doc),
+        revision: 0u64,
+    )
 }
 
 pub fn body_code(take lang: String, take src: String) -> Body {
     let c = ui_widgets.code.highlight(lang, src)
-    Body(kind: BodyCode, lang: take lang, text: take src, prepared: PrepCode(code: take c))
+    Body(
+        kind: BodyCode,
+        lang: take lang,
+        text: take src,
+        prepared: PrepCode(code: take c),
+        revision: 0u64,
+    )
 }
 
 // A Markdown body with nothing in it yet, for a reply that arrives over time: `body_push`
@@ -49,6 +63,7 @@ pub fn body_stream() -> Body {
         prepared: PrepStream(
             stream: ui_widgets.md_stream.stream_new(ui_widgets.markdown.dialect_default()),
         ),
+        revision: 0u64,
     )
 }
 
@@ -61,6 +76,7 @@ pub fn body_push(mut b: Body, piece: String) {
             ui_widgets.md_stream.push(mut stream, piece)
             string.push(mut b.text, piece)
             b.prepared = PrepStream(stream: take stream)
+            b.revision += 1
         },
         take other => {
             b.prepared = take other
@@ -75,6 +91,7 @@ pub fn body_finish(mut b: Body) {
             let mut stream = take was
             ui_widgets.md_stream.finish(mut stream)
             b.prepared = PrepStream(stream: take stream)
+            b.revision += 1
         },
         take other => {
             b.prepared = take other
@@ -88,7 +105,13 @@ pub fn body_patch(take patch: String) -> Body {
         Some(take p) => PrepPatch(patch: ui_widgets.diff_review.card_new(take p)),
         None => PrepCode(code: ui_widgets.code.highlight("", patch)),
     }
-    Body(kind: BodyPatch, lang: string.new(), text: take patch, prepared: take prepared)
+    Body(
+        kind: BodyPatch,
+        lang: string.new(),
+        text: take patch,
+        prepared: take prepared,
+        revision: 0u64,
+    )
 }
 
 // The theme with the body's own fonts in it.
@@ -100,6 +123,7 @@ fn with_fonts(th: ui_widgets.theme.Theme, fonts: Fonts) -> ui_widgets.theme.Them
 }
 
 fn draw[Msg: plain](
+    mut held: ui_core.reuse.Regions,
     th: ui_widgets.theme.Theme,
     fonts: Fonts,
     key: u64,
@@ -112,6 +136,7 @@ fn draw[Msg: plain](
     let inner: ui_core.vnode.Element[Msg] = match b.prepared {
         PrepDoc(doc) => {
             ui_widgets.md_view.doc_view_with(
+                mut held,
                 ui_widgets.md_view.look_for(t, fonts.bold, fonts.italic),
                 key,
                 doc,
@@ -121,6 +146,7 @@ fn draw[Msg: plain](
         },
         PrepStream(stream) => {
             ui_widgets.md_view.doc_view_with(
+                mut held,
                 ui_widgets.md_view.look_for(t, fonts.bold, fonts.italic),
                 key,
                 stream.doc,
@@ -140,18 +166,20 @@ fn draw[Msg: plain](
 
 // The body laid out `width` pixels wide. `key` must be unique among the bodies on screen.
 pub fn body_view[Msg: plain](
+    mut held: ui_core.reuse.Regions,
     th: ui_widgets.theme.Theme,
     fonts: Fonts,
     key: u64,
     b: Body,
     width: f32,
 ) -> ui_core.vnode.Element[Msg] {
-    draw(th, fonts, key, b, width, ui_widgets.md_view.draw_plain(), list.new())
+    draw(mut held, th, fonts, key, b, width, ui_widgets.md_view.draw_plain(), list.new())
 }
 
 // The same with its text open to the pointer: `shown` says what of it is selected and which
 // search matches are marked (`ui_widgets.md_view.Draw`). Code and patches are drawn as ever.
 pub fn body_view_shown[Msg: plain](
+    mut held: ui_core.reuse.Regions,
     th: ui_widgets.theme.Theme,
     fonts: Fonts,
     key: u64,
@@ -159,12 +187,13 @@ pub fn body_view_shown[Msg: plain](
     width: f32,
     shown: ui_widgets.md_view.Draw,
 ) -> ui_core.vnode.Element[Msg] {
-    draw(th, fonts, key, b, width, shown, list.new())
+    draw(mut held, th, fonts, key, b, width, shown, list.new())
 }
 
 // The same with links that can be pressed: `links` holds the message each one sends, the
 // body's first link first, and `body_link` says where a link goes.
 pub fn body_view_linked[Msg: plain](
+    mut held: ui_core.reuse.Regions,
     th: ui_widgets.theme.Theme,
     fonts: Fonts,
     key: u64,
@@ -172,7 +201,7 @@ pub fn body_view_linked[Msg: plain](
     width: f32,
     links: List[Msg],
 ) -> ui_core.vnode.Element[Msg] {
-    draw(th, fonts, key, b, width, ui_widgets.md_view.draw_plain(), links)
+    draw(mut held, th, fonts, key, b, width, ui_widgets.md_view.draw_plain(), links)
 }
 
 // Roughly how tall the body is at `width`, before it has been laid out: exact for code and

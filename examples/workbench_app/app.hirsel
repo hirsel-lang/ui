@@ -34,7 +34,7 @@
 //      is the one it does not (its last arm is a wildcard).
 // Nothing else changes: not the shell, not the hosts, not the tests.
 
-pub type FontSet {
+pub type FontSet: codec {
     regular: u32,
     bold: u32,
     mono: u32,
@@ -54,7 +54,7 @@ pub type WorkbenchMsg =
     | SelectFilter(u32)
     | ToggleEarlyZ
     | ToggleSquircle
-    | ToggleMemo
+    | ToggleReuse
     | RunSuite
     | CopyTrace
     | ConfirmRun
@@ -146,7 +146,7 @@ pub type WorkbenchState {
     filter_mode: u32,
     early_z: bool,
     squircle_cards: bool,
-    memo_enabled: bool,
+    reuse_enabled: bool,
     runs_completed: u64,
     scroll_y: f32,
     // Window size in points; the whole layout derives from it.
@@ -202,7 +202,6 @@ pub type WorkbenchState {
     toasts: ui_widgets.toast.ToastStack,
     // The host's monotonic clock in seconds, as of its last `set_clock`.
     now_s: f64,
-    editor_gen: u64,
     // Who draws the title bar and window buttons, as the host last reported it.
     chrome: ui_core.window.WindowChrome,
     window_request: u32,
@@ -237,27 +236,17 @@ pub type Live {
     instances: u64,
     nodes: u64,
     hitboxes: u64,
-    memo_skips: u64,
+    regions_kept: u64,
     stats: ui_core.root.PassStats,
     history_ms: List[f32],
     tree_rows: List[TreeRow],
-}
-
-type MountedMemos {
-    code: u64,
-    timeline: u64,
-    kpi: u64,
-}
-
-fn no_mounted_memos() -> MountedMemos noalloc {
-    MountedMemos(code: 0u64, timeline: 0u64, kpi: 0u64)
 }
 
 // Spring-driven values for one frame.
 pub type Anim {
     knob_ez: f32,
     knob_sq: f32,
-    knob_mm: f32,
+    knob_reuse: f32,
     toast_dy: f32,
 }
 
@@ -694,8 +683,8 @@ fn kpi_row(
     let mut pass_sub = string.new()
     string.push(mut pass_sub, "\(live.stats.reused_fragments)")
     string.push(mut pass_sub, " fragments reused · ")
-    string.push(mut pass_sub, "\(live.memo_skips)")
-    string.push(mut pass_sub, " memo skips")
+    string.push(mut pass_sub, "\(live.regions_kept)")
+    string.push(mut pass_sub, " regions kept")
     let painted_f: f32 = float.from_int(live.stats.painted_nodes)
     let reused_f: f32 = float.from_int(live.stats.reused_fragments)
     let reuse_frac = reused_f / std.float.max_f32(painted_f + reused_f, 1.0f32)
@@ -994,7 +983,7 @@ fn code_panel(st: WorkbenchState, p: Pal, fonts: FontSet) -> ui_core.vnode.Eleme
     ]
     let mut ops = panel_ops(st, p)
     list.push(mut ops, W(std.float.max_f32(split_first_px(st) - 6.0, 0.0f32)))
-    // Inside its memo (a column) the panel would keep the height of all its lines and run
+    // Inside its region (a column) the panel would keep the height of all its lines and run
     // past its pane, where the page's clip cuts its foot off square. It gives that up to the
     // pane instead, and the well takes what is left.
     list.push(mut ops, Shrink(1.0))
@@ -1334,11 +1323,40 @@ fn scrollbar(
     )
 }
 
-fn pipeline_panel(
+fn pipeline_rows(
     st: WorkbenchState,
     p: Pal,
     fonts: FontSet,
-    memos: MountedMemos,
+    vr: ui_widgets.vlist.VirtualRange,
+) -> ui_core.vnode.Element[WorkbenchMsg] {
+    let mut rows: List[ui_core.vnode.Element[WorkbenchMsg]] = list.new()
+    if float.gt(vr.top_spacer, 0.0f32) {
+        list.push(
+            mut rows,
+            ui_core.vnode.keyed_box(ui_core.vnode.key_str("pl_top"), [H(vr.top_spacer)], no_kids()),
+        )
+    }
+    for i in vr.start .. vr.end {
+        list.push(mut rows, pipeline_row(st, p, fonts, i))
+    }
+    if float.gt(vr.bottom_spacer, 0.0f32) {
+        list.push(
+            mut rows,
+            ui_core.vnode.keyed_box(
+                ui_core.vnode.key_str("pl_bot"),
+                [H(vr.bottom_spacer)],
+                no_kids(),
+            ),
+        )
+    }
+    ui_core.vnode.col([], take rows)
+}
+
+fn pipeline_panel(
+    mut held: ui_core.reuse.Regions,
+    st: WorkbenchState,
+    p: Pal,
+    fonts: FontSet,
     anim: Anim,
 ) -> ui_core.vnode.Element[WorkbenchMsg] {
     let mut filters: List[
@@ -1396,10 +1414,10 @@ fn pipeline_panel(
         ),
         knob_row(
             "tog_mm",
-            "MemoNode O(1) skip",
-            st.memo_enabled,
-            anim.knob_mm,
-            ToggleMemo,
+            "Keep unchanged regions",
+            st.reuse_enabled,
+            anim.knob_reuse,
+            ToggleReuse,
             p,
             fonts,
         ),
@@ -1408,42 +1426,20 @@ fn pipeline_panel(
 
     let rh = row_height(st)
     let vr = ui_widgets.vlist.visible_range(total, rh, st.list_h, st.scroll_y, 2)
-    let tl_key = ui_core.vnode.key_str("memo_timeline_rows")
-    let tl_h = timeline_rows_memo_hash(st, fonts, vr.start, vr.end, vr.top_spacer, vr.bottom_spacer)
-    let rows_col = if st.memo_enabled && memos.timeline == tl_h {
-        ui_core.vnode.memo(tl_key, tl_h, empty_view())
-    } else {
-        let mut rows: List[ui_core.vnode.Element[WorkbenchMsg]] = list.new()
-        if float.gt(vr.top_spacer, 0.0f32) {
-            list.push(
-                mut rows,
-                ui_core.vnode.keyed_box(
-                    ui_core.vnode.key_str("pl_top"),
-                    [H(vr.top_spacer)],
-                    no_kids(),
-                ),
-            )
-        }
-        for i in vr.start .. vr.end {
-            list.push(mut rows, pipeline_row(st, p, fonts, i))
-        }
-        if float.gt(vr.bottom_spacer, 0.0f32) {
-            list.push(
-                mut rows,
-                ui_core.vnode.keyed_box(
-                    ui_core.vnode.key_str("pl_bot"),
-                    [H(vr.bottom_spacer)],
-                    no_kids(),
-                ),
-            )
-        }
-        let col_v = ui_core.vnode.col([], take rows)
-        if st.memo_enabled {
-            ui_core.vnode.memo(tl_key, tl_h, take col_v)
-        } else {
-            take col_v
-        }
-    }
+    let rows_col = kept_panel(
+        mut held,
+        st.reuse_enabled,
+        ui_core.vnode.key_str("timeline_rows"),
+        ui_core
+            .reuse
+            .of((
+            (st.filter_mode, st.density, st.light, fonts),
+            (vr.start, vr.end, vr.top_spacer, vr.bottom_spacer),
+        )),
+        fn() -> ui_core.vnode.Element[WorkbenchMsg] {
+            pipeline_rows(st, p, fonts, vr)
+        },
+    )
     let list_scroll = ui_core.vnode.named(
         ui_core.vnode.scroll(
             ui_core.vnode.key_str("timeline_scroll"),
@@ -1509,147 +1505,54 @@ fn ctx_item_msg(item: u64) -> WorkbenchMsg noalloc {
     CtxItem(item)
 }
 
-fn hash_mix(h: u64, v: u64) -> u64 noalloc {
-    int.wrapping_mul(h ^ v, 0x100000001b3u64)
-}
-
 fn empty_view() -> ui_core.vnode.Element[WorkbenchMsg] {
     ui_core.vnode.empty()
 }
 
-fn code_panel_memo_hash(st: WorkbenchState, fonts: FontSet) -> u64 {
-    let mut h: u64 = 0x84222325cbf29ce4
-    let pkg_u: u64 = int.widen(st.selected_pkg)
-    let corner_u: u64 = int.widen(float.to_bits32(st.corner))
-    let split_u: u64 = int.widen(float.to_bits32(split_first_px(st)))
-    let f0: u64 = int.widen(fonts.regular)
-    let f1: u64 = int.widen(fonts.bold)
-    let f2: u64 = int.widen(fonts.mono)
-    h = hash_mix(h, pkg_u)
-    h = hash_mix(
-        h,
-        if st.light {
-            1
-        } else {
-            0
-        },
-    )
-    h = hash_mix(
-        h,
-        if st.squircle_cards {
-            1
-        } else {
-            0
-        },
-    )
-    h = hash_mix(h, corner_u)
-    h = hash_mix(h, split_u)
-    h = hash_mix(
-        h,
-        if st.native_textarea_mode {
-            1
-        } else {
-            0
-        },
-    )
-    h = hash_mix(
-        h,
-        if st.editor_focused {
-            1
-        } else {
-            0
-        },
-    )
-    h = hash_mix(h, st.editor.edit.focus)
-    h = hash_mix(h, st.editor.edit.anchor)
-    h = hash_mix(h, st.editor_gen)
-    h = hash_mix(h, f0)
-    h = hash_mix(h, f1)
-    h = hash_mix(h, f2)
-    if h == 0 {
-        1
-    } else {
-        h
+// A panel that is built only when its input changes, unless the switch for that is off.
+fn kept_panel(
+    mut held: ui_core.reuse.Regions,
+    on: bool,
+    key: u64,
+    take input: ui_core.reuse.Input,
+    build: scoped fn() -> ui_core.vnode.Element[WorkbenchMsg],
+) -> ui_core.vnode.Element[WorkbenchMsg] {
+    if !on {
+        return build()
     }
+    ui_core.reuse.keep(
+        mut held,
+        key,
+        take input,
+        fn(mut _: ui_core.reuse.Regions) -> ui_core.vnode.Element[WorkbenchMsg] {
+            build()
+        },
+    )
 }
 
-fn timeline_rows_memo_hash(
-    st: WorkbenchState,
-    fonts: FontSet,
-    start: u64,
-    end: u64,
-    top_sp: f32,
-    bot_sp: f32,
-) -> u64 noalloc {
-    let mut h: u64 = 0x9e3779b97f4a7c15
-    let fm: u64 = int.widen(st.filter_mode)
-    let den: u64 = int.widen(st.density)
-    let ts: u64 = int.widen(float.to_bits32(top_sp))
-    let bs: u64 = int.widen(float.to_bits32(bot_sp))
-    let f0: u64 = int.widen(fonts.regular)
-    let f1: u64 = int.widen(fonts.bold)
-    let f2: u64 = int.widen(fonts.mono)
-    h = hash_mix(h, fm)
-    h = hash_mix(h, den)
-    h = hash_mix(
-        h,
-        if st.light {
-            1
-        } else {
-            0
-        },
-    )
-    h = hash_mix(h, start)
-    h = hash_mix(h, end)
-    h = hash_mix(h, ts)
-    h = hash_mix(h, bs)
-    h = hash_mix(h, f0)
-    h = hash_mix(h, f1)
-    h = hash_mix(h, f2)
-    if h == 0 {
-        1
+fn code_panel_input(st: WorkbenchState, fonts: FontSet) -> ui_core.reuse.Input {
+    let mut i = ui_core.reuse.of((st.selected_pkg, split_first_px(st), fonts))
+    ui_core.reuse.add(mut i, (st.light, st.squircle_cards, st.corner))
+    ui_core.reuse.add(mut i, st.native_textarea_mode)
+    if st.native_textarea_mode {
+        ui_core.reuse.add(mut i, st.notes_text)
     } else {
-        h
+        ui_core.reuse.add(mut i, (st.editor_focused, st.editor.first_line, st.editor.line_limit))
+        ui_core.reuse.add(
+            mut i,
+            (st.editor.edit.anchor, st.editor.edit.focus, st.editor.edit.visual),
+        )
+        ui_core.reuse.add(mut i, st.editor.edit.text)
     }
+    i
 }
 
-fn kpi_row_memo_hash(st: WorkbenchState, fonts: FontSet, live: Live) -> u64 noalloc {
-    let mut h: u64 = 0x7f4a7c159e3779b9
-    let corner_u: u64 = int.widen(float.to_bits32(st.corner))
-    let f0: u64 = int.widen(fonts.regular)
-    let f1: u64 = int.widen(fonts.bold)
-    h = hash_mix(
-        h,
-        if st.light {
-            1
-        } else {
-            0
-        },
-    )
-    h = hash_mix(
-        h,
-        if st.squircle_cards {
-            1
-        } else {
-            0
-        },
-    )
-    h = hash_mix(h, corner_u)
-    h = hash_mix(h, live.fps)
-    h = hash_mix(h, live.frame_us / 100)
-    h = hash_mix(h, live.instances)
-    h = hash_mix(h, live.nodes)
-    h = hash_mix(h, live.hitboxes)
-    h = hash_mix(h, live.memo_skips)
-    h = hash_mix(h, live.stats.painted_nodes)
-    h = hash_mix(h, live.stats.reused_fragments)
-    h = hash_mix(h, f0)
-    h = hash_mix(h, f1)
-    if h == 0 {
-        1
-    } else {
-        h
-    }
+fn kpi_input(st: WorkbenchState, fonts: FontSet, live: Live) -> ui_core.reuse.Input {
+    let mut i = ui_core.reuse.of((st.light, st.squircle_cards, st.corner, fonts))
+    ui_core.reuse.add(mut i, (live.fps, live.frame_us, live.instances, live.nodes))
+    ui_core.reuse.add(mut i, (live.hitboxes, live.regions_kept))
+    ui_core.reuse.add(mut i, (live.stats.painted_nodes, live.stats.reused_fragments))
+    i
 }
 
 // The packages of the library: the one picked names the file the editor panel shows.
@@ -1746,22 +1649,22 @@ fn packages_strip(
 }
 
 fn overview_tab(
+    mut held: ui_core.reuse.Regions,
     st: WorkbenchState,
     p: Pal,
     fonts: FontSet,
     live: Live,
-    memos: MountedMemos,
     anim: Anim,
 ) -> List[ui_core.vnode.Element[WorkbenchMsg]] {
-    let code_key = ui_core.vnode.key_str("memo_code_panel")
-    let code_h = code_panel_memo_hash(st, fonts)
-    let code_v = if st.memo_enabled && memos.code == code_h {
-        ui_core.vnode.memo(code_key, code_h, empty_view())
-    } else if st.memo_enabled {
-        ui_core.vnode.memo(code_key, code_h, code_panel(st, p, fonts))
-    } else {
-        code_panel(st, p, fonts)
-    }
+    let code_v = kept_panel(
+        mut held,
+        st.reuse_enabled,
+        ui_core.vnode.key_str("code_panel"),
+        code_panel_input(st, fonts),
+        fn() -> ui_core.vnode.Element[WorkbenchMsg] {
+            code_panel(st, p, fonts)
+        },
+    )
     // The divider drags, takes the arrow keys when focused, and shuts the editor when dragged
     // under half its minimum width.
     let first = ui_core.vnode.row(
@@ -1780,7 +1683,7 @@ fn overview_tab(
             AlignItems(AlignStretch),
             PadEdges(ui_core.geom.Edges(top: 0.0, right: 0.0, bottom: 0.0, left: 6.0)),
         ],
-        one_kid(pipeline_panel(st, p, fonts, memos, anim)),
+        one_kid(pipeline_panel(mut held, st, p, fonts, anim)),
     )
     let divider_key = ui_core.vnode.key_str("split_divider")
     let lower = ui_widgets.split.split_view(
@@ -1794,15 +1697,15 @@ fn overview_tab(
         take first,
         take second,
     )
-    let kpi_key = ui_core.vnode.key_str("memo_kpi_row")
-    let kpi_h = kpi_row_memo_hash(st, fonts, live)
-    let kpi_v = if st.memo_enabled && memos.kpi == kpi_h {
-        ui_core.vnode.memo(kpi_key, kpi_h, empty_view())
-    } else if st.memo_enabled {
-        ui_core.vnode.memo(kpi_key, kpi_h, kpi_row(st, p, fonts, live))
-    } else {
-        kpi_row(st, p, fonts, live)
-    }
+    let kpi_v = kept_panel(
+        mut held,
+        st.reuse_enabled,
+        ui_core.vnode.key_str("kpi_row"),
+        kpi_input(st, fonts, live),
+        fn() -> ui_core.vnode.Element[WorkbenchMsg] {
+            kpi_row(st, p, fonts, live)
+        },
+    )
     let mut kids: List[
         ui_core.vnode.Element[WorkbenchMsg],
     ] = [take kpi_v, packages_strip(st, p, fonts), take lower]
@@ -1825,7 +1728,7 @@ fn kind_name(k: ui_core.arena.NodeKind) -> String {
         KindScroll => "Scroll",
         KindOverlay => "Overlay",
         KindFocusable => "Focusable",
-        KindMemo => "Memo",
+        KindRegion => "Region",
         KindSurface => "Surface",
     }
 }
@@ -1843,7 +1746,7 @@ fn tree_row(
         || r.kind == KindScroll
         || r.kind == KindOverlay
         || r.kind == KindFocusable
-        || r.kind == KindMemo
+        || r.kind == KindRegion
     let mut left: List[
         ui_core.vnode.Element[WorkbenchMsg],
     ] = [
@@ -2234,7 +2137,7 @@ fn metrics_tab(
         stat_tile(st, p, fonts, "REWRITE ROUNDS", live.stats.rewrite_rounds, p.th.accent),
         stat_tile(st, p, fonts, "GPU INSTANCES", live.instances, p.th.success),
         stat_tile(st, p, fonts, "HITBOXES", live.hitboxes, p.violet),
-        stat_tile(st, p, fonts, "MEMO SKIPS", live.memo_skips, p.num),
+        stat_tile(st, p, fonts, "REGIONS KEPT", live.regions_kept, p.num),
     ]
 
     // Frame time: one point per presented frame, newest on the right, on a 0 to 20 ms axis.
@@ -2670,11 +2573,11 @@ fn run_modal(st: WorkbenchState, p: Pal, fonts: FontSet) -> ui_core.vnode.Elemen
 // Root view
 // ============================================================================
 
-fn render_with_memos(
+pub fn render(
+    mut held: ui_core.reuse.Regions,
     st: WorkbenchState,
     fonts: FontSet,
     live: Live,
-    memos: MountedMemos,
     anim: Anim,
 ) -> ui_core.vnode.Element[WorkbenchMsg] {
     let p = pal_of(st.light, fonts)
@@ -2685,9 +2588,9 @@ fn render_with_memos(
     } else if st.page == nav.PAGE_LAB {
         lab_tab(st, p, fonts, live.capture)
     } else if is_demo_page(st) {
-        one_kid(page_view(st, p))
+        one_kid(page_view(mut held, st, p))
     } else {
-        overview_tab(st, p, fonts, live, memos, anim)
+        overview_tab(mut held, st, p, fonts, live, anim)
     }
     let size = pane_size(st)
     let main_col = ui_core.vnode.named(
@@ -2762,32 +2665,6 @@ fn render_with_memos(
     )
 }
 
-pub fn render(
-    st: WorkbenchState,
-    fonts: FontSet,
-    live: Live,
-    anim: Anim,
-) -> ui_core.vnode.Element[WorkbenchMsg] {
-    render_with_memos(st, fonts, live, no_mounted_memos(), anim)
-}
-
-// Live-host fast path: queries `rr` directly for currently mounted MemoNode hashes and
-// skips allocating unchanged code panel, KPI row and virtual timeline subtrees.
-pub fn render_live(
-    rr: ui_core.root.RenderRoot[WorkbenchMsg],
-    st: WorkbenchState,
-    fonts: FontSet,
-    live: Live,
-    anim: Anim,
-) -> ui_core.vnode.Element[WorkbenchMsg] {
-    let memos = MountedMemos(
-        code: ui_core.root.memo_hash_of(rr, ui_core.vnode.key_str("memo_code_panel")),
-        timeline: ui_core.root.memo_hash_of(rr, ui_core.vnode.key_str("memo_timeline_rows")),
-        kpi: ui_core.root.memo_hash_of(rr, ui_core.vnode.key_str("memo_kpi_row")),
-    )
-    render_with_memos(st, fonts, live, memos, anim)
-}
-
 // The animated values at rest, for a host loop that does not run springs.
 pub fn settled_anim(st: WorkbenchState) -> Anim {
     Anim(
@@ -2801,7 +2678,7 @@ pub fn settled_anim(st: WorkbenchState) -> Anim {
         } else {
             0.0f32
         },
-        knob_mm: if st.memo_enabled {
+        knob_reuse: if st.reuse_enabled {
             1.0f32
         } else {
             0.0f32
@@ -2820,7 +2697,7 @@ pub fn live_new() -> Live {
         instances: 0u64,
         nodes: 0u64,
         hitboxes: 0u64,
-        memo_skips: 0u64,
+        regions_kept: 0u64,
         stats: ui_core.root.PassStats(
             layout_nodes: 0,
             compose_nodes: 0,
@@ -2858,11 +2735,11 @@ pub fn animate(mut rr: ui_core.root.RenderRoot[WorkbenchMsg], st: WorkbenchState
             420.0f32,
             30.0f32,
         ),
-        knob_mm: ui_core.root.animate_spring(
+        knob_reuse: ui_core.root.animate_spring(
             mut rr,
             ui_core.vnode.key_str("sp_mm"),
-            rest.knob_mm,
-            rest.knob_mm,
+            rest.knob_reuse,
+            rest.knob_reuse,
             420.0f32,
             30.0f32,
         ),
@@ -3006,7 +2883,11 @@ fn wrap_shell(take m: demo_shell.DemoMsg) -> WorkbenchMsg {
     PgShell(m)
 }
 
-fn page_view(st: WorkbenchState, p: Pal) -> ui_core.vnode.Element[WorkbenchMsg] {
+fn page_view(
+    mut held: ui_core.reuse.Regions,
+    st: WorkbenchState,
+    p: Pal,
+) -> ui_core.vnode.Element[WorkbenchMsg] {
     let w = main_inner_w(st)
     let h = main_inner_h(st)
     let part = nav.part_of(st.page)
@@ -3057,7 +2938,7 @@ fn page_view(st: WorkbenchState, p: Pal) -> ui_core.vnode.Element[WorkbenchMsg] 
             wrap_code_editor,
         ),
         ModMarkdown => ui_core.vnode.map_msg(
-            demo_markdown.demo_view(p.th, st.pg_markdown, w, h),
+            demo_markdown.demo_view(mut held, p.th, st.pg_markdown, w, h),
             wrap_markdown,
         ),
         ModShell => ui_core.vnode.map_msg(
@@ -3674,7 +3555,6 @@ pub fn handle_paste(mut st: WorkbenchState, text: String) -> bool {
         return false
     }
     ui_widgets.textarea.textarea_paste(mut st.editor, text)
-    st.editor_gen += 1
     true
 }
 
@@ -3928,7 +3808,7 @@ fn push_tree_rows(
 pub fn snapshot(rr: ui_core.root.RenderRoot[WorkbenchMsg], st: WorkbenchState, mut live: Live) {
     live.instances = int.widen(ui_core.scene.scene_instance_count(rr.scene))
     live.hitboxes = list.len(rr.hitboxes)
-    live.memo_skips = rr.tree.memo_skips
+    live.regions_kept = rr.tree.regions.kept
     live.stats = rr.stats
     let n = list.len(rr.tree.links)
     let mut alive: u64 = 0
@@ -4122,7 +4002,6 @@ pub fn handle_text_changed(mut st: WorkbenchState, key: u64, take value: String)
     if key == ui_core.vnode.key_str("code_textarea") {
         st.editor = ui_widgets.textarea.textarea_from_string(string.from(value))
         st.notes_text = take value
-        st.editor_gen += 1
         return true
     }
     false
@@ -4334,9 +4213,6 @@ pub fn handle_key(mut st: WorkbenchState, codepoint: u32, key_code: u32, mods: u
         clipboard: take copied,
         wants_paste,
     ) = take out
-    if edited {
-        st.editor_gen += 1
-    }
     if let Some(take text) = take copied {
         st.clipboard_out = Some(take text)
     }
@@ -4403,8 +4279,8 @@ pub fn apply_msg(mut st: WorkbenchState, msg: WorkbenchMsg) {
         ToggleSquircle => {
             st.squircle_cards = !st.squircle_cards
         },
-        ToggleMemo => {
-            st.memo_enabled = !st.memo_enabled
+        ToggleReuse => {
+            st.reuse_enabled = !st.reuse_enabled
         },
         CopyTrace => {}, // The host signal needs the frozen capture in Live.
         RunSuite => {
@@ -4522,7 +4398,7 @@ pub fn initial_state() -> WorkbenchState {
         filter_mode: 0u32,
         early_z: true,
         squircle_cards: true,
-        memo_enabled: true,
+        reuse_enabled: true,
         runs_completed: 0u64,
         scroll_y: 0.0f32,
         view_w: 1040.0f32,
@@ -4563,7 +4439,6 @@ pub fn initial_state() -> WorkbenchState {
         metrics_scroll: 0.0f32,
         toasts: ui_widgets.toast.stack_new(),
         now_s: 0.0f64,
-        editor_gen: 0u64,
         chrome: ui_core.window.chrome_default(),
         window_request: WINDOW_REQ_NONE,
         pg_menus: demo_menus.demo_new(),
@@ -4655,7 +4530,8 @@ fn workbench_app_renders_purely_without_host_capabilities() -> Result[(), ()] {
     let fonts = FontSet(regular: 0u32, bold: 0u32, mono: 0u32, logo_img: emblem, italic: 0u32)
     let st = initial_state()
     let mut live = live_new()
-    ui_core.root.set_view(mut rr, render(st, fonts, live, settled_anim(st)))
+    let shown = render(mut rr.tree.regions, st, fonts, live, settled_anim(st))
+    ui_core.root.set_view(mut rr, take shown)
     ui_core.root.redraw(mut rr)
     snapshot(rr, st, mut live)
     assert(ui_core.scene.scene_instance_count(rr.scene) > 40)
@@ -4674,7 +4550,8 @@ fn toolbar_moves_the_window_and_the_shell_draws_buttons_when_the_system_draws_no
     // No system title bar and no system buttons inside the content: the app draws them.
     assert(set_chrome(mut st, ui_core.window.chrome_from_event(0, 0.0, 0.0, 0.0)))
     assert(!set_chrome(mut st, ui_core.window.chrome_from_event(0, 0.0, 0.0, 0.0)))
-    ui_core.root.set_view(mut rr, render(st, fonts, live, settled_anim(st)))
+    let shown = render(mut rr.tree.regions, st, fonts, live, settled_anim(st))
+    ui_core.root.set_view(mut rr, take shown)
     ui_core.root.redraw(mut rr)
     let _ = ui_core.root.drain_signals(mut rr)
 
@@ -4770,7 +4647,8 @@ fn settle(
     live: Live,
 ) {
     for _ in 0u64 .. 2 {
-        ui_core.root.set_view(mut rr, render(st, fonts, live, settled_anim(st)))
+        let shown = render(mut rr.tree.regions, st, fonts, live, settled_anim(st))
+        ui_core.root.set_view(mut rr, take shown)
         ui_core.root.redraw(mut rr)
         let _ = sync_from_root(mut rr, mut st, live)
     }

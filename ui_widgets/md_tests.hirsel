@@ -15,7 +15,11 @@ fn sample() -> markdown.Doc {
     )
 }
 
-fn page(d: markdown.Doc, draw: md_view.Draw) -> ui_core.vnode.Element[MMsg] {
+fn page(
+    mut held: ui_core.reuse.Regions,
+    d: markdown.Doc,
+    draw: md_view.Draw,
+) -> ui_core.vnode.Element[MMsg] {
     let look = md_view.look_for(theme.theme_dark(), 0, 0)
     let none: List[MMsg] = list.new()
     ui_core.vnode.col(
@@ -26,7 +30,7 @@ fn page(d: markdown.Doc, draw: md_view.Draw) -> ui_core.vnode.Element[MMsg] {
                 [W(520.0), H(300.0)],
                 ui_core.vnode.col(
                     [W(500.0), AlignItems(AlignStretch)],
-                    [md_view.doc_view_with(look, mkey(), d, draw, none)],
+                    [md_view.doc_view_with(mut held, look, mkey(), d, draw, none)],
                 ),
             ),
         ],
@@ -47,7 +51,8 @@ fn show(
     s: md_select.Selection,
     f: md_find.Find,
 ) {
-    ui_core.root.set_view(mut rr, page(d, drawn(s, f)))
+    let shown: ui_core.vnode.Element[MMsg] = page(mut rr.tree.regions, d, drawn(s, f))
+    ui_core.root.set_view(mut rr, take shown)
     ui_core.root.redraw(mut rr)
     let _ = ui_core.root.sync_a11y(mut rr)
 }
@@ -233,11 +238,6 @@ fn a_search_over_several_documents_knows_which_one_each_match_is_in() -> Result[
     assert(md_find.active_number(f) == 3)
     md_find.stand_at(mut f, 9, 0)
     assert(md_find.active_number(f) == 1)
-    // The stamp of a document changes with its matches and with the one stood on.
-    let before = md_find.stamp_of(f, 2)
-    assert(md_find.stamp_of(f, 1) == 0 && before != 0)
-    md_find.next(mut f)
-    assert(md_find.stamp_of(f, 2) != before)
     Ok(())
 }
 
@@ -412,7 +412,7 @@ fn words_texts_shift_and_select_all_grow_the_selection_and_a_click_finds_a_link(
         md_select.copy_text(s, 0, d)
             == "First paragraph with a link here.\n\n- item one\n- item two\n\na\tb\nc\td\n\nlet x = 1;\n\nLast words.",
     )
-    assert(md_select.stamp_of(s, 0) != 0 && md_select.stamp_of(s, 1) == 0)
+    assert(md_select.span_in(s, 0).on && !md_select.span_in(s, 1).on)
     md_select.clear(mut s)
     assert(md_select.is_empty(s) && md_select.copy_text(s, 0, d) == "")
 
@@ -487,17 +487,14 @@ fn a_growing_document_keeps_the_nodes_and_layouts_of_its_settled_blocks() -> Res
     )
     show(mut rr, st.doc, sel, f)
     assert(st.settled_blocks == 2)
-    let skips = rr.tree.memo_skips
+    let kept = rr.tree.regions.kept
     let shapes = rr.tree.text_shapes
-    let s0 = st.doc.stamps[0]
-    let s1 = st.doc.stamps[1]
     md_stream.push(mut st, "arriving **in pie")
-    assert(st.doc.stamps[0] == s0)
-    assert(st.doc.stamps[1] == s1)
     assert(st.settled_blocks == 2)
-    ui_core.root.set_view(mut rr, page(st.doc, drawn(sel, f)))
-    // The two settled blocks were not compared again, and their texts keep their layouts.
-    assert(rr.tree.memo_skips == skips + 2)
+    let shown: ui_core.vnode.Element[MMsg] = page(mut rr.tree.regions, st.doc, drawn(sel, f))
+    ui_core.root.set_view(mut rr, take shown)
+    // The two settled blocks were not built again, and their texts keep their layouts.
+    assert(rr.tree.regions.kept == kept + 2)
     let tail: u64 = int.widen(ui_core.root.node_of_key(rr, md_view.leaf_key(mkey(), 2)))
     ui_core.root.redraw(mut rr)
     // Only the text that grew was shaped again: as often after forty settled blocks as after two.
@@ -523,11 +520,12 @@ fn a_growing_document_keeps_the_nodes_and_layouts_of_its_settled_blocks() -> Res
     let mut s2 = md_select.selection_new()
     md_select.select_all(mut s2, 0, 0, st.doc)
     s2.anchor = md_select.Pos(doc: 0u64, leaf: 2u64, byte: 2u64)
-    let before = rr.tree.memo_skips
+    let before = rr.tree.regions.kept
     let shaped = rr.tree.text_shapes
-    ui_core.root.set_view(mut rr, page(st.doc, drawn(s2, f)))
+    let shown: ui_core.vnode.Element[MMsg] = page(mut rr.tree.regions, st.doc, drawn(s2, f))
+    ui_core.root.set_view(mut rr, take shown)
     ui_core.root.redraw(mut rr)
-    assert(rr.tree.memo_skips == before + 2 && rr.tree.text_shapes == shaped)
+    assert(rr.tree.regions.kept == before + 2 && rr.tree.text_shapes == shaped)
     Ok(())
 }
 
@@ -543,13 +541,13 @@ fn images_patches_task_states_and_page_sizes_are_drawn() -> Result[(), ()] {
 
     // An image that was not given: its alternative text after a small frame, the text
     // alone, or nothing.
-    ui_core.root.set_view(
-        mut rr,
-        ui_core.vnode.col(
-            [W(400.0), AlignItems(AlignStretch)],
-            [md_view.doc_view_with(look, mkey(), d, draw, none)],
-        ),
+    let shown: ui_core.vnode.Element[
+        MMsg,
+    ] = ui_core.vnode.col(
+        [W(400.0), AlignItems(AlignStretch)],
+        [md_view.doc_view_with(mut rr.tree.regions, look, mkey(), d, draw, none)],
     )
+    ui_core.root.set_view(mut rr, take shown)
     ui_core.root.redraw(mut rr)
     let _ = ui_core.root.sync_a11y(mut rr)
     assert(list.len(ui_core.a11y.audit(rr.a11y)) == 0)
@@ -569,13 +567,13 @@ fn images_patches_task_states_and_page_sizes_are_drawn() -> Result[(), ()] {
     assert(ui_core.root.node_of_key(rr, md_view.leaf_key(mkey(), 4)) != ui_core.arena.NONE_NODE)
 
     draw.missing = MissingNothing
-    ui_core.root.set_view(
-        mut rr,
-        ui_core.vnode.col(
-            [W(400.0), AlignItems(AlignStretch)],
-            [md_view.doc_view_with(look, mkey(), d, draw, none)],
-        ),
+    let shown: ui_core.vnode.Element[
+        MMsg,
+    ] = ui_core.vnode.col(
+        [W(400.0), AlignItems(AlignStretch)],
+        [md_view.doc_view_with(mut rr.tree.regions, look, mkey(), d, draw, none)],
     )
+    ui_core.root.set_view(mut rr, take shown)
     ui_core.root.redraw(mut rr)
     let gone_h = option.unwrap(ui_core.root.rect_of_key(rr, mkey())).h
     assert(float.lt(gone_h, plain_h - 21.0))
@@ -587,13 +585,13 @@ fn images_patches_task_states_and_page_sizes_are_drawn() -> Result[(), ()] {
         mut draw.images,
         md_view.Picture(url: "chart.png", image: 7u32, w: 800.0f32, h: 300.0f32),
     )
-    ui_core.root.set_view(
-        mut rr,
-        ui_core.vnode.col(
-            [W(400.0), AlignItems(AlignStretch)],
-            [md_view.doc_view_with(look, mkey(), d, draw, none)],
-        ),
+    let shown: ui_core.vnode.Element[
+        MMsg,
+    ] = ui_core.vnode.col(
+        [W(400.0), AlignItems(AlignStretch)],
+        [md_view.doc_view_with(mut rr.tree.regions, look, mkey(), d, draw, none)],
     )
+    ui_core.root.set_view(mut rr, take shown)
     ui_core.root.redraw(mut rr)
     let _ = ui_core.root.sync_a11y(mut rr)
     assert(list.len(ui_core.a11y.audit(rr.a11y)) == 0)
@@ -619,13 +617,13 @@ fn images_patches_task_states_and_page_sizes_are_drawn() -> Result[(), ()] {
     // The page sizes stand headings and rules off from their neighbours.
     let mut roomy = md_view.look_for(theme.theme_dark(), 0, 0)
     roomy.sizes = md_view.sizes_page()
-    ui_core.root.set_view(
-        mut rr,
-        ui_core.vnode.col(
-            [W(400.0), AlignItems(AlignStretch)],
-            [md_view.doc_view_with(roomy, mkey(), d, draw, none)],
-        ),
+    let shown: ui_core.vnode.Element[
+        MMsg,
+    ] = ui_core.vnode.col(
+        [W(400.0), AlignItems(AlignStretch)],
+        [md_view.doc_view_with(mut rr.tree.regions, roomy, mkey(), d, draw, none)],
     )
+    ui_core.root.set_view(mut rr, take shown)
     ui_core.root.redraw(mut rr)
     let roomy_h = option.unwrap(ui_core.root.rect_of_key(rr, mkey())).h
     assert(float.lt(float.abs(roomy_h - card_h - 10.0 - 36.0 - 4.0), 0.6f32))

@@ -14,16 +14,12 @@ fn bench_row(i: u64) -> ui_core.vnode.Element[BenchMsg] {
     )
 }
 
-fn build_large_tree(
-    n_items: u64,
-    accent_hex: u32,
-    memo_hash: u64,
-) -> ui_core.vnode.Element[BenchMsg] {
-    let mut memo_kids: List[ui_core.vnode.Element[BenchMsg]] = list.with_capacity(n_items)
+fn grid(n_items: u64) -> ui_core.vnode.Element[BenchMsg] {
+    let mut cells: List[ui_core.vnode.Element[BenchMsg]] = list.with_capacity(n_items)
     for i in 0 .. n_items {
         let e: List[ui_core.vnode.Element[BenchMsg]] = list.new()
         list.push(
-            mut memo_kids,
+            mut cells,
             ui_core.vnode.keyed_box(
                 ui_core.vnode.key_indexed("item", i),
                 [W(120.0), H(24.0), Radius(6.0), Bg(ui_core.geom.hex(0x25273A))],
@@ -31,11 +27,23 @@ fn build_large_tree(
             ),
         )
     }
-    let static_grid = ui_core.vnode.col([W(800.0), Gap(4.0), GridCols(6u32)], take memo_kids)
-    let memoized = ui_core.vnode.memo(
+    ui_core.vnode.col([W(800.0), Gap(4.0), GridCols(6u32)], take cells)
+}
+
+fn build_large_tree(
+    mut held: ui_core.reuse.Regions,
+    n_items: u64,
+    accent_hex: u32,
+) -> ui_core.vnode.Element[BenchMsg] {
+    let kept: ui_core.vnode.Element[
+        BenchMsg,
+    ] = ui_core.reuse.keep(
+        mut held,
         ui_core.vnode.key_str("big_grid"),
-        memo_hash,
-        take static_grid,
+        ui_core.reuse.of(n_items),
+        fn(mut _: ui_core.reuse.Regions) -> ui_core.vnode.Element[BenchMsg] {
+            grid(n_items)
+        },
     )
 
     let mut root_kids: List[
@@ -45,23 +53,24 @@ fn build_large_tree(
             "Header Banner",
             [FontSize(16.0), TextColor(ui_core.geom.hex(accent_hex))],
         ),
-        take memoized,
+        take kept,
     ]
     ui_core.vnode.col([W(800.0), H(600.0), Gap(8.0)], take root_kids)
 }
 
-fn bench_tree_diff_and_memo(clk: Clock) -> (u64, u64, u64) {
+fn bench_tree_diff(clk: Clock) -> (u64, u64, u64) {
     let mut rr: ui_core.root.RenderRoot[
         BenchMsg,
     ] = ui_core.root.root_new(800.0f32, 600.0f32, 1.0f32)
     rr.verify_cache_purity = false
 
     let t0 = host.mono_ns(clk)
-    ui_core.root.set_view(mut rr, build_large_tree(1200, 0x89B4FA, 1))
+    let shown = build_large_tree(mut rr.tree.regions, 1200, 0x89B4FA)
+    ui_core.root.set_view(mut rr, take shown)
     ui_core.root.redraw(mut rr)
     let t1 = host.mono_ns(clk)
 
-    // 100 incremental frames: only header color changes, MemoNode skips 1,200-node grid!
+    // 100 incremental frames: only the header's color changes, and the grid is not built again.
     let t2 = host.mono_ns(clk)
     for f in 0u64 .. 100 {
         let col = if (f & 1) == 0 {
@@ -69,13 +78,14 @@ fn bench_tree_diff_and_memo(clk: Clock) -> (u64, u64, u64) {
         } else {
             0x89B4FAu32
         }
-        ui_core.root.set_view(mut rr, build_large_tree(1200, col, 1))
+        let shown = build_large_tree(mut rr.tree.regions, 1200, col)
+        ui_core.root.set_view(mut rr, take shown)
         ui_core.root.redraw(mut rr)
     }
     let t3 = host.mono_ns(clk)
     let init_us = (t1 - t0) / 1000
     let inc_us = ((t3 - t2) / 100) / 1000
-    (init_us, inc_us, rr.tree.memo_skips)
+    (init_us, inc_us, rr.tree.regions.kept)
 }
 
 fn bench_virtual_list_scroll(clk: Clock) -> (u64, u64) {
@@ -179,14 +189,14 @@ fn bench_scene_and_springs(clk: Clock) -> (u64, u64, u32) {
 }
 
 pub fn main(clk: Clock, out_dir: Dir) -> Result[(), ()] waits {
-    let (init_us, inc_us, memo_skips) = bench_tree_diff_and_memo(clk)
+    let (init_us, inc_us, kept) = bench_tree_diff(clk)
     let (vlist_us, peak_alive) = bench_virtual_list_scroll(clk)
     let (text_us, glyph_count) = bench_rich_text_1000_glyphs(clk)
     let (scene_us, springs_us, inst_n) = bench_scene_and_springs(clk)
 
     let mut report = "hirsel-ui benchmark report (release)\n"
     string.push(
-        mut report, "1. 1,200-node grid initial layout: \(init_us) us | 1-node incremental + MemoNode: \(inc_us) us/frame (memo_skips=\(memo_skips))\n",
+        mut report, "1. 1,200-node grid initial layout: \(init_us) us | 1-node incremental with the grid kept: \(inc_us) us/frame (kept=\(kept))\n",
     )
     string.push(
         mut report, "2. 10,000-row virtual_list (120-frame scroll sweep): \(vlist_us) us/frame | peak live arena nodes: \(peak_alive)\n",
@@ -205,8 +215,8 @@ pub fn main(clk: Clock, out_dir: Dir) -> Result[(), ()] waits {
 @test
 fn bench_invariants_hold() -> Result[(), ()] {
     let (clk, _) = provide.clock(0u64, 0u64)
-    let (_, _, memo_skips) = bench_tree_diff_and_memo(clk)
-    assert(memo_skips == 100)
+    let (_, _, kept) = bench_tree_diff(clk)
+    assert(kept == 100)
     let (_, peak_alive) = bench_virtual_list_scroll(clk)
     assert(peak_alive < 70)
     let (_, glyph_count) = bench_rich_text_1000_glyphs(clk)

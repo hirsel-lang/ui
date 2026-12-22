@@ -1,6 +1,6 @@
 // Xilem-style pure Element[Msg] value tree (Option A):
 // closed tagged sum type, zero traits/methods/dyn Any, generational ViewId routing,
-// data-only Msg events, and compile-time non-capturing Memo (LANG-13 plain fn).
+// data-only Msg events, and regions kept while their input is unchanged.
 
 pub type OverlayAnchor =
     AnchorTopLeft
@@ -200,7 +200,9 @@ pub type Element[
         child: Box[Element[Msg]],
     )
     | FocusableNode(key: u64, tab_index: i32, focus_context: u64, child: Box[Element[Msg]])
-    | MemoNode(key: u64, memo_hash: u64, child: Box[Element[Msg]])
+    // `reuse.keep` makes these: one built from `input`, and one the window has already.
+    | RegionNode(key: u64, input: Bytes, child: Box[Element[Msg]])
+    | KeptNode(key: u64)
     | SurfaceNode(key: u64, style: Box[style.ResolvedStyle], content: Surface)
 
 // Use a stable, window-unique key. Layout, clipping and occlusion belong
@@ -715,10 +717,6 @@ pub fn focusable[Msg](
     )
 }
 
-pub fn memo[Msg](key: u64, memo_hash: u64, take child: Element[Msg]) -> Element[Msg] {
-    MemoNode(key: key, memo_hash: memo_hash, child: box.new(take child))
-}
-
 // Gives a node the name assistive technology reads for it: what an icon button does, what a
 // slider or a list is for. Text reads as itself and a control with text inside is named by
 // that text, so only nodes with neither need this. Wrappers pass the name to what they wrap.
@@ -817,14 +815,6 @@ pub fn described[Msg](take v: Element[Msg], take name: String, take val: String)
                 key: key,
                 tab_index: tab_index,
                 focus_context: focus_context,
-                child: box.new(described(take inner, take name, take val)),
-            )
-        },
-        MemoNode(key, memo_hash, child: take ch) => {
-            let inner = box.unbox(take ch)
-            MemoNode(
-                key: key,
-                memo_hash: memo_hash,
                 child: box.new(described(take inner, take name, take val)),
             )
         },
@@ -960,9 +950,10 @@ pub fn map_msg[A, B](take v: Element[A], f: fn(take A) -> B) -> Element[B] {
                 child: box.new(map_msg(take inner, f)),
             )
         },
-        MemoNode(key, memo_hash, child: take ch) => {
+        RegionNode(key, input: take input, child: take ch) => {
             let inner = box.unbox(take ch)
-            MemoNode(key: key, memo_hash: memo_hash, child: box.new(map_msg(take inner, f)))
+            RegionNode(key: key, input: take input, child: box.new(map_msg(take inner, f)))
         },
+        KeptNode(key) => KeptNode(key: key),
     }
 }

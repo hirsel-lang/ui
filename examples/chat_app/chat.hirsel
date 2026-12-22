@@ -7,8 +7,8 @@
 //
 // A host keeps a `State`, calls `on_signal` for each signal the root hands out, `sync` after
 // every layout and `render` when something changed. The transcript is a `ui_widgets.vrows`
-// list: a frame builds only the turns on screen, each behind a memo node, whatever the
-// thread's length.
+// list: a frame looks only at the turns on screen, whatever the thread's length, and builds
+// those that changed.
 
 // ============================================================================
 // Palette and sizes
@@ -137,7 +137,7 @@ pub type Turn =
     | TurnBody(content.Body)
 
 type Row {
-    // Never reused within a run: the row's memo and its keys are made from it.
+    // Never reused within a run: the row's region and its keys are made from it.
     uid: u64,
     turn: Turn,
     // A fold row shows what it folds.
@@ -184,7 +184,7 @@ const PICKERS: u32 = 6
 // `State.open_picker` while every picker is closed.
 const NO_PICKER: u32 = 0xFFFFFFFF
 
-pub type Msg =
+pub type Msg: key =
     Collapse
     | Expand
     | NewTask
@@ -1432,7 +1432,7 @@ pub fn transcript_key(uid: u64) -> u64 noalloc {
     ui_core.vnode.key_indexed("chat_transcript", uid)
 }
 
-// Key of the memo node of the turn with `uid`.
+// Key of the region of the turn with `uid`.
 pub fn turn_key(uid: u64) -> u64 noalloc {
     ui_core.vnode.key_indexed("chat_turn", uid)
 }
@@ -1881,61 +1881,36 @@ fn action_bar(st: State, t: Thread) -> ui_core.vnode.Element[Msg] {
     )
 }
 
-fn hash_mix(h: u64, v: u64) -> u64 noalloc {
-    int.wrapping_mul(h ^ v, 0x100000001b3u64)
-}
-
-// What a turn's view depends on: an equal hash lets the root keep what it built last time.
-fn turn_hash(st: State, t: Thread, index: u64, width: f32, row_w: f32) -> u64 noalloc {
+// Everything `turn_view` draws from.
+fn turn_input(st: State, t: Thread, index: u64, width: f32, row_w: f32) -> ui_core.reuse.Input {
     let row = t.rows[index]
     let last = index + 1 == list.len(t.rows)
-    let mut h = hash_mix(0xcbf29ce484222325, row.uid)
-    h = hash_mix(h, int.widen(float.to_bits32(width)))
-    h = hash_mix(h, int.widen(float.to_bits32(row_w)))
-    h = hash_mix(
-        h,
-        if row.open {
-            1
-        } else {
-            0
-        },
-    )
-    h = hash_mix(
-        h,
-        if index == 0 {
-            1
-        } else {
-            0
-        },
-    )
-    // What is found and selected in it, and how much of it has arrived.
-    h = hash_mix(h, ui_widgets.md_find.stamp_of(st.find, index))
-    h = hash_mix(h, ui_widgets.md_select.stamp_of(st.sel, index))
+    let mut i = ui_core.reuse.of((row.uid, index, last, row.open, width, row_w))
+    ui_core.reuse.add(mut i, st.fonts)
     match row.turn {
-        TurnBody(b) => {
-            h = hash_mix(h, string.byte_len(b.text))
+        TurnUser(s) => {
+            ui_core.reuse.add(mut i, s)
         },
-        _ => {},
+        TurnFold(d) => {
+            ui_core.reuse.add(mut i, d)
+        },
+        TurnBody(b) => {
+            ui_core.reuse.add(mut i, b.revision)
+            ui_core.reuse.add(mut i, ui_widgets.md_select.span_in(st.sel, index))
+            ui_core.reuse.add(mut i, ui_widgets.md_find.marks_of(st.find, index))
+        },
     }
     if last {
         // The last turn carries the action bar.
-        h = hash_mix(h, 2)
-        h = hash_mix(
-            h,
-            if t.copied {
-                1
-            } else {
-                0
-            },
-        )
-        h = hash_mix(h, int.widen(t.feedback))
-        h = hash_mix(h, ui_core.vnode.key_str(t.note))
+        ui_core.reuse.add(mut i, (t.copied, t.feedback))
+        ui_core.reuse.add(mut i, t.note)
     }
-    h
+    i
 }
 
 // Turn `index` of thread `t`, `width` wide, centred in a row `row_w` wide.
 fn turn_view(
+    mut held: ui_core.reuse.Regions,
     st: State,
     th: ui_widgets.theme.Theme,
     t: Thread,
@@ -1963,10 +1938,21 @@ fn turn_view(
                 shown.marks = ui_widgets.md_find.marks_of(st.find, index)
                 list.push(
                     mut kids,
-                    content.body_view_shown(th, st.fonts, body_key(row.uid), b, width, shown),
+                    content.body_view_shown(
+                        mut held,
+                        th,
+                        st.fonts,
+                        body_key(row.uid),
+                        b,
+                        width,
+                        shown,
+                    ),
                 )
             } else {
-                list.push(mut kids, content.body_view(th, st.fonts, body_key(row.uid), b, width))
+                list.push(
+                    mut kids,
+                    content.body_view(mut held, th, st.fonts, body_key(row.uid), b, width),
+                )
             }
         },
     }
@@ -1984,7 +1970,7 @@ fn turn_view(
     } else {
         8.0
     }
-    let outer = ui_core.vnode.col(
+    ui_core.vnode.col(
         [
             W(row_w),
             AlignItems(AlignCenter),
@@ -1992,16 +1978,30 @@ fn turn_view(
         ],
         [take inner],
     )
-    ui_core.vnode.memo(turn_key(row.uid), turn_hash(st, t, index, width, row_w), take outer)
 }
 
-fn transcript(st: State, t: Thread, row_w: f32) -> ui_core.vnode.Element[Msg] {
+fn transcript(
+    mut held: ui_core.reuse.Regions,
+    st: State,
+    t: Thread,
+    row_w: f32,
+) -> ui_core.vnode.Element[Msg] {
     let width = content_width(row_w)
     let th = chat_theme(st.fonts)
     let win = ui_widgets.vrows.window(t.list)
     let mut rows: List[ui_core.vnode.Element[Msg]] = list.with_capacity(win.end - win.start)
     for i in ui_widgets.vrows.built(win) {
-        list.push(mut rows, turn_view(st, th, t, i, width, row_w))
+        let turn: ui_core.vnode.Element[
+            Msg,
+        ] = ui_core.reuse.keep(
+            mut held,
+            turn_key(t.rows[i].uid),
+            turn_input(st, t, i, width, row_w),
+            fn(mut held: ui_core.reuse.Regions) -> ui_core.vnode.Element[Msg] {
+                turn_view(mut held, st, th, t, i, width, row_w)
+            },
+        )
+        list.push(mut rows, take turn)
     }
     ui_widgets.vrows.rows_view(
         transcript_key(t.uid),
@@ -2731,7 +2731,12 @@ fn settings_dialog(st: State, w: f32, h: f32) -> ui_core.vnode.Element[Msg] {
 // ============================================================================
 
 // The whole window, `w` by `h`.
-pub fn render(st: State, w: f32, h: f32) -> ui_core.vnode.Element[Msg] {
+pub fn render(
+    mut held: ui_core.reuse.Regions,
+    st: State,
+    w: f32,
+    h: f32,
+) -> ui_core.vnode.Element[Msg] {
     let t = st.threads[active_index(st)]
     let side_w = sidebar_width(st)
     let inspector_w = if st.inspector {
@@ -2761,7 +2766,7 @@ pub fn render(st: State, w: f32, h: f32) -> ui_core.vnode.Element[Msg] {
             ui_core.vnode.box_v([W(pane_w)], [])
         },
     )
-    list.push(mut pane, transcript(st, t, pane_w))
+    list.push(mut pane, transcript(mut held, st, t, pane_w))
     list.push(mut pane, composer(st, pane_w))
     list.push(mut pane, footer(st, pane_w))
     list.push(mut kids, ui_core.vnode.col([W(pane_w), H(h), Bg(c_canvas())], take pane))

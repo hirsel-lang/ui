@@ -315,7 +315,7 @@ fn headings_code_images_and_patches_are_read_as_blocks() -> Result[(), ()] {
             assert(false)
         },
     }
-    // Each block knows the line it starts on and has a stamp of its own.
+    // Each block knows the line it starts on.
     assert(
         list.len(d.starts) == 7
             && d.starts[0] == 0
@@ -323,9 +323,6 @@ fn headings_code_images_and_patches_are_read_as_blocks() -> Result[(), ()] {
             && d.starts[2] == 6
             && d.starts[3] == 9,
     )
-    assert(list.len(d.stamps) == 7 && d.stamps[0] != d.stamps[1])
-    let again = markdown.parse("Title\n=====\n\nOther\n---")
-    assert(again.stamps[0] == d.stamps[0] && again.stamps[1] != d.stamps[1])
     Ok(())
 }
 
@@ -635,13 +632,12 @@ fn a_header_line_waits_until_it_is_a_table() -> Result[(), ()] {
 }
 
 @test
-fn only_the_tail_of_a_stream_is_read_and_settled_blocks_keep_their_stamps() -> Result[(), ()] {
+fn only_the_tail_of_a_stream_is_read_and_settled_blocks_are_final() -> Result[(), ()] {
     let doc =
         "Intro with **bold\nacross lines** and `code`.\n\n| File | Change |\n|---|---|\n| a.rs | **x** |\n\n- an _item\n- more\n\n```rust\nfn f() {}\n```\n\nSee [the docs](https://docs.test) and [more](https://more.test).\n\nlast *words"
     let mut s = md_stream.stream_new(markdown.dialect_default())
     let mut most: u64 = 0
     let mut at: u64 = 0
-    let mut first_stamp: u64 = 0
     while let Some((_, next)) = string.next_scalar(doc, at) {
         md_stream.push(mut s, string.from(string.slice(doc, at, next)))
         at = next
@@ -652,13 +648,9 @@ fn only_the_tail_of_a_stream_is_read_and_settled_blocks_keep_their_stamps() -> R
         let whole = markdown.parse(string.from(string.slice(doc, 0u64, at)))
         assert(s.settled_blocks <= list.len(whole.blocks))
         for b in 0 .. s.settled_blocks {
-            assert(s.doc.stamps[b] == whole.stamps[b] && s.doc.starts[b] == whole.starts[b])
-        }
-        if s.settled_blocks > 0 {
-            if first_stamp == 0 {
-                first_stamp = s.doc.stamps[0]
-            }
-            assert(s.doc.stamps[0] == first_stamp)
+            let settled = ui_core.reuse.of(s.doc.blocks[b])
+            assert(settled.encoded == ui_core.reuse.of(whole.blocks[b]).encoded)
+            assert(s.doc.starts[b] == whole.starts[b])
         }
     }
     // No push read more than a block or two of the text.

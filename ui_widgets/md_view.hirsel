@@ -14,10 +14,9 @@
 // `selectable` mode keeps the one node, and the app asks `md_select.link_at` what a press
 // landed on.
 //
-// Each block of the document sits behind a memo node stamped with its source
-// (`Doc.stamps`), the look, and what of the search and the selection falls in it: a block
-// that did not change is not compared again, which is what a document that grows at its
-// end (`md_stream`) leans on.
+// Each block of the document is a region (`ui_core.reuse`) built from the block itself, the
+// look, and what of the search and the selection falls in it: a block that did not change is
+// not built again, which is what a document that grows at its end (`md_stream`) leans on.
 //
 // A view cannot measure text, so a table's column is as wide as its longest cell is
 // estimated to be from its characters; text heights in `height_estimate` are estimates too.
@@ -28,7 +27,7 @@
 // no picture, because a rich text node holds text and nothing else.
 
 // Text sizes and spacing.
-pub type Sizes {
+pub type Sizes: codec {
     size: f32,
     line_h: f32,
     // Space between blocks.
@@ -87,7 +86,7 @@ pub fn sizes_page() -> Sizes noalloc {
 }
 
 // Fonts, colours and sizes a document is drawn in.
-pub type Look {
+pub type Look: codec {
     theme: theme.Theme,
     regular: u32,
     bold: u32,
@@ -184,11 +183,11 @@ pub fn look_for(th: theme.Theme, bold: u32, italic: u32) -> Look noalloc {
 
 // What stands where an image has not been given: a small broken-picture box and the
 // alternative text, the text alone, or nothing.
-pub type MissingImage: key = MissingGlyph | MissingAlt | MissingNothing
+pub type MissingImage: key + codec = MissingGlyph | MissingAlt | MissingNothing
 
 // An image the app has loaded: the address the document names it by, its id in the root's
 // image store and its size in pixels.
-pub type Picture {
+pub type Picture: codec {
     url: String,
     image: u32,
     w: f32,
@@ -300,10 +299,11 @@ fn has_links(runs: List[markdown.Run]) -> bool noalloc {
     false
 }
 
-// What `doc_view` threads through the blocks: keys for the parts that need them, the number
-// of the next text and the next search match not yet drawn.
+// What `doc_view` threads through a block: the document's key, the block's own and how many
+// parts of it have one, the number of the next text and the next search match not yet drawn.
 type Walk {
     key: u64,
+    block: u64,
     next: u64,
     leaf: u64,
     mark: u64,
@@ -311,7 +311,7 @@ type Walk {
 
 fn next_key(mut w: Walk) -> u64 noalloc {
     w.next += 1
-    ui_core.vnode.key_indexed("md_part", w.key ^ int.wrapping_mul(w.next, 0xBF58476D1CE4E5B9u64))
+    ui_core.vnode.key_indexed("md_part", w.block ^ int.wrapping_mul(w.next, 0xBF58476D1CE4E5B9u64))
 }
 
 // The key of the text numbered `leaf` of the document drawn with `key`.
@@ -1173,90 +1173,41 @@ fn blocks_into[Msg: plain](
     }
 }
 
-fn mix(h: u64, v: u64) -> u64 noalloc {
-    int.wrapping_mul(h ^ v, 0x100000001B3u64) ^ (h >> 29)
-}
-
-fn color_bits(c: ui_core.geom.Color) -> u64 noalloc {
-    let r: u64 = int.widen(float.to_bits32(c.r))
-    let g: u64 = int.widen(float.to_bits32(c.g))
-    let b: u64 = int.widen(float.to_bits32(c.b))
-    mix(mix(r, g), b)
-}
-
-// A number that changes when the look or the way of drawing does.
-fn look_stamp(look: Look, draw: Draw) -> u64 noalloc {
-    let z = look.sizes
-    let mut h: u64 = int.widen(float.to_bits32(z.size))
-    h = mix(h, int.widen(float.to_bits32(z.line_h)))
-    h = mix(h, int.widen(float.to_bits32(z.gap)))
-    h = mix(h, int.widen(float.to_bits32(z.h1)))
-    h = mix(
-        h,
-        int
-            .widen(float.to_bits32(
-            z.heading_above + z.rule_margin * 3.0 + z.item_gap * 7.0 + z.inner_gap * 11.0,
-        )),
-    )
-    h = mix(h, int.widen(float.to_bits32(draw.width)))
-    h = mix(h, int.widen(look.regular))
-    h = mix(h, int.widen(look.bold))
-    h = mix(h, int.widen(look.italic))
-    h = mix(h, int.widen(look.mono))
-    h = mix(h, color_bits(look.text))
-    h = mix(h, color_bits(look.accent))
-    h = mix(h, color_bits(look.raised))
-    h = mix(h, color_bits(look.selection))
-    h = mix(h, color_bits(look.found))
-    h = mix(h, color_bits(look.code_text))
-    h = mix(h, list.len(draw.images))
-    h = mix(
-        h,
-        if draw.selectable {
-            1
-        } else {
-            2
-        },
-    )
-    mix(
-        h,
-        if draw.missing == MissingGlyph {
-            1
-        } else if draw.missing == MissingAlt {
-            2
-        } else {
-            3
-        },
-    )
-}
-
-// What of the search and the selection falls on the texts `leaf_a .. leaf_b`, as a number.
-fn paint_stamp(draw: Draw, leaf_a: u64, leaf_b: u64, mark_a: u64, mark_b: u64) -> u64 noalloc {
-    let mut h: u64 = 0
-    for i in mark_a .. mark_b {
-        let m = draw.marks[i]
-        h = mix(
-            mix(mix(h, m.leaf), m.lo),
-            m.hi * 2
-                + (
-                    if m.active {
-                        1u64
-                    } else {
-                        0u64
-                    }
-                ),
-        )
-    }
-    let s = draw.sel
-    if s.on && leaf_b > leaf_a && s.lo_leaf < leaf_b && s.hi_leaf >= leaf_a {
-        h = mix(mix(mix(mix(mix(h, s.lo_leaf), s.lo_byte), s.hi_leaf), s.hi_byte), 0x5E1)
-    }
-    h
-}
-
-// The key of the memo node of the block numbered `block`.
 fn block_key(key: u64, block: u64) -> u64 noalloc {
     ui_core.vnode.key_indexed("md_block", key ^ int.wrapping_mul(block + 1, 0xD6E8FEB86659FD93u64))
+}
+
+// An image that was not given and has nothing stand for it takes no place in the column.
+fn is_drawn(b: markdown.Block, draw: Draw) -> bool noalloc {
+    match b {
+        MdImage(
+            alt: _,
+            url,
+            title: _,
+        ) => draw.missing != MissingNothing || option.is_some(picture_of(draw, url)),
+        _ => true,
+    }
+}
+
+// The block numbered `i`, whose texts start at the one numbered `leaf` and its matches at
+// `marks[mark]`.
+fn block_view[Msg: plain](
+    look: Look,
+    key: u64,
+    doc: markdown.Doc,
+    i: u64,
+    leaf: u64,
+    mark: u64,
+    draw: Draw,
+    links: List[Msg],
+) -> ui_core.vnode.Element[Msg] {
+    let mut walk = Walk(key: key, block: block_key(key, i), next: 0u64, leaf: leaf, mark: mark)
+    let mut one: List[ui_core.vnode.Element[Msg]] = list.with_capacity(1)
+    block_into(look, mut walk, doc.blocks[i], i == 0, look.text, draw, draw.width, links, mut one)
+    match list.pop(mut one) {
+        Some(made) => made,
+        None => ui_core.vnode.box_v([], []),
+    }
 }
 
 // The document as a column of blocks that takes the width it is given. `key` must be unique
@@ -1265,16 +1216,18 @@ fn block_key(key: u64, block: u64) -> u64 noalloc {
 // link when it is empty, is text like the rest. `markdown.link_url` says where a link goes.
 // (A message holds no text, so the address stays in the document.)
 pub fn doc_view[Msg: plain](
+    mut held: ui_core.reuse.Regions,
     look: Look,
     key: u64,
     doc: markdown.Doc,
     links: List[Msg],
 ) -> ui_core.vnode.Element[Msg] {
-    doc_view_with(look, key, doc, draw_plain(), links)
+    doc_view_with(mut held, look, key, doc, draw_plain(), links)
 }
 
 // `doc_view` with a selection, search matches, images and a known width (`Draw`).
 pub fn doc_view_with[Msg: plain](
+    mut held: ui_core.reuse.Regions,
     look: Look,
     key: u64,
     doc: markdown.Doc,
@@ -1283,50 +1236,58 @@ pub fn doc_view_with[Msg: plain](
 ) -> ui_core.vnode.Element[Msg] {
     let n = list.len(doc.blocks)
     let mut kids: List[ui_core.vnode.Element[Msg]] = list.with_capacity(n)
-    let mut walk = Walk(key: key, next: 0u64, leaf: 0u64, mark: 0u64)
-    // Link messages cannot be compared, so blocks drawn with them are not kept by a stamp.
-    let kept = list.len(links) == 0 && list.len(doc.stamps) == n
-    let base = if kept {
-        look_stamp(look, draw)
-    } else {
-        0u64
+    // Link messages cannot be compared, so blocks drawn with them are built every time.
+    let kept = list.len(links) == 0
+    let mut shared = ui_core.reuse.input()
+    if kept {
+        ui_core.reuse.add(mut shared, look)
+        ui_core.reuse.add(mut shared, (draw.selectable, draw.missing, draw.width))
+        ui_core.reuse.add(mut shared, draw.images)
     }
+    let mut leaf: u64 = 0
+    let mut mark: u64 = 0
     for i in 0 .. n {
-        let leaf_a = walk.leaf
-        let mark_a = walk.mark
-        let mut one: List[ui_core.vnode.Element[Msg]] = list.new()
-        block_into(
-            look,
-            mut walk,
-            doc.blocks[i],
-            i == 0,
-            look.text,
-            draw,
-            draw.width,
-            links,
-            mut one,
+        let at = leaf
+        let first = mark
+        leaf += markdown.block_leaf_count(doc.blocks[i])
+        while mark < list.len(draw.marks) && draw.marks[mark].leaf < leaf {
+            mark += 1
+        }
+        if !is_drawn(doc.blocks[i], draw) {
+            continue
+        }
+        if !kept {
+            list.push(mut kids, block_view(look, key, doc, i, at, first, draw, links))
+            continue
+        }
+        let mut input = ui_core.reuse.input()
+        ui_core.reuse.add_input(mut input, shared)
+        ui_core.reuse.add(mut input, (i == 0, at, mark - first))
+        for m in first .. mark {
+            ui_core.reuse.add(mut input, draw.marks[m])
+        }
+        let sel = draw.sel
+        ui_core.reuse.add(
+            mut input,
+            if sel.on && leaf > at && sel.lo_leaf < leaf && sel.hi_leaf >= at {
+                sel
+            } else {
+                markdown.span_none()
+            },
         )
-        let node = match list.pop(mut one) {
-            Some(made) => made,
-            None => continue,
-        }
-        if kept {
-            let stamp = mix(
-                mix(base, doc.stamps[i]),
-                paint_stamp(draw, leaf_a, walk.leaf, mark_a, walk.mark),
-            )
-            // The numbers its keys are made from are part of what a block is.
-            list.push(
-                mut kids,
-                ui_core.vnode.memo(
-                    block_key(key, i),
-                    mix(mix(stamp, leaf_a), walk.next),
-                    take node,
-                ),
-            )
-        } else {
-            list.push(mut kids, take node)
-        }
+        ui_core.reuse.add(mut input, doc.blocks[i])
+        let block: ui_core.vnode.Element[
+            Msg,
+        ] = ui_core.reuse.keep(
+            mut held,
+            block_key(key, i),
+            take input,
+            fn(mut _: ui_core.reuse.Regions) -> ui_core.vnode.Element[Msg] {
+                let none: List[Msg] = list.new()
+                block_view(look, key, doc, i, at, first, draw, none)
+            },
+        )
+        list.push(mut kids, take block)
     }
     let mut ops: List[ui_core.style.StyleOp] = [Col, Gap(look.sizes.gap), AlignItems(AlignStretch)]
     if draw.selectable {

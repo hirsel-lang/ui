@@ -150,25 +150,35 @@ fn physical_pixel_snapping_at_fractional_scale() -> Result[(), ()] {
     Ok(())
 }
 
+fn frame_time(mut held: reuse.Regions, us: u64) -> vnode.Element[TestMsg] {
+    reuse.keep(
+        mut held,
+        vnode.key_str("frame"),
+        reuse.of(us),
+        fn(mut _: reuse.Regions) -> vnode.Element[TestMsg] {
+            let tenths = (us + 50) / 100
+            TextNode(
+                key: vnode.key_str("ms"),
+                content: "\(tenths / 10).\(tenths % 10)",
+                style: box.new(style.resolve_ops([FontSize(14.0)])),
+            )
+        },
+    )
+}
+
 @test
-fn memo_node_skips_unchanged_subtree_diff() -> Result[(), ()] {
+fn a_region_is_built_for_a_new_input_only_and_keeps_its_nodes_where_it_goes() -> Result[(), ()] {
     let mut rr: root.RenderRoot[TestMsg] = root.root_new(200.0, 100.0, 1.0)
-    let c1: vnode.Element[TestMsg] = vnode.text_v("Static", [FontSize(14.0)])
-    let v1 = vnode.memo(vnode.key_str("m"), 0x1234u64, take c1)
+    let v1 = vnode.row([], [frame_time(mut rr.tree.regions, 8410)])
     root.set_view(mut rr, take v1)
-    assert(rr.tree.memo_skips == 0)
-
-    // Same memo_hash skips subtree diff completely.
-    let c2: vnode.Element[TestMsg] = vnode.text_v("Static", [FontSize(14.0)])
-    let v2 = vnode.memo(vnode.key_str("m"), 0x1234u64, take c2)
+    let id = root.node_of_key(rr, vnode.key_str("ms"))
+    let v2 = vnode.row([], [vnode.col([], [frame_time(mut rr.tree.regions, 8410)])])
     root.set_view(mut rr, take v2)
-    assert(rr.tree.memo_skips == 1)
-
-    // Different memo_hash reconciles the new subtree.
-    let c3: vnode.Element[TestMsg] = vnode.text_v("Updated", [FontSize(14.0)])
-    let v3 = vnode.memo(vnode.key_str("m"), 0x5678u64, take c3)
+    assert(rr.tree.regions.built == 1 && root.node_of_key(rr, vnode.key_str("ms")) == id)
+    // Both are 84 tenths of a millisecond to a caller that rounds down what it compares.
+    let v3 = vnode.row([], [vnode.col([], [frame_time(mut rr.tree.regions, 8490)])])
     root.set_view(mut rr, take v3)
-    assert(rr.tree.memo_skips == 1)
+    assert(rr.tree.regions.built == 2 && rr.tree.texts[int.widen(id)] == "8.5")
     Ok(())
 }
 
@@ -4478,13 +4488,22 @@ fn embedded(key: u64, take data: Bytes) -> vnode.Element[TestMsg] {
     )
 }
 
-@test
-fn surface_nodes_follow_memo_identity_layout_and_removal() -> Result[(), ()] {
-    let mut rr: root.RenderRoot[TestMsg] = root.root_new(320.0, 180.0, 1.0)
-    root.set_view(
-        mut rr,
-        vnode.row([], [vnode.memo(12, 1, embedded(60, b"a")), embedded(61, b"b")]),
+fn kept_surface(mut held: reuse.Regions, method: u8) -> vnode.Element[TestMsg] {
+    reuse.keep(
+        mut held,
+        12,
+        reuse.of(method),
+        fn(mut _: reuse.Regions) -> vnode.Element[TestMsg] {
+            embedded(60, [method])
+        },
     )
+}
+
+@test
+fn surface_nodes_follow_their_region_layout_and_removal() -> Result[(), ()] {
+    let mut rr: root.RenderRoot[TestMsg] = root.root_new(320.0, 180.0, 1.0)
+    let first = vnode.row([], [kept_surface(mut rr.tree.regions, 1), embedded(61, b"b")])
+    root.set_view(mut rr, take first)
     root.redraw(mut rr)
     let id = root.node_of_key(rr, 60)
     assert(list.len(rr.tree.surfaces) == 2 && rr.tree.surfaces[0].0 == id)
@@ -4494,15 +4513,14 @@ fn surface_nodes_follow_memo_identity_layout_and_removal() -> Result[(), ()] {
         return Error(())
     }
     assert(float.eq(frame.w, 90.0) && float.eq(frame.h, 50.0))
-    root.set_view(
-        mut rr,
-        vnode.row([], [embedded(61, b"c"), vnode.memo(12, 1, embedded(60, b"d"))]),
-    )
+    let swapped = vnode.row([], [embedded(61, b"c"), kept_surface(mut rr.tree.regions, 1)])
+    root.set_view(mut rr, take swapped)
     root.redraw(mut rr)
     assert(list.len(rr.tree.surfaces) == 2 && root.node_of_key(rr, 60) == id)
-    assert(rr.tree.surfaces[0].1.data == b"a" && rr.tree.surfaces[1].1.data == b"c")
-    root.set_view(mut rr, vnode.row([], [vnode.memo(12, 2, embedded(60, b"e"))]))
-    assert(list.len(rr.tree.surfaces) == 1 && rr.tree.surfaces[0].1.data == b"e")
+    assert(rr.tree.surfaces[0].1.data == [1u8] && rr.tree.surfaces[1].1.data == b"c")
+    let alone = vnode.row([], [kept_surface(mut rr.tree.regions, 2)])
+    root.set_view(mut rr, take alone)
+    assert(list.len(rr.tree.surfaces) == 1 && rr.tree.surfaces[0].1.data == [2u8])
     root.set_view(mut rr, vnode.keyed_box(60, [W(88.0)], []))
     assert(list.len(rr.tree.surfaces) == 0)
     Ok(())

@@ -26,7 +26,7 @@
 // models write them, unless the paragraph has an emphasis, code span or link open there.
 
 // A stretch of text in one style.
-pub type Run {
+pub type Run: codec {
     text: String,
     bold: bool,
     em: bool,
@@ -36,17 +36,17 @@ pub type Run {
     link: u32,
 }
 
-pub type CellAlign: key = CellLeft | CellCenter | CellRight
+pub type CellAlign: key + codec = CellLeft | CellCenter | CellRight
 
 // `TaskDoing` is `[~]`: begun and not finished.
-pub type Task: key = TaskNone | TaskOpen | TaskDoing | TaskDone
+pub type Task: key + codec = TaskNone | TaskOpen | TaskDoing | TaskDone
 
-pub type Item {
+pub type Item: codec {
     task: Task,
     blocks: List[Block],
 }
 
-pub type Block =
+pub type Block: codec =
     MdPara(runs: List[Run])
     | MdHeading(level: u32, runs: List[Run])
     | MdQuote(blocks: List[Block])
@@ -77,9 +77,6 @@ pub type Doc {
     // spaces, and where it goes.
     def_names: List[String],
     def_urls: List[String],
-    // Per block, a number that changes when the block's source or the definitions it may
-    // use do: what a view keeps its nodes by.
-    stamps: List[u64],
 }
 
 // Where Markdown dialects differ.
@@ -2059,7 +2056,6 @@ pub fn parse_with(src: String, dialect: Dialect) -> Doc {
         starts: list.new(),
         def_names: list.new(),
         def_urls: list.new(),
-        stamps: list.new(),
     )
     let _ = parse_more(mut doc, src, dialect, 0, 0, 0)
     doc
@@ -2081,7 +2077,6 @@ pub fn parse_more(
 ) -> bool {
     list.truncate(mut doc.blocks, keep_blocks)
     list.truncate(mut doc.starts, keep_blocks)
-    list.truncate(mut doc.stamps, keep_blocks)
     list.truncate(mut doc.links, keep_links)
     let lines = diff.split_lines(tail)
     let known = list.len(doc.def_names)
@@ -2104,7 +2099,6 @@ pub fn parse_more(
         starts: take starts,
     ) = take cx
     let defs = list.len(names)
-    let stamps = block_stamps(lines, starts, defs)
     doc.links = take links
     doc.def_names = take names
     doc.def_urls = take urls
@@ -2118,32 +2112,8 @@ pub fn parse_more(
     }
     for i in 0 .. list.len(starts) {
         list.push(mut doc.starts, starts[i] + line_base)
-        list.push(mut doc.stamps, stamps[i])
     }
     defs > known
-}
-
-// A stamp per block from the bytes of its lines (FNV-1a) and the number of definitions.
-fn block_stamps(lines: List[String], starts: List[u64], defs: u64) -> List[u64] {
-    let n = list.len(starts)
-    let mut out: List[u64] = list.with_capacity(n)
-    for b in 0 .. n {
-        let stop = if b + 1 < n {
-            starts[b + 1]
-        } else {
-            list.len(lines)
-        }
-        let mut h: u64 = 0xCBF29CE484222325 ^ defs
-        for li in starts[b] .. stop {
-            let raw = string.as_bytes(lines[li])
-            for c in raw {
-                h = int.wrapping_mul(h ^ int.widen(c), 0x100000001B3u64)
-            }
-            h = int.wrapping_mul(h ^ 0x0A, 0x100000001B3u64)
-        }
-        list.push(mut out, h)
-    }
-    out
 }
 
 // Where the link numbered `link` goes, or nothing when the document has no such link.
@@ -2170,7 +2140,7 @@ pub fn plain_text(runs: List[Run]) -> String {
 
 // A found stretch of a text of a document: bytes `lo .. hi` of the leaf numbered `leaf`.
 // `active` is the one a search stands on.
-pub type Mark {
+pub type Mark: codec {
     leaf: u64,
     lo: u64,
     hi: u64,
@@ -2179,7 +2149,7 @@ pub type Mark {
 
 // What of one document is selected: from byte `lo_byte` of the leaf `lo_leaf` to byte
 // `hi_byte` of the leaf `hi_leaf`. `on` is false for none of it.
-pub type Span {
+pub type Span: codec {
     on: bool,
     lo_leaf: u64,
     lo_byte: u64,
@@ -2483,39 +2453,32 @@ pub fn leaves(doc: Doc) -> List[Leaf] {
     out
 }
 
+// How many of the document's texts are in `b`.
+pub fn block_leaf_count(b: Block) -> u64 noalloc {
+    match b {
+        MdPara(..) => 1,
+        MdHeading(..) => 1,
+        MdQuote(blocks: inner) => count_leaves(inner),
+        MdList(ordered: _, start: _, items) => {
+            let mut n: u64 = 0
+            for it in items {
+                n += count_leaves(it.blocks)
+            }
+            n
+        },
+        MdCode(..) => 1,
+        MdDiff(..) => 1,
+        MdTable(aligns: _, widths: _, head, rows) => list.len(head) * (list.len(rows) + 1),
+        MdRule => 0,
+        MdImage(..) => 0,
+        MdCallout(title: _, blocks: inner) => 1 + count_leaves(inner),
+    }
+}
+
 fn count_leaves(blocks: List[Block]) -> u64 noalloc {
     let mut n: u64 = 0
     for b in blocks {
-        match b {
-            MdPara(..) => {
-                n += 1
-            },
-            MdHeading(..) => {
-                n += 1
-            },
-            MdQuote(blocks: inner) => {
-                n += count_leaves(inner)
-            },
-            MdList(ordered: _, start: _, items) => {
-                for it in items {
-                    n += count_leaves(it.blocks)
-                }
-            },
-            MdCode(..) => {
-                n += 1
-            },
-            MdDiff(..) => {
-                n += 1
-            },
-            MdTable(aligns: _, widths: _, head, rows) => {
-                n += list.len(head) * (list.len(rows) + 1)
-            },
-            MdRule => {},
-            MdImage(..) => {},
-            MdCallout(title: _, blocks: inner) => {
-                n += 1 + count_leaves(inner)
-            },
-        }
+        n += block_leaf_count(b)
     }
     n
 }

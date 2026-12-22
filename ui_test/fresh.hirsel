@@ -6,7 +6,7 @@
 pub type Drift =
 // The trees differ at this place in pre-order: another kind, key, place or clip.
     DriftTree(at: u64)
-    | DriftPixels(count: u64, worst: u8)
+    | DriftPixels(count: u64, worst: u8, x: u64, y: u64)
     // A press here lands on another node.
     | DriftHit(x: f32, y: f32)
     // The node at this place in pre-order does something else when pressed.
@@ -18,7 +18,7 @@ pub type Drift =
 pub fn describe(d: Drift) -> String {
     match d {
         DriftTree(at) => "tree at \(at)",
-        DriftPixels(count, worst) => "\(count) pixels, worst by \(worst)",
+        DriftPixels(count, worst, x, y) => "\(count) pixels from \(x), \(y), worst by \(worst)",
         DriftHit(x, y) => "hit at \(x), \(y)",
         DriftCommand(at) => "command of \(at)",
         DriftFocus => "focus",
@@ -38,8 +38,9 @@ fn pre_order[Msg](t: ui_core.arena.RetainedTree[Msg], id: u32, mut out: List[u32
     }
 }
 
-// Puts `fresh`, which shows the same view as `kept`, in the state the user left `kept` in:
-// what they scrolled, the keyboard focus and where the pointer is.
+// Puts `fresh`, which shows the same view as `kept`, in the state `kept` is in: the colours the
+// app gave the window, what the user scrolled, where the caret of each field is, the keyboard
+// focus and where the pointer is.
 pub fn follow[Msg: plain](
     kept: ui_core.root.RenderRoot[Msg],
     mut fresh: ui_core.root.RenderRoot[Msg],
@@ -51,12 +52,26 @@ pub fn follow[Msg: plain](
     if list.len(a) != list.len(b) {
         return
     }
+    let _ = ui_core.root.set_focus_look(mut fresh, kept.focus_look)
     ui_core.root.redraw(mut fresh)
     for i in 0 .. list.len(a) {
         let k: u64 = int.widen(a[i])
         if kept.tree.links[k].kind == KindScroll && kept.tree.scrolls[k].retained {
             let s = kept.tree.scrolls[k]
             ui_core.root.set_scroll(mut fresh, b[i], s.offset_x, s.offset_y)
+        }
+        if let Some(from) = kept.tree.edits[k] {
+            let j: u64 = int.widen(b[i])
+            match fresh.tree.edits[j] {
+                Some(mut to) => {
+                    to.anchor = from.anchor
+                    to.focus = from.focus
+                    to.affinity = from.affinity
+                },
+                None => {},
+            }
+            fresh.tree.scrolls[j] = kept.tree.scrolls[k]
+            ui_core.arena.mark_dirty_paint_only(mut fresh.tree, b[i])
         }
         if a[i] == kept.focused_node {
             ui_core.root.set_focus(mut fresh, b[i])
@@ -107,6 +122,23 @@ fn picture[Msg](rr: ui_core.root.RenderRoot[Msg]) -> raster.FrameBuffer {
         rr.scale_factor,
         ui_core.geom.hex(0x11111B),
     )
+}
+
+// The first pixel, row by row, where a channel is more than `tolerance` apart.
+fn first_apart(a: raster.FrameBuffer, b: raster.FrameBuffer, tolerance: u8) -> (u64, u64) {
+    for i in 0 .. list.len(a.pixels) {
+        let (p, q) = (a.pixels[i], b.pixels[i])
+        let apart = if p >= q {
+            p - q
+        } else {
+            q - p
+        }
+        if apart > tolerance {
+            let w: u64 = int.widen(a.width)
+            return (i / 4 % w, i / 4 / w)
+        }
+    }
+    (0, 0)
 }
 
 // The first way `kept` differs from `fresh`, or None. `same` says whether two messages are
@@ -172,9 +204,12 @@ pub fn drift[Msg: plain](
             return Some(DriftA11y(at: i))
         }
     }
-    let d = raster.diff_framebuffers(picture(kept), picture(fresh), 2)
+    let shown = picture(kept)
+    let wanted = picture(fresh)
+    let d = raster.diff_framebuffers(shown, wanted, 2)
     if d.mismatched_pixels > 0 {
-        return Some(DriftPixels(count: d.mismatched_pixels, worst: d.max_channel_delta))
+        let (x, y) = first_apart(shown, wanted, 2)
+        return Some(DriftPixels(count: d.mismatched_pixels, worst: d.max_channel_delta, x: x, y: y))
     }
     None
 }

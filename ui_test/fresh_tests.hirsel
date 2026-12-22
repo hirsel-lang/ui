@@ -192,3 +192,136 @@ fn a_view_changed_scrolled_and_pointed_at_is_the_view_built_from_nothing() -> Re
     }
     Ok(())
 }
+
+const PLACES: u64 = 9
+
+// What each place of three columns shows: a region's key and what it says, or 9 for none.
+type Board: codec {
+    shown: List[u64],
+    said: List[u64],
+    held_open: bool,
+}
+
+fn cell(mut held: ui_core.reuse.Regions, b: Board, key: u64) -> ui_core.vnode.Element[Cmd] {
+    let said = b.said[key]
+    let inner = b.said[(key + 1) % 9] % 2
+    ui_core.reuse.keep(
+        mut held,
+        900 + key,
+        ui_core.reuse.of((key, said, inner)),
+        fn(mut held: ui_core.reuse.Regions) -> ui_core.vnode.Element[Cmd] {
+            let note: ui_core.vnode.Element[
+                Cmd,
+            ] = ui_core.reuse.keep(
+                mut held,
+                950 + key,
+                ui_core.reuse.of(inner),
+                fn(mut _: ui_core.reuse.Regions) -> ui_core.vnode.Element[Cmd] {
+                    ui_core.vnode.text_v("note \(inner)", [FontSize(9.0 + px(inner))])
+                },
+            )
+            ui_core.vnode.clickable(
+                ui_core.vnode.key_indexed("cell", key),
+                [Col, Pad(2.0), Bg(shade(key))],
+                [Bg(shade(key + said))],
+                Press(key * 10 + said),
+                [ui_core.vnode.text_v("cell \(key) \(said)", [FontSize(10.0)]), take note],
+            )
+        },
+    )
+}
+
+fn board(mut held: ui_core.reuse.Regions, b: Board) -> ui_core.vnode.Element[Cmd] {
+    let mut cols: List[ui_core.vnode.Element[Cmd]] = list.new()
+    for c in 0u64 .. 3 {
+        let mut cells: List[ui_core.vnode.Element[Cmd]] = list.new()
+        for r in 0u64 .. 3 {
+            let key = b.shown[c * 3 + r]
+            if key < 9 {
+                list.push(mut cells, cell(mut held, b, key))
+            }
+        }
+        // A column is another container whenever its first cell is.
+        list.push(
+            mut cols,
+            ui_core.vnode.keyed_box(b.shown[c * 3] + 1, [Col, Gap(3.0), W(80.0)], take cells),
+        )
+    }
+    ui_core.vnode.row([Gap(4.0)], take cols)
+}
+
+fn whole(mut held: ui_core.reuse.Regions, b: Board) -> ui_core.vnode.Element[Cmd] {
+    if !b.held_open {
+        return board(mut held, b)
+    }
+    // All of it in one region more, so the regions of a cell are at times two deep.
+    ui_core.reuse.keep(
+        mut held,
+        990,
+        ui_core.reuse.of(b),
+        fn(mut held: ui_core.reuse.Regions) -> ui_core.vnode.Element[Cmd] {
+            board(mut held, b)
+        },
+    )
+}
+
+fn moved_regions_match(from: u64, steps: u64) -> u64 {
+    let mut seed = from
+    let mut b = Board(
+        shown: [0, 1, 2, 3, 4, 5, 6, 9, 9],
+        said: std.list.filled(9, 0u64),
+        held_open: false,
+    )
+    let mut kept = root()
+    for step in 0 .. steps {
+        match next(mut seed, 6) {
+            // Two change places, a cell says something else, or a place shows any cell at
+            // all, which may be on the board twice then.
+            0 | 1 | 2 => {
+                let i = next(mut seed, PLACES)
+                let j = next(mut seed, PLACES)
+                let was = b.shown[i]
+                b.shown[i] = b.shown[j]
+                b.shown[j] = was
+            },
+            3 => {
+                b.said[next(mut seed, 9)] = next(mut seed, 3)
+            },
+            4 => {
+                b.shown[next(mut seed, PLACES)] = next(mut seed, 10)
+            },
+            _ => {
+                b.held_open = !b.held_open
+            },
+        }
+        let v = whole(mut kept.tree.regions, b)
+        ui_core.root.set_view(mut kept, take v)
+        if next(mut seed, 3) == 0 {
+            ui_core.root.handle_key_event(
+                mut kept,
+                KeyDown(codepoint: 0, key_code: ui_core.root.KEY_TAB, mods: 0),
+            )
+        }
+        let mut anew = root()
+        let v = whole(mut anew.tree.regions, b)
+        ui_core.root.set_view(mut anew, take v)
+        fresh.follow(kept, mut anew)
+        if let Some(d) = fresh.drift(mut kept, mut anew, 11.0, same_cmd) {
+            let how = fresh.describe(d)
+            fail(
+                "seed \(from) step \(step): \(how) \(b.shown[0])\(b.shown[1])\(b.shown[2]) \(b.shown[3])\(b.shown[4])\(b.shown[5]) \(b.shown[6])\(b.shown[7])\(b.shown[8]) open \(b.held_open)",
+            )
+        }
+    }
+    kept.tree.regions.kept
+}
+
+@test
+fn regions_that_move_nest_and_repeat_are_the_view_built_from_nothing() -> Result[(), ()] {
+    let mut kept: u64 = 0
+    for seed in 1u64 .. 13 {
+        kept += moved_regions_match(seed * 104729, 40)
+    }
+    assert(kept > 0)
+    Ok(())
+}
