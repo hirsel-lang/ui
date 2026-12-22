@@ -110,8 +110,7 @@ pub opaque resource type DarwinWindow {
     native_views: List[(u32, u64)],
     providers: surfaces.Registry,
     native_tab_key: u64,
-    // Image pixels the GPU already has were changed.
-    images_replaced: bool,
+    sent_images: u64,
     // The last frame was not shown.
     unshown: bool,
     window_id: u32,
@@ -274,7 +273,7 @@ pub fn open_window_with_options(
         native_views: list.new(),
         providers: surfaces.registry(),
         native_tab_key: 0,
-        images_replaced: false,
+        sent_images: 0,
         unshown: false,
         window_id: int.narrow(meta[3]),
         uploaded_a11y_update: 0,
@@ -1069,8 +1068,8 @@ pub fn take_plugin_frame(
         list.truncate(mut store.pixels, old_len)
         return None
     }
-    invalidate_images(mut w)
     if image != 0 {
+        ui_core.image.pixels_changed(mut store, image)
         return Some(image)
     }
     let id: u32 = int.narrow(list.len(store.records) + 1)
@@ -2044,11 +2043,6 @@ pub fn present_root[Msg](
     submit_root(mut w, mut rr, bg)
 }
 
-// New images are found by themselves. Call after changing pixels in place or swapping the store.
-pub fn invalidate_images(mut w: DarwinWindow) {
-    w.images_replaced = true
-}
-
 fn submit_root[Msg](
     mut w: DarwinWindow,
     mut rr: ui_core.root.RenderRoot[Msg],
@@ -2084,7 +2078,7 @@ fn submit_root[Msg](
         w.gpu_cap,
         w.gpu,
         rr.images.pixels,
-        if w.images_replaced {
+        if w.sent_images != rr.images.version {
             1u32
         } else {
             0u32
@@ -2093,7 +2087,7 @@ fn submit_root[Msg](
     if images != 0 {
         return Error(FrameSubmitFailed(images))
     }
-    w.images_replaced = false
+    w.sent_images = rr.images.version
 
     list.clear(mut w.sublayer_buf)
     let mut layer_idx: u32 = 0

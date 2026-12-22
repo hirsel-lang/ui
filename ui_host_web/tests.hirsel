@@ -32,7 +32,7 @@ fn web_protocol_packs_instances_and_suppresses_clean_deltas() -> Result[(), ()] 
     // Second frame with no a11y/outline/image changes suppresses redundant delta uploads.
     let f2 = protocol.build_frame(mut host, mut rr, bg, false)
     assert(!f2.outlines_dirty)
-    assert(!f2.images_dirty)
+    assert(list.len(f2.images_le) == 0)
     assert(!f2.a11y_dirty)
     assert(list.len(f2.a11y_nodes_le) == 0)
 
@@ -53,17 +53,86 @@ fn web_protocol_packs_instances_and_suppresses_clean_deltas() -> Result[(), ()] 
     ))
     assert(float.eq(host.width, 1280.0f32) && float.eq(rr.viewport.w, 1280.0f32))
 
-    // Append-only image delta packs only the newly appended pixel words with non-zero offset.
-    let mut p1: List[u32] = [0xFF112233u32, 0xFF445566u32]
-    list.push(mut rr.images.pixels, p1[0])
-    list.push(mut rr.images.pixels, p1[1])
-    rr.needs_redraw = true
-    let f3 = protocol.build_frame(mut host, mut rr, bg, false)
-    assert(f3.images_dirty && f3.images_offset_words == 0 && list.len(f3.images_le) == 8)
-    list.push(mut rr.images.pixels, 0xFF778899u32)
-    rr.needs_redraw = true
-    let f4 = protocol.build_frame(mut host, mut rr, bg, false)
-    assert(f4.images_dirty && f4.images_offset_words == 2 && list.len(f4.images_le) == 4)
+    Ok(())
+}
+
+fn receive(mut page: List[u32], f: protocol.WebFrame) {
+    let mut at: u64 = 0
+    for run in 0 .. list.len(f.images_runs_le) / 8 {
+        let first: u64 = int.widen(word_le(f.images_runs_le, run * 8))
+        let count: u64 = int.widen(word_le(f.images_runs_le, run * 8 + 4))
+        for i in first .. first + count {
+            while list.len(page) <= i {
+                list.push(mut page, 0)
+            }
+            page[i] = word_le(f.images_le, at)
+            at += 4
+        }
+    }
+    assert(at == list.len(f.images_le))
+}
+
+fn word_le(b: Bytes, at: u64) -> u32 {
+    let mut out: u32 = 0
+    for i in 0u64 .. 4 {
+        out = (out << 8) | int.widen(b[at + 3 - i])
+    }
+    out
+}
+
+fn holds(page: List[u32], pixels: List[u32]) -> bool {
+    for i in 0 .. list.len(pixels) {
+        if i >= list.len(page) || page[i] != pixels[i] {
+            return false
+        }
+    }
+    true
+}
+
+@test
+fn the_page_holds_every_image_pixel_and_gets_only_the_image_that_changed() -> Result[(), ()] {
+    let mut host = protocol.host_new(800.0, 600.0, 1.0, "Test")
+    let mut rr: ui_core.root.RenderRoot[u32] = ui_core.root.root_checked(800.0f32, 600.0f32, 1.0f32)
+    ui_core.root.set_view(mut rr, ui_core.vnode.col([W(800.0f32), H(600.0f32)], []))
+    let bg = ui_core.geom.hex(0x0D0F16)
+    let mut page: List[u32] = list.new()
+    let mut px: Bytes = list.new()
+    list.fill(mut px, 2 * 2 * 4, 255u8)
+    let a = result.unwrap(ui_core.image.register_rgba8(mut rr.images, 2, 2, px))
+    let b = result.unwrap(ui_core.image.register_rgba8(mut rr.images, 2, 2, px))
+    receive(mut page, protocol.build_frame(mut host, mut rr, bg, false))
+    assert(holds(page, rr.images.pixels))
+    assert(!protocol.build_frame(mut host, mut rr, bg, false).rendered)
+
+    rr.images.pixels[5] = 0xFF112233
+    ui_core.image.pixels_changed(mut rr.images, b)
+    let one = protocol.build_frame(mut host, mut rr, bg, false)
+    assert(one.rendered && list.len(one.images_le) == 16)
+    receive(mut page, one)
+    assert(holds(page, rr.images.pixels))
+    assert(!protocol.build_frame(mut host, mut rr, bg, false).rendered)
+
+    // An older image, one twice, and a new one in the same frame.
+    rr.images.pixels[6] = 0xFF445566
+    ui_core.image.pixels_changed(mut rr.images, b)
+    rr.images.pixels[0] = 0xFF778899
+    ui_core.image.pixels_changed(mut rr.images, a)
+    rr.images.pixels[7] = 0xFFAABBCC
+    ui_core.image.pixels_changed(mut rr.images, b)
+    let c = result.unwrap(ui_core.image.register_rgba8(mut rr.images, 2, 2, px))
+    rr.images.pixels[9] = 0xFF010203
+    ui_core.image.pixels_changed(mut rr.images, c)
+    let three = protocol.build_frame(mut host, mut rr, bg, false)
+    assert(list.len(three.images_le) == 48)
+    receive(mut page, three)
+    assert(holds(page, rr.images.pixels))
+
+    // A store of the same length in its place.
+    let mut other = ui_core.image.store_new()
+    list.fill(mut other.pixels, 12, 0xFF0A0B0Cu32)
+    ui_core.image.store_replace(mut rr.images, take other)
+    receive(mut page, protocol.build_frame(mut host, mut rr, bg, false))
+    assert(holds(page, rr.images.pixels))
     Ok(())
 }
 

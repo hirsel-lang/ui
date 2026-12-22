@@ -38,19 +38,35 @@ function machine() {
         words.push(...r);
       });
       sent = scene.slice();
-      const added = {};
-      for (const [name, store] of Object.entries(stores)) {
+      const { outlines, images } = stores;
+      const more = (store) => {
         const from = store.length;
         for (let i = below(300); i > 0; i--) store.push(below(0x7fffffff));
-        added[`${name}_offset_words`] = from;
-        added[`${name}_le`] = bytesOf(store.slice(from));
+        return from;
+      };
+      const imageRuns = [];
+      const imageWords = [];
+      for (let i = below(3); i > 0 && images.length > 0; i--) {
+        const first = below(images.length);
+        const count = 1 + below(Math.min(40, images.length - first));
+        for (let k = first; k < first + count; k++) images[k] = below(0x7fffffff);
+        imageRuns.push(first, count);
       }
+      const known = more(images);
+      if (images.length > known) imageRuns.push(known, images.length - known);
+      for (let i = 0; i < imageRuns.length; i += 2) {
+        imageWords.push(...images.slice(imageRuns[i], imageRuns[i] + imageRuns[i + 1]));
+      }
+      const outlinesFrom = more(outlines);
       return {
         rendered: true,
         instance_count: scene.length,
         instance_runs_le: bytesOf(runs, 4),
         instances_le: bytesOf(words, 2),
-        ...added,
+        outlines_offset_words: outlinesFrom,
+        outlines_le: bytesOf(outlines.slice(outlinesFrom)),
+        images_runs_le: bytesOf(imageRuns, 4),
+        images_le: bytesOf(imageWords, 2),
         width: 800, height: 600, scale: 1, bg_r: 0, bg_g: 0, bg_b: 0,
       };
     },

@@ -17,6 +17,15 @@ pub type ImageStore {
     pixels: List[u32],
     emoji_tiles: Map[u32, ImageRecord],
     pending_emoji: List[(u32, u32)],
+    // Counts the changes made to words already in `pixels`, and says where they are.
+    version: u64,
+    edits: List[Edit],
+}
+
+type Edit {
+    version: u64,
+    start: u64,
+    end: u64,
 }
 
 pub fn store_new() -> ImageStore noalloc {
@@ -24,12 +33,59 @@ pub fn store_new() -> ImageStore noalloc {
     let pixels: List[u32] = list.new()
     let tiles: Map[u32, ImageRecord] = map.new()
     let pending: List[(u32, u32)] = list.new()
+    let edits: List[Edit] = list.new()
     ImageStore(
         records: take records,
         pixels: take pixels,
         emoji_tiles: take tiles,
         pending_emoji: take pending,
+        version: 0,
+        edits: take edits,
     )
+}
+
+// Call after changing an image's words in `pixels`. Every host then draws a frame, for which the
+// web and Linux send only that image again. A new image needs no call.
+pub fn pixels_changed(mut store: ImageStore, image: u32) {
+    if let Some(r) = lookup(store, image) {
+        let start: u64 = int.widen(r.pixel_base)
+        let w: u64 = int.widen(r.width)
+        let h: u64 = int.widen(r.height)
+        note_edit(mut store, start, start + w * h)
+    }
+}
+
+// Puts `next` in the place of a store that hosts have drawn from.
+pub fn store_replace(mut store: ImageStore, take next: ImageStore) {
+    next.version = store.version
+    list.clear(mut next.edits)
+    let end = list.len(next.pixels)
+    note_edit(mut next, 0, end)
+    store = take next
+}
+
+fn note_edit(mut store: ImageStore, start: u64, end: u64) {
+    store.version += 1
+    let mut kept: List[Edit] = list.new()
+    for e in store.edits {
+        if e.start < start || e.end > end {
+            list.push(mut kept, e)
+        }
+    }
+    list.push(mut kept, Edit(version: store.version, start: start, end: end))
+    store.edits = take kept
+}
+
+// Where words changed after `version`, as `(start, end)`, for a host that holds the first `held`.
+pub fn edits_since(store: ImageStore, version: u64, held: u64) -> List[(u64, u64)] {
+    let mut out: List[(u64, u64)] = list.new()
+    let known = std.order.min(held, list.len(store.pixels))
+    for e in store.edits {
+        if e.version > version && e.start < known {
+            list.push(mut out, (e.start, std.order.min(e.end, known)))
+        }
+    }
+    out
 }
 
 pub const EMOJI_SIDE: u32 = 40

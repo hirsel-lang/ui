@@ -1261,14 +1261,18 @@ static VkResult write_instances(LinuxGpuState *st, FrameSlot *slot, const uint32
     return VK_SUCCESS;
 }
 
-// Outlines and image pixels are only ever appended to, so frames in flight keep reading the words
-// they know while the new ones are written behind them.
-static VkResult append_words(LinuxGpuState *st, AppendBuffer *ab, uint32_t binding, const uint32_t *words, uint64_t len) {
+// Frames in flight keep reading the words they know while new ones are written behind them. Only
+// for words that are written over, from `edited[i]` to `edited[i + 1]`, do those frames end first.
+static VkResult send_words(
+    LinuxGpuState *st, AppendBuffer *ab, uint32_t binding, const uint32_t *words, uint64_t len,
+    const uint64_t *edited, uint64_t edited_len
+) {
     VkDeviceSize bytes = (VkDeviceSize)len * sizeof(uint32_t);
-    if (len < ab->held || bytes > ab->buf.capacity) {
+    VkBool32 anew = len < ab->held || bytes > ab->buf.capacity;
+    if (anew || (edited_len > 0u && ab->held > 0u)) {
         VkResult r = st->pfn_wait_idle(st->device);
         if (r != VK_SUCCESS) return r;
-        ab->held = 0;
+        if (anew) ab->held = 0;
         if (bytes > ab->buf.capacity) {
             r = grow_mapped_buffer(st, &ab->buf, bytes);
             if (r != VK_SUCCESS) return r;
@@ -1276,6 +1280,13 @@ static VkResult append_words(LinuxGpuState *st, AppendBuffer *ab, uint32_t bindi
                 bind_buffer(st, &st->slots[i], binding, &ab->buf);
             }
         }
+    }
+    for (uint64_t i = 0; i + 1u < edited_len; i += 2u) {
+        uint64_t end = edited[i + 1u] < ab->held ? edited[i + 1u] : ab->held;
+        if (edited[i] >= end) continue;
+        size_t again = (size_t)(end - edited[i]) * sizeof(uint32_t);
+        memcpy((uint32_t *)ab->buf.mapped + edited[i], words + edited[i], again);
+        st->uploaded_bytes += again;
     }
     size_t run = (size_t)(len - ab->held) * sizeof(uint32_t);
     if (run > 0) memcpy((uint32_t *)ab->buf.mapped + ab->held, words + ab->held, run);
@@ -2632,13 +2643,15 @@ int32_t hling_resize(void *gpu, uint32_t width, uint32_t height) {
 int32_t hling_upload_outlines(void *gpu, const uint32_t *texels_ptr, uint64_t texels_len) {
     LinuxGpuState *st = (LinuxGpuState *)gpu;
     if (!st || !st->device) return -1;
-    return append_words(st, &st->outlines, 1, texels_ptr, texels_len);
+    return send_words(st, &st->outlines, 1, texels_ptr, texels_len, NULL, 0u);
 }
 
-int32_t hling_upload_images(void *gpu, const uint32_t *pixels_ptr, uint64_t pixels_len) {
+int32_t hling_upload_images(
+    void *gpu, const uint32_t *pixels_ptr, uint64_t pixels_len, const uint64_t *edited_ptr, uint64_t edited_len
+) {
     LinuxGpuState *st = (LinuxGpuState *)gpu;
     if (!st || !st->device) return -1;
-    return append_words(st, &st->images, 2, pixels_ptr, pixels_len);
+    return send_words(st, &st->images, 2, pixels_ptr, pixels_len, edited_ptr, edited_len);
 }
 
 uint64_t hling_uploaded_bytes(void *gpu) {

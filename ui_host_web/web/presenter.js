@@ -33,6 +33,17 @@ export class Region {
     this.changes.push([start, end]);
   }
 
+  // `runs` holds `(first, count)` pairs of records of `size` words, and `bytes` the records.
+  writeRuns(runs, bytes, size) {
+    const run = new DataView(runs.buffer, runs.byteOffset, runs.byteLength);
+    let from = 0;
+    for (let at = 0; at < runs.byteLength; at += 8) {
+      const end = from + run.getUint32(at + 4, true) * size * 4;
+      this.write(run.getUint32(at, true) * size, bytes.subarray(from, end));
+      from = end;
+    }
+  }
+
   // The changed ranges that are still part of the region, in words and in order.
   take() {
     const taken = [];
@@ -60,16 +71,9 @@ export class Scene {
     if (!frame.rendered) return;
     const { instances, outlines, images } = this;
     instances.resize(frame.instance_count * INSTANCE_WORDS);
-    const runs = frame.instance_runs_le;
-    const run = new DataView(runs.buffer, runs.byteOffset, runs.byteLength);
-    let from = 0;
-    for (let at = 0; at < runs.byteLength; at += 8) {
-      const bytes = run.getUint32(at + 4, true) * INSTANCE_WORDS * 4;
-      instances.write(run.getUint32(at, true) * INSTANCE_WORDS, frame.instances_le.subarray(from, from + bytes));
-      from += bytes;
-    }
+    instances.writeRuns(frame.instance_runs_le, frame.instances_le, INSTANCE_WORDS);
     outlines.write(frame.outlines_offset_words, frame.outlines_le);
-    images.write(frame.images_offset_words, frame.images_le);
+    images.writeRuns(frame.images_runs_le, frame.images_le, 1);
     this.view = {
       width: frame.width,
       height: frame.height,

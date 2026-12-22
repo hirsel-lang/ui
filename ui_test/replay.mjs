@@ -43,6 +43,21 @@ function patch(prev, bytes, words) {
   return next;
 }
 
+function patchRuns(prev, runs, bytes) {
+  const run = new DataView(runs.buffer, runs.byteOffset, runs.byteLength);
+  let next = prev, from = 0;
+  for (let at = 0; at < runs.byteLength; at += 8) {
+    const offset = run.getUint32(at, true) * 4, size = run.getUint32(at + 4, true) * 4;
+    if (offset > next.length) throw Error('Missing renderer asset update');
+    const grown = new Uint8Array(Math.max(next.length, offset + size));
+    grown.set(next);
+    grown.set(bytes.subarray(from, from + size), offset);
+    next = grown;
+    from += size;
+  }
+  return next;
+}
+
 export async function replayFactory(sdk, fontPaths) {
   const { load } = await import(pathToFileURL(resolve(sdk, 'index.js')));
   const wasm = await readFile(resolve(sdk, 'compute.wasm'));
@@ -71,7 +86,7 @@ export async function replayFactory(sdk, fontPaths) {
       if (capture && f.rendered) {
         frame = f;
         if (f.outlines_dirty) outlines = patch(outlines, f.outlines_le, f.outlines_offset_words);
-        if (f.images_dirty) images = patch(images, f.images_le, f.images_offset_words);
+        images = patchRuns(images, f.images_runs_le, f.images_le);
       }
       return f;
     };

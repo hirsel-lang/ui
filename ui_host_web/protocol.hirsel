@@ -77,8 +77,8 @@ pub type WebFrame: codec {
     outlines_dirty: bool,
     outlines_offset_words: u32,
     outlines_le: Bytes,
-    images_dirty: bool,
-    images_offset_words: u32,
+    // The image words that are new or changed, as `(first, count)` pairs and then the words.
+    images_runs_le: Bytes,
     images_le: Bytes,
     a11y_dirty: bool,
     a11y_root_id: u32,
@@ -111,6 +111,7 @@ pub type WebHostState {
     uploaded_outline_gen: u64,
     uploaded_outline_words: u64,
     uploaded_image_words: u64,
+    uploaded_image_version: u64,
     uploaded_a11y_update: u64,
     cursor: u32,
     title: String,
@@ -153,6 +154,7 @@ pub fn host_new(width: f32, height: f32, scale: f32, take title: String) -> WebH
         uploaded_outline_gen: 0u64,
         uploaded_outline_words: 0u64,
         uploaded_image_words: 0u64,
+        uploaded_image_version: 0u64,
         uploaded_a11y_update: 0u64,
         cursor: 0u32,
         title: take title,
@@ -180,6 +182,39 @@ pub fn pack_u32_le_range(words: List[u32], start: u64) -> Bytes {
     let mut out: Bytes = list.with_capacity(count * 4)
     for i in start .. n {
         list.put_word_le(mut out, words[i])
+    }
+    out
+}
+
+fn pack_changed_images(
+    mut host: WebHostState,
+    images: ui_core.image.ImageStore,
+    mut runs: Bytes,
+) -> Bytes {
+    let n = list.len(images.pixels)
+    if n < host.uploaded_image_words {
+        host.uploaded_image_words = 0
+    }
+    let held = host.uploaded_image_words
+    let mut ranges = ui_core.image.edits_since(images, host.uploaded_image_version, held)
+    if n > held {
+        list.push(mut ranges, (held, n))
+    }
+    host.uploaded_image_words = n
+    host.uploaded_image_version = images.version
+    let mut count: u64 = 0
+    for (start, end) in ranges {
+        put_run(mut runs, start, end - start)
+        count += end - start
+    }
+    if count == 0 {
+        return list.new()
+    }
+    let mut out: Bytes = list.with_capacity(count * 4)
+    for (start, end) in ranges {
+        for i in start .. end {
+            list.put_word_le(mut out, images.pixels[i])
+        }
     }
     out
 }
@@ -411,7 +446,7 @@ fn pack_changed_instances(
             }
         }
         if same {
-            put_run(mut runs, first, at)
+            put_instances(mut runs, first, at)
             first = at + size
         } else {
             for i in at .. at + size {
@@ -420,17 +455,21 @@ fn pack_changed_instances(
         }
         at += size
     }
-    put_run(mut runs, first, n)
+    put_instances(mut runs, first, n)
 }
 
-fn put_run(mut runs: Bytes, start: u64, end: u64) {
+fn put_instances(mut runs: Bytes, start: u64, end: u64) {
     if end > start {
         let size = ui_core.scene.INSTANCE_WORDS
-        let first: u32 = int.narrow(start / size)
-        let count: u32 = int.narrow((end - start) / size)
-        list.put_word_le(mut runs, first)
-        list.put_word_le(mut runs, count)
+        put_run(mut runs, start / size, (end - start) / size)
     }
+}
+
+fn put_run(mut runs: Bytes, first: u64, count: u64) {
+    let first32: u32 = int.narrow(first)
+    let count32: u32 = int.narrow(count)
+    list.put_word_le(mut runs, first32)
+    list.put_word_le(mut runs, count32)
 }
 
 // Why `frame` cannot reach the page, or None when it can. The runtime refuses a frame over the
@@ -463,8 +502,7 @@ pub fn build_frame[Msg](
     let mut outlines_dirty = false
     let mut outlines_offset_words: u32 = 0
     let mut outlines_le: Bytes = list.new()
-    let mut images_dirty = false
-    let mut images_offset_words: u32 = 0
+    let mut images_runs_le: Bytes = list.new()
     let mut images_le: Bytes = list.new()
     let mut a11y_dirty = false
     let mut a11y_root_id: u32 = 0
@@ -497,18 +535,7 @@ pub fn build_frame[Msg](
             host.uploaded_outline_words = out_words
         }
 
-        let img_words = list.len(rr.images.pixels)
-        if img_words != host.uploaded_image_words {
-            images_dirty = true
-            let start = if img_words >= host.uploaded_image_words {
-                host.uploaded_image_words
-            } else {
-                0u64
-            }
-            images_offset_words = int.narrow(start)
-            images_le = pack_u32_le_range(rr.images.pixels, start)
-            host.uploaded_image_words = img_words
-        }
+        images_le = pack_changed_images(mut host, rr.images, mut images_runs_le)
     }
 
     let _ = ui_core.root.sync_a11y(mut rr)
@@ -555,8 +582,7 @@ pub fn build_frame[Msg](
         outlines_dirty: outlines_dirty,
         outlines_offset_words: outlines_offset_words,
         outlines_le: take outlines_le,
-        images_dirty: images_dirty,
-        images_offset_words: images_offset_words,
+        images_runs_le: take images_runs_le,
         images_le: take images_le,
         a11y_dirty: a11y_dirty,
         a11y_root_id: a11y_root_id,

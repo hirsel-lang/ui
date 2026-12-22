@@ -91,6 +91,7 @@ pub opaque resource type LinuxWindow {
     shown_buf: List[u64],
     // The last frame did not reach the compositor.
     unshown: bool,
+    sent_images: u64,
     focused: bool,
     chrome: ui_core.window.WindowChrome,
     should_close: bool,
@@ -225,6 +226,7 @@ pub fn open_window(
         hears: meta[4] != 0,
         shown_buf: take shown_buf,
         unshown: false,
+        sent_images: 0,
         focused: true,
         chrome: ui_core.window.chrome_default(),
         should_close: false,
@@ -244,6 +246,7 @@ pub fn open_window(
                     gc,
                     take wh,
                     take gh,
+                    _,
                     _,
                     _,
                     _,
@@ -1090,7 +1093,7 @@ pub fn present_root[Msg](
     if outlines != 0 {
         return Error(FrameSubmitFailed(outlines))
     }
-    let images = gpu_native.upload_images(w.gpu_cap, w.gpu, rr.images.pixels)
+    let images = send_images(w.gpu_cap, w.gpu, rr.images, mut w.sent_images)
     if images != 0 {
         return Error(FrameSubmitFailed(images))
     }
@@ -1155,8 +1158,30 @@ pub opaque resource type Offscreen {
     gpu: foreign.Ptr[LinuxGpuHandle],
     width: u32,
     height: u32,
+    sent_images: u64,
 } drop(w) {
     gpu_native.destroy(w.cap, take w.gpu)
+}
+
+fn send_images(
+    cap: Foreign[LinuxGpu],
+    gpu: foreign.Ptr[LinuxGpuHandle],
+    images: ui_core.image.ImageStore,
+    mut sent: u64,
+) -> i32 {
+    let mut edited: List[u64] = list.new()
+    if images.version != sent {
+        let held = list.len(images.pixels)
+        for (start, end) in ui_core.image.edits_since(images, sent, held) {
+            list.push(mut edited, start)
+            list.push(mut edited, end)
+        }
+    }
+    let rc = gpu_native.upload_images(cap, gpu, images.pixels, edited)
+    if rc == 0 {
+        sent = images.version
+    }
+    rc
 }
 
 // `width` and `height` are in pixels. The shaders are as for `open_window`.
@@ -1171,9 +1196,9 @@ pub fn open_offscreen(
         return Error(GpuInitFailed)
     }
     let _ = gpu_native.resize(cap, gpu, width, height)
-    match Offscreen(cap: cap, gpu: take gpu, width: width, height: height) {
+    match Offscreen(cap: cap, gpu: take gpu, width: width, height: height, sent_images: 0) {
         Ok(take w) => Ok(take w),
-        Error((_, (_, take lost, _, _))) => {
+        Error((_, (_, take lost, _, _, _))) => {
             gpu_native.destroy(cap, take lost)
             Error(GpuInitFailed)
         },
@@ -1188,7 +1213,7 @@ pub fn submit[Msg](
 ) -> Result[(), HostError] waits {
     for rc in [
         gpu_native.upload_outlines(w.cap, w.gpu, rr.fonts.outlines.texels),
-        gpu_native.upload_images(w.cap, w.gpu, rr.images.pixels),
+        send_images(w.cap, w.gpu, rr.images, mut w.sent_images),
     ] {
         if rc != 0 {
             return Error(FrameSubmitFailed(rc))

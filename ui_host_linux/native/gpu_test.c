@@ -332,7 +332,7 @@ static void losses_end_in_a_whole_frame(void) {
         int32_t rc;
         do {
             CHECK(hling_upload_outlines(st, store, 5000u) == 0);
-            CHECK(hling_upload_images(st, store + 5000u, 5000u) == 0);
+            CHECK(hling_upload_images(st, store + 5000u, 5000u, NULL, 0u) == 0);
             uint32_t slot = st->frame_slot;
             rc = show(st, len);
             CHECK(rc != HLING_SHOWN || holds(&st->slots[slot], scene, len) || tries > 0u);
@@ -341,6 +341,15 @@ static void losses_end_in_a_whole_frame(void) {
         CHECK(rc == HLING_SHOWN && tries <= 1u);
         CHECK(memcmp(st->outlines.buf.mapped, store, 5000u * 4u) == 0);
         CHECK(memcmp(st->images.buf.mapped, store + 5000u, 5000u * 4u) == 0);
+        // Words written over go again by themselves, and those past what was sent only once.
+        uint64_t sent = hling_uploaded_bytes(st);
+        const uint64_t edited[] = { 10u, 12u, 4000u, 5003u };
+        for (uint32_t k = 0; k < 4u; k += 2u) {
+            for (uint64_t at = edited[k]; at < edited[k + 1u]; at++) store[5000u + at] ^= 0xFFu;
+        }
+        CHECK(hling_upload_images(st, store + 5000u, 5003u, edited, 4u) == 0);
+        CHECK(memcmp(st->images.buf.mapped, store + 5000u, 5003u * 4u) == 0);
+        CHECK(hling_uploaded_bytes(st) - sent == (2u + 1003u) * 4u);
         for (uint32_t k = 0; k < 3u; k++) CHECK(show(st, len) == HLING_SHOWN);
         picture(st, len, got);
         CHECK(memcmp(want, got, sizeof(want)) == 0);
