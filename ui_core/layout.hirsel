@@ -142,7 +142,9 @@ fn lines_fit[Msg](
         Some(w) => Some(w + snap_room(t, idx)),
         None => None,
     }
-    if vis.ellipsis || !ui_text.text.still_fits(fonts, lay, max) {
+    // A label cut to a width is not the lines of its text.
+    if vis.ellipsis && !ui_text.text.is_unwrapped(lay)
+        || !ui_text.text.still_fits(fonts, lay, max) {
         return false
     }
     if t.links[idx].kind != KindTextInput {
@@ -735,6 +737,28 @@ fn measure_node_uncached[Msg](
 // Elide after flex layout, when sibling icons, badges and controls have taken
 // their actual space. Only replace the shaped run, never the source text.
 // A ligature or combining sequence may cover more than one Unicode scalar.
+// Says whether the label the node has is what `fit_label` gives for `w`. One that was cut is
+// kept for its own width only: how the last letters kern can cut it elsewhere for another.
+fn label_fits[Msg](
+    t: arena.RetainedTree[Msg],
+    fonts: ui_text.text.FontRegistry,
+    idx: u64,
+    w: f32,
+) -> bool noalloc {
+    let Some(lay) = t.text_layouts[idx] else {
+        return false
+    }
+    if ui_text.text.is_unwrapped(lay) {
+        ui_text.text.still_fits(fonts, lay, None)
+            && float.le(lay.width, w)
+            && list.len(lay.lines) <= 1
+    } else {
+        float.eq(lay.limit, w) && ui_text.text.still_fits(fonts, lay, Some(w))
+    }
+}
+
+// The text on one line of `w`, with a mark where it had to be cut. What was cut has `w` as its
+// limit.
 fn fit_label(
     mut fonts: ui_text.text.FontRegistry,
     text: String,
@@ -745,9 +769,11 @@ fn fit_label(
     if float.le(full.width, w) && list.len(full.lines) <= 1 {
         return take full
     }
-    let mark = ui_text.text.layout_text(mut fonts, "…", vis.font_id, vis.font_size, 0, None)
+    let mut mark = ui_text.text.layout_text(mut fonts, "…", vis.font_id, vis.font_size, 0, None)
     if float.gt(mark.width, w) {
-        return ui_text.text.layout_text(mut fonts, "", vis.font_id, vis.font_size, 0, None)
+        let mut none = ui_text.text.layout_text(mut fonts, "", vis.font_id, vis.font_size, 0, None)
+        none.limit = w
+        return take none
     }
     let mut cut = option.unwrap_or(std.string.find(text, 0, "\n"), string.byte_len(text))
     // Width by byte, not by glyph: the glyphs stand in the order they show.
@@ -770,12 +796,21 @@ fn fit_label(
     while cut > 0 {
         let mut shown = string.from(string.slice(text, 0, cut))
         string.push(mut shown, "…")
-        let line = ui_text.text.layout_text(mut fonts, shown, vis.font_id, vis.font_size, 0, None)
+        let mut line = ui_text.text.layout_text(
+            mut fonts,
+            shown,
+            vis.font_id,
+            vis.font_size,
+            0,
+            None,
+        )
         if float.le(line.width, w) {
+            line.limit = w
             return take line
         }
         cut = ui_text.grapheme.prev_boundary(text, cut)
     }
+    mark.limit = w
     take mark
 }
 
@@ -833,6 +868,9 @@ pub fn layout_node[Msg](
             Some(inner_w)
         }
         if vis.ellipsis {
+            if label_fits(t, fonts, idx, inner_w) {
+                return laid_out
+            }
             let full = placed_text(mut t, mut fonts, idx, None)
             let mut lay = fit_label(mut fonts, t.texts[idx], vis, inner_w, take full)
             if float.gt(vis.line_height, 0.0f32) {
