@@ -310,9 +310,8 @@ pub type RenderRoot[Msg] {
     // same slot is a different node.
     focused_gen: u32,
     hitboxes: List[Hitbox],
-    // The hitboxes of the compose pass before, and the scale it was made at.
+    // The hitboxes of the compose pass before.
     last_hitboxes: List[Hitbox],
-    composed_scale: f32,
     hover_hitbox_count: u64,
     // Index in `hitboxes` of the one `hovered_node` was found at.
     hovered_hit: u64,
@@ -457,7 +456,6 @@ pub fn root_new[Msg](width: f32, height: f32, scale_factor: f32) -> RenderRoot[M
         focused_gen: 0u32,
         hitboxes: take hitboxes,
         last_hitboxes: take last_hitboxes,
-        composed_scale: 0.0,
         hover_hitbox_count: 0,
         hovered_hit: 0,
         top_layers: list.new(),
@@ -920,28 +918,6 @@ pub fn set_ime_rect[Msg](mut rr: RenderRoot[Msg], r: geom.Rect) {
 // Fixed-point rewrite passes (Masonry pass system + GPUI prepaint hit-test)
 // ============================================================================
 
-fn update_focusable_pass[Msg](mut t: arena.RetainedTree[Msg], id: u32) -> bool noalloc {
-    if id == arena.NONE_NODE {
-        return false
-    }
-    let idx: u64 = int.widen(id)
-    if t.flags[idx].stashed || t.flags[idx].disabled {
-        t.focus_meta[idx].descendant_focusable = false
-        return false
-    }
-    let mut any = t.focus_meta[idx].focusable
-    let mut ch = t.links[idx].first_child
-    while ch != arena.NONE_NODE {
-        let next = t.links[int.widen(ch)].next_sibling
-        if update_focusable_pass(mut t, ch) {
-            any = true
-        }
-        ch = next
-    }
-    t.focus_meta[idx].descendant_focusable = any
-    any
-}
-
 // No scroll view around a node: it is above every sticky margin.
 const NO_PORT: f32 = -1.0e30
 
@@ -1035,6 +1011,9 @@ fn place[Msg](
     let idx: u64 = int.widen(id)
     let lr = t.local_rects[idx]
     let st = t.styles[idx]
+    if st.thumb_of == 0 && float.eq(st.offset_x, 0.0f32) && float.eq(st.offset_y, 0.0f32) {
+        return geom.pt(ox + lr.x, oy + lr.y)
+    }
     let (slid_x, slid_y) = if st.thumb_of != 0 {
         thumb_shift(t, id)
     } else {
@@ -1062,12 +1041,50 @@ fn same_f32(a: f32, b: f32) -> bool noalloc {
     float.to_bits32(a) == float.to_bits32(b)
 }
 
+// Moves a node that shows nothing to (`x`, `y`), and all it holds with it.
+fn carry[Msg](mut t: arena.RetainedTree[Msg], scale: f32, id: u32, x: f32, y: f32) noalloc {
+    let idx: u64 = int.widen(id)
+    let lr = t.local_rects[idx]
+    t.window_rects[idx] = geom.rect(x, y, lr.w, lr.h)
+    t.bounding_boxes[idx] = geom.rect_zero()
+    let mut ch = t.links[idx].first_child
+    if ch == arena.NONE_NODE {
+        return
+    }
+    let (dx, dy) = if t.links[idx].kind == KindScroll {
+        scroll_shift(t, idx, scale)
+    } else {
+        (0.0f32, 0.0f32)
+    }
+    while ch != arena.NONE_NODE {
+        if !t.flags[int.widen(ch)].stashed {
+            let at = place(t, ch, scale, x + dx, y + dy)
+            carry(mut t, scale, ch, at.x, at.y)
+        }
+        ch = t.links[int.widen(ch)].next_sibling
+    }
+}
+
+fn reached(reach: geom.Rect, wr: geom.Rect) -> geom.Rect noalloc {
+    geom.rect(wr.x + reach.x, wr.y + reach.y, reach.w, reach.h)
+}
+
+// Says whether `clip` cuts off all of a node at `wr` that reaches as far as `reach`. A pixel is
+// left for what adding up places rounds off.
+fn out_of_sight(reach: geom.Rect, wr: geom.Rect, clip: geom.Rect) -> bool noalloc {
+    !geom.rects_meet(
+        geom.rect(wr.x + reach.x - 1.0, wr.y + reach.y - 1.0, reach.w + 2.0, reach.h + 2.0),
+        clip,
+    )
+}
+
 // Compose pass: recomputes window_rects, clipped BVH bounding_boxes, and collects hitboxes
 // WITHOUT marking dirty_paint (so scrolling/transform animation skips widget repaint!).
 // A scroll and an `Offset` move by whole device pixels, whatever fraction their value has:
 // what was painted before the move is then what would be painted after it, text included.
 // Nothing changed in a subtree without a `needs_compose`, so one that is given the place, clip
-// and port it had is as it was, and its hitboxes are copied from `was`.
+// and port it had is as it was, and its hitboxes are copied from `was`. One that ends up out of
+// sight has none, whatever it had, and is only moved.
 fn compose_pass[Msg](
     mut t: arena.RetainedTree[Msg],
     was: List[Hitbox],
@@ -1101,10 +1118,11 @@ fn compose_pass[Msg](
     let had = t.composed[idx]
     let known = inside.was != NO_HITS && had.parent == inside.parent
     let hit_from = list.len(hitboxes)
-    if known
-        && !had.loose
+    let settled = !had.loose
         && !std.bitset.get(t.needs_compose, idx)
         && !std.bitset.get(t.dirty_compose, idx)
+    if known
+        && settled
         && geom.rect_eq(t.window_rects[idx], wr)
         && geom.clip_eq(had.clip, clip)
         && same_f32(had.port_top, port_top) {
@@ -1112,6 +1130,23 @@ fn compose_pass[Msg](
         list.append(mut hitboxes, list.slice(was, from, from + int.widen(had.hits)))
         t.composed[idx].hits_at = int.narrow(hit_from - inside.now)
         return (t.bounding_boxes[idx], 0)
+    }
+    if settled && !had.sticks && out_of_sight(had.reach, wr, clip.rect) {
+        carry(mut t, scale, id, wr.x, wr.y)
+        t.composed[
+            idx
+        ] = arena.Composed(
+            parent: inside.parent,
+            port_top: port_top,
+            clip: clip,
+            hits_at: int.narrow(hit_from - inside.now),
+            hits: 0,
+            loose: false,
+            sticks: false,
+            cut: true,
+            reach: had.reach,
+        )
+        return (geom.rect_zero(), 0)
     }
     let within = Inside(
         parent: id,
@@ -1124,12 +1159,16 @@ fn compose_pass[Msg](
     )
     let st = t.styles[idx]
     let mut loose = st.thumb_of != 0
+    let mut sticks = false
+    let mut reach = wr
     t.window_rects[idx] = wr
     std.bitset.clear(mut t.dirty_compose, idx)
     std.bitset.clear(mut t.needs_compose, idx)
 
-    let vis_rect = geom.rect_intersect(wr, clip.rect)
-    if !geom.rect_is_empty(vis_rect) {
+    let mut bbox = geom.rect_intersect(wr, clip.rect)
+    if geom.rect_is_empty(bbox) {
+        bbox = geom.rect_zero()
+    } else {
         // Expand only a visible node's own hitbox. Children, paint and clipping
         // still follow the measured rectangle, including inside scroll views.
         let extra = st.hit_slop
@@ -1145,7 +1184,8 @@ fn compose_pass[Msg](
         )
     }
 
-    let child_clip = if arena.clips(t, idx) {
+    let clips = arena.clips(t, idx)
+    let child_clip = if clips {
         geom.clip_intersect(clip, arena.clip_of(t, idx, wr, arena.shown_edge(t, idx)))
     } else {
         clip
@@ -1171,7 +1211,6 @@ fn compose_pass[Msg](
         (0.0f32, 0.0f32)
     }
 
-    let mut bbox = vis_rect
     let mut visited: u64 = 1
     let mut sticky = arena.NONE_NODE
     let mut ch = t.links[idx].first_child
@@ -1181,6 +1220,7 @@ fn compose_pass[Msg](
             list.push(mut deferred, ch)
             loose = true
         } else if t.styles[int.widen(ch)].sticky {
+            sticks = true
             // Over its siblings, so after them.
             if sticky == arena.NONE_NODE {
                 sticky = ch
@@ -1202,7 +1242,12 @@ fn compose_pass[Msg](
                 child_port,
                 child_clip,
             )
-            loose = loose || t.composed[int.widen(ch)].loose
+            let got = t.composed[int.widen(ch)]
+            loose = loose || got.loose
+            sticks = sticks || got.sticks
+            if !clips {
+                reach = geom.rect_union(reach, reached(got.reach, t.window_rects[int.widen(ch)]))
+            }
             bbox = geom.rect_union(bbox, cb)
             visited += cnt
         }
@@ -1247,7 +1292,9 @@ fn compose_pass[Msg](
         hits_at: int.narrow(hit_from - inside.now),
         hits: int.narrow(list.len(hitboxes) - hit_from),
         loose: loose,
+        sticks: sticks,
         cut: st.hit_behavior == HitNone,
+        reach: geom.rect(reach.x - wr.x, reach.y - wr.y, reach.w, reach.h),
     )
     t.bounding_boxes[idx] = bbox
     (bbox, visited)
@@ -1699,7 +1746,6 @@ pub fn run_rewrite_passes[Msg](mut rr: RenderRoot[Msg]) {
             break
         }
         rr.stats.rewrite_rounds += 1
-        let _ = update_focusable_pass(mut rr.tree, root_id)
 
         if need_lay {
             rr.tree.layout_pass += 1
@@ -1721,17 +1767,7 @@ pub fn run_rewrite_passes[Msg](mut rr: RenderRoot[Msg]) {
             rr.last_hitboxes = replace(mut rr.hitboxes, take spare)
             list.clear(mut rr.hitboxes)
             list.clear(mut rr.deferred)
-            // Places are rounded to the pixels of a scale.
-            let top = Inside(
-                parent: arena.NONE_NODE,
-                now: 0,
-                was: if same_f32(rr.composed_scale, rr.scale_factor) {
-                    0
-                } else {
-                    NO_HITS
-                },
-            )
-            rr.composed_scale = rr.scale_factor
+            let top = Inside(parent: arena.NONE_NODE, now: 0, was: 0)
             let (
                 _,
                 cnt,
@@ -3773,7 +3809,7 @@ fn collect_focusables[Msg](t: arena.RetainedTree[Msg], id: u32, mut out: List[u3
         return
     }
     let idx: u64 = int.widen(id)
-    if !t.focus_meta[idx].descendant_focusable {
+    if t.flags[idx].stashed || t.flags[idx].disabled {
         return
     }
     if t.focus_meta[idx].focusable {

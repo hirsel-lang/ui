@@ -108,6 +108,8 @@ pub type WebHostState {
     height: f32,
     scale: f32,
     sent_instances: List[u32],
+    // The frame of the root they are from.
+    sent_frame: u64,
     uploaded_outline_gen: u64,
     uploaded_outline_words: u64,
     uploaded_image_words: u64,
@@ -151,6 +153,7 @@ pub fn host_new(width: f32, height: f32, scale: f32, take title: String) -> WebH
         height: h,
         scale: sc,
         sent_instances: list.new(),
+        sent_frame: 0,
         uploaded_outline_gen: 0u64,
         uploaded_outline_words: 0u64,
         uploaded_image_words: 0u64,
@@ -420,21 +423,34 @@ pub fn handle_host_signal[Msg](
     }
 }
 
-// The runs of records in `words` that differ from `sent`, which becomes a copy of `words`.
+// The runs of records in `words` that differ from `sent`, which becomes a copy of `words`. Those
+// in `kept` are known to be the same.
 fn pack_changed_instances(
     mut sent: List[u32],
     words: List[u32],
+    kept: List[(u32, u32)],
     mut runs: Bytes,
     mut records: Bytes,
 ) {
     let size = ui_core.scene.INSTANCE_WORDS
     let n = list.len(words)
+    let mut next: u64 = 0
     while list.len(sent) > n {
         let _ = list.pop(mut sent)
     }
     let mut first: u64 = 0
     let mut at: u64 = 0
     while at < n {
+        if next < list.len(kept) {
+            let (from, end) = kept[next]
+            if at == int.widen(from) * size {
+                put_instances(mut runs, first, at)
+                at = int.widen(end) * size
+                first = at
+                next += 1
+                continue
+            }
+        }
         let known = at < list.len(sent)
         let mut same = known
         for i in at .. at + size {
@@ -513,12 +529,20 @@ pub fn build_frame[Msg](
     if rendered {
         ui_core.root.redraw(mut rr)
         instance_count = ui_core.scene.scene_instance_count(rr.scene)
+        // They are kept from the frame before, which is what was sent unless one was drawn since.
+        let none: List[(u32, u32)] = list.new()
         pack_changed_instances(
             mut host.sent_instances,
             rr.scene.words,
+            if host.sent_frame + 1 == rr.frames {
+                rr.scene.kept
+            } else {
+                none
+            },
             mut instance_runs_le,
             mut instances_le,
         )
+        host.sent_frame = rr.frames
 
         let gen = rr.fonts.outlines.generation
         let out_words = list.len(rr.fonts.outlines.texels)

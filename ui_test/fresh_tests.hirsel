@@ -486,6 +486,212 @@ fn regions_that_move_nest_and_repeat_are_the_view_built_from_nothing() -> Result
     Ok(())
 }
 
+// Sections taller than the scroll view, of cards that hold what shows, moves or is pressed apart
+// from its card. `order` is the cards of each section, `tall` the one that is taller.
+type Deck {
+    order: List[u64],
+    tall: u64,
+    faded: u64,
+    shift: u64,
+}
+
+const CARDS: u64 = 12
+
+fn card(d: Deck, s: u64, i: u64) -> ui_core.vnode.Element[Cmd] {
+    let key = s * CARDS + i
+    let mut lines: List[ui_core.vnode.Element[Cmd]] = list.new()
+    for l in 0u64 .. 4 {
+        list.push(
+            mut lines,
+            ui_core.vnode.clickable(
+                ui_core.vnode.key_indexed("deck line", key * 4 + l),
+                [H(12.0), Bg(shade(l))],
+                [Bg(shade(l + 1))],
+                Press(1000 + key * 4 + l),
+                [ui_core.vnode.text_v("\(l)", [FontSize(8.0)])],
+            ),
+        )
+    }
+    let room = if key == d.tall {
+        60.0f32
+    } else {
+        34.0f32
+    }
+    ui_core.vnode.keyed_box(
+        ui_core.vnode.key_indexed("card", key),
+        [Row, Gap(4.0), H(room), Bg(shade(key))],
+        [
+            // Reaches out of its card, by what it draws and by where it is hit.
+            ui_core.vnode.clickable(
+                ui_core.vnode.key_indexed("tab", key),
+                [
+                    W(20.0),
+                    H(10.0),
+                    Offset(x: px(d.shift) * 3.0, y: 0.0 - px(d.shift) * 14.0),
+                    HitSlop(x: 3.0, y: 5.0),
+                ],
+                [Bg(shade(key + 1))],
+                Press(2000 + key),
+                [],
+            ),
+            ui_core.vnode.keyed_box(
+                ui_core.vnode.key_indexed("fade", key),
+                [
+                    W(24.0),
+                    H(20.0),
+                    Bg(shade(key + 2)),
+                    Opacity(
+                        if key % 5 == d.faded {
+                            0.5
+                        } else {
+                            1.0
+                        },
+                    ),
+                ],
+                [ui_core.vnode.text_v("\(key)", [FontSize(9.0)])],
+            ),
+            ui_core.vnode.keyed_box(
+                ui_core.vnode.key_indexed("still", key),
+                [W(20.0), H(20.0), NoPointer],
+                [
+                    ui_core.vnode.clickable(
+                        ui_core.vnode.key_indexed("under", key),
+                        [W(10.0), H(10.0)],
+                        [],
+                        Press(3000 + key),
+                        [],
+                    ),
+                ],
+            ),
+            ui_core.vnode.scroll_free(
+                ui_core.vnode.key_indexed("inner", key),
+                [W(60.0), H(26.0)],
+                ui_core.vnode.col([AlignItems(AlignStretch)], take lines),
+            ),
+        ],
+    )
+}
+
+fn deck(d: Deck) -> ui_core.vnode.Element[Cmd] {
+    let mut sections: List[ui_core.vnode.Element[Cmd]] = list.new()
+    for s in 0u64 .. 3 {
+        let mut held: List[
+            ui_core.vnode.Element[Cmd],
+        ] = [
+            ui_core.vnode.keyed_box(
+                ui_core.vnode.key_indexed("deck head", s),
+                [H(16.0), Bg(shade(s + 1)), StickyTop(2.0)],
+                [ui_core.vnode.text_v("Part \(s)", [FontSize(10.0)])],
+            ),
+        ]
+        for i in d.order {
+            list.push(mut held, card(d, s, i))
+        }
+        list.push(
+            mut sections,
+            ui_core.vnode.keyed_box(
+                ui_core.vnode.key_indexed("section", s),
+                [Col, Gap(2.0), AlignItems(AlignStretch)],
+                take held,
+            ),
+        )
+    }
+    ui_core.vnode.col(
+        [W(260.0), H(130.0), Pad(5.0)],
+        [
+            ui_core.vnode.scroll_free(
+                part("deck"),
+                [W(200.0), H(110.0), Radius(8.0)],
+                ui_core.vnode.col([AlignItems(AlignStretch)], take sections),
+            ),
+        ],
+    )
+}
+
+// Returns how many scrolls composed less than half of the view.
+fn scrolled_decks_match(from: u64, steps: u64) -> u64 {
+    let mut short: u64 = 0
+    let mut seed = from
+    let mut d = Deck(order: list.new(), tall: 0, faded: 0, shift: 0)
+    for i in 0 .. CARDS {
+        list.push(mut d.order, i)
+    }
+    let mut kept = root()
+    ui_core.root.set_view(mut kept, deck(d))
+    ui_core.root.redraw(mut kept)
+    for step in 0 .. steps {
+        let port = ui_core.root.node_of_key(kept, part("deck"))
+        let what = next(mut seed, 9)
+        let composed = kept.stats.compose_nodes
+        match what {
+            // Cards change places, and one grows, moves its tab or fades, mostly out of sight.
+            0 => {
+                let i = next(mut seed, CARDS)
+                let was = d.order[i]
+                let j = next(mut seed, CARDS)
+                d.order[i] = d.order[j]
+                d.order[j] = was
+                ui_core.root.set_view(mut kept, deck(d))
+            },
+            1 => {
+                d.tall = next(mut seed, CARDS * 3)
+                d.shift = next(mut seed, 3)
+                ui_core.root.set_view(mut kept, deck(d))
+            },
+            2 => {
+                d.faded = next(mut seed, 5)
+                ui_core.root.set_view(mut kept, deck(d))
+            },
+            // The lines inside a card, seen or not.
+            3 => {
+                let key = ui_core.vnode.key_indexed("inner", next(mut seed, CARDS * 3))
+                let inner = ui_core.root.node_of_key(kept, key)
+                ui_core.root.set_scroll(mut kept, inner, 0.0, px(next(mut seed, 23)))
+            },
+            4 => {
+                ui_core.root.handle_pointer_event(
+                    mut kept,
+                    PointerMove(x: px(next(mut seed, 260)), y: px(next(mut seed, 130))),
+                )
+            },
+            // A little way, and to anywhere.
+            5 | 6 | 7 => {
+                let at = kept.tree.scrolls[int.widen(port)].offset_y
+                let to = at + px(next(mut seed, 90)) - 45.0
+                ui_core.root.set_scroll(mut kept, port, 0.0, to)
+            },
+            _ => {
+                ui_core.root.set_scroll(mut kept, port, 0.0, px(next(mut seed, 1300)))
+            },
+        }
+        let cost = kept.stats.compose_nodes - composed
+        if what > 4 && cost > 0 && cost * 2 < list.len(kept.tree.links) {
+            short += 1
+        }
+        asked_frame(mut kept, "seed \(from) step \(step) after \(what)")
+        let mut anew = root()
+        ui_core.root.set_view(mut anew, deck(d))
+        fresh.follow(kept, mut anew)
+        if let Some(apart) = fresh.drift(mut kept, mut anew, 5.0, same_cmd) {
+            let how = fresh.describe(apart)
+            fail("seed \(from) step \(step) after \(what): \(how)")
+        }
+    }
+    short
+}
+
+// What is scrolled out of sight is only moved. It must be whole when it is seen again, after any
+// changes it went through meanwhile.
+@test
+fn what_a_scroll_brings_back_is_the_view_built_from_nothing() -> Result[(), ()] {
+    let mut short: u64 = 0
+    for seed in 1u64 .. 7 {
+        short += scrolled_decks_match(seed * 15485863, 30)
+    }
+    assert(short > 50)
+    Ok(())
+}
+
 const LINES: u64 = 200
 
 fn inbox() -> ui_core.vnode.Element[Cmd] {

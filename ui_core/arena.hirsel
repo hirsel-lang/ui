@@ -110,7 +110,6 @@ pub type FocusMeta {
     focusable: bool,
     tab_index: i32,
     context_tag: u64,
-    descendant_focusable: bool,
 }
 
 pub type NodeFlags {
@@ -141,8 +140,12 @@ pub type Composed {
     hits: u32,
     // Something it holds stands where a node outside it says, or is composed after the tree.
     loose: bool,
-    // The hitboxes of what it holds were dropped.
+    // It holds a node that sticks to the top of the scroll view around it.
+    sticks: bool,
+    // What it holds has no hitboxes to copy: they were dropped, or it was only moved.
     cut: bool,
+    // Around the node and all it shows, counted from the node's corner.
+    reach: geom.Rect,
 }
 
 pub type RetainedTree[Msg] {
@@ -237,7 +240,9 @@ pub fn composed_none() -> Composed noalloc {
         hits_at: 0,
         hits: 0,
         loose: true,
+        sticks: true,
         cut: true,
+        reach: geom.rect_zero(),
     )
 }
 
@@ -433,14 +438,7 @@ pub fn alloc_node[Msg](mut t: RetainedTree[Msg], kind: NodeKind, key: u64, paren
         t.dismisses[idx] = None
         t.overlay_limits[idx] = geom.size(0.0, 0.0)
         t.overlay_naturals[idx] = geom.size(0.0, 0.0)
-        t.focus_meta[
-            idx
-        ] = FocusMeta(
-            focusable: false,
-            tab_index: 0,
-            context_tag: 0u64,
-            descendant_focusable: false,
-        )
+        t.focus_meta[idx] = FocusMeta(focusable: false, tab_index: 0, context_tag: 0u64)
         t.flags[
             idx
         ] = NodeFlags(
@@ -515,10 +513,7 @@ pub fn alloc_node[Msg](mut t: RetainedTree[Msg], kind: NodeKind, key: u64, paren
     list.push(mut t.dismisses, None)
     list.push(mut t.overlay_limits, geom.size(0.0, 0.0))
     list.push(mut t.overlay_naturals, geom.size(0.0, 0.0))
-    list.push(
-        mut t.focus_meta,
-        FocusMeta(focusable: false, tab_index: 0, context_tag: 0u64, descendant_focusable: false),
-    )
+    list.push(mut t.focus_meta, FocusMeta(focusable: false, tab_index: 0, context_tag: 0u64))
     list.push(
         mut t.flags,
         NodeFlags(hovered: false, active: false, focused: false, disabled: false, stashed: false),
@@ -863,6 +858,7 @@ pub fn mark_rescaled[Msg](mut t: RetainedTree[Msg]) noalloc {
     for idx in 0 .. list.len(t.links) {
         if t.links[idx].alive {
             std.bitset.set(mut t.needs_layout, idx)
+            std.bitset.set(mut t.needs_compose, idx)
         }
     }
 }

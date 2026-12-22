@@ -314,3 +314,65 @@ fn the_page_has_the_whole_scene_from_changes_alone() -> Result[(), ()] {
     assert(one.instance_count > 20 && list.len(one.instances_le) == 128)
     Ok(())
 }
+
+fn listed(colors: List[u32]) -> ui_core.vnode.Element[u32] {
+    let mut rows: List[ui_core.vnode.Element[u32]] = list.new()
+    for c in colors {
+        list.push(
+            mut rows,
+            ui_core.vnode.col([W(90.0f32), H(10.0f32), Bg(ui_core.geom.hex(c))], []),
+        )
+    }
+    ui_core.vnode.row(
+        [W(200.0f32), H(100.0f32)],
+        [
+            ui_core.vnode.scroll_free(
+                1u64,
+                [W(100.0f32), H(100.0f32)],
+                ui_core.vnode.col([], take rows),
+            ),
+            ui_core.vnode.col([W(50.0f32), H(50.0f32), Bg(ui_core.geom.hex(0x445566))], []),
+        ],
+    )
+}
+
+// A scroll within what the page holds sends the one record that says how far the content went.
+// The root may have drawn a frame the page never got, and what changed in it is still due.
+@test
+fn a_scroll_sends_one_record_and_a_frame_not_sent_is_made_up_for() -> Result[(), ()] {
+    let mut host = protocol.host_new(200.0, 100.0, 1.0, "Test")
+    let mut rr: ui_core.root.RenderRoot[u32] = ui_core.root.root_checked(200.0f32, 100.0f32, 1.0f32)
+    let bg = ui_core.geom.hex(0x0D0F16)
+    let mut colors: List[u32] = std.list.filled(100, 0x808080u32)
+    let mut page: List[u32] = list.new()
+    ui_core.root.set_view(mut rr, listed(colors))
+    page_applies(mut page, protocol.build_frame(mut host, mut rr, bg, false))
+    let port = ui_core.root.node_of_key(rr, 1u64)
+    let mut seed: u32 = 11
+    let mut alone: u64 = 0
+    for step in 0u32 .. 200 {
+        seed = (seed * 1103 + 12289) % 65521
+        let edited = seed % 3 == 0
+        if edited {
+            // One of the rows at the top, which the page holds at every offset below.
+            colors[int.widen(seed / 3 % 10)] = seed * 200 + step
+            ui_core.root.set_view(mut rr, listed(colors))
+        }
+        if seed % 4 == 1 {
+            ui_core.root.redraw(mut rr)
+        }
+        let was = rr.tree.scrolls[int.widen(port)].offset_y
+        let to: f32 = float.from_int(1 + seed / 7 % 99)
+        ui_core.root.set_scroll(mut rr, port, 0.0, to)
+        rr.needs_redraw = true
+        let f = protocol.build_frame(mut host, mut rr, bg, false)
+        if !edited && step > 0 && !float.eq(was, to) {
+            assert(list.len(f.instances_le) == 128)
+            alone += 1
+        }
+        page_applies(mut page, f)
+        assert(page == rr.scene.words)
+    }
+    assert(alone > 50)
+    Ok(())
+}
