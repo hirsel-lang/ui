@@ -381,10 +381,15 @@ fn resolve_font_and_gid(reg: FontRegistry, primary_font_id: u32, cp: u32) -> (u3
     (primary_font_id, 0u32)
 }
 
-// A selector, joiner or tag left over after shaping has no glyph of its own.
+// A joiner, selector, tag or direction mark says how to lay out its neighbours and has no
+// glyph of its own.
 fn invisible(cp: u32) -> bool noalloc {
-    cp == 0x200C
-        || cp == 0x200D
+    cp == 0xAD
+        || cp == 0x61C
+        || (cp >= 0x200B && cp <= 0x200F)
+        || (cp >= 0x202A && cp <= 0x202E)
+        || (cp >= 0x2060 && cp <= 0x2069)
+        || cp == 0xFEFF
         || (cp >= 0xFE00 && cp <= 0xFE0F)
         || (cp >= 0xE0020 && cp <= 0xE007F)
         || (cp >= 0xE0100 && cp <= 0xE01EF)
@@ -475,7 +480,10 @@ pub type ShapedGlyph {
     y: f32,
     advance: f32,
     size_px: f32,
+    // Glyphs stay in the order of the text; `x` alone says where each is drawn.
     byte_index: u64,
+    // Read from right to left: the edge it starts at is its right one.
+    rtl: bool,
 }
 
 pub type StyledSpan {
@@ -511,22 +519,649 @@ pub type TextLine {
     glyph_start: u32,
     glyph_count: u32,
     baseline_y: f32,
+    // Where its text starts and how wide it is. The spaces a wrapped line ends with hang
+    // past its width.
+    x: f32,
     width: f32,
     height: f32,
+    byte_start: u64,
+    // Without the line feed that ends it.
+    byte_end: u64,
+    // It ends because the text wrapped, so the next line starts at the same byte.
+    soft: bool,
+    // Its paragraph runs from right to left.
+    rtl: bool,
+    // Some of its glyphs run from right to left.
+    mixed: bool,
+}
+
+// A place inside a ligature where a cursor may stand: before `byte`, `at` pixels from the
+// edge the glyph starts at.
+pub type LigatureStop {
+    glyph: u32,
+    byte: u64,
+    at: f32,
 }
 
 pub type TextLayout {
     glyphs: List[ShapedGlyph],
     lines: List[TextLine],
+    stops: List[LigatureStop],
     underlines: List[UnderlineRun],
     strikes: List[UnderlineRun],
     fills: List[FillRun],
     width: f32,
     height: f32,
+    // The width it was wrapped to.
+    limit: f32,
 }
 
-// Shapes and wraps UTF-8 text into lines using OpenType GSUB ligatures, GPOS/kern kerning,
-// and real font metrics. Preserves `brush_index` indirection so color changes never re-shape.
+const UNLIMITED: f32 = 1.0e30
+
+// One stretch of text in one font and size, up to byte `end`.
+type Run {
+    end: u64,
+    font_id: u32,
+    size_px: f32,
+    brush: u32,
+}
+
+const MAY_BREAK: u32 = 1
+
+const CLUSTER: u32 = 2
+
+const SPACE: u32 = 4
+
+// A blank that takes the paragraph's direction at the end of a line.
+const BLANK: u32 = 8
+
+// Keeps its neighbours from forming a ligature, and is not drawn.
+const NO_GLYPH: u32 = 0xFFFFFFFF
+
+// A glyph before it has a line. `kern` is the gap to the glyph before it in the text.
+type Glyph {
+    gid: u32,
+    font_id: u32,
+    run: u32,
+    level: u32,
+    flags: u32,
+    byte: u64,
+    advance: f32,
+    kern: f32,
+}
+
+// A line feed: how many glyphs come before it, and its byte.
+type HardEnd {
+    glyphs: u64,
+    byte: u64,
+}
+
+type Shaped {
+    glyphs: List[Glyph],
+    ends: List[HardEnd],
+    stops: List[LigatureStop],
+    // The direction of each paragraph, when any text runs from right to left.
+    bases: List[u32],
+}
+
+// The levels of every scalar of a text, and which are blanks at a line's end.
+type Directions {
+    levels: List[u32],
+    blank: List[bool],
+    bases: List[u32],
+}
+
+fn directions(content: String) -> Directions {
+    let mut out = Directions(levels: list.new(), blank: list.new(), bases: list.new())
+    let mut cps: List[u32] = list.new()
+    let mut at: u64 = 0
+    while true {
+        let step = string.next_scalar(content, at)
+        let cp = match step {
+            Some((ch, _)) => char.to_u32(ch),
+            None => 10,
+        }
+        if cp == 10 {
+            let par = bidi.resolve(cps, None)
+            for i in 0 .. list.len(cps) {
+                list.push(mut out.levels, par.levels[i])
+                list.push(mut out.blank, bidi.is_blank(par.classes[i]))
+            }
+            list.push(mut out.levels, par.base)
+            list.push(mut out.blank, true)
+            list.push(mut out.bases, par.base)
+            list.clear(mut cps)
+        } else {
+            list.push(mut cps, cp)
+        }
+        match step {
+            Some((_, next)) => {
+                at = next
+            },
+            None => break,
+        }
+    }
+    out
+}
+
+fn in_joining_script(cp: u32) -> bool noalloc {
+    (cp >= 0x620 && cp < 0x900)
+        || (cp >= 0x1800 && cp < 0x18B0)
+        || (cp >= 0xA840 && cp < 0xA880)
+        || (cp >= 0x10AC0 && cp < 0x11000)
+        || (cp >= 0x1E900 && cp < 0x1E960)
+}
+
+// Gives the letters of a joined script the shape for the neighbours each connects to.
+fn join_letters(reg: FontRegistry, content: String, mut glyphs: List[Glyph]) noalloc {
+    let n = list.len(glyphs)
+    // The last letter that marks do not hide, and whether it connects to the one before it
+    // and could to the one after.
+    let mut held: Option[u64] = None
+    let mut held_back = false
+    let mut held_on = false
+    for i in 0 ..= n {
+        let mut kind = ucd.JT_NONE
+        if i < n && glyphs[i].gid != NO_GLYPH {
+            if let Some((ch, _)) = string.next_scalar(content, glyphs[i].byte) {
+                kind = ucd.joining(char.to_u32(ch))
+            }
+        }
+        if kind == ucd.JT_TRANSPARENT {
+            continue
+        }
+        let back = kind == ucd.JT_RIGHT || kind == ucd.JT_DUAL || kind == ucd.JT_CAUSE
+        let joined = held_on && back
+        if let Some(h) = held {
+            let tag = if held_back && joined {
+                ttf.TAG_MEDI
+            } else if held_back {
+                ttf.TAG_FINA
+            } else if joined {
+                ttf.TAG_INIT
+            } else {
+                ttf.TAG_ISOL
+            }
+            let face: u64 = int.widen(glyphs[h].font_id)
+            if face < list.len(reg.faces) {
+                if let Some(f) = view reg.faces[face].ttf {
+                    if let Ok(Some(gid)) = ttf.gsub_single(f, tag, glyphs[h].gid) {
+                        glyphs[h].gid = gid
+                    }
+                }
+            }
+        }
+        held = if i < n && kind != ucd.JT_NONE {
+            Some(i)
+        } else {
+            None
+        }
+        held_back = joined
+        held_on = kind == ucd.JT_LEFT || kind == ucd.JT_DUAL || kind == ucd.JT_CAUSE
+    }
+}
+
+// Replaces glyphs with the font's ligatures. One never joins two runs, two fonts or two
+// directions.
+fn ligate(
+    reg: FontRegistry,
+    take raw: List[Glyph],
+    mut stops: List[LigatureStop],
+    mut ends: List[HardEnd],
+    runs: List[Run],
+) -> List[Glyph] {
+    let n = list.len(raw)
+    let mut gids: List[u32] = list.with_capacity(n)
+    for g in raw {
+        list.push(mut gids, g.gid)
+    }
+    let mut out: List[Glyph] = list.with_capacity(n)
+    let mut ei: u64 = 0
+    let mut i: u64 = 0
+    while i < n {
+        while ei < list.len(ends) && ends[ei].glyphs <= i {
+            ends[ei].glyphs = list.len(out)
+            ei += 1
+        }
+        let mut g = raw[i]
+        i += 1
+        if g.gid != NO_GLYPH && can_start_ligature(reg, g.font_id, g.gid) {
+            if let Some((gid, used)) = match_ligature(reg, g.font_id, gids, i - 1) {
+                let mut whole = ei >= list.len(ends) || ends[ei].glyphs >= i - 1 + used
+                for k in i .. i - 1 + used {
+                    if raw[k].font_id != g.font_id
+                        || raw[k].run != g.run
+                        || raw[k].level != g.level
+                        || raw[k].flags & SPACE != 0 {
+                        whole = false
+                    }
+                }
+                if whole {
+                    g.gid = gid
+                    let parts: f32 = float.from_int(used)
+                    for k in 1 .. used {
+                        let part: f32 = float.from_int(k)
+                        list.push(
+                            mut stops,
+                            LigatureStop(
+                                glyph: int.narrow(list.len(out)),
+                                byte: raw[i - 1 + k].byte,
+                                at: part / parts,
+                            ),
+                        )
+                    }
+                    i += used - 1
+                }
+            }
+        }
+        list.push(mut out, g)
+    }
+    while ei < list.len(ends) {
+        ends[ei].glyphs = list.len(out)
+        ei += 1
+    }
+    out
+}
+
+// Shapes a text in the order it is written: glyphs, their advances and the kerning between
+// neighbours. Nothing here depends on a width, so the text can be cut into lines anywhere.
+fn shape(mut reg: FontRegistry, content: String, runs: List[Run]) -> Shaped {
+    let est_n = string.byte_len(content)
+    let mut raw: List[Glyph] = list.with_capacity(est_n)
+    let mut ends: List[HardEnd] = list.new()
+    let mut stops: List[LigatureStop] = list.new()
+    let two_ways = bidi.needed(content)
+    let mut ways = if two_ways {
+        directions(content)
+    } else {
+        Directions(levels: [], blank: [], bases: [])
+    }
+    let mut ligatures = false
+    let mut joins = false
+    let mut hidden = false
+    let mut run: u64 = 0
+    let mut scalar: u64 = 0
+    let mut at: u64 = 0
+    while let Some((ch, next)) = string.next_scalar(content, at) {
+        let here = scalar
+        scalar += 1
+        while run + 1 < list.len(runs) && at >= runs[run].end {
+            run += 1
+        }
+        let mut cp: u32 = char.to_u32(ch)
+        if cp == 10 {
+            list.push(mut ends, HardEnd(glyphs: list.len(raw), byte: at))
+            at = next
+            continue
+        }
+        if invisible(cp) && cp != 0x200C {
+            at = next
+            continue
+        }
+        let mut flags: u32 = if cp == 32 {
+            SPACE
+        } else {
+            0
+        }
+        let mut level: u32 = 0
+        if two_ways {
+            level = ways.levels[here]
+            if ways.blank[here] {
+                flags |= BLANK
+            }
+            if level % 2 == 1 {
+                cp = ucd.mirrored(cp)
+            }
+        }
+        let (fid, gid, end) = if cp == 0x200C {
+            hidden = true
+            (runs[run].font_id, NO_GLYPH, next)
+        } else {
+            resolve_cluster(mut reg, runs[run].font_id, content, at, cp, next)
+        }
+        ligatures = ligatures || can_start_ligature(reg, fid, gid)
+        joins = joins || in_joining_script(cp)
+        list.push(
+            mut raw,
+            Glyph(
+                gid: gid,
+                font_id: fid,
+                run: int.narrow(run),
+                level: level,
+                flags: flags,
+                byte: at,
+                advance: 0.0,
+                kern: 0.0,
+            ),
+        )
+        if two_ways && end > next {
+            let mut inner = next
+            while inner < end {
+                let Some((_, after)) = string.next_scalar(content, inner) else {
+                    break
+                }
+                scalar += 1
+                inner = after
+            }
+        }
+        at = end
+    }
+    if joins {
+        join_letters(reg, content, mut raw)
+        ligatures = true
+    }
+    if ligatures {
+        raw = ligate(reg, take raw, mut stops, mut ends, runs)
+    }
+    if hidden {
+        drop_hidden(mut raw, mut stops, mut ends)
+    }
+    let mut si: u64 = 0
+    let mut ei: u64 = 0
+    for i in 0 .. list.len(raw) {
+        let g = raw[i]
+        let size = runs[int.widen(g.run)].size_px
+        raw[i].advance = glyph_advance_em(mut reg, g.font_id, g.gid) * size
+        while si < list.len(stops) && int.widen(stops[si].glyph) == i {
+            stops[si].at *= raw[i].advance
+            si += 1
+        }
+        let mut first = i == 0
+        while ei < list.len(ends) && ends[ei].glyphs <= i {
+            first = first || ends[ei].glyphs == i
+            ei += 1
+        }
+        if !first && raw[i - 1].font_id == g.font_id {
+            raw[i].kern = pair_kern_em(mut reg, g.font_id, raw[i - 1].gid, g.gid) * size
+        }
+    }
+    Shaped(glyphs: take raw, ends: take ends, stops: take stops, bases: clone(ways.bases))
+}
+
+fn drop_hidden(
+    mut glyphs: List[Glyph],
+    mut stops: List[LigatureStop],
+    mut ends: List[HardEnd],
+) noalloc {
+    let n = list.len(glyphs)
+    let mut kept: u64 = 0
+    let mut si: u64 = 0
+    let mut ei: u64 = 0
+    for i in 0 ..= n {
+        while ei < list.len(ends) && ends[ei].glyphs <= i {
+            ends[ei].glyphs = kept
+            ei += 1
+        }
+        if i == n {
+            break
+        }
+        while si < list.len(stops) && int.widen(stops[si].glyph) == i {
+            stops[si].glyph = int.narrow(kept)
+            si += 1
+        }
+        if glyphs[i].gid != NO_GLYPH {
+            glyphs[kept] = glyphs[i]
+            kept += 1
+        }
+    }
+    while list.len(glyphs) > kept {
+        let _ = list.pop(mut glyphs)
+    }
+}
+
+// Marks the glyphs a line may start with, and those that start a cluster, for a word that
+// has no such place.
+fn mark_breaks(content: String, mut glyphs: List[Glyph]) {
+    let breaks = linebreak.opportunities(content)
+    let mut bi: u64 = 0
+    let mut cluster: u64 = 0
+    for i in 0 .. list.len(glyphs) {
+        let byte = glyphs[i].byte
+        while bi < list.len(breaks) && breaks[bi] <= byte {
+            glyphs[i].flags |= MAY_BREAK
+            bi += 1
+        }
+        while cluster < byte {
+            cluster = grapheme.next_boundary(content, cluster)
+        }
+        if cluster == byte {
+            glyphs[i].flags |= CLUSTER
+        }
+    }
+}
+
+// Adds the line of glyphs `start .. end`, whose glyphs still need placing.
+fn close_line(
+    mut lay: TextLayout,
+    s: Shaped,
+    start: u64,
+    end: u64,
+    byte_start: u64,
+    byte_end: u64,
+    soft: bool,
+    base: u32,
+) {
+    let mut width: f32 = 0.0
+    let mut shown: f32 = 0.0
+    let mut mixed = false
+    for i in start .. end {
+        let g = s.glyphs[i]
+        if i > start {
+            width += g.kern
+        }
+        width += g.advance
+        if g.flags & SPACE == 0 {
+            shown = width
+        }
+        mixed = mixed || g.level > 0
+    }
+    list.push(
+        mut lay.lines,
+        TextLine(
+            glyph_start: int.narrow(start),
+            glyph_count: int.narrow(end - start),
+            baseline_y: 0.0,
+            x: 0.0,
+            width: if soft {
+                shown
+            } else {
+                std.float.min_f32(width, std.float.max_f32(shown, lay.limit))
+            },
+            height: 0.0,
+            byte_start: byte_start,
+            byte_end: byte_end,
+            soft: soft,
+            rtl: base == 1,
+            mixed: mixed,
+        ),
+    )
+}
+
+// Cuts shaped text into lines no wider than the layout's limit. Spaces at the end of a line
+// hang past it, and a word wider than a whole line is cut between two clusters.
+fn break_lines(mut lay: TextLayout, content: String, mut s: Shaped) {
+    let n = list.len(s.glyphs)
+    let limit = lay.limit + 0.25
+    let mut marked = float.ge(lay.limit, UNLIMITED)
+    let mut start: u64 = 0
+    let mut byte: u64 = 0
+    for par in 0 ..= list.len(s.ends) {
+        let (end, end_byte) = if par < list.len(s.ends) {
+            (s.ends[par].glyphs, s.ends[par].byte)
+        } else {
+            (n, string.byte_len(content))
+        }
+        let base = if par < list.len(s.bases) {
+            s.bases[par]
+        } else {
+            0
+        }
+        let mut pen: f32 = 0.0
+        let mut cut = start
+        let mut k = start
+        while k < end {
+            if k > start && s.glyphs[k].flags & MAY_BREAK != 0 {
+                cut = k
+            }
+            let g = s.glyphs[k]
+            let gap = if k > start {
+                g.kern
+            } else {
+                0.0
+            }
+            let reach = pen + gap + g.advance
+            if float.gt(reach, limit) && k > start && g.flags & SPACE == 0 {
+                if !marked {
+                    // Most text fits, and never needs its breaks found.
+                    marked = true
+                    mark_breaks(content, mut s.glyphs)
+                    pen = 0.0
+                    cut = start
+                    k = start
+                    continue
+                }
+                if cut == start {
+                    cut = k
+                    while cut > start && s.glyphs[cut].flags & CLUSTER == 0 {
+                        cut -= 1
+                    }
+                }
+                if cut > start {
+                    let next_byte = s.glyphs[cut].byte
+                    close_line(mut lay, s, start, cut, byte, next_byte, true, base)
+                    start = cut
+                    byte = next_byte
+                    pen = 0.0
+                    k = start
+                    continue
+                }
+            }
+            pen = reach
+            k += 1
+        }
+        close_line(mut lay, s, start, end, byte, end_byte, false, base)
+        start = end
+        byte = end_byte + 1
+    }
+}
+
+// The order a line's glyphs are drawn in, when some run from right to left.
+fn drawn_order(s: Shaped, start: u64, end: u64, base: u32) -> List[u64] {
+    let mut levels: List[u32] = list.with_capacity(end - start)
+    for i in start .. end {
+        list.push(mut levels, s.glyphs[i].level)
+    }
+    let mut i = end
+    while i > start && s.glyphs[i - 1].flags & BLANK != 0 {
+        i -= 1
+        levels[i - start] = base
+    }
+    bidi.visual_order(levels)
+}
+
+// Places every line's glyphs, `lh` apart with the first baseline `asc` down.
+fn place(mut lay: TextLayout, s: Shaped, runs: List[Run], lh: f32, asc: f32) {
+    for ln in lay.lines {
+        lay.width = std.float.max_f32(lay.width, ln.width)
+    }
+    for li in 0 .. list.len(lay.lines) {
+        let row: f32 = float.from_int(li)
+        let y = row * lh + asc
+        let ln = lay.lines[li]
+        lay.lines[li].baseline_y = y
+        lay.lines[li].height = lh
+        let start: u64 = int.widen(ln.glyph_start)
+        let end: u64 = start + int.widen(ln.glyph_count)
+        let base: u32 = if ln.rtl {
+            1
+        } else {
+            0
+        }
+        let mut pen: f32 = 0.0
+        if !ln.mixed && !ln.rtl {
+            for i in start .. end {
+                let g = s.glyphs[i]
+                if i > start {
+                    pen += g.kern
+                }
+                list.push(mut lay.glyphs, placed(g, runs, pen, y))
+                pen += g.advance
+            }
+            continue
+        }
+        for i in start .. end {
+            list.push(mut lay.glyphs, placed(s.glyphs[i], runs, 0.0, y))
+        }
+        if ln.rtl {
+            lay.lines[li].x = lay.width - ln.width
+            pen = lay.width
+            for i in start .. end {
+                pen -= s.glyphs[i].advance
+                if i > start {
+                    pen -= s.glyphs[i].kern
+                }
+            }
+        }
+        let order = drawn_order(s, start, end, base)
+        let mut before: Option[u64] = None
+        for spot in order {
+            let i = start + spot
+            if let Some(b) = before {
+                if b + 1 == i || i + 1 == b {
+                    pen += s.glyphs[std.order.max(b, i)].kern
+                }
+            }
+            lay.glyphs[i].x = pen
+            pen += s.glyphs[i].advance
+            before = Some(i)
+        }
+    }
+    let rows: f32 = float.from_int(list.len(lay.lines))
+    lay.height = rows * lh
+}
+
+fn placed(g: Glyph, runs: List[Run], x: f32, y: f32) -> ShapedGlyph noalloc {
+    let run = runs[int.widen(g.run)]
+    ShapedGlyph(
+        glyph_id: g.gid,
+        font_id: g.font_id,
+        brush_index: run.brush,
+        x: x,
+        y: y,
+        advance: g.advance,
+        size_px: run.size_px,
+        byte_index: g.byte,
+        rtl: g.level % 2 == 1,
+    )
+}
+
+fn lay_out(
+    mut reg: FontRegistry,
+    content: String,
+    runs: List[Run],
+    max_width: Option[f32],
+    lh: f32,
+    asc: f32,
+) -> TextLayout {
+    let mut s = shape(mut reg, content, runs)
+    let mut lay = TextLayout(
+        glyphs: list.with_capacity(list.len(s.glyphs)),
+        lines: list.with_capacity(list.len(s.ends) + 1),
+        stops: clone(s.stops),
+        underlines: [],
+        strikes: [],
+        fills: [],
+        width: 0.0,
+        height: 0.0,
+        limit: option.unwrap_or(max_width, UNLIMITED),
+    )
+    break_lines(mut lay, content, mut s)
+    place(mut lay, s, runs, lh, asc)
+    lay
+}
+
+// Shapes UTF-8 text in one style and wraps it to `max_width`. Colors are looked up by
+// `brush_index`, so changing one never shapes the text again.
 pub fn layout_text(
     mut reg: FontRegistry,
     content: String,
@@ -535,247 +1170,12 @@ pub fn layout_text(
     brush_index: u32,
     max_width: Option[f32],
 ) -> TextLayout {
-    let est_n = string.byte_len(content)
-    let mut glyphs: List[ShapedGlyph] = list.with_capacity(est_n)
-    let mut lines: List[TextLine] = list.with_capacity(1u64)
     let lh = line_height_px(reg, font_id, size_px)
     let asc = ascent_px(reg, font_id, size_px)
-
-    // Stage 1: decode UTF-8 scalars to initial (font_id, glyph_id) + byte offsets (with fallback chain).
-    let mut raw_cps: List[u32] = list.with_capacity(est_n)
-    let mut raw_fids: List[u32] = list.with_capacity(est_n)
-    let mut raw_gids: List[u32] = list.with_capacity(est_n)
-    let mut raw_bytes: List[u64] = list.with_capacity(est_n)
-    let mut any_liga_candidate = false
-    let mut at: u64 = 0
-    while let Some((ch, next_at)) = string.next_scalar(content, at) {
-        let cp: u32 = char.to_u32(ch)
-        if invisible(cp) {
-            at = next_at
-            continue
-        }
-        list.push(mut raw_cps, cp)
-        let (use_fid, gid, end) = resolve_cluster(mut reg, font_id, content, at, cp, next_at)
-        if !any_liga_candidate && cp != 10 && can_start_ligature(reg, use_fid, gid) {
-            any_liga_candidate = true
-        }
-        list.push(mut raw_fids, use_fid)
-        list.push(mut raw_gids, gid)
-        list.push(mut raw_bytes, at)
-        at = end
-    }
-
-    // Stage 2: OpenType GSUB `liga` ligature substitution (skipped completely when no glyph can start a ligature).
-    let (shaped_cps, shaped_fids, shaped_gids, shaped_bytes) = if !any_liga_candidate {
-        (take raw_cps, take raw_fids, take raw_gids, take raw_bytes)
-    } else {
-        let raw_n = list.len(raw_gids)
-        let mut scps: List[u32] = list.with_capacity(raw_n)
-        let mut sfids: List[u32] = list.with_capacity(raw_n)
-        let mut sgids: List[u32] = list.with_capacity(raw_n)
-        let mut sbytes: List[u64] = list.with_capacity(raw_n)
-        let mut ri: u64 = 0
-        while ri < raw_n {
-            let cp = raw_cps[ri]
-            let fid = raw_fids[ri]
-            let gid = raw_gids[ri]
-            if cp != 10 && can_start_ligature(reg, fid, gid) {
-                if let Some((lig_gid, consumed)) = match_ligature(reg, fid, raw_gids, ri) {
-                    let mut valid_span = true
-                    for k in 1 .. consumed {
-                        if raw_cps[ri + k] == 10
-                            || raw_cps[ri + k] == 32
-                            || raw_fids[ri + k] != fid {
-                            valid_span = false
-                            break
-                        }
-                    }
-                    if valid_span {
-                        list.push(mut scps, cp)
-                        list.push(mut sfids, fid)
-                        list.push(mut sgids, lig_gid)
-                        list.push(mut sbytes, raw_bytes[ri])
-                        ri += consumed
-                        continue
-                    }
-                }
-            }
-            list.push(mut scps, cp)
-            list.push(mut sfids, fid)
-            list.push(mut sgids, gid)
-            list.push(mut sbytes, raw_bytes[ri])
-            ri += 1
-        }
-        (take scps, take sfids, take sgids, take sbytes)
-    }
-
-    // Stage 3: glyph outline upload, GPOS/kern pair positioning, and greedy word wrap.
-    let mut cur_x: f32 = 0.0
-    let mut line_idx: u64 = 0
-    let mut line_start: u32 = 0
-    let mut max_line_w: f32 = 0.0
-    let mut prev_gid: Option[u32] = None
-    let mut prev_fid: u32 = font_id
-    let mut last_space_glyph: Option[u64] = None
-
-    let shaped_n = list.len(shaped_gids)
-    for si in 0 .. shaped_n {
-        let cp = shaped_cps[si]
-        let gid_fid = shaped_fids[si]
-        let byte_idx = shaped_bytes[si]
-        if cp == 10 {
-            let g_now: u32 = int.narrow(list.len(glyphs))
-            let li_f: f32 = float.from_int(line_idx)
-            let bl = li_f * lh + asc
-            list.push(
-                mut lines,
-                TextLine(
-                    glyph_start: line_start,
-                    glyph_count: g_now - line_start,
-                    baseline_y: bl,
-                    width: cur_x,
-                    height: lh,
-                ),
-            )
-            max_line_w = std.float.max_f32(max_line_w, cur_x)
-            line_start = g_now
-            line_idx += 1
-            cur_x = 0.0
-            prev_gid = None
-            last_space_glyph = None
-            continue
-        }
-
-        let gid = shaped_gids[si]
-        let adv = glyph_advance_em(mut reg, gid_fid, gid) * size_px
-        let kern = match prev_gid {
-            Some(pg) => if prev_fid == gid_fid {
-                pair_kern_em(mut reg, gid_fid, pg, gid) * size_px
-            } else {
-                0.0f32
-            },
-            None => 0.0f32,
-        }
-
-        // Wrap line if exceeding max_width (with 0.25 px tolerance for float/snap rounding).
-        if let Some(limit_w) = max_width {
-            if float.gt(cur_x + kern + adv, limit_w + 0.25) && float.gt(cur_x, 0.0f32) {
-                if let Some(sp_idx) = last_space_glyph {
-                    // Break after the last space on this line and shift trailing word to next line.
-                    let break_after = sp_idx + 1
-                    let break_u32: u32 = int.narrow(break_after)
-                    let line_w = glyphs[sp_idx].x
-                    let li_f: f32 = float.from_int(line_idx)
-                    let bl = li_f * lh + asc
-                    list.push(
-                        mut lines,
-                        TextLine(
-                            glyph_start: line_start,
-                            glyph_count: break_u32 - line_start,
-                            baseline_y: bl,
-                            width: line_w,
-                            height: lh,
-                        ),
-                    )
-                    max_line_w = std.float.max_f32(max_line_w, line_w)
-                    line_idx += 1
-                    line_start = break_u32
-
-                    let new_li_f: f32 = float.from_int(line_idx)
-                    let new_bl = new_li_f * lh + asc
-                    let mut shift_x: f32 = 0.0
-                    let total_g = list.len(glyphs)
-                    for wi in break_after .. total_g {
-                        let old = glyphs[wi]
-                        glyphs[
-                            wi
-                        ] = ShapedGlyph(
-                            glyph_id: old.glyph_id,
-                            font_id: old.font_id,
-                            brush_index: old.brush_index,
-                            x: shift_x,
-                            y: new_bl,
-                            advance: old.advance,
-                            size_px: old.size_px,
-                            byte_index: old.byte_index,
-                        )
-                        shift_x += old.advance
-                    }
-                    cur_x = shift_x
-                    last_space_glyph = None
-                } else {
-                    let g_now: u32 = int.narrow(list.len(glyphs))
-                    let li_f: f32 = float.from_int(line_idx)
-                    let bl = li_f * lh + asc
-                    list.push(
-                        mut lines,
-                        TextLine(
-                            glyph_start: line_start,
-                            glyph_count: g_now - line_start,
-                            baseline_y: bl,
-                            width: cur_x,
-                            height: lh,
-                        ),
-                    )
-                    max_line_w = std.float.max_f32(max_line_w, cur_x)
-                    line_start = g_now
-                    line_idx += 1
-                    cur_x = 0.0
-                    prev_gid = None
-                }
-            }
-        }
-
-        if cp == 32 {
-            last_space_glyph = Some(list.len(glyphs))
-        }
-        let cur_li_f: f32 = float.from_int(line_idx)
-        let cur_bl = cur_li_f * lh + asc
-        let gx = cur_x + kern
-        list.push(
-            mut glyphs,
-            ShapedGlyph(
-                glyph_id: gid,
-                font_id: gid_fid,
-                brush_index: brush_index,
-                x: gx,
-                y: cur_bl,
-                advance: adv,
-                size_px: size_px,
-                byte_index: byte_idx,
-            ),
-        )
-        cur_x = gx + adv
-        prev_gid = Some(gid)
-        prev_fid = gid_fid
-    }
-
-    // Flush final line.
-    let g_end: u32 = int.narrow(list.len(glyphs))
-    let final_li_f: f32 = float.from_int(line_idx)
-    let final_bl = final_li_f * lh + asc
-    list.push(
-        mut lines,
-        TextLine(
-            glyph_start: line_start,
-            glyph_count: g_end - line_start,
-            baseline_y: final_bl,
-            width: cur_x,
-            height: lh,
-        ),
-    )
-    max_line_w = std.float.max_f32(max_line_w, cur_x)
-    let n_lines_f: f32 = float.from_int(list.len(lines))
-    let total_h = n_lines_f * lh
-    TextLayout(
-        glyphs: take glyphs,
-        lines: take lines,
-        underlines: [],
-        strikes: [],
-        fills: [],
-        width: max_line_w,
-        height: total_h,
-    )
+    let runs: List[
+        Run,
+    ] = [Run(end: string.byte_len(content), font_id: font_id, size_px: size_px, brush: brush_index)]
+    lay_out(mut reg, content, runs, max_width, lh, asc)
 }
 
 // Moves the lines of a layout to `line_h` apart, each line's text centred in its slot.
@@ -797,175 +1197,37 @@ pub fn respace_lines(mut lay: TextLayout, line_h: f32) noalloc {
     lay.height = n_f * line_h
 }
 
-fn rich_close_line(mut lines: List[TextLine], start: u32, end: u32, width: f32, lh: f32, asc: f32) {
-    let li_f: f32 = float.from_int(list.len(lines))
-    list.push(
-        mut lines,
-        TextLine(
-            glyph_start: start,
-            glyph_count: end - start,
-            baseline_y: li_f * lh + asc,
-            width: width,
-            height: lh,
-        ),
-    )
-}
-
-// Shapes a sequence of styled spans (mixed fonts, sizes, brush indices) into one paragraph,
-// wrapped at spaces to `max_width`; a word wider than the line is cut where it runs out.
-// `line_height` sets the distance between lines; without it the tallest span's own line
-// height is used. Underlines, strikes and fills come back as runs, one per span per line.
+// Shapes styled spans (mixed fonts, sizes, brush indices) as one paragraph wrapped to
+// `max_width`. `line_height` sets the distance between lines; without it the tallest span's
+// own line height is used. Underlines, strikes and fills come back as runs, one per span
+// per line. A byte index counts from the start of the first span.
 pub fn layout_rich_text(
     mut reg: FontRegistry,
     spans: List[StyledSpan],
     max_width: Option[f32],
     line_height: Option[f32],
 ) -> TextLayout {
-    let mut glyphs: List[ShapedGlyph] = list.new()
-    let mut lines: List[TextLine] = list.new()
-    let mut underlines: List[UnderlineRun] = list.new()
-    let mut strikes: List[UnderlineRun] = list.new()
-    let mut fills: List[FillRun] = list.new()
-    if list.len(spans) == 0 {
-        return TextLayout(
-            glyphs: take glyphs,
-            lines: take lines,
-            underlines: take underlines,
-            strikes: take strikes,
-            fills: take fills,
-            width: 0.0f32,
-            height: 0.0f32,
-        )
-    }
-
     let mut lh: f32 = 0.0
     let mut asc: f32 = 0.0
     let mut marked = false
+    let mut content = string.new()
+    let mut runs: List[Run] = list.with_capacity(list.len(spans))
     for sp in spans {
         lh = std.float.max_f32(lh, line_height_px(reg, sp.font_id, sp.size_px))
         asc = std.float.max_f32(asc, ascent_px(reg, sp.font_id, sp.size_px))
-        if sp.underline || sp.strike || sp.fill {
-            marked = true
-        }
+        marked = marked || sp.underline || sp.strike || sp.fill
+        string.push(mut content, sp.text)
+        list.push(
+            mut runs,
+            Run(
+                end: string.byte_len(content),
+                font_id: sp.font_id,
+                size_px: sp.size_px,
+                brush: sp.brush_index,
+            ),
+        )
     }
-
-    let mut cur_x: f32 = 0.0
-    let mut line_start: u32 = 0
-    let mut max_line_w: f32 = 0.0
-    let mut prev_gid: Option[u32] = None
-    let mut prev_fid: u32 = spans[0].font_id
-    let mut global_byte: u64 = 0
-    let mut last_space: Option[u64] = None
-
-    for sp in spans {
-        let mut at: u64 = 0
-        while let Some((ch, next_at)) = string.next_scalar(sp.text, at) {
-            let cp: u32 = char.to_u32(ch)
-            let this_byte = global_byte + at
-            if invisible(cp) {
-                at = next_at
-                continue
-            }
-            let (use_fid, gid, end) = resolve_cluster(mut reg, sp.font_id, sp.text, at, cp, next_at)
-            at = end
-            if cp == 10 {
-                let g_now: u32 = int.narrow(list.len(glyphs))
-                rich_close_line(mut lines, line_start, g_now, cur_x, lh, asc)
-                max_line_w = std.float.max_f32(max_line_w, cur_x)
-                line_start = g_now
-                cur_x = 0.0
-                prev_gid = None
-                last_space = None
-                continue
-            }
-
-            let adv = glyph_advance_em(mut reg, use_fid, gid) * sp.size_px
-            let mut kern = match prev_gid {
-                Some(pg) => if prev_fid == use_fid {
-                    pair_kern_em(mut reg, use_fid, pg, gid) * sp.size_px
-                } else {
-                    0.0f32
-                },
-                None => 0.0f32,
-            }
-
-            if let Some(limit_w) = max_width {
-                if float.gt(cur_x + kern + adv, limit_w + 0.25)
-                    && float.gt(cur_x, 0.0f32)
-                    && cp != 32 {
-                    kern = 0.0
-                    match last_space {
-                        Some(sp_idx) => {
-                            // The line ends before its last space; the word after it moves down.
-                            let break_at: u32 = int.narrow(sp_idx + 1)
-                            let line_w = glyphs[sp_idx].x
-                            rich_close_line(mut lines, line_start, break_at, line_w, lh, asc)
-                            max_line_w = std.float.max_f32(max_line_w, line_w)
-                            line_start = break_at
-                            let mut shift_x: f32 = 0.0
-                            for wi in sp_idx + 1 .. list.len(glyphs) {
-                                glyphs[wi].x = shift_x
-                                shift_x += glyphs[wi].advance
-                            }
-                            cur_x = shift_x
-                        },
-                        None => {
-                            let g_now: u32 = int.narrow(list.len(glyphs))
-                            rich_close_line(mut lines, line_start, g_now, cur_x, lh, asc)
-                            max_line_w = std.float.max_f32(max_line_w, cur_x)
-                            line_start = g_now
-                            cur_x = 0.0
-                            prev_gid = None
-                        },
-                    }
-                    last_space = None
-                }
-            }
-
-            if cp == 32 {
-                last_space = Some(list.len(glyphs))
-            }
-            let gx = cur_x + kern
-            list.push(
-                mut glyphs,
-                ShapedGlyph(
-                    glyph_id: gid,
-                    font_id: use_fid,
-                    brush_index: sp.brush_index,
-                    x: gx,
-                    y: 0.0,
-                    advance: adv,
-                    size_px: sp.size_px,
-                    byte_index: this_byte,
-                ),
-            )
-            cur_x = gx + adv
-            prev_gid = Some(gid)
-            prev_fid = use_fid
-        }
-        global_byte += string.byte_len(sp.text)
-    }
-
-    let g_end: u32 = int.narrow(list.len(glyphs))
-    rich_close_line(mut lines, line_start, g_end, cur_x, lh, asc)
-    max_line_w = std.float.max_f32(max_line_w, cur_x)
-    let n_lines_f: f32 = float.from_int(list.len(lines))
-    for line in lines {
-        let first: u64 = int.widen(line.glyph_start)
-        let count: u64 = int.widen(line.glyph_count)
-        for gi in first .. first + count {
-            glyphs[gi].y = line.baseline_y
-        }
-    }
-    let mut lay = TextLayout(
-        glyphs: take glyphs,
-        lines: take lines,
-        underlines: take underlines,
-        strikes: take strikes,
-        fills: take fills,
-        width: max_line_w,
-        height: n_lines_f * lh,
-    )
+    let mut lay = lay_out(mut reg, content, runs, max_width, lh, asc)
     if let Some(want) = line_height {
         if float.gt(want, 0.0f32) {
             respace_lines(mut lay, want)
@@ -978,7 +1240,7 @@ pub fn layout_rich_text(
 }
 
 // The decoration runs of a laid-out paragraph: for every line, one run per stretch of
-// glyphs that came from the same span.
+// glyphs that came from the same span and run the same way.
 fn rich_marks(mut lay: TextLayout, spans: List[StyledSpan]) {
     // Spans are told apart by brush index, which need not be the span's position.
     let mut by_brush: Map[u32, u64] = map.new()
@@ -991,14 +1253,20 @@ fn rich_marks(mut lay: TextLayout, spans: List[StyledSpan]) {
         let end: u64 = first + int.widen(line.glyph_count)
         let mut gi = first
         while gi < end {
-            let brush = lay.glyphs[gi].brush_index
-            let x0 = lay.glyphs[gi].x
-            let size = lay.glyphs[gi].size_px
-            let mut x1 = x0
-            while gi < end && lay.glyphs[gi].brush_index == brush {
-                x1 = lay.glyphs[gi].x + lay.glyphs[gi].advance
+            let from = lay.glyphs[gi]
+            let brush = from.brush_index
+            let size = from.size_px
+            let mut x0 = from.x
+            let mut x1 = from.x
+            while gi < end
+                && lay.glyphs[gi].brush_index == brush
+                && lay.glyphs[gi].rtl == from.rtl {
+                x0 = std.float.min_f32(x0, lay.glyphs[gi].x)
+                x1 = std.float.max_f32(x1, lay.glyphs[gi].x + lay.glyphs[gi].advance)
                 gi += 1
             }
+            x0 = std.float.max_f32(x0, 0.0)
+            x1 = std.float.min_f32(x1, lay.limit)
             if let Some(si) = map.get(by_brush, brush) {
                 let sp = spans[si]
                 if sp.fill {
@@ -1035,6 +1303,12 @@ fn rich_marks(mut lay: TextLayout, spans: List[StyledSpan]) {
     }
 }
 
+// Which side of its byte a cursor belongs to. Where a line wraps, the end of one line and
+// the start of the next are the same byte: `Upstream` stands at the end of the first and
+// `Downstream` at the start of the second. The same goes where the direction of the text
+// changes.
+pub type Affinity: key = Upstream | Downstream
+
 pub type CaretPos {
     x: f32,
     y: f32,
@@ -1049,380 +1323,336 @@ pub type SelectionRect {
     h: f32,
 }
 
-// Computes the UTF-8 byte range [start, end_excl_nl] belonging to visual line `li`.
-fn line_byte_bounds(lay: TextLayout, text: String, li: u64) -> (u64, u64) noalloc {
-    let n_lines = list.len(lay.lines)
-    let raw = string.as_bytes(text)
-    let total = list.len(raw)
-    if n_lines == 0 || li >= n_lines {
-        return (0u64, total)
-    }
-    let ln = lay.lines[li]
-    let gs: u64 = int.widen(ln.glyph_start)
-    let gc: u64 = int.widen(ln.glyph_count)
-
-    let start_b = if gc > 0 {
-        lay.glyphs[gs].byte_index
-    } else if li == 0 {
-        0u64
-    } else {
-        // Walk backwards to previous non-empty line or count newlines from 0.
-        let mut nl_seen: u64 = 0
-        let mut pos: u64 = 0
-        let mut out_b: u64 = total
-        while pos < total {
-            if raw[pos] == 10 {
-                nl_seen += 1
-                if nl_seen == li {
-                    out_b = pos + 1
-                    break
-                }
-            }
-            pos += 1
-        }
-        out_b
-    }
-
-    let end_b = if li + 1 < n_lines {
-        let next_ln = lay.lines[li + 1]
-        let ngs: u64 = int.widen(next_ln.glyph_start)
-        let ngc: u64 = int.widen(next_ln.glyph_count)
-        let next_start = if ngc > 0 {
-            lay.glyphs[ngs].byte_index
+// The line a cursor before `byte` stands on.
+pub fn line_of_byte(lay: TextLayout, byte: u64, affinity: Affinity) -> u64 noalloc {
+    let mut lo: u64 = 0
+    let mut hi = list.len(lay.lines)
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if lay.lines[mid].byte_start <= byte {
+            lo = mid
         } else {
-            // Next line is empty -> find first newline at or after start_b.
-            let mut p = start_b
-            while p < total && raw[p] != 10 {
-                p += 1
-            }
-            if p < total {
-                p + 1
-            } else {
-                total
-            }
+            hi = mid
         }
-        if next_start > start_b && next_start <= total && raw[next_start - 1] == 10 {
-            next_start - 1
-        } else {
-            next_start
-        }
-    } else {
-        total
     }
-    (start_b, end_b)
+    if affinity == Upstream
+        && lo > 0
+        && lay.lines[lo].byte_start == byte
+        && lay.lines[lo - 1].soft {
+        return lo - 1
+    }
+    lo
 }
 
-// Returns the 2D caret position (x, top-y, line height, line_index) for any byte index in a multi-line layout.
-pub fn caret_pos_for_byte(lay: TextLayout, text: String, byte_idx: u64) -> CaretPos noalloc {
-    let n_lines = list.len(lay.lines)
-    if n_lines == 0 {
-        return CaretPos(x: 0.0f32, y: 0.0f32, height: 16.0f32, line_index: 0u64)
-    }
-    let mut y_acc: f32 = 0.0
-    for li in 0 .. n_lines {
-        let ln = lay.lines[li]
-        let (sb, eb) = line_byte_bounds(lay, text, li)
-        let is_last = li + 1 == n_lines
-        if byte_idx <= eb || is_last {
-            let gs: u64 = int.widen(ln.glyph_start)
-            let gc: u64 = int.widen(ln.glyph_count)
-            let mut cx: f32 = 0.0
-            let mut found = false
-            for k in 0 .. gc {
-                let g = lay.glyphs[gs + k]
-                if g.byte_index >= byte_idx {
-                    cx = g.x
-                    found = true
-                    break
-                }
-            }
-            if !found && gc > 0 {
-                let last = lay.glyphs[gs + gc - 1]
-                cx = last.x + last.advance
-            }
-            let _ = sb
-            return CaretPos(x: cx, y: y_acc, height: ln.height, line_index: li)
+fn line_glyphs(ln: TextLine) -> (u64, u64) noalloc {
+    let start: u64 = int.widen(ln.glyph_start)
+    (start, start + int.widen(ln.glyph_count))
+}
+
+// The first glyph of `ln` that starts at or after `byte`, or the end of its glyphs.
+fn glyph_at(lay: TextLayout, ln: TextLine, byte: u64) -> u64 noalloc {
+    let (mut lo, mut hi) = line_glyphs(ln)
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if lay.glyphs[mid].byte_index < byte {
+            lo = mid + 1
+        } else {
+            hi = mid
         }
-        y_acc += ln.height
     }
-    let last_li = n_lines - 1
-    let last_ln = lay.lines[last_li]
+    lo
+}
+
+// The x of a place `at` pixels into glyph `g` from the edge it starts at.
+fn into_glyph(g: ShapedGlyph, at: f32) -> f32 noalloc {
+    if g.rtl {
+        g.x + g.advance - at
+    } else {
+        g.x + at
+    }
+}
+
+fn first_stop(lay: TextLayout, glyph: u64) -> u64 noalloc {
+    let mut lo: u64 = 0
+    let mut hi = list.len(lay.stops)
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if int.widen(lay.stops[mid].glyph) < glyph {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+// How far into glyph `gi` a cursor before `byte` stands, for a byte inside the glyph.
+fn inside_glyph(lay: TextLayout, gi: u64, byte: u64) -> Option[f32] noalloc {
+    let mut s = first_stop(lay, gi)
+    while s < list.len(lay.stops) && int.widen(lay.stops[s].glyph) == gi {
+        if lay.stops[s].byte >= byte {
+            return Some(lay.stops[s].at)
+        }
+        s += 1
+    }
+    None
+}
+
+fn caret_x(lay: TextLayout, ln: TextLine, byte: u64, affinity: Affinity) -> f32 noalloc {
+    let (start, end) = line_glyphs(ln)
+    if start == end {
+        return ln.x
+    }
+    let k = glyph_at(lay, ln, byte)
+    let here = k < end && lay.glyphs[k].byte_index == byte
+    let mut x = if k < end {
+        into_glyph(lay.glyphs[k], 0.0)
+    } else {
+        into_glyph(lay.glyphs[k - 1], lay.glyphs[k - 1].advance)
+    }
+    if k > start {
+        let g = lay.glyphs[k - 1]
+        if here {
+            if affinity == Upstream && g.rtl != lay.glyphs[k].rtl {
+                x = into_glyph(g, g.advance)
+            }
+        } else if let Some(at) = inside_glyph(lay, k - 1, byte) {
+            x = into_glyph(g, at)
+        }
+    }
+    std.float.max_f32(0.0, std.float.min_f32(x, lay.limit))
+}
+
+// Where a cursor before `byte` stands.
+pub fn caret_pos(lay: TextLayout, byte: u64, affinity: Affinity) -> CaretPos noalloc {
+    if list.len(lay.lines) == 0 {
+        return CaretPos(x: 0.0, y: 0.0, height: 16.0, line_index: 0)
+    }
+    let li = line_of_byte(lay, byte, affinity)
+    let ln = lay.lines[li]
+    let row: f32 = float.from_int(li)
     CaretPos(
-        x: last_ln.width,
-        y: std.float.max_f32(0.0f32, lay.height - last_ln.height),
-        height: last_ln.height,
-        line_index: last_li,
+        x: caret_x(lay, ln, byte, affinity),
+        y: row * ln.height,
+        height: ln.height,
+        line_index: li,
     )
 }
 
-// Hit-tests a 2D (local_x, local_y) point to the closest UTF-8 byte boundary in a multi-line TextLayout.
-pub fn hit_test_point(lay: TextLayout, text: String, local_x: f32, local_y: f32) -> u64 noalloc {
-    let n_lines = list.len(lay.lines)
-    let total = string.byte_len(text)
-    if n_lines == 0 {
-        return 0
-    }
-    let mut chosen_li: u64 = n_lines - 1
-    if float.le(local_y, 0.0f32) {
-        chosen_li = 0
-    } else {
-        let mut y_acc: f32 = 0.0
-        for li in 0 .. n_lines {
-            y_acc += lay.lines[li].height
-            if float.lt(local_y, y_acc) {
-                chosen_li = li
-                break
-            }
-        }
-    }
-
-    let ln = lay.lines[chosen_li]
-    let (sb, eb) = line_byte_bounds(lay, text, chosen_li)
-    let gs: u64 = int.widen(ln.glyph_start)
-    let gc: u64 = int.widen(ln.glyph_count)
-    if gc == 0 || float.le(local_x, 0.0f32) {
-        return sb
-    }
-    for k in 0 .. gc {
-        let g = lay.glyphs[gs + k]
-        let mid = g.x + g.advance * 0.5
-        if float.lt(local_x, mid) {
-            return g.byte_index
-        }
-    }
-    if eb <= total {
-        eb
-    } else {
-        total
-    }
-}
-
-// Returns per-line highlight rectangles for a multi-line selection [sel_lo, sel_hi).
-pub fn selection_rects(
-    lay: TextLayout,
-    text: String,
-    sel_lo: u64,
-    sel_hi: u64,
-) -> List[SelectionRect] {
-    let mut out: List[SelectionRect] = list.new()
-    if sel_lo >= sel_hi {
-        return out
-    }
-    let n_lines = list.len(lay.lines)
-    let mut y_acc: f32 = 0.0
-    for li in 0 .. n_lines {
-        let ln = lay.lines[li]
-        let (sb, eb) = line_byte_bounds(lay, text, li)
-        let line_hi = if li + 1 < n_lines {
-            eb + 1
-        } else {
-            eb
-        }
-        if sel_hi > sb && sel_lo < line_hi {
-            let lo = if sel_lo > sb {
-                sel_lo
-            } else {
-                sb
-            }
-            let hi = if sel_hi < eb {
-                sel_hi
-            } else {
-                eb
-            }
-            let gs: u64 = int.widen(ln.glyph_start)
-            let gc: u64 = int.widen(ln.glyph_count)
-            let mut x0: f32 = 0.0
-            let mut x1: f32 = ln.width
-            if lo > sb && gc > 0 {
-                let mut f0 = false
-                for k in 0 .. gc {
-                    let g = lay.glyphs[gs + k]
-                    if g.byte_index >= lo {
-                        x0 = g.x
-                        f0 = true
-                        break
-                    }
-                }
-                if !f0 {
-                    x0 = ln.width
-                }
-            }
-            if hi < eb && gc > 0 {
-                let mut f1 = false
-                for k in 0 .. gc {
-                    let g = lay.glyphs[gs + k]
-                    if g.byte_index >= hi {
-                        x1 = g.x
-                        f1 = true
-                        break
-                    }
-                }
-                if !f1 {
-                    x1 = ln.width
-                }
-            } else if sel_hi > eb {
-                // Selection spans across the line break: show a small 5px newline pill.
-                x1 = ln.width + 5.0
-            }
-            if float.gt(x1, x0) {
-                list.push(mut out, SelectionRect(x: x0, y: y_acc, w: x1 - x0, h: ln.height))
-            }
-        }
-        y_acc += ln.height
-    }
-    out
-}
-
-// The byte where line `li` starts, from the glyphs alone. A line without glyphs is an empty
-// line of the text: it starts one byte (its line feed) before the line after it, counted
-// back from the next line that has glyphs, or from `total` (the length of the text).
-pub fn line_start_byte(lay: TextLayout, total: u64, li: u64) -> u64 noalloc {
-    let n_lines = list.len(lay.lines)
-    let mut j = li
-    while j < n_lines {
-        let ln = lay.lines[j]
-        if ln.glyph_count > 0 {
-            let b = lay.glyphs[int.widen(ln.glyph_start)].byte_index
-            let back = j - li
-            return if b > back {
-                b - back
-            } else {
-                0
-            }
-        }
-        j += 1
-    }
-    let back = n_lines - 1 - li
-    if total > back {
-        total - back
-    } else {
-        0
-    }
-}
-
-// The byte boundary nearest the point (`local_x`, `local_y`) of a layout, read from the
-// glyphs alone: for text whose characters are not at hand (a rich text node holds spans).
-// `total` is the length of the text in bytes. The flag says the point is past the end of a
-// line that is not the last: the byte is then where the next line starts, and the caller,
-// who has the characters, steps back over the space or line feed that ended the line.
-pub fn hit_test_glyphs(
-    lay: TextLayout,
-    total: u64,
-    local_x: f32,
-    local_y: f32,
-) -> (u64, bool) noalloc {
-    let n_lines = list.len(lay.lines)
-    if n_lines == 0 {
-        return (0u64, false)
-    }
-    let mut li: u64 = n_lines - 1
-    if float.le(local_y, 0.0f32) {
-        li = 0
-    } else {
-        let mut y_acc: f32 = 0.0
-        for k in 0 .. n_lines {
-            y_acc += lay.lines[k].height
-            if float.lt(local_y, y_acc) {
-                li = k
-                break
-            }
-        }
+// The cursor place at the end or the start of line `li`.
+pub fn line_edge(lay: TextLayout, li: u64, end: bool) -> (u64, Affinity) noalloc {
+    if li >= list.len(lay.lines) {
+        return (0u64, Downstream)
     }
     let ln = lay.lines[li]
-    let gs: u64 = int.widen(ln.glyph_start)
-    let gc: u64 = int.widen(ln.glyph_count)
-    let start = line_start_byte(lay, total, li)
-    if gc == 0 || float.le(local_x, 0.0f32) {
-        return (start, false)
+    if !end {
+        return (ln.byte_start, Downstream)
     }
-    for k in 0 .. gc {
-        let g = lay.glyphs[gs + k]
-        if float.lt(local_x, g.x + g.advance * 0.5) {
-            return (g.byte_index, false)
-        }
-    }
-    if li + 1 >= n_lines {
-        return (total, false)
-    }
-    (line_start_byte(lay, total, li + 1), true)
+    (
+        ln.byte_end,
+        if ln.soft {
+            Upstream
+        } else {
+            Downstream
+        },
+    )
 }
 
-// One rectangle per line for the bytes `lo .. hi`, read from the glyphs alone. A line the
-// range runs past the end of is 5 px wider, which shows the line break as selected.
-pub fn range_rects(lay: TextLayout, total: u64, lo: u64, hi: u64) -> List[SelectionRect] {
+// The line at height `y`; the first or last for a point above or below them all.
+pub fn line_at(lay: TextLayout, y: f32) -> u64 noalloc {
+    let n = list.len(lay.lines)
+    if n == 0 || float.le(y, 0.0) || float.le(lay.lines[0].height, 0.0) {
+        return 0
+    }
+    let last: f32 = float.from_int(n - 1)
+    let row = y / lay.lines[0].height
+    if float.ge(row, last) {
+        return n - 1
+    }
+    let Ok(li): Result[u64, FloatError] = float.to_int(row) else {
+        return 0
+    }
+    li
+}
+
+// The cursor place nearest the point (`x`, `y`).
+pub fn hit_test(lay: TextLayout, x: f32, y: f32) -> (u64, Affinity) noalloc {
+    if list.len(lay.lines) == 0 {
+        return (0u64, Downstream)
+    }
+    let li = line_at(lay, y)
+    let ln = lay.lines[li]
+    let (start, end) = line_glyphs(ln)
+    if start == end || float.le(x, ln.x) {
+        return line_edge(lay, li, ln.rtl && start < end)
+    }
+    if float.ge(x, ln.x + ln.width) {
+        return line_edge(lay, li, !ln.rtl)
+    }
+    let mut at = start
+    let mut nearest: f32 = UNLIMITED
+    for i in start .. end {
+        let g = lay.glyphs[i]
+        if float.le(g.advance, 0.0) {
+            continue
+        }
+        let away = std.float.max_f32(0.0, std.float.max_f32(g.x - x, x - g.x - g.advance))
+        if float.lt(away, nearest) {
+            nearest = away
+            at = i
+            if float.le(away, 0.0) {
+                break
+            }
+        }
+    }
+    let g = lay.glyphs[at]
+    let into = if g.rtl {
+        g.x + g.advance - x
+    } else {
+        x - g.x
+    }
+    // Between each two places a cursor may stand, the nearer one wins.
+    let mut from: f32 = 0.0
+    let mut byte = g.byte_index
+    let mut s = first_stop(lay, at)
+    while s < list.len(lay.stops) && int.widen(lay.stops[s].glyph) == at {
+        let stop = lay.stops[s]
+        if float.lt(into, (from + stop.at) * 0.5) {
+            return (byte, Downstream)
+        }
+        from = stop.at
+        byte = stop.byte
+        s += 1
+    }
+    if float.lt(into, (from + g.advance) * 0.5) {
+        return (byte, Downstream)
+    }
+    // Past its marks, which stand on it.
+    let mut next = at + 1
+    while next < end && float.le(lay.glyphs[next].advance, 0.0) {
+        next += 1
+    }
+    if next == end {
+        return line_edge(lay, li, true)
+    }
+    (
+        lay.glyphs[next].byte_index,
+        if lay.glyphs[next].rtl != g.rtl {
+            Upstream
+        } else {
+            Downstream
+        },
+    )
+}
+
+// The boxes behind the selected bytes `lo .. hi`, from left to right and top to bottom. A
+// line whose line feed is selected is 5 px wider.
+pub fn selection_rects(lay: TextLayout, lo: u64, hi: u64) -> List[SelectionRect] {
     let mut out: List[SelectionRect] = list.new()
-    if lo >= hi {
+    let n = list.len(lay.lines)
+    if lo >= hi || n == 0 {
         return out
     }
-    let n_lines = list.len(lay.lines)
-    let mut y_acc: f32 = 0.0
-    for li in 0 .. n_lines {
+    for li in line_of_byte(lay, lo, Downstream) .. n {
         let ln = lay.lines[li]
-        let sb = line_start_byte(lay, total, li)
-        let eb = if li + 1 < n_lines {
-            line_start_byte(lay, total, li + 1)
+        if ln.byte_start >= hi {
+            break
+        }
+        let row: f32 = float.from_int(li)
+        let y = row * ln.height
+        let feed: f32 = if !ln.soft && li + 1 < n && hi > ln.byte_end {
+            5.0
         } else {
-            total
+            0.0
         }
-        if hi > sb && lo < eb {
-            let gs: u64 = int.widen(ln.glyph_start)
-            let gc: u64 = int.widen(ln.glyph_count)
-            let mut x0: f32 = 0.0
-            let mut x1: f32 = ln.width
-            let mut cut = false
-            for k in 0 .. gc {
-                let g = lay.glyphs[gs + k]
-                if g.byte_index < lo {
-                    x0 = g.x + g.advance
+        let all = lo <= ln.byte_start && hi >= ln.byte_end
+        if ln.mixed && !all {
+            push_mixed_rects(mut out, lay, ln, lo, hi, y)
+            if float.gt(feed, 0.0) {
+                let x = if ln.rtl {
+                    ln.x - feed
+                } else {
+                    ln.x + ln.width
                 }
-                if g.byte_index >= hi {
-                    x1 = g.x
-                    cut = true
-                    break
-                }
+                push_rect(mut out, x, x + feed, y, ln.height)
             }
-            if !cut && hi >= eb && li + 1 < n_lines {
-                x1 = ln.width + 5.0
-            }
-            if float.gt(x1, x0) {
-                list.push(mut out, SelectionRect(x: x0, y: y_acc, w: x1 - x0, h: ln.height))
-            }
+            continue
         }
-        y_acc += ln.height
+        let mut x0 = ln.x
+        let mut x1 = ln.x + ln.width
+        if lo > ln.byte_start {
+            x0 = std.float.min_f32(caret_x(lay, ln, lo, Downstream), x1)
+        }
+        if hi < ln.byte_end {
+            x1 = std.float.min_f32(caret_x(lay, ln, hi, Downstream), x1)
+        } else if ln.rtl {
+            x0 -= feed
+        } else {
+            x1 += feed
+        }
+        push_rect(mut out, x0, x1, y, ln.height)
     }
     out
 }
 
-// Returns the horizontal X offset in pixels for a UTF-8 byte index in a single-line TextLayout.
-pub fn caret_x_for_byte(lay: TextLayout, byte_idx: u64) -> f32 noalloc {
-    let n = list.len(lay.glyphs)
-    if n == 0 {
-        return 0.0
+// Adds a box, or widens the last one when they touch.
+fn push_rect(mut out: List[SelectionRect], x0: f32, x1: f32, y: f32, h: f32) {
+    if !float.gt(x1, x0) {
+        return
     }
-    for i in 0 .. n {
-        let g = lay.glyphs[i]
-        if g.byte_index >= byte_idx {
-            return g.x
+    let n = list.len(out)
+    if n > 0 && float.eq(out[n - 1].y, y) {
+        let last = out[n - 1]
+        if float.le(x0, last.x + last.w + 0.01) {
+            out[n - 1].w = std.float.max_f32(last.w, x1 - last.x)
+            return
         }
     }
-    let last = lay.glyphs[n - 1]
-    last.x + last.advance
+    list.push(mut out, SelectionRect(x: x0, y: y, w: x1 - x0, h: h))
 }
 
-// Hit-tests a local X coordinate in pixels to the closest UTF-8 byte boundary in a single-line TextLayout.
-pub fn hit_test_byte_index(lay: TextLayout, total_bytes: u64, local_x: f32) -> u64 noalloc {
-    let n = list.len(lay.glyphs)
-    if n == 0 || float.le(local_x, 0.0f32) {
-        return 0
-    }
-    for i in 0 .. n {
+fn push_mixed_rects(
+    mut out: List[SelectionRect],
+    lay: TextLayout,
+    ln: TextLine,
+    lo: u64,
+    hi: u64,
+    y: f32,
+) {
+    let (start, end) = line_glyphs(ln)
+    let mut spans: List[(f32, f32)] = list.new()
+    for i in start .. end {
         let g = lay.glyphs[i]
-        let mid = g.x + g.advance * 0.5
-        if float.lt(local_x, mid) {
-            return g.byte_index
+        let next = if i + 1 < end {
+            lay.glyphs[i + 1].byte_index
+        } else {
+            ln.byte_end
         }
+        if next <= lo || g.byte_index >= hi || float.le(g.advance, 0.0) {
+            continue
+        }
+        let a = if lo > g.byte_index {
+            into_glyph(g, option.unwrap_or(inside_glyph(lay, i, lo), 0.0))
+        } else {
+            into_glyph(g, 0.0)
+        }
+        let b = if hi < next {
+            into_glyph(g, option.unwrap_or(inside_glyph(lay, i, hi), g.advance))
+        } else {
+            into_glyph(g, g.advance)
+        }
+        let span = (std.float.min_f32(a, b), std.float.max_f32(a, b))
+        let mut at = list.len(spans)
+        list.push(mut spans, span)
+        while at > 0 && float.gt(spans[at - 1].0, span.0) {
+            spans[at] = spans[at - 1]
+            at -= 1
+        }
+        spans[at] = span
     }
-    total_bytes
+    for (x0, x1) in spans {
+        push_rect(mut out, x0, x1, y, ln.height)
+    }
 }
 
 // ============================================================================

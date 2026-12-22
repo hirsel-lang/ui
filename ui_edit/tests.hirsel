@@ -374,6 +374,27 @@ fn composition_shows_without_entering_the_text_until_committed() -> Result[(), (
         !edit.is_composing(ed) && ed.text == "a日本b" && ed.focus == 7 && edit.display_caret(ed) == 7,
     )
     assert(edit.composition_span(ed) == None && list.len(ed.undo) == 1)
+    // An edit beside it, by the app or another person, moves it; the selection on the text
+    // moves too, and the commit lands where the composing began.
+    let mut far = edit.new("0123456789012345678901234567890123456789")
+    edit.set_cursor(mut far, 20, false)
+    let _ = edit.ime_step(mut far, ImePreedit(text: "にほん", cursor_start: 9, cursor_end: 9))
+    let (text_gen, visual_gen) = (far.revision, far.visual)
+    assert(edit.replace_range(mut far, 0, 0, "hello", EkOther))
+    assert(edit.composition_span(far) == Some((25u64, 34u64)) && edit.display_caret(far) == 34)
+    assert(far.revision == text_gen + 1 && far.visual > visual_gen && far.focus == 25)
+    let moved = far.visual
+    edit.set_cursor(mut far, 3, false)
+    assert(far.revision == text_gen + 1 && far.visual == moved + 1)
+    edit.set_cursor(mut far, 3, false)
+    assert(far.visual == moved + 1 && edit.composition_span(far) == Some((25u64, 34u64)))
+    assert(edit.text_byte(far, 30) == 25 && edit.text_byte(far, 36) == 27)
+    let _ = edit.ime_step(mut far, ImeCommit(text: "日"))
+    assert(edit.line_text(far, 0) == "hello01234567890123456789日01234567890123456789")
+    // One inside the range it replaces ends it.
+    edit.set_selection(mut far, 2, 9)
+    let _ = edit.ime_step(mut far, ImePreedit(text: "x", cursor_start: 1, cursor_end: 1))
+    assert(edit.replace_range(mut far, 4, 5, "", EkOther) && !edit.is_composing(far))
     // An empty preedit and a disabled input method both end the composition.
     assert(
         edit.ime_step(mut ed, ImePreedit(text: "x", cursor_start: 1, cursor_end: 1))
@@ -433,13 +454,13 @@ fn keys_move_select_and_edit() -> Result[(), ()] {
     let down = key(mut ed, keys.KEY_DOWN, keys.MOD_SHIFT)
     assert(
         down.handled
-            && down.vertical == VertDown
+            && down.by_layout == MoveDown
             && down.extend
             && ed.focus == 13
             && ed.anchor == 7,
     )
     let page = key(mut ed, keys.KEY_PAGE_UP, 0)
-    assert(page.handled && page.vertical == VertPageUp && ed.focus == 13)
+    assert(page.handled && page.by_layout == MovePageUp && ed.focus == 13)
     let _ = key(mut ed, keys.KEY_END, keys.MOD_CTRL)
     let bs = key(mut ed, keys.KEY_BACKSPACE, keys.MOD_CTRL)
     assert(bs.edited && ed.text == "one two\n")
@@ -482,7 +503,7 @@ fn enter_submits_a_single_line_field_and_a_composer() -> Result[(), ()] {
     let out = key(mut one, keys.KEY_ENTER, keys.MOD_SHIFT)
     assert(out.handled && out.submit && one.text == "hi")
     let up = key(mut one, keys.KEY_UP, 0)
-    assert(!up.handled && up.vertical == VertUp)
+    assert(!up.handled && up.by_layout == MoveUp)
     let mut composer = edit.new("hi")
     composer.enter_submits = true
     let sent = key(mut composer, keys.KEY_ENTER, 0)
@@ -523,9 +544,9 @@ fn mac_keys_use_cmd_alt_and_the_emacs_control_letters() -> Result[(), ()] {
     let _ = key(mut ed, 70, keys.MOD_CTRL)
     assert(ed.focus == 17)
     let up = key(mut ed, 80, keys.MOD_CTRL)
-    assert(up.vertical == VertUp && ed.focus == 7)
+    assert(up.by_layout == MoveUp && ed.focus == 7)
     let down = key(mut ed, 78, keys.MOD_CTRL)
-    assert(down.vertical == VertDown && ed.focus == 17)
+    assert(down.by_layout == MoveDown && ed.focus == 17)
     let h = key(mut ed, 72, keys.MOD_CTRL)
     assert(h.edited && ed.text == "one two\nthree for")
     let d = key(mut ed, 68, keys.MOD_CTRL)
@@ -573,6 +594,33 @@ fn up_and_down_by_layout_keep_their_place_across_short_lines() -> Result[(), ()]
     edit.move_visual(mut ed, lay, false, false)
     edit.move_visual(mut ed, lay, false, false)
     assert(ed.focus == 16)
+    Ok(())
+}
+
+// At a wrap one byte is two places: the end of a line and the start of the next.
+@test
+fn line_ends_and_moves_go_by_the_wrapped_lines() -> Result[(), ()] {
+    let mut reg = ui_text.text.registry_new()
+    let mut ed = edit.new("abcdefgh")
+    let wide = ui_text.text.layout_text(mut reg, "abc", 0, 16.0, 0, None).width
+    let lay = ui_text.text.layout_text(mut reg, ed.text, 0, 16.0, 0, Some(wide + 0.5))
+    assert(list.len(lay.lines) == 3)
+    edit.set_cursor(mut ed, 4, false)
+    edit.move_visual_edge(mut ed, lay, true, false)
+    assert(ed.focus == 6 && ed.affinity == Upstream)
+    assert(ui_text.text.caret_pos(lay, ed.focus, ed.affinity).line_index == 1)
+    edit.move_visual_edge(mut ed, lay, true, false)
+    assert(ed.focus == 6)
+    edit.move_visual(mut ed, lay, true, false)
+    assert(ed.focus == 3 && ed.affinity == Upstream)
+    edit.move_visual(mut ed, lay, false, false)
+    assert(ed.focus == 6 && ed.affinity == Upstream)
+    edit.move_visual_edge(mut ed, lay, false, true)
+    assert(ed.focus == 3 && ed.anchor == 6 && ed.affinity == Downstream)
+    // Stepping onto the wrap by character stands before the next character.
+    edit.set_cursor(mut ed, 2, false)
+    edit.move_right(mut ed, false)
+    assert(ed.focus == 3 && ed.affinity == Downstream)
     Ok(())
 }
 

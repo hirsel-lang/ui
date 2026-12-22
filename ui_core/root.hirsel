@@ -1528,11 +1528,7 @@ fn ensure_text_input_caret_visible[Msg](mut rr: RenderRoot[Msg], id: u32) {
         sc.content_h = lay.height
         if let Some(ed) = rr.tree.edits[idx] {
             if st.multiline {
-                let cp = ui_text.text.caret_pos_for_byte(
-                    lay,
-                    ui_edit.edit.display_text(ed),
-                    ui_edit.edit.display_caret(ed),
-                )
+                let cp = ui_text.text.caret_pos(lay, ui_edit.edit.display_caret(ed), ed.affinity)
                 if float.lt(cp.y, sc.offset_y) {
                     sc.offset_y = cp.y
                 } else if float.gt(cp.y + cp.height, sc.offset_y + inner_h) {
@@ -1542,7 +1538,7 @@ fn ensure_text_input_caret_visible[Msg](mut rr: RenderRoot[Msg], id: u32) {
                 sc.offset_y = std.float.clamp(sc.offset_y, 0.0f32, max_y)
                 sc.offset_x = 0.0
             } else {
-                let cx = ui_text.text.caret_x_for_byte(lay, ui_edit.edit.display_caret(ed))
+                let cx = ui_text.text.caret_pos(lay, ui_edit.edit.display_caret(ed), ed.affinity).x
                 let pad_margin = 4.0f32
                 if float.lt(cx, sc.offset_x) {
                     sc.offset_x = cx
@@ -1571,37 +1567,23 @@ fn sync_text_input_ime[Msg](mut rr: RenderRoot[Msg], id: u32) {
     let vis = rr.tree.visuals[idx]
     let sc = rr.tree.scrolls[idx]
     let lh = ui_text.text.line_height_px(rr.fonts, vis.font_id, vis.font_size)
-    if st.multiline {
-        let oy = wr.y + st.pad.top - sc.offset_y
-        let (cx, cy, ch) = match rr.tree.edits[idx] {
-            Some(ed) => match rr.tree.text_layouts[idx] {
-                Some(lay) => {
-                    let cp = ui_text.text.caret_pos_for_byte(
-                        lay,
-                        ui_edit.edit.display_text(ed),
-                        ui_edit.edit.display_caret(ed),
-                    )
-                    (cp.x, cp.y, cp.height)
-                },
-                None => (0.0f32, 0.0f32, lh),
+    let (cx, cy, ch) = match rr.tree.edits[idx] {
+        Some(ed) => match rr.tree.text_layouts[idx] {
+            Some(lay) => {
+                let cp = ui_text.text.caret_pos(lay, ui_edit.edit.display_caret(ed), ed.affinity)
+                (cp.x, cp.y, cp.height)
             },
             None => (0.0f32, 0.0f32, lh),
-        }
+        },
+        None => (0.0f32, 0.0f32, lh),
+    }
+    if st.multiline {
+        let oy = wr.y + st.pad.top - sc.offset_y
         set_ime_rect(mut rr, geom.rect(wr.x + st.pad.left - sc.offset_x + cx, oy + cy, 2.0, ch))
     } else {
         let inner_h = std.float.max_f32(0.0f32, wr.h - st.pad.top - st.pad.bottom)
         let caret_y = wr.y + st.pad.top + std.float.max_f32(0.0f32, (inner_h - lh) * 0.5)
-        let caret_x_rel = match rr.tree.edits[idx] {
-            Some(ed) => match rr.tree.text_layouts[idx] {
-                Some(lay) => ui_text.text.caret_x_for_byte(lay, ui_edit.edit.display_caret(ed)),
-                None => 0.0f32,
-            },
-            None => 0.0f32,
-        }
-        set_ime_rect(
-            mut rr,
-            geom.rect(wr.x + st.pad.left - sc.offset_x + caret_x_rel, caret_y, 2.0, lh),
-        )
+        set_ime_rect(mut rr, geom.rect(wr.x + st.pad.left - sc.offset_x + cx, caret_y, 2.0, lh))
     }
 }
 
@@ -1880,10 +1862,15 @@ fn rich_text_under[Msg](rr: RenderRoot[Msg], key: u64) -> u32 {
     arena.NONE_NODE
 }
 
-// The byte of the rich text under the node with `key` nearest the window point (`x`, `y`),
-// as the text was last laid out: where a press puts a caret. A point above the text is on
+// The caret place of the rich text under the node with `key` nearest the window point (`x`,
+// `y`), as the text was last laid out: where a press puts a caret. A point above the text is on
 // its first line and one below on its last. None when there is no such text.
-pub fn rich_text_hit[Msg](rr: RenderRoot[Msg], key: u64, x: f32, y: f32) -> Option[u64] {
+pub fn rich_text_hit[Msg](
+    rr: RenderRoot[Msg],
+    key: u64,
+    x: f32,
+    y: f32,
+) -> Option[(u64, ui_text.text.Affinity)] {
     let id = rich_text_under(rr, key)
     if id == arena.NONE_NODE {
         return None
@@ -1894,19 +1881,40 @@ pub fn rich_text_hit[Msg](rr: RenderRoot[Msg], key: u64, x: f32, y: f32) -> Opti
     match rr.tree.text_layouts[idx] {
         Some(
             lay,
-        ) => Some(ui_text.text.hit_test_point(
+        ) => Some(ui_text.text.hit_test(lay, x - wr.x - st.pad.left, y - wr.y - st.pad.top)),
+        None => None,
+    }
+}
+
+// The caret place at the start or the end of the laid out line that a caret before byte
+// `byte` of the rich text under the node with `key` stands on.
+pub fn rich_text_line_edge[Msg](
+    rr: RenderRoot[Msg],
+    key: u64,
+    byte: u64,
+    affinity: ui_text.text.Affinity,
+    end: bool,
+) -> Option[(u64, ui_text.text.Affinity)] {
+    let id = rich_text_under(rr, key)
+    if id == arena.NONE_NODE {
+        return None
+    }
+    match rr.tree.text_layouts[int.widen(id)] {
+        Some(
             lay,
-            rich_text_of(rr.tree.rich_spans[idx]),
-            x - wr.x - st.pad.left,
-            y - wr.y - st.pad.top,
-        )),
+        ) => Some(ui_text.text.line_edge(lay, ui_text.text.line_of_byte(lay, byte, affinity), end)),
         None => None,
     }
 }
 
 // Where a caret before byte `byte` of the rich text under the node with `key` stands in
 // the window, as the text was last laid out. None when there is no such text.
-pub fn rich_text_caret[Msg](rr: RenderRoot[Msg], key: u64, byte: u64) -> Option[geom.Rect] {
+pub fn rich_text_caret[Msg](
+    rr: RenderRoot[Msg],
+    key: u64,
+    byte: u64,
+    affinity: ui_text.text.Affinity,
+) -> Option[geom.Rect] {
     let id = rich_text_under(rr, key)
     if id == arena.NONE_NODE {
         return None
@@ -1916,11 +1924,7 @@ pub fn rich_text_caret[Msg](rr: RenderRoot[Msg], key: u64, byte: u64) -> Option[
     let st = rr.tree.styles[idx]
     match rr.tree.text_layouts[idx] {
         Some(lay) => {
-            let cp = ui_text.text.caret_pos_for_byte(
-                lay,
-                rich_text_of(rr.tree.rich_spans[idx]),
-                byte,
-            )
+            let cp = ui_text.text.caret_pos(lay, byte, affinity)
             Some(geom.rect(wr.x + st.pad.left + cp.x, wr.y + st.pad.top + cp.y, 2.0, cp.height))
         },
         None => None,
@@ -1973,31 +1977,6 @@ pub fn press_mods[Msg](rr: RenderRoot[Msg]) -> u32 noalloc {
 // triple one. For a drag that selects by word or by block.
 pub fn press_clicks[Msg](rr: RenderRoot[Msg]) -> u32 noalloc {
     rr.press_clicks
-}
-
-// The byte `at` of a rich text node's text: its spans one after another.
-fn rich_byte(spans: List[vnode.RichSpan], at: u64) -> u8 noalloc {
-    let mut base: u64 = 0
-    for sp in spans {
-        let n = string.byte_len(sp.text)
-        if at < base + n {
-            return string.as_bytes(sp.text)[at - base]
-        }
-        base += n
-    }
-    0
-}
-
-// The length in bytes of the text of the text or rich text node `idx`.
-fn text_total[Msg](rr: RenderRoot[Msg], idx: u64) -> u64 noalloc {
-    if rr.tree.links[idx].kind == KindRichText {
-        let mut total: u64 = 0
-        for sp in rr.tree.rich_spans[idx] {
-            total += string.byte_len(sp.text)
-        }
-        return total
-    }
-    string.byte_len(rr.tree.texts[idx])
 }
 
 // The key of the keyed text or rich text node inside the node with `within` that is nearest
@@ -2150,36 +2129,10 @@ pub fn text_hit[Msg](rr: RenderRoot[Msg], key: u64, x: f32, y: f32) -> Option[u6
     }
     let wr = rr.tree.window_rects[idx]
     let st = rr.tree.styles[idx]
-    let total = text_total(rr, idx)
     match rr.tree.text_layouts[idx] {
-        Some(lay) => {
-            let (
-                b,
-                line_end,
-            ) = ui_text.text.hit_test_glyphs(
-                lay,
-                total,
-                x - wr.x - st.pad.left,
-                y - wr.y - st.pad.top,
-            )
-            if line_end && b > 0 {
-                let c = if kind == KindRichText {
-                    rich_byte(rr.tree.rich_spans[idx], b - 1)
-                } else {
-                    string.as_bytes(rr.tree.texts[idx])[b - 1]
-                }
-                if c == b' ' || c == 0x0A {
-                    return Some(b - 1)
-                }
-            }
-            Some(
-                if b > total {
-                    total
-                } else {
-                    b
-                },
-            )
-        },
+        Some(
+            lay,
+        ) => Some(ui_text.text.hit_test(lay, x - wr.x - st.pad.left, y - wr.y - st.pad.top).0),
         None => None,
     }
 }
@@ -3114,20 +3067,16 @@ pub fn handle_pointer_event[Msg: plain](mut rr: RenderRoot[Msg], ev: PointerEven
                     let local_y = y - (wr.y + st.pad.top) + sc.offset_y
                     if let Some(take ed0) = replace(mut rr.tree.edits[cidx], None) {
                         let mut ed = take ed0
-                        let byte_pos = match rr.tree.text_layouts[cidx] {
-                            Some(lay) => if st.multiline {
-                                ui_text.text.hit_test_point(lay, ed.text, local_x, local_y)
-                            } else {
-                                ui_text.text.hit_test_byte_index(
-                                    lay,
-                                    string.byte_len(ed.text),
-                                    local_x,
-                                )
-                            },
-                            None => 0u64,
+                        let (
+                            byte_pos,
+                            affinity,
+                        ): (u64, ui_text.text.Affinity) = match rr.tree.text_layouts[cidx] {
+                            Some(lay) => ui_edit.edit.hit(ed, lay, local_x, local_y),
+                            None => (0u64, Downstream),
                         }
-                        if ed.focus != byte_pos {
-                            ui_edit.edit.set_cursor(mut ed, byte_pos, true)
+                        let visual = ed.visual
+                        ui_edit.edit.set_cursor_at(mut ed, byte_pos, affinity, true)
+                        if ed.visual != visual {
                             rr.tree.edits[cidx] = Some(take ed)
                             ensure_text_input_caret_visible(mut rr, rr.captured_node)
                             arena.mark_dirty_paint_only(mut rr.tree, rr.captured_node)
@@ -3285,24 +3234,27 @@ pub fn handle_pointer_event[Msg: plain](mut rr: RenderRoot[Msg], ev: PointerEven
                     let local_y = y - (wr.y + st.pad.top) + sc.offset_y
                     if let Some(take ed0) = replace(mut rr.tree.edits[fidx], None) {
                         let mut ed = take ed0
-                        let byte_pos = match rr.tree.text_layouts[fidx] {
-                            Some(lay) => if st.multiline {
-                                ui_text.text.hit_test_point(lay, ed.text, local_x, local_y)
-                            } else {
-                                ui_text.text.hit_test_byte_index(
-                                    lay,
-                                    string.byte_len(ed.text),
-                                    local_x,
-                                )
-                            },
-                            None => 0u64,
+                        let (
+                            byte_pos,
+                            affinity,
+                        ): (u64, ui_text.text.Affinity) = match rr.tree.text_layouts[fidx] {
+                            Some(lay) => ui_edit.edit.hit(ed, lay, local_x, local_y),
+                            None => (0u64, Downstream),
                         }
                         if streak == 2 {
-                            ui_edit.edit.select_word_at(mut ed, byte_pos)
+                            // At the end of a wrapped line the word is the one before.
+                            ui_edit.edit.select_word_at(
+                                mut ed,
+                                if affinity == Upstream {
+                                    ui_edit.edit.prev_stop(ed, byte_pos)
+                                } else {
+                                    byte_pos
+                                },
+                            )
                         } else if streak == 3 {
                             ui_edit.edit.select_line_at(mut ed, byte_pos)
                         } else {
-                            ui_edit.edit.set_cursor(mut ed, byte_pos, extend)
+                            ui_edit.edit.set_cursor_at(mut ed, byte_pos, affinity, extend)
                         }
                         rr.tree.edits[fidx] = Some(take ed)
                         ensure_text_input_caret_visible(mut rr, clicked_focus)
@@ -3550,13 +3502,17 @@ fn handle_text_input_key[Msg: plain](
         return false
     }
     let revision = ed.revision
-    let anchor = ed.anchor
-    let focus = ed.focus
+    let visual = ed.visual
     let mut consumed = false
     if is_multiline && !chord && (key_code == KEY_UP || key_code == KEY_DOWN) {
         // The text wraps: Up and Down go by the lines as laid out.
         if let Some(lay) = rr.tree.text_layouts[fidx] {
             ui_edit.edit.move_visual(mut ed, lay, key_code == KEY_UP, has_shift)
+        }
+        consumed = true
+    } else if is_multiline && !chord && (key_code == KEY_HOME || key_code == KEY_END) {
+        if let Some(lay) = rr.tree.text_layouts[fidx] {
+            ui_edit.edit.move_visual_edge(mut ed, lay, key_code == KEY_END, has_shift)
         }
         consumed = true
     } else {
@@ -3593,7 +3549,7 @@ fn handle_text_input_key[Msg: plain](
         consumed = handled
     }
     let text_mutated = ed.revision != revision
-    let cursor_mutated = ed.anchor != anchor || ed.focus != focus
+    let cursor_mutated = ed.visual != visual
     let next_val = if text_mutated {
         string.from(ed.text)
     } else {
@@ -3726,7 +3682,6 @@ fn fill_joins(
 fn paint_text_sel(
     mut scratch: scene.Scene,
     lay: ui_text.text.TextLayout,
-    total: u64,
     vis: style.VisualStyle,
     ox: f32,
     oy: f32,
@@ -3736,7 +3691,7 @@ fn paint_text_sel(
     let fill = geom.color_scale_alpha(vis.sel_color, opacity)
     paint_sel_rows(
         mut scratch,
-        ui_text.text.range_rects(lay, total, vis.sel_lo, vis.sel_hi),
+        ui_text.text.selection_rects(lay, vis.sel_lo, vis.sel_hi),
         ox,
         oy,
         fill,
@@ -4044,16 +3999,7 @@ fn paint_node_into_fragment[Msg](
         let col = geom.color_scale_alpha(vis.text_color, eff_opacity)
         if let Some(lay) = t.text_layouts[idx] {
             if vis.sel_hi > vis.sel_lo {
-                paint_text_sel(
-                    mut scratch,
-                    lay,
-                    string.byte_len(t.texts[idx]),
-                    vis,
-                    ox,
-                    oy,
-                    eff_opacity,
-                    id,
-                )
+                paint_text_sel(mut scratch, lay, vis, ox, oy, eff_opacity, id)
             }
             for g in lay.glyphs {
                 paint_glyph(mut scratch, mut fonts, scale, mut images, g, ox, oy, col, id)
@@ -4070,11 +4016,7 @@ fn paint_node_into_fragment[Msg](
             // still shows inside a selection. All of them are under the text.
             paint_span_fills(mut scratch, lay, t.rich_spans[idx], true, ox, oy, eff_opacity, id)
             if vis.sel_hi > vis.sel_lo {
-                let mut total: u64 = 0
-                for sp in t.rich_spans[idx] {
-                    total += string.byte_len(sp.text)
-                }
-                paint_text_sel(mut scratch, lay, total, vis, ox, oy, eff_opacity, id)
+                paint_text_sel(mut scratch, lay, vis, ox, oy, eff_opacity, id)
             }
             paint_span_fills(mut scratch, lay, t.rich_spans[idx], false, ox, oy, eff_opacity, id)
             for g in lay.glyphs {
@@ -4126,11 +4068,7 @@ fn paint_node_into_fragment[Msg](
                 )
             }
             if vis.caret {
-                let cp = ui_text.text.caret_pos_for_byte(
-                    lay,
-                    rich_text_of(t.rich_spans[idx]),
-                    vis.caret_at,
-                )
+                let cp = ui_text.text.caret_pos(lay, vis.caret_at, vis.caret_affinity)
                 scene.scene_push_rect(
                     mut scratch,
                     geom.rect(
@@ -4163,7 +4101,13 @@ fn paint_node_into_fragment[Msg](
 
         // What shows is the display text: while an input method composes, its text stands
         // in place of the selection and the caret is inside it.
-        let (is_empty, sel_lo, sel_hi, focus_pos, ed_text) = match t.edits[idx] {
+        let (
+            is_empty,
+            sel_lo,
+            sel_hi,
+            focus_pos,
+            affinity,
+        ): (bool, u64, u64, u64, ui_text.text.Affinity) = match t.edits[idx] {
             Some(ed) => {
                 let composing = ui_edit.edit.is_composing(ed)
                 let (lo, hi) = ui_edit.edit.selection(ed)
@@ -4178,41 +4122,24 @@ fn paint_node_into_fragment[Msg](
                         hi
                     },
                     caret,
-                    take shown,
+                    ed.affinity,
                 )
             },
-            None => (true, 0u64, 0u64, 0u64, string.new()),
+            None => (true, 0u64, 0u64, 0u64, Downstream),
         }
 
         if let Some(lay) = t.text_layouts[idx] {
             // 1. Selection highlight behind glyphs when focused.
             if focused && !is_empty && sel_lo < sel_hi {
                 let sel_col = geom.color_scale_alpha(look.selection, eff_opacity)
-                if st.multiline {
-                    paint_sel_rows(
-                        mut scratch,
-                        ui_text.text.selection_rects(lay, ed_text, sel_lo, sel_hi),
-                        ox,
-                        oy,
-                        sel_col,
-                        id,
-                    )
-                } else {
-                    let sx0 = ui_text.text.caret_x_for_byte(lay, sel_lo)
-                    let sx1 = ui_text.text.caret_x_for_byte(lay, sel_hi)
-                    if float.gt(sx1, sx0) {
-                        scene.scene_push_rect(
-                            mut scratch,
-                            geom.rect(ox + sx0, oy, sx1 - sx0, lh),
-                            geom.corners_all(3.0),
-                            false,
-                            sel_col,
-                            geom.transparent(),
-                            0.0,
-                            id,
-                        )
-                    }
-                }
+                paint_sel_rows(
+                    mut scratch,
+                    ui_text.text.selection_rects(lay, sel_lo, sel_hi),
+                    ox,
+                    oy,
+                    sel_col,
+                    id,
+                )
             }
 
             // 2. Shaped glyphs (muted color for placeholder, full text_color for active text).
@@ -4232,7 +4159,7 @@ fn paint_node_into_fragment[Msg](
                     if !ui_edit.edit.is_composing(ed) && ed.revision == lines.revision {
                         let ink = geom.color_scale_alpha(lines.color, eff_opacity)
                         for (a, b) in lines.ranges {
-                            for row in ui_text.text.selection_rects(lay, ed_text, a, b) {
+                            for row in ui_text.text.selection_rects(lay, a, b) {
                                 let y = oy + row.y + row.h - 2.0f32
                                 if float.lt(y, wr.y) || float.ge(y, wr.y + wr.h) {
                                     continue
@@ -4268,11 +4195,9 @@ fn paint_node_into_fragment[Msg](
             if focused {
                 let (cx, cy, ch) = if is_empty {
                     (0.0f32, 0.0f32, lh)
-                } else if st.multiline {
-                    let cp = ui_text.text.caret_pos_for_byte(lay, ed_text, focus_pos)
-                    (cp.x, cp.y, cp.height)
                 } else {
-                    (ui_text.text.caret_x_for_byte(lay, focus_pos), 0.0f32, lh)
+                    let cp = ui_text.text.caret_pos(lay, focus_pos, affinity)
+                    (cp.x, cp.y, cp.height)
                 }
                 scene.scene_push_rect(
                     mut scratch,
@@ -4826,10 +4751,7 @@ pub fn editor_hit[Msg](rr: RenderRoot[Msg], key: u64, x: f32, y: f32) -> Option[
     let Some(lay) = rr.tree.text_layouts[i] else {
         return None
     }
-    if st.multiline {
-        return Some(ui_text.text.hit_test_point(lay, ed.text, local_x, local_y))
-    }
-    Some(ui_text.text.hit_test_byte_index(lay, string.byte_len(ed.text), local_x))
+    Some(ui_edit.edit.hit(ed, lay, local_x, local_y).0)
 }
 
 // Underline a set of ordered, non-overlapping UTF-8 ranges. Reject stale

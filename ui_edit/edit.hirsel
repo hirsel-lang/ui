@@ -14,12 +14,16 @@
 // Undo steps kept.
 pub const UNDO_DEPTH: u64 = 200
 
-// Text an input method is composing: shown at the selection, not yet part of the text.
+// Text an input method is composing: shown, but not yet part of the text.
 // The cursor offsets are bytes inside `text`.
 pub type Composition {
     text: String,
     cursor_start: u64,
     cursor_end: u64,
+    // The bytes of the edited text it stands in place of. They are its own, not the
+    // selection's: a change elsewhere moves them, and a change inside them ends it.
+    start: u64,
+    end: u64,
 }
 
 // One replacement: `removed` stood at `at` and `inserted` stands there now.
@@ -67,6 +71,8 @@ pub type TextEdit {
     // The fixed end of the selection, and the end that moves: the caret.
     anchor: u64,
     focus: u64,
+    // Which of its two places the caret stands at where a line wraps at `focus`.
+    affinity: ui_text.text.Affinity,
     // The byte each line starts at; never empty.
     line_starts: List[u64],
     // Ordered by start.
@@ -100,6 +106,9 @@ pub type TextEdit {
     max_len: Option[u64],
     // Counts changes to the text, for callers that keep something derived from it.
     revision: u64,
+    // Counts changes to anything that shows: the text, the caret, the selection and the
+    // composition.
+    visual: u64,
     note: EditNote,
 }
 
@@ -122,6 +131,7 @@ pub fn new(take text: String) -> TextEdit {
         text: take text,
         anchor: end,
         focus: end,
+        affinity: Downstream,
         line_starts: take starts,
         marks: list.new(),
         lines: list.new(),
@@ -141,6 +151,7 @@ pub fn new(take text: String) -> TextEdit {
         mac_keys: false,
         max_len: None,
         revision: 0,
+        visual: 0,
         note: EditNote(revision: 0, at: 0, removed: 0, inserted: 0),
     )
 }
@@ -270,6 +281,18 @@ fn forget_transient(mut ed: TextEdit) noalloc {
     ed.typing = None
     ed.goal_col = None
     ed.goal_x = None
+}
+
+// The one place the caret and the selection move without the text changing.
+fn put(mut ed: TextEdit, anchor: u64, focus: u64, affinity: ui_text.text.Affinity) noalloc {
+    if ed.anchor != anchor || ed.focus != focus || ed.affinity != affinity {
+        ed.visual += 1
+    }
+    ed.anchor = anchor
+    ed.focus = focus
+    ed.affinity = affinity
+    ed.run = RunClosed
+    forget_transient(mut ed)
 }
 
 // Ends the typing or deleting run: the next edit starts a new undo step.
@@ -402,7 +425,26 @@ fn record_change(mut ed: TextEdit, at: u64, take removed: String, take inserted:
 
 fn bump(mut ed: TextEdit, at: u64, removed: u64, inserted: u64) noalloc {
     ed.revision += 1
+    ed.visual += 1
     ed.note = EditNote(revision: ed.revision, at: at, removed: removed, inserted: inserted)
+}
+
+// Keeps the composition on its own bytes as `a..b` gives way to `ins` bytes. One that lost
+// or gained text inside it is over.
+fn carry_composition(mut ed: TextEdit, a: u64, b: u64, ins: u64) noalloc {
+    let over = match ed.composition {
+        None => return,
+        Some(mut c) => if b <= c.start {
+            c.start = c.start + ins - (b - a)
+            c.end = c.end + ins - (b - a)
+            false
+        } else {
+            a < c.end
+        },
+    }
+    if over {
+        ed.composition = None
+    }
 }
 
 // Puts a step's text back, or on again, and reports the change as one span.
@@ -419,6 +461,13 @@ fn replay(mut ed: TextEdit, step: Step, forward: bool) {
         let at = step.changes[idx].at
         if at < low {
             low = at
+        }
+        let rem = string.byte_len(step.changes[idx].removed)
+        let ins = string.byte_len(step.changes[idx].inserted)
+        if forward {
+            carry_composition(mut ed, at, at + rem, ins)
+        } else {
+            carry_composition(mut ed, at, at + ins, rem)
         }
         if forward {
             let next = model.splice(
@@ -456,17 +505,12 @@ fn replay(mut ed: TextEdit, step: Step, forward: bool) {
     if forward {
         ed.marks = model.marks_copy(step.marks_after)
         ed.lines = model.lines_copy(step.lines_after)
-        ed.anchor = step.anchor_after
-        ed.focus = step.focus_after
+        put(mut ed, step.anchor_after, step.focus_after, Downstream)
     } else {
         ed.marks = model.marks_copy(step.marks_before)
         ed.lines = model.lines_copy(step.lines_before)
-        ed.anchor = step.anchor_before
-        ed.focus = step.focus_before
+        put(mut ed, step.anchor_before, step.focus_before, Downstream)
     }
-    ed.run = RunClosed
-    ed.composition = None
-    forget_transient(mut ed)
 }
 
 // Takes back the last step. False when there is none.
@@ -629,6 +673,7 @@ fn apply(mut ed: TextEdit, a: u64, b: u64, ins: String, take ins_marks: List[mod
         ed.marks = model.normalise(take next)
     }
 
+    carry_composition(mut ed, a, b, n_ins)
     let removed = model.sub(ed.text, a, b)
     let next_text = model.splice(ed.text, a, b, ins)
     ed.text = take next_text
@@ -746,9 +791,21 @@ fn fit(ed: TextEdit, a: u64, b: u64, s: String) -> String {
     }
 }
 
+// Where byte `pos` stands after `a..b` gave way to `ins` bytes.
+fn moved_by(pos: u64, a: u64, b: u64, ins: u64) -> u64 noalloc {
+    if pos < a {
+        pos
+    } else if pos < b {
+        a + ins
+    } else {
+        pos + ins - (b - a)
+    }
+}
+
 // Replaces bytes `a..b` with `text`, which takes `marks`, as an edit of kind `kind`, and
-// leaves the caret after it. The text is used as given: callers clean what a person
-// typed or pasted. False when nothing changed.
+// leaves the caret after it. While text is being composed elsewhere the edit is not the
+// person's, so the caret and the selection stay on the text they were on. The text is used
+// as given: callers clean what a person typed or pasted. False when nothing changed.
 pub fn replace_marked(
     mut ed: TextEdit,
     a: u64,
@@ -786,12 +843,18 @@ pub fn replace_marked(
     if lo == hi && string.byte_len(ins) == 0 {
         return false
     }
-    ed.composition = None
     open_step(mut ed, kind)
+    let n_ins = string.byte_len(ins)
     apply(mut ed, lo, hi, ins, take marks)
-    let at = lo + string.byte_len(ins)
-    ed.anchor = at
-    ed.focus = at
+    let at = lo + n_ins
+    if is_composing(ed) {
+        ed.anchor = moved_by(ed.anchor, lo, hi, n_ins)
+        ed.focus = moved_by(ed.focus, lo, hi, n_ins)
+    } else {
+        ed.anchor = at
+        ed.focus = at
+    }
+    ed.affinity = Downstream
     forget_transient(mut ed)
     close_step(mut ed)
     true
@@ -810,15 +873,12 @@ pub fn set_text(mut ed: TextEdit, text: String) {
     let end = string.byte_len(cleaned)
     ed.line_starts = scan_line_starts(cleaned)
     ed.text = take cleaned
-    ed.anchor = end
-    ed.focus = end
     ed.marks = list.new()
     ed.lines = list.new()
     ed.undo = list.new()
     ed.redo = list.new()
-    ed.run = RunClosed
     ed.composition = None
-    forget_transient(mut ed)
+    put(mut ed, end, end, Downstream)
     bump(mut ed, 0, removed, end)
 }
 
@@ -899,28 +959,42 @@ pub fn snap(ed: TextEdit, pos: u64) -> u64 noalloc {
 
 // Puts the caret at `pos`; with `extend` the selection runs to it from the anchor.
 pub fn set_cursor(mut ed: TextEdit, pos: u64, extend: bool) noalloc {
+    set_cursor_at(mut ed, pos, Downstream, extend)
+}
+
+// The same at the side `affinity` names of a place where a line wraps: what a press or a
+// move by the lines as laid out reports.
+pub fn set_cursor_at(
+    mut ed: TextEdit,
+    pos: u64,
+    affinity: ui_text.text.Affinity,
+    extend: bool,
+) noalloc {
     let p = snap(ed, pos)
-    ed.focus = p
-    if !extend {
-        ed.anchor = p
+    let anchor = if extend {
+        ed.anchor
+    } else {
+        p
     }
-    ed.run = RunClosed
-    forget_transient(mut ed)
+    put(
+        mut ed,
+        anchor,
+        p,
+        if p == pos {
+            affinity
+        } else {
+            Downstream
+        },
+    )
 }
 
 // Selects from `anchor` to `focus`, the caret at `focus`.
 pub fn set_selection(mut ed: TextEdit, anchor: u64, focus: u64) noalloc {
-    ed.anchor = snap(ed, anchor)
-    ed.focus = snap(ed, focus)
-    ed.run = RunClosed
-    forget_transient(mut ed)
+    put(mut ed, snap(ed, anchor), snap(ed, focus), Downstream)
 }
 
 pub fn select_all(mut ed: TextEdit) noalloc {
-    ed.anchor = 0
-    ed.focus = string.byte_len(ed.text)
-    ed.run = RunClosed
-    forget_transient(mut ed)
+    put(mut ed, 0, string.byte_len(ed.text), Downstream)
 }
 
 // The word, or the run of other characters, around `pos`; a pill there whole.
@@ -961,10 +1035,7 @@ pub fn word_range_at(ed: TextEdit, pos: u64) -> (u64, u64) noalloc {
 // Selects the word around `pos`, as a double click does.
 pub fn select_word_at(mut ed: TextEdit, pos: u64) noalloc {
     let (lo, hi) = word_range_at(ed, pos)
-    ed.anchor = lo
-    ed.focus = hi
-    ed.run = RunClosed
-    forget_transient(mut ed)
+    put(mut ed, lo, hi, Downstream)
 }
 
 // Selects the line that holds `pos`, without its line break.
@@ -978,10 +1049,7 @@ pub fn select_line_at(mut ed: TextEdit, pos: u64) noalloc {
             n
         },
     )
-    ed.anchor = line_start(ed, line)
-    ed.focus = line_end(ed, line)
-    ed.run = RunClosed
-    forget_transient(mut ed)
+    put(mut ed, line_start(ed, line), line_end(ed, line), Downstream)
 }
 
 // ---------------------------------------------------------------------------
@@ -1096,12 +1164,12 @@ pub fn next_word(ed: TextEdit, pos: u64) -> u64 noalloc {
 }
 
 fn place(mut ed: TextEdit, pos: u64, extend: bool) noalloc {
-    ed.focus = pos
-    if !extend {
-        ed.anchor = pos
+    let anchor = if extend {
+        ed.anchor
+    } else {
+        pos
     }
-    ed.run = RunClosed
-    forget_transient(mut ed)
+    put(mut ed, anchor, pos, Downstream)
 }
 
 // Left by one stop. Without `extend` a selection first collapses to its start.
@@ -1175,32 +1243,56 @@ pub fn move_lines(mut ed: TextEdit, by: u64, up: bool, extend: bool) noalloc {
     ed.goal_x = x
 }
 
+// The caret place nearest the point (`x`, `y`) of `lay`, the layout of the display text.
+pub fn hit(
+    ed: TextEdit,
+    lay: ui_text.text.TextLayout,
+    x: f32,
+    y: f32,
+) -> (u64, ui_text.text.Affinity) noalloc {
+    let (shown, affinity) = ui_text.text.hit_test(lay, x, y)
+    (text_byte(ed, shown), affinity)
+}
+
 // Up or down by one line of `lay`, the layout of the display text as it is shown (wrapped
 // lines count), keeping to the horizontal place the run of such moves started from. Above
 // the first line the caret goes to the text's start, below the last to its end.
 pub fn move_visual(mut ed: TextEdit, lay: ui_text.text.TextLayout, up: bool, extend: bool) noalloc {
-    let cp = ui_text.text.caret_pos_for_byte(lay, ed.text, ed.focus)
+    let cp = ui_text.text.caret_pos(lay, display_caret(ed), ed.affinity)
     let x = match ed.goal_x {
         Some(kept) => kept,
         None => cp.x,
     }
-    let pos = if up {
+    let (pos, affinity): (u64, ui_text.text.Affinity) = if up {
         if cp.line_index == 0 {
-            0u64
+            (0u64, Downstream)
         } else {
-            ui_text.text.hit_test_point(
-                lay,
-                ed.text,
-                x,
-                std.float.max_f32(0.0f32, cp.y - cp.height * 0.5),
-            )
+            hit(ed, lay, x, cp.y - cp.height * 0.5)
         }
     } else if cp.line_index + 1 >= list.len(lay.lines) {
-        string.byte_len(ed.text)
+        (string.byte_len(ed.text), Downstream)
     } else {
-        ui_text.text.hit_test_point(lay, ed.text, x, cp.y + cp.height * 1.5)
+        hit(ed, lay, x, cp.y + cp.height * 1.5)
     }
-    place(mut ed, snap(ed, pos), extend)
+    set_cursor_at(mut ed, pos, affinity, extend)
+    keep_goal_x(mut ed, x)
+}
+
+// To the start or the end of the line of `lay` the caret shows on: where the text wraps,
+// not where the paragraph begins or ends.
+pub fn move_visual_edge(
+    mut ed: TextEdit,
+    lay: ui_text.text.TextLayout,
+    end: bool,
+    extend: bool,
+) noalloc {
+    let line = ui_text.text.line_of_byte(lay, display_caret(ed), ed.affinity)
+    let (shown, affinity) = ui_text.text.line_edge(lay, line, end)
+    set_cursor_at(mut ed, text_byte(ed, shown), affinity, extend)
+}
+
+// Sets the place, from the left edge, that later Up and Down moves by measure aim for.
+pub fn keep_goal_x(mut ed: TextEdit, x: f32) noalloc {
     ed.goal_x = Some(x)
 }
 
@@ -1375,9 +1467,15 @@ pub fn delete_to_line_end(mut ed: TextEdit) -> bool {
 // IME composition
 // ---------------------------------------------------------------------------
 
-// Feeds one input-method event. Composing text shows at the selection without entering
-// the text; a commit types it. Always true: the display changed or may have.
+// Feeds one input-method event. Composing text shows in place of what was selected when it
+// began without entering the text; a commit types it there. Always true: the display
+// changed or may have.
 pub fn ime_step(mut ed: TextEdit, take ev: ui_text.text.ImeEvent) -> bool {
+    let (start, end) = match ed.composition {
+        Some(c) => (c.start, c.end),
+        None => selection(ed),
+    }
+    ed.visual += 1
     match take ev {
         ImePreedit(text: take s, cursor_start, cursor_end) => {
             if string.byte_len(s) == 0 || ed.read_only {
@@ -1388,12 +1486,18 @@ pub fn ime_step(mut ed: TextEdit, take ev: ui_text.text.ImeEvent) -> bool {
                     text: take s,
                     cursor_start: cursor_start,
                     cursor_end: cursor_end,
+                    start: start,
+                    end: end,
                 ))
             }
             true
         },
         ImeCommit(text: take s) => {
-            ed.composition = None
+            if is_composing(ed) {
+                ed.composition = None
+                ed.anchor = start
+                ed.focus = end
+            }
             let _ = insert_text(mut ed, s)
             true
         },
@@ -1411,14 +1515,11 @@ pub fn is_composing(ed: TextEdit) -> bool noalloc {
     }
 }
 
-// The text as it shows: the composing text stands in place of the selection.
+// The text as it shows: the composing text stands in place of its range.
 pub fn display_text(ed: TextEdit) -> String {
     match ed.composition {
         None => string.from(ed.text),
-        Some(c) => {
-            let (lo, hi) = selection(ed)
-            model.splice(ed.text, lo, hi, c.text)
-        },
+        Some(c) => model.splice(ed.text, c.start, c.end, c.text),
     }
 }
 
@@ -1426,28 +1527,32 @@ pub fn display_text(ed: TextEdit) -> String {
 pub fn composition_span(ed: TextEdit) -> Option[(u64, u64)] noalloc {
     match ed.composition {
         None => None,
-        Some(c) => {
-            let (lo, _hi) = selection(ed)
-            Some((lo, lo + string.byte_len(c.text)))
-        },
+        Some(c) => Some((c.start, c.start + string.byte_len(c.text))),
     }
 }
 
-// Where the caret shows in the display text.
+// Where the caret shows in the display text: inside the composition while there is one.
 pub fn display_caret(ed: TextEdit) -> u64 noalloc {
     match ed.composition {
         None => ed.focus,
+        Some(c) => c.start + std.order.min(c.cursor_end, string.byte_len(c.text)),
+    }
+}
+
+// The byte of the text that byte `shown` of the display text stands for: what a point on
+// the text as laid out means to the editor.
+pub fn text_byte(ed: TextEdit, shown: u64) -> u64 noalloc {
+    match ed.composition {
+        None => shown,
         Some(c) => {
-            let (lo, _hi) = selection(ed)
             let n = string.byte_len(c.text)
-            lo
-                + (
-                    if c.cursor_end < n {
-                        c.cursor_end
-                    } else {
-                        n
-                    }
-                )
+            if shown <= c.start {
+                shown
+            } else if shown < c.start + n {
+                c.start
+            } else {
+                shown - n + (c.end - c.start)
+            }
         },
     }
 }

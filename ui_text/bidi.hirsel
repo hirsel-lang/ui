@@ -1,0 +1,563 @@
+// The Unicode bidirectional algorithm (UAX #9, Unicode 17): the embedding level of every
+// character of a paragraph, and the order a line's characters are drawn in.
+
+const MAX_DEPTH: u32 = 125
+
+// A paragraph's resolved levels, one per scalar. A character the algorithm removes takes the
+// level of the one before it.
+pub type Paragraph {
+    base: u32,
+    classes: List[u32],
+    levels: List[u32],
+}
+
+type Embedding {
+    level: u32,
+    // `BC_L`, `BC_R`, or `BC_ON` for none.
+    forced: u32,
+    isolate: bool,
+}
+
+// Whether any character of `s` could make it draw in other than its own order.
+pub fn needed(s: String) -> bool noalloc {
+    let mut at: u64 = 0
+    while let Some((ch, next)) = string.next_scalar(s, at) {
+        let cp = char.to_u32(ch)
+        if cp >= 0x590 {
+            let c = ucd.bidi(cp)
+            if c == ucd.BC_R
+                || c == ucd.BC_AL
+                || c == ucd.BC_AN
+                || c == ucd.BC_RLE
+                || c == ucd.BC_RLO
+                || c == ucd.BC_RLI {
+                return true
+            }
+        }
+        at = next
+    }
+    false
+}
+
+fn starts_isolate(c: u32) -> bool noalloc {
+    c == ucd.BC_LRI || c == ucd.BC_RLI || c == ucd.BC_FSI
+}
+
+pub fn is_removed(c: u32) -> bool noalloc {
+    c == ucd.BC_BN
+        || c == ucd.BC_LRE
+        || c == ucd.BC_LRO
+        || c == ucd.BC_RLE
+        || c == ucd.BC_RLO
+        || c == ucd.BC_PDF
+}
+
+pub fn is_blank(c: u32) -> bool noalloc {
+    c == ucd.BC_WS || starts_isolate(c) || c == ucd.BC_PDI || is_removed(c)
+}
+
+fn neutral(c: u32) -> bool noalloc {
+    c == ucd.BC_ON
+        || c == ucd.BC_WS
+        || c == ucd.BC_S
+        || c == ucd.BC_B
+        || starts_isolate(c)
+        || c == ucd.BC_PDI
+}
+
+fn direction(level: u32) -> u32 noalloc {
+    if level % 2 == 1 {
+        ucd.BC_R
+    } else {
+        ucd.BC_L
+    }
+}
+
+// The direction a resolved class counts as to the neutrals beside it.
+fn strong(c: u32) -> u32 noalloc {
+    if c == ucd.BC_L {
+        ucd.BC_L
+    } else if c == ucd.BC_R || c == ucd.BC_EN || c == ucd.BC_AN || c == ucd.BC_AL {
+        ucd.BC_R
+    } else {
+        ucd.BC_ON
+    }
+}
+
+// The level the first strong character of `from .. end` gives a paragraph, passing over
+// isolates. `pairs` holds each isolate initiator's closing place.
+fn first_strong(classes: List[u32], pairs: List[u64], from: u64, end: u64) -> u32 noalloc {
+    let mut i = from
+    while i < end {
+        let c = classes[i]
+        if c == ucd.BC_L {
+            return 0
+        }
+        if c == ucd.BC_R || c == ucd.BC_AL {
+            return 1
+        }
+        i = if starts_isolate(c) {
+            std.order.max(pairs[i], i + 1)
+        } else {
+            i + 1
+        }
+    }
+    0
+}
+
+// Each isolate initiator's matching PDI and each matched PDI's initiator; the length of the
+// paragraph for those with no match.
+fn match_isolates(classes: List[u32]) -> List[u64] {
+    let n = list.len(classes)
+    let mut pairs: List[u64] = list.with_capacity(n)
+    let mut open: List[u64] = list.new()
+    for i in 0 .. n {
+        list.push(mut pairs, n)
+        if starts_isolate(classes[i]) {
+            list.push(mut open, i)
+        } else if classes[i] == ucd.BC_PDI {
+            if let Some(o) = list.pop(mut open) {
+                pairs[o] = i
+                pairs[i] = o
+            }
+        }
+    }
+    pairs
+}
+
+// Rules X1 to X8: levels from the explicit embeddings, overrides and isolates. `now` starts
+// as the characters' own classes and takes the overrides.
+fn explicit(
+    classes: List[u32],
+    pairs: List[u64],
+    base: u32,
+    mut now: List[u32],
+    mut levels: List[u32],
+) {
+    let n = list.len(classes)
+    let mut stack: List[Embedding] = [Embedding(level: base, forced: ucd.BC_ON, isolate: false)]
+    let mut isolates_over: u64 = 0
+    let mut embeds_over: u64 = 0
+    let mut isolates: u64 = 0
+    for i in 0 .. n {
+        let c = classes[i]
+        let top = stack[list.len(stack) - 1]
+        levels[i] = top.level
+        if c == ucd.BC_RLE
+            || c == ucd.BC_LRE
+            || c == ucd.BC_RLO
+            || c == ucd.BC_LRO
+            || starts_isolate(c) {
+            let isolate = starts_isolate(c)
+            if isolate && top.forced != ucd.BC_ON {
+                now[i] = top.forced
+            }
+            let rtl = c == ucd.BC_RLE
+                || c == ucd.BC_RLO
+                || c == ucd.BC_RLI
+                || (c == ucd.BC_FSI && first_strong(classes, pairs, i + 1, pairs[i]) == 1)
+            let next = if rtl {
+                (top.level + 1) | 1
+            } else {
+                (top.level + 2) & ~1u32
+            }
+            if next <= MAX_DEPTH && isolates_over == 0 && embeds_over == 0 {
+                if isolate {
+                    isolates += 1
+                }
+                let forced = if c == ucd.BC_RLO {
+                    ucd.BC_R
+                } else if c == ucd.BC_LRO {
+                    ucd.BC_L
+                } else {
+                    ucd.BC_ON
+                }
+                list.push(mut stack, Embedding(level: next, forced: forced, isolate: isolate))
+            } else if isolate {
+                isolates_over += 1
+            } else if isolates_over == 0 {
+                embeds_over += 1
+            }
+        } else if c == ucd.BC_PDI {
+            if isolates_over > 0 {
+                isolates_over -= 1
+            } else if isolates > 0 {
+                embeds_over = 0
+                while !stack[list.len(stack) - 1].isolate {
+                    let _ = list.pop(mut stack)
+                }
+                let _ = list.pop(mut stack)
+                isolates -= 1
+            }
+            let under = stack[list.len(stack) - 1]
+            levels[i] = under.level
+            if under.forced != ucd.BC_ON {
+                now[i] = under.forced
+            }
+        } else if c == ucd.BC_PDF {
+            if isolates_over == 0 {
+                if embeds_over > 0 {
+                    embeds_over -= 1
+                } else if !top.isolate && list.len(stack) >= 2 {
+                    let _ = list.pop(mut stack)
+                }
+            }
+        } else if c == ucd.BC_B {
+            levels[i] = base
+        } else if c != ucd.BC_BN && top.forced != ucd.BC_ON {
+            now[i] = top.forced
+        }
+    }
+}
+
+// Rules W1 to W7 over one isolating run sequence, whose characters are at `seq`.
+fn weak(mut now: List[u32], seq: List[u64], sos: u32) noalloc {
+    let n = list.len(seq)
+    let mut prev = sos
+    let mut last = sos
+    for k in 0 .. n {
+        let i = seq[k]
+        if now[i] == ucd.BC_NSM {
+            now[i] = if starts_isolate(prev) || prev == ucd.BC_PDI {
+                ucd.BC_ON
+            } else {
+                prev
+            }
+        }
+        prev = now[i]
+        if prev == ucd.BC_L || prev == ucd.BC_R || prev == ucd.BC_AL {
+            last = prev
+        } else if prev == ucd.BC_EN && last == ucd.BC_AL {
+            now[i] = ucd.BC_AN
+        }
+    }
+    for k in 0 .. n {
+        if now[seq[k]] == ucd.BC_AL {
+            now[seq[k]] = ucd.BC_R
+        }
+    }
+    for k in 1 .. n {
+        let c = now[seq[k]]
+        if k + 1 < n && (c == ucd.BC_ES || c == ucd.BC_CS) {
+            let a = now[seq[k - 1]]
+            let b = now[seq[k + 1]]
+            if a == b && (a == ucd.BC_EN || (a == ucd.BC_AN && c == ucd.BC_CS)) {
+                now[seq[k]] = a
+            }
+        }
+    }
+    let mut k: u64 = 0
+    while k < n {
+        if now[seq[k]] != ucd.BC_ET {
+            k += 1
+            continue
+        }
+        let from = k
+        while k < n && now[seq[k]] == ucd.BC_ET {
+            k += 1
+        }
+        let number = (from > 0 && now[seq[from - 1]] == ucd.BC_EN)
+            || (k < n && now[seq[k]] == ucd.BC_EN)
+        for j in from .. k {
+            now[seq[j]] = if number {
+                ucd.BC_EN
+            } else {
+                ucd.BC_ON
+            }
+        }
+    }
+    last = sos
+    for j in 0 .. n {
+        let c = now[seq[j]]
+        if c == ucd.BC_ES || c == ucd.BC_CS {
+            now[seq[j]] = ucd.BC_ON
+        } else if c == ucd.BC_L || c == ucd.BC_R {
+            last = c
+        } else if c == ucd.BC_EN && last == ucd.BC_L {
+            now[seq[j]] = ucd.BC_L
+        }
+    }
+}
+
+// U+2329 and U+232A are canonically U+3008 and U+3009.
+fn canonical(cp: u32) -> u32 noalloc {
+    if cp == 0x2329 {
+        0x3008
+    } else if cp == 0x232A {
+        0x3009
+    } else {
+        cp
+    }
+}
+
+// Rule N0: brackets take the direction of what they hold, or of what comes before them.
+fn brackets(
+    cps: List[u32],
+    classes: List[u32],
+    mut now: List[u32],
+    seq: List[u64],
+    sos: u32,
+    embedding: u32,
+) {
+    let n = list.len(seq)
+    let mut open: List[(u32, u64)] = list.new()
+    // The place of each opening bracket's partner, or `n`.
+    let mut partner: List[u64] = list.new()
+    for k in 0 .. n {
+        list.push(mut partner, n)
+        if now[seq[k]] != ucd.BC_ON {
+            continue
+        }
+        let cp = canonical(cps[seq[k]])
+        if let Some(close) = ucd.bracket_close(cp) {
+            if list.len(open) == 63 {
+                return
+            }
+            list.push(mut open, (canonical(close), k))
+            continue
+        }
+        let mut d = list.len(open)
+        while d > 0 {
+            d -= 1
+            let (close, at) = open[d]
+            if close == cp {
+                partner[at] = k
+                while list.len(open) > d {
+                    let _ = list.pop(mut open)
+                }
+                break
+            }
+        }
+    }
+    let mut before = sos
+    for k in 0 .. n {
+        let end = partner[k]
+        if end < n {
+            let mut found = ucd.BC_ON
+            for j in k + 1 .. end {
+                let c = strong(now[seq[j]])
+                if c == embedding {
+                    found = c
+                    break
+                }
+                if c != ucd.BC_ON {
+                    found = c
+                }
+            }
+            if found != ucd.BC_ON {
+                let take_on = if found != embedding && before == found {
+                    found
+                } else {
+                    embedding
+                }
+                now[seq[k]] = take_on
+                now[seq[end]] = take_on
+                for from in [k, end] {
+                    let mut j = from + 1
+                    while j < n && classes[seq[j]] == ucd.BC_NSM {
+                        now[seq[j]] = take_on
+                        j += 1
+                    }
+                }
+            }
+        }
+        let c = strong(now[seq[k]])
+        if c != ucd.BC_ON {
+            before = c
+        }
+    }
+}
+
+// Rules N1 and N2: neutrals between two of one direction take it, and others the
+// embedding's.
+fn neutrals(mut now: List[u32], seq: List[u64], sos: u32, eos: u32, embedding: u32) noalloc {
+    let n = list.len(seq)
+    let mut k: u64 = 0
+    let mut before = sos
+    while k < n {
+        if !neutral(now[seq[k]]) {
+            before = strong(now[seq[k]])
+            k += 1
+            continue
+        }
+        let from = k
+        while k < n && neutral(now[seq[k]]) {
+            k += 1
+        }
+        let after = if k < n {
+            strong(now[seq[k]])
+        } else {
+            eos
+        }
+        for j in from .. k {
+            now[seq[j]] = if before == after {
+                before
+            } else {
+                embedding
+            }
+        }
+    }
+}
+
+// Resolves one paragraph. `base` is 0 or 1 to fix its direction, and `None` takes it from
+// the first strong character.
+pub fn resolve(cps: List[u32], base: Option[u32]) -> Paragraph {
+    let n = list.len(cps)
+    let mut classes: List[u32] = list.with_capacity(n)
+    let mut now: List[u32] = list.with_capacity(n)
+    let mut levels: List[u32] = list.with_capacity(n)
+    // The characters the algorithm keeps, in order.
+    let mut kept: List[u64] = list.with_capacity(n)
+    for i in 0 .. n {
+        let c = ucd.bidi(cps[i])
+        list.push(mut classes, c)
+        list.push(mut now, c)
+        list.push(mut levels, 0)
+        if !is_removed(c) {
+            list.push(mut kept, i)
+        }
+    }
+    let pairs = match_isolates(classes)
+    let base_level = match base {
+        Some(b) => b,
+        None => first_strong(classes, pairs, 0, n),
+    }
+    explicit(classes, pairs, base_level, mut now, mut levels)
+
+    // Level runs, as ranges of `kept`, and the run each character is in.
+    let m = list.len(kept)
+    let mut runs: List[(u64, u64)] = list.new()
+    let mut run_of: List[u64] = list.with_capacity(n)
+    for _ in 0 .. n {
+        list.push(mut run_of, 0)
+    }
+    // The levels the explicit rules gave, which run boundaries compare.
+    let embedded = clone(levels)
+    let mut from: u64 = 0
+    for k in 0 .. m {
+        run_of[kept[k]] = list.len(runs)
+        if k + 1 == m || levels[kept[k + 1]] != levels[kept[k]] {
+            list.push(mut runs, (from, k + 1))
+            from = k + 1
+        }
+    }
+    for r in 0 .. list.len(runs) {
+        let (start, _) = runs[r]
+        let first = kept[start]
+        if classes[first] == ucd.BC_PDI && pairs[first] < n {
+            continue
+        }
+        let level = embedded[first]
+        let mut seq: List[u64] = list.new()
+        let mut run = r
+        let mut after = base_level
+        while true {
+            let (lo, hi) = runs[run]
+            for k in lo .. hi {
+                list.push(mut seq, kept[k])
+            }
+            let last = kept[hi - 1]
+            if starts_isolate(classes[last]) {
+                if pairs[last] < n {
+                    run = run_of[pairs[last]]
+                    continue
+                }
+            } else if hi < m {
+                after = embedded[kept[hi]]
+            }
+            break
+        }
+        let ahead = if start > 0 {
+            embedded[kept[start - 1]]
+        } else {
+            base_level
+        }
+        let sos = direction(std.order.max(level, ahead))
+        let eos = direction(std.order.max(level, after))
+        weak(mut now, seq, sos)
+        brackets(cps, classes, mut now, seq, sos, direction(level))
+        neutrals(mut now, seq, sos, eos, direction(level))
+        for i in seq {
+            let c = now[i]
+            levels[i] = if level % 2 == 0 {
+                if c == ucd.BC_R {
+                    level + 1
+                } else if c == ucd.BC_L {
+                    level
+                } else {
+                    level + 2
+                }
+            } else if c == ucd.BC_R {
+                level
+            } else {
+                level + 1
+            }
+        }
+    }
+    let mut held = base_level
+    for i in 0 .. n {
+        if is_removed(classes[i]) {
+            levels[i] = held
+        }
+        held = levels[i]
+    }
+    for i in 0 .. n {
+        if classes[i] == ucd.BC_S || classes[i] == ucd.BC_B {
+            levels[i] = base_level
+            level_blanks(classes, base_level, 0, i, mut levels)
+        }
+    }
+    Paragraph(base: base_level, classes: take classes, levels: take levels)
+}
+
+// Rule L1 for a line of characters `start .. end`: blanks at its end take the paragraph's
+// own level.
+pub fn level_blanks(
+    classes: List[u32],
+    base: u32,
+    start: u64,
+    end: u64,
+    mut levels: List[u32],
+) noalloc {
+    let mut i = end
+    while i > start && is_blank(classes[i - 1]) {
+        i -= 1
+        levels[i] = base
+    }
+}
+
+// Rule L2: the places `0 .. n` of a line's characters from left to right, given the level of
+// each.
+pub fn visual_order(levels: List[u32]) -> List[u64] {
+    let n = list.len(levels)
+    let mut order: List[u64] = list.with_capacity(n)
+    let mut highest: u32 = 0
+    for i in 0 .. n {
+        list.push(mut order, i)
+        highest = std.order.max(highest, levels[i])
+    }
+    let mut level = highest
+    while level > 0 {
+        let mut i: u64 = 0
+        while i < n {
+            if levels[order[i]] < level {
+                i += 1
+                continue
+            }
+            let mut lo = i
+            while i < n && levels[order[i]] >= level {
+                i += 1
+            }
+            let mut hi = i
+            while lo + 1 < hi {
+                hi -= 1
+                let held = order[lo]
+                order[lo] = order[hi]
+                order[hi] = held
+                lo += 1
+            }
+        }
+        level -= 1
+    }
+    order
+}

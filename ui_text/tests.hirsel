@@ -100,7 +100,8 @@ fn text_wrapping_and_brush_indirection() -> Result[(), ()] {
 // Builds a spec-valid OpenType TTF with:
 //   glyph 1 = 'A' (65, adv 600), glyph 2 = 'V' (86, adv 600),
 //   glyph 3 = 'f' (102, adv 400), glyph 4 = 'i' (105, adv 300),
-//   glyph 5 = 'fi' ligature (adv 620)
+//   glyph 5 = 'fi' ligature (adv 620), glyph 6 = beh (U+0628) on its own, and
+//   glyphs 7, 8 and 9 the same letter first, inside and last in a word (adv 700 to 1000)
 // plus GPOS LookupType 2 (Format 1: (A,V) -> -80 FUnits) and GSUB LookupType 4 (`liga`: f+i -> glyph 5).
 fn build_opentype_gpos_gsub_ttf() -> Bytes {
     // 1. head (54 bytes): unitsPerEm=1000, loca long
@@ -110,7 +111,7 @@ fn build_opentype_gpos_gsub_ttf() -> Bytes {
     t_head[19] = 0xE8
     t_head[51] = 1
 
-    // 2. hhea (36 bytes): numHMetrics=6
+    // 2. hhea (36 bytes): numHMetrics=10
     let mut t_hhea: Bytes = list.new()
     list.fill(mut t_hhea, 36, 0u8)
     t_hhea[4] = 0x03
@@ -119,16 +120,19 @@ fn build_opentype_gpos_gsub_ttf() -> Bytes {
     t_hhea[7] = 0x38
     t_hhea[8] = 0x00
     t_hhea[9] = 0xC8
-    t_hhea[35] = 6
+    t_hhea[35] = 10
 
-    // 3. maxp: numGlyphs=6
+    // 3. maxp: numGlyphs=10
     let mut t_maxp: Bytes = list.new()
     testfont.push_u32_be(mut t_maxp, 0x00005000)
-    testfont.push_u16_be(mut t_maxp, 6)
+    testfont.push_u16_be(mut t_maxp, 10)
 
-    // 4. hmtx: [500, 600, 600, 400, 300, 620]
+    // 4. hmtx: 0..5 are [500, 600, 600, 400, 300, 620]
     let mut t_hmtx: Bytes = list.new()
-    let advs: Inline[u16, 6] = [500u16, 600u16, 600u16, 400u16, 300u16, 620u16]
+    let advs: Inline[
+        u16,
+        10,
+    ] = [500u16, 600u16, 600u16, 400u16, 300u16, 620u16, 700u16, 800u16, 900u16, 1000u16]
     for a in advs {
         testfont.push_u16_be(mut t_hmtx, a)
         testfont.push_i16_be(mut t_hmtx, 0)
@@ -141,12 +145,12 @@ fn build_opentype_gpos_gsub_ttf() -> Bytes {
     testfont.push_u16_be(mut t_cmap, 3)
     testfont.push_u16_be(mut t_cmap, 10)
     testfont.push_u32_be(mut t_cmap, 12)
-    // format 12 header (16 bytes) + 4 groups * 12 bytes = 64 bytes
+    // format 12 header (16 bytes) + 5 groups * 12 bytes = 76 bytes
     testfont.push_u16_be(mut t_cmap, 12)
     testfont.push_u16_be(mut t_cmap, 0)
-    testfont.push_u32_be(mut t_cmap, 64)
+    testfont.push_u32_be(mut t_cmap, 76)
     testfont.push_u32_be(mut t_cmap, 0)
-    testfont.push_u32_be(mut t_cmap, 4)
+    testfont.push_u32_be(mut t_cmap, 5)
     // Group 0: 65..65 -> 1
     testfont.push_u32_be(mut t_cmap, 65)
     testfont.push_u32_be(mut t_cmap, 65)
@@ -163,11 +167,15 @@ fn build_opentype_gpos_gsub_ttf() -> Bytes {
     testfont.push_u32_be(mut t_cmap, 105)
     testfont.push_u32_be(mut t_cmap, 105)
     testfont.push_u32_be(mut t_cmap, 4)
+    // Group 4: 0x628 -> 6
+    testfont.push_u32_be(mut t_cmap, 0x628)
+    testfont.push_u32_be(mut t_cmap, 0x628)
+    testfont.push_u32_be(mut t_cmap, 6)
 
     // 6. glyf + loca: empty glyphs (valid for shaping/metrics test)
     let t_glyf: Bytes = list.new()
     let mut t_loca: Bytes = list.new()
-    for _ in 0u64 .. 7 {
+    for _ in 0u64 .. 11 {
         testfont.push_u32_be(mut t_loca, 0)
     }
 
@@ -219,55 +227,100 @@ fn build_opentype_gpos_gsub_ttf() -> Bytes {
     testfont.push_u16_be(mut t_gpos, 2)
     testfont.push_i16_be(mut t_gpos, -80)
 
-    // 8. GSUB table:
-    //   0..10: header (v1.0, scriptList=10, featureList=12, lookupList=26)
-    //   10..12: scriptList (count=0)
-    //   12..26: featureList (count=1, tag='liga', off=8 -> FeatureTable @ 20: idx=0)
-    //   26..38: lookupList (count=1, off=4 -> Lookup @ 30: type=4, subCount=1, subOff=8 -> at 38)
-    //   38..46: LigatureSubst Format 1 (fmt=1, covOff=8 -> at 46, setCount=1, setOff=14 -> at 52)
-    //   46..52: Coverage Format 1 (fmt=1, count=1, glyph=3 'f')
-    //   52..56: LigatureSet (ligCount=1, ligOff=4 -> at 56)
-    //   56..62: Ligature (ligGlyph=5, compCount=2, comp[1]=4 'i')
+    // 8. GSUB: `liga` through lookup 0 at 72, and `fina`, `init` and `medi` through single
+    // substitutions at 104, 124 and 144 that add 3, 1 and 2 to glyph 6.
     let mut t_gsub: Bytes = list.new()
-    testfont.push_u16_be(mut t_gsub, 1)
-    testfont.push_u16_be(mut t_gsub, 0)
-    testfont.push_u16_be(mut t_gsub, 10)
-    testfont.push_u16_be(mut t_gsub, 12)
-    testfont.push_u16_be(mut t_gsub, 26)
-    // scriptList @ 10
-    testfont.push_u16_be(mut t_gsub, 0)
-    // featureList @ 12
-    testfont.push_u16_be(mut t_gsub, 1)
-    testfont.push_u32_be(mut t_gsub, 0x6c696761)
-    testfont.push_u16_be(mut t_gsub, 8)
-    // FeatureTable @ 20
-    testfont.push_u16_be(mut t_gsub, 0)
-    testfont.push_u16_be(mut t_gsub, 1)
-    testfont.push_u16_be(mut t_gsub, 0)
-    // lookupList @ 26
-    testfont.push_u16_be(mut t_gsub, 1)
-    testfont.push_u16_be(mut t_gsub, 4)
-    // Lookup @ 30 (type=4 Ligature)
-    testfont.push_u16_be(mut t_gsub, 4)
-    testfont.push_u16_be(mut t_gsub, 0)
-    testfont.push_u16_be(mut t_gsub, 1)
-    testfont.push_u16_be(mut t_gsub, 8)
-    // LigatureSubst Format 1 @ 38 (8 bytes -> cov @ +8 = 46, lset @ +14 = 52)
-    testfont.push_u16_be(mut t_gsub, 1)
-    testfont.push_u16_be(mut t_gsub, 8)
-    testfont.push_u16_be(mut t_gsub, 1)
-    testfont.push_u16_be(mut t_gsub, 14)
-    // Coverage Format 1 @ 46 (6 bytes)
-    testfont.push_u16_be(mut t_gsub, 1)
-    testfont.push_u16_be(mut t_gsub, 1)
-    testfont.push_u16_be(mut t_gsub, 3)
-    // LigatureSet @ 52 (4 bytes)
-    testfont.push_u16_be(mut t_gsub, 1)
-    testfont.push_u16_be(mut t_gsub, 4)
-    // Ligature @ 56 (6 bytes): lig_gid=5, comp_count=2, comp[1]=4 ('i')
-    testfont.push_u16_be(mut t_gsub, 5)
-    testfont.push_u16_be(mut t_gsub, 2)
-    testfont.push_u16_be(mut t_gsub, 4)
+    let gsub: List[u16] = [
+        1,
+        0,
+        10,
+        12,
+        62,
+        // scriptList at 10, featureList at 12
+        0,
+        4,
+        0x6669,
+        0x6e61,
+        26,
+        0x696e,
+        0x6974,
+        32,
+        0x6c69,
+        0x6761,
+        38,
+        0x6d65,
+        0x6469,
+        44,
+        // The features at 38: one lookup each
+        0,
+        1,
+        1,
+        0,
+        1,
+        2,
+        0,
+        1,
+        0,
+        0,
+        1,
+        3,
+        // lookupList at 62
+        4,
+        10,
+        42,
+        62,
+        82,
+        // Lookup 0: coverage {3}, one set of one ligature, 3 + 4 -> 5
+        4,
+        0,
+        1,
+        8,
+        1,
+        8,
+        1,
+        14,
+        1,
+        1,
+        3,
+        1,
+        4,
+        5,
+        2,
+        4,
+        1,
+        0,
+        1,
+        8,
+        1,
+        6,
+        3,
+        1,
+        1,
+        6,
+        1,
+        0,
+        1,
+        8,
+        1,
+        6,
+        1,
+        1,
+        1,
+        6,
+        1,
+        0,
+        1,
+        8,
+        1,
+        6,
+        2,
+        1,
+        1,
+        6,
+    ]
+    for v in gsub {
+        testfont.push_u16_be(mut t_gsub, v)
+    }
 
     // Assemble 9-table SFNT binary.
     let mut out: Bytes = list.new()
@@ -323,6 +376,15 @@ fn build_opentype_gpos_gsub_ttf() -> Bytes {
     out
 }
 
+fn near(a: f32, b: f32) -> bool noalloc {
+    float.lt(float.abs(a - b), 0.02)
+}
+
+fn byte_at(lay: text.TextLayout, x: f32, y: f32) -> u64 noalloc {
+    let (byte, _) = text.hit_test(lay, x, y)
+    byte
+}
+
 @test
 fn opentype_gpos_kerning_and_gsub_ligatures() -> Result[(), ()] {
     let raw = build_opentype_gpos_gsub_ttf()
@@ -341,11 +403,17 @@ fn opentype_gpos_kerning_and_gsub_ligatures() -> Result[(), ()] {
     assert(float.lt(float.abs(lay_fi.width - 12.4), 0.05f32))
 
     // 3. Caret & hit-test mapping on "AV"
-    assert(float.lt(float.abs(text.caret_x_for_byte(lay_av, 0) - 0.0), 0.01f32))
-    assert(float.lt(float.abs(text.caret_x_for_byte(lay_av, 2) - 22.4), 0.05f32))
-    assert(text.hit_test_byte_index(lay_av, 2, 1.0) == 0)
-    assert(text.hit_test_byte_index(lay_av, 2, 12.0) == 1)
-    assert(text.hit_test_byte_index(lay_av, 2, 21.0) == 2)
+    assert(near(text.caret_pos(lay_av, 0, Downstream).x, 0.0))
+    assert(near(text.caret_pos(lay_av, 2, Downstream).x, 22.4))
+    assert(byte_at(lay_av, 1.0, 0.0) == 0)
+    assert(byte_at(lay_av, 12.0, 0.0) == 1)
+    assert(byte_at(lay_av, 21.0, 0.0) == 2)
+
+    // 4. A cursor stands between the letters of a ligature.
+    assert(near(text.caret_pos(lay_fi, 1, Downstream).x, 6.2))
+    assert(byte_at(lay_fi, 6.0, 0.0) == 1)
+    let half = text.selection_rects(lay_fi, 1, 2)
+    assert(list.len(half) == 1 && near(half[0].x, 6.2) && near(half[0].w, 6.2))
     Ok(())
 }
 
@@ -470,13 +538,13 @@ fn multiline_hit_test_and_selection_rects() -> Result[(), ()] {
 
     // The caret on line 0 at byte 4, and the place straight below it on the short line 1
     // (its end, byte 9) and on line 2 (byte 14).
-    let cp0 = text.caret_pos_for_byte(lay, sample, 4)
+    let cp0 = text.caret_pos(lay, 4, Downstream)
     assert(cp0.line_index == 0)
-    assert(text.hit_test_point(lay, sample, cp0.x, cp0.y + cp0.height * 1.5) == 9)
-    assert(text.hit_test_point(lay, sample, cp0.x, cp0.y + cp0.height * 2.5) == 14)
+    assert(byte_at(lay, cp0.x, cp0.y + cp0.height * 1.5) == 9)
+    assert(byte_at(lay, cp0.x, cp0.y + cp0.height * 2.5) == 14)
 
     // A selection from line 0 to line 2 is one rect per line.
-    let rects = text.selection_rects(lay, sample, 2, 14)
+    let rects = text.selection_rects(lay, 2, 14)
     assert(list.len(rects) == 3)
     Ok(())
 }
@@ -638,10 +706,10 @@ fn emoji_are_single_glyphs_with_the_original_selection_boundaries() -> Result[()
     let key = lay.glyphs[1]
     assert(key.font_id == text.EMOJI_FONT_ID && key.byte_index == 1)
     assert(lay.glyphs[2].byte_index == 8)
-    let lo = text.hit_test_byte_index(lay, 9, key.x + key.advance * 0.25)
-    let hi = text.hit_test_byte_index(lay, 9, key.x + key.advance * 0.75)
+    let lo = byte_at(lay, key.x + key.advance * 0.25, 0.0)
+    let hi = byte_at(lay, key.x + key.advance * 0.75, 0.0)
     assert(lo == 1 && hi == 8 && string.slice(sample, lo, hi) == "🗝️")
-    let rects = text.selection_rects(lay, sample, lo, hi)
+    let rects = text.selection_rects(lay, lo, hi)
     assert(list.len(rects) == 1 && float.lt(float.abs(rects[0].w - key.advance), 0.01f32))
 
     let spans: List[text.StyledSpan] = [plain_span("A"), plain_span("🗝️B")]
@@ -775,5 +843,261 @@ fn smoothing_preserves_advances_baseline_and_holes() -> Result[(), ()] {
         return Error(())
     }
     assert(c.band_texel_base == a.band_texel_base)
+    Ok(())
+}
+
+@test
+fn a_wrapped_line_and_the_next_share_a_byte_and_not_a_cursor() -> Result[(), ()] {
+    let mut reg = text.registry_new()
+    // Every character is 0.6 em, so 12 px: "hello " fits in 80 px and "world" does not.
+    let lay = text.layout_text(mut reg, "hello world", 0, 20.0, 0, Some(80.0f32))
+    assert(list.len(lay.lines) == 2)
+    let row = lay.lines[0].height
+    assert(near(lay.lines[0].width, 60.0))
+    let (start, down) = text.hit_test(lay, 0.0, row * 1.5)
+    assert(start == 6 && down == Downstream)
+    let (end, up) = text.hit_test(lay, 79.0, row * 0.5)
+    assert(end == 6 && up == Upstream)
+    let first = text.caret_pos(lay, 6, Upstream)
+    assert(first.line_index == 0 && near(first.x, 72.0))
+    let second = text.caret_pos(lay, 6, Downstream)
+    assert(second.line_index == 1 && near(second.x, 0.0) && near(second.y, row))
+    // Only a line feed that is selected widens its line.
+    let wrapped = text.selection_rects(lay, 0, 11)
+    assert(list.len(wrapped) == 2 && near(wrapped[0].w, 60.0))
+    let fed = text.layout_text(mut reg, "hello\nworld", 0, 20.0, 0, Some(80.0f32))
+    let broken = text.selection_rects(fed, 0, 11)
+    assert(list.len(broken) == 2 && near(broken[0].w, 65.0))
+    Ok(())
+}
+
+// A line must look the same whether the text wrapped there or the line was written alone:
+// a break that drops kerning, or a width that still counts it, shows here.
+@test
+fn every_wrapped_line_is_laid_out_as_the_same_text_alone() -> Result[(), ()] {
+    let raw = build_opentype_gpos_gsub_ttf()
+    let mut reg = text.registry_new()
+    let fid = result.unwrap(text.register_ttf(mut reg, take raw))
+    let sample = "ab AVAV office AVAVAVAVAVAV fi  AV\nfifi AV\n\nVAV"
+    let mut width: f32 = 13.0
+    while float.lt(width, 420.0) {
+        let lay = text.layout_text(mut reg, sample, fid, 20.0, 0, Some(width))
+        let mut spans: List[text.StyledSpan] = [plain_span(sample)]
+        spans[0].font_id = fid
+        spans[0].size_px = 20.0
+        let rich = text.layout_rich_text(mut reg, spans, Some(width), None)
+        assert(list.len(rich.lines) == list.len(lay.lines))
+        for li in 0 .. list.len(lay.lines) {
+            let ln = lay.lines[li]
+            let alone = text.layout_text(
+                mut reg,
+                string.slice(sample, ln.byte_start, ln.byte_end),
+                fid,
+                20.0,
+                0,
+                None,
+            )
+            assert(list.len(alone.glyphs) == int.widen(ln.glyph_count))
+            assert(
+                rich.lines[li].byte_start == ln.byte_start && near(rich.lines[li].width, ln.width),
+            )
+            for k in 0 .. list.len(alone.glyphs) {
+                let g = lay.glyphs[int.widen(ln.glyph_start) + k]
+                assert(g.glyph_id == alone.glyphs[k].glyph_id && near(g.x, alone.glyphs[k].x))
+                assert(near(rich.glyphs[int.widen(ln.glyph_start) + k].x, g.x))
+            }
+            assert(ln.glyph_count <= 1 || float.le(ln.width, width + 0.25))
+        }
+        width += 7.0
+    }
+    Ok(())
+}
+
+@test
+fn hebrew_inside_english_draws_right_to_left() -> Result[(), ()] {
+    let mut reg = text.registry_new()
+    // Bytes: a 0, b 1, space 2, alef 3, bet 5, gimel 7, space 9, c 10. Each is 12 px wide.
+    let lay = text.layout_text(mut reg, "ab \u{5D0}\u{5D1}\u{5D2} c", 0, 20.0, 0, None)
+    let at: List[f32] = [0.0, 12.0, 24.0, 60.0, 48.0, 36.0, 72.0, 84.0]
+    for i in 0 .. list.len(at) {
+        assert(near(lay.glyphs[i].x, at[i]))
+    }
+    // Before the alef a cursor stands at the end of the English or at the start of the Hebrew.
+    assert(near(text.caret_pos(lay, 3, Upstream).x, 36.0))
+    assert(near(text.caret_pos(lay, 3, Downstream).x, 72.0))
+    assert(byte_at(lay, 70.0, 0.0) == 3 && byte_at(lay, 38.0, 0.0) == 9)
+    // "b alef" is one run of the text and two boxes on the line.
+    let rects = text.selection_rects(lay, 1, 5)
+    assert(list.len(rects) == 2)
+    assert(near(rects[0].x, 12.0) && near(rects[0].w, 24.0))
+    assert(near(rects[1].x, 60.0) && near(rects[1].w, 12.0))
+
+    // A paragraph that starts with Hebrew runs from the right edge, its wrapped lines too.
+    let right = text.layout_text(
+        mut reg,
+        "\u{5D0}\u{5D1}\u{5D2} \u{5D3}\u{5D4}",
+        0,
+        20.0,
+        0,
+        Some(50.0f32),
+    )
+    assert(list.len(right.lines) == 2 && near(right.width, 36.0))
+    assert(near(right.glyphs[0].x, 24.0) && near(right.glyphs[4].x, 24.0))
+    assert(near(right.lines[1].x, 12.0) && near(text.caret_pos(right, 7, Downstream).x, 36.0))
+    // A bracket turns with its text.
+    let bracket = text.layout_text(mut reg, "\u{5D0}(\u{5D1})", 0, 20.0, 0, None)
+    assert(bracket.glyphs[1].glyph_id == 41 && bracket.glyphs[3].glyph_id == 40)
+    Ok(())
+}
+
+@test
+fn arabic_letters_take_the_form_for_their_neighbours() -> Result[(), ()] {
+    let raw = build_opentype_gpos_gsub_ttf()
+    let mut reg = text.registry_new()
+    let fid = result.unwrap(text.register_ttf(mut reg, take raw))
+    // Three joined, the last two with a vowel mark between; two held apart; one alone.
+    let sample = "\u{628}\u{628}\u{64E}\u{628} \u{628}\u{200C}\u{628} \u{628}"
+    let lay = text.layout_text(mut reg, sample, fid, 20.0, 0, None)
+    let mut letters: List[u32] = list.new()
+    for g in lay.glyphs {
+        if g.glyph_id != 0 {
+            list.push(mut letters, g.glyph_id)
+        }
+    }
+    assert(letters == [7u32, 8, 9, 6, 6, 6])
+    Ok(())
+}
+
+// The hexadecimal numbers of `row`, whatever stands between them.
+fn hex_words(row: String) -> List[u32] {
+    let mut out: List[u32] = list.new()
+    let mut v: u32 = 0
+    let mut digits: u64 = 0
+    for b in string.as_bytes(row) {
+        let digit: u32 = if b >= 48 && b <= 57 {
+            int.widen(b - 48)
+        } else if b >= 65 && b <= 70 {
+            int.widen(b - 55)
+        } else {
+            16
+        }
+        if digit < 16 {
+            v = v * 16 + digit
+            digits += 1
+        } else if digits > 0 {
+            list.push(mut out, v)
+            v = 0
+            digits = 0
+        }
+    }
+    if digits > 0 {
+        list.push(mut out, v)
+    }
+    out
+}
+
+// A case of a break test: its text, and the bytes inside it that are marked as boundaries.
+fn break_case(row: String) -> (String, List[u64]) {
+    let mut s = string.new()
+    let mut marks: List[u64] = list.new()
+    let mut at: u64 = 0
+    while let Some((ch, next)) = string.next_scalar(row, at) {
+        if char.to_u32(ch) == 0xF7 && string.byte_len(s) > 0 {
+            list.push(mut marks, string.byte_len(s))
+        }
+        if char.to_u32(ch) == 0xF7 || char.to_u32(ch) == 0xD7 {
+            let mut end = next
+            while let Some((c, after)) = string.next_scalar(row, end) {
+                if char.to_u32(c) == 0xF7 || char.to_u32(c) == 0xD7 {
+                    break
+                }
+                end = after
+            }
+            for cp in hex_words(string.slice(row, next, end)) {
+                if let Some(c) = char.from_u32(cp) {
+                    string.push_char(mut s, c)
+                }
+            }
+            at = end
+        } else {
+            at = next
+        }
+    }
+    // The end of the text is always marked, and no boundary inside it.
+    let _ = list.pop(mut marks)
+    (take s, take marks)
+}
+
+@test
+fn clusters_and_line_breaks_follow_the_unicode_test_files() -> Result[(), ()] {
+    for row in unicode_cases.cluster_cases() {
+        let (s, want) = break_case(row)
+        let mut got: List[u64] = list.new()
+        let mut at = grapheme.next_boundary(s, 0)
+        while at < string.byte_len(s) {
+            list.push(mut got, at)
+            at = grapheme.next_boundary(s, at)
+        }
+        assert(got == want)
+    }
+    for row in unicode_cases.line_cases() {
+        let (s, want) = break_case(row)
+        assert(linebreak.opportunities(s) == want)
+    }
+    Ok(())
+}
+
+@test
+fn directions_follow_the_unicode_test_file() -> Result[(), ()] {
+    for row in unicode_cases.bidi_cases() {
+        let mut cuts: List[u64] = [0u64]
+        let raw = string.as_bytes(row)
+        for i in 0 .. list.len(raw) {
+            if raw[i] == 59 {
+                list.push(mut cuts, i + 1)
+            }
+        }
+        let cps = hex_words(string.slice(row, 0, cuts[1] - 1))
+        let way = raw[cuts[1]] - 48
+        let want_base = raw[cuts[2]] - 48
+        let mut par = bidi.resolve(
+            cps,
+            if way == 2 {
+                None
+            } else {
+                Some(int.widen(way))
+            },
+        )
+        assert(par.base == int.widen(want_base))
+        let n = list.len(cps)
+        bidi.level_blanks(par.classes, par.base, 0, n, mut par.levels)
+        let mut order = string.new()
+        let places = bidi.visual_order(par.levels)
+        let mut levels = string.new()
+        for i in 0 .. n {
+            let gap = if i == 0 {
+                ""
+            } else {
+                " "
+            }
+            let dropped = bidi.is_removed(par.classes[i])
+            string.push(
+                mut levels,
+                if dropped {
+                    "\(gap)x"
+                } else {
+                    "\(gap)\(par.levels[i])"
+                },
+            )
+            if !bidi.is_removed(par.classes[places[i]]) {
+                if string.byte_len(order) > 0 {
+                    string.push(mut order, " ")
+                }
+                string.push(mut order, "\(places[i])")
+            }
+        }
+        assert(levels == string.slice(row, cuts[3], cuts[4] - 1))
+        assert(order == string.slice(row, cuts[4], string.byte_len(row)))
+    }
     Ok(())
 }

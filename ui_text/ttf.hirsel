@@ -56,6 +56,17 @@ const TAG_GSUB: u32 = 0x47535542
 
 const TAG_LIGA: u32 = 0x6c696761
 
+// Ligatures a script cannot be written without.
+const TAG_RLIG: u32 = 0x726c6967
+
+pub const TAG_ISOL: u32 = 0x69736f6c
+
+pub const TAG_INIT: u32 = 0x696e6974
+
+pub const TAG_MEDI: u32 = 0x6d656469
+
+pub const TAG_FINA: u32 = 0x66696e61
+
 fn read_u16_be(b: Bytes, at: u64) -> Result[u16, TtfError] noalloc {
     if at + 2 > list.len(b) {
         return Error(Truncated)
@@ -580,7 +591,7 @@ fn gsub_ligature_subtable(
     Ok(None)
 }
 
-// Matches an OpenType GSUB `liga` feature ligature (LookupType 4 + Type 7 Extension)
+// Matches an OpenType GSUB ligature of the `liga` or `rlig` feature (LookupType 4 + Type 7 Extension)
 // starting at `gids[at]`. Returns `Some((ligature_gid, consumed_glyphs))` on hit.
 pub fn gsub_match_ligature(
     font: TtfFont,
@@ -598,12 +609,16 @@ pub fn gsub_match_ligature(
     let lookup_list_off = base + int.widen(read_u16_be(font.data, base + 8)?)
     let feat_count: u64 = int.widen(read_u16_be(font.data, feat_list_off)?)
     let lookup_count: u64 = int.widen(read_u16_be(font.data, lookup_list_off)?)
+    let mut common = false
 
     for fi in 0 .. feat_count {
         let frec = feat_list_off + 2 + fi * 6
         let ftag = read_u32_be(font.data, frec)?
-        if ftag != TAG_LIGA {
-            continue
+        if ftag != TAG_RLIG {
+            if ftag != TAG_LIGA || common {
+                continue
+            }
+            common = true
         }
         let foff = feat_list_off + int.widen(read_u16_be(font.data, frec + 4)?)
         let li_count: u64 = int.widen(read_u16_be(font.data, foff + 2)?)
@@ -632,7 +647,70 @@ pub fn gsub_match_ligature(
                 }
             }
         }
-        break
+    }
+    Ok(None)
+}
+
+fn gsub_single_subtable(data: Bytes, off: u64, gid: u16) -> Result[Option[u32], TtfError] noalloc {
+    let format = read_u16_be(data, off)?
+    let cov_rel: u64 = int.widen(read_u16_be(data, off + 2)?)
+    let Some(at) = ot_coverage_index(data, off + cov_rel, gid)? else {
+        return Ok(None)
+    }
+    if format == 1 {
+        let g: u32 = int.widen(gid)
+        let delta: u32 = int.widen(read_u16_be(data, off + 4)?)
+        return Ok(Some((g + delta) & 0xFFFF))
+    }
+    let k: u64 = int.widen(at)
+    Ok(Some(int.widen(read_u16_be(data, off + 6 + k * 2)?)))
+}
+
+// The glyph the single substitutions of feature `tag` replace `gid` with.
+pub fn gsub_single(font: TtfFont, tag: u32, gid: u32) -> Result[Option[u32], TtfError] noalloc {
+    let Some(gsub_o) = font.tables.gsub_off else {
+        return Ok(None)
+    }
+    if gid > 0xFFFF {
+        return Ok(None)
+    }
+    let base: u64 = int.widen(gsub_o)
+    let feats = base + int.widen(read_u16_be(font.data, base + 6)?)
+    let lookups = base + int.widen(read_u16_be(font.data, base + 8)?)
+    let feat_count: u64 = int.widen(read_u16_be(font.data, feats)?)
+    let lookup_count: u64 = int.widen(read_u16_be(font.data, lookups)?)
+    for fi in 0 .. feat_count {
+        let rec = feats + 2 + fi * 6
+        if read_u32_be(font.data, rec)? != tag {
+            continue
+        }
+        let feat = feats + int.widen(read_u16_be(font.data, rec + 4)?)
+        let used: u64 = int.widen(read_u16_be(font.data, feat + 2)?)
+        for li in 0 .. used {
+            let at: u64 = int.widen(read_u16_be(font.data, feat + 4 + li * 2)?)
+            if at >= lookup_count {
+                continue
+            }
+            let lookup = lookups + int.widen(read_u16_be(font.data, lookups + 2 + at * 2)?)
+            let kind = read_u16_be(font.data, lookup)?
+            let subs: u64 = int.widen(read_u16_be(font.data, lookup + 4)?)
+            for si in 0 .. subs {
+                let raw = lookup + int.widen(read_u16_be(font.data, lookup + 6 + si * 2)?)
+                let (real, off) = if kind == 7 {
+                    (
+                        read_u16_be(font.data, raw + 2)?,
+                        raw + int.widen(read_u32_be(font.data, raw + 4)?),
+                    )
+                } else {
+                    (kind, raw)
+                }
+                if real == 1 {
+                    if let Some(hit) = gsub_single_subtable(font.data, off, int.narrow(gid))? {
+                        return Ok(Some(hit))
+                    }
+                }
+            }
+        }
     }
     Ok(None)
 }
@@ -671,7 +749,7 @@ fn collect_coverage_gids(
     Ok(any)
 }
 
-// Pre-scans GSUB `liga` Coverage tables once at font registration time so shaping can skip
+// Pre-scans GSUB ligature Coverage tables once at font registration time so shaping can skip
 // GSUB lookup for glyphs that cannot start any ligature.
 pub fn collect_liga_starts(font: TtfFont, mut starts: Map[u32, bool]) -> Result[bool, TtfError] {
     let Some(gsub_o) = font.tables.gsub_off else {
@@ -683,11 +761,15 @@ pub fn collect_liga_starts(font: TtfFont, mut starts: Map[u32, bool]) -> Result[
     let feat_count: u64 = int.widen(read_u16_be(font.data, feat_list_off)?)
     let lookup_count: u64 = int.widen(read_u16_be(font.data, lookup_list_off)?)
     let mut any = false
+    let mut common = false
     for fi in 0 .. feat_count {
         let frec = feat_list_off + 2 + fi * 6
         let ftag = read_u32_be(font.data, frec)?
-        if ftag != TAG_LIGA {
-            continue
+        if ftag != TAG_RLIG {
+            if ftag != TAG_LIGA || common {
+                continue
+            }
+            common = true
         }
         let foff = feat_list_off + int.widen(read_u16_be(font.data, frec + 4)?)
         let li_count: u64 = int.widen(read_u16_be(font.data, foff + 2)?)
@@ -717,7 +799,6 @@ pub fn collect_liga_starts(font: TtfFont, mut starts: Map[u32, bool]) -> Result[
                 }
             }
         }
-        break
     }
     Ok(any)
 }

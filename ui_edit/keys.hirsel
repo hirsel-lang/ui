@@ -42,10 +42,18 @@ pub const MOD_ALT: u32 = 4
 
 pub const MOD_META: u32 = 8
 
-// A move up or down the key asked for. The engine has already made it by lines of the
-// text and by column; a widget that wraps or measures its lines redoes it by layout, and
-// one that scrolls turns a page into its own number of lines.
-pub type Vertical: key = VertNone | VertUp | VertDown | VertPageUp | VertPageDown
+// A move the key asked for that depends on how the text is laid out. The engine has
+// already made it by lines of the text and by column; a widget that wraps or measures its
+// lines redoes it by layout, and one that scrolls turns a page into its own number of
+// lines.
+pub type LayoutMove: key =
+    MoveNone
+    | MoveUp
+    | MoveDown
+    | MovePageUp
+    | MovePageDown
+    | MoveLineStart
+    | MoveLineEnd
 
 // What a key press did, and what it asks of the widget or app.
 pub type KeyOutcome {
@@ -61,8 +69,8 @@ pub type KeyOutcome {
     clipboard: Option[String],
     // Paste: fetch the clipboard and hand it to `edit.paste`.
     wants_paste: bool,
-    vertical: Vertical,
-    // The vertical move extends the selection.
+    by_layout: LayoutMove,
+    // That move extends the selection.
     extend: bool,
 }
 
@@ -74,24 +82,40 @@ fn outcome(handled: bool, edited: bool) -> KeyOutcome {
         blur: false,
         clipboard: None,
         wants_paste: false,
-        vertical: VertNone,
+        by_layout: MoveNone,
         extend: false,
     )
 }
 
 // A one-line field has no line to go to: the key is not its own, and passes on to
 // whatever the field drives (a list under it).
-fn vertical(mut ed: edit.TextEdit, way: Vertical, extend: bool) -> KeyOutcome {
+fn vertical(mut ed: edit.TextEdit, way: LayoutMove, extend: bool) -> KeyOutcome {
     if !ed.single_line {
-        if way == VertUp {
+        if way == MoveUp {
             edit.move_lines(mut ed, 1, true, extend)
         }
-        if way == VertDown {
+        if way == MoveDown {
             edit.move_lines(mut ed, 1, false, extend)
         }
     }
     let mut out = outcome(!ed.single_line, false)
-    out.vertical = way
+    out.by_layout = way
+    out.extend = extend
+    out
+}
+
+fn line_edge(mut ed: edit.TextEdit, end: bool, extend: bool) -> KeyOutcome {
+    if end {
+        edit.move_line_end(mut ed, extend)
+    } else {
+        edit.move_line_start(mut ed, extend)
+    }
+    let mut out = outcome(true, false)
+    out.by_layout = if end {
+        MoveLineEnd
+    } else {
+        MoveLineStart
+    }
     out.extend = extend
     out
 }
@@ -108,8 +132,8 @@ fn enter(mut ed: edit.TextEdit, shift: bool, cmd: bool) -> KeyOutcome {
 }
 
 // A key press: `codepoint` is the character it types (0 for none), `key_code` the key
-// and `mods` the modifier bits held. Up and Down are reported in `vertical`; everything
-// else is done here.
+// and `mods` the modifier bits held. The moves by layout are reported in `by_layout`;
+// everything else is done here.
 pub fn handle_key(mut ed: edit.TextEdit, codepoint: u32, key_code: u32, mods: u32) -> KeyOutcome {
     let shift = (mods & MOD_SHIFT) != 0
     let ctrl = (mods & MOD_CTRL) != 0
@@ -136,12 +160,10 @@ pub fn handle_key(mut ed: edit.TextEdit, codepoint: u32, key_code: u32, mods: u3
     // macOS: the Emacs keys every text field there answers to.
     if mac && ctrl && !meta && !alt {
         if code == 65 {
-            edit.move_line_start(mut ed, shift);
-            return outcome(true, false)
+            return line_edge(mut ed, false, shift)
         }
         if code == 69 {
-            edit.move_line_end(mut ed, shift);
-            return outcome(true, false)
+            return line_edge(mut ed, true, shift)
         }
         if code == 66 {
             edit.move_left(mut ed, shift);
@@ -152,10 +174,10 @@ pub fn handle_key(mut ed: edit.TextEdit, codepoint: u32, key_code: u32, mods: u3
             return outcome(true, false)
         }
         if code == 80 {
-            return vertical(mut ed, VertUp, shift)
+            return vertical(mut ed, MoveUp, shift)
         }
         if code == 78 {
-            return vertical(mut ed, VertDown, shift)
+            return vertical(mut ed, MoveDown, shift)
         }
         if code == 68 {
             return outcome(true, edit.delete_forward(mut ed))
@@ -180,11 +202,7 @@ pub fn handle_key(mut ed: edit.TextEdit, codepoint: u32, key_code: u32, mods: u3
     if code == KEY_LEFT || code == KEY_RIGHT {
         let left = code == KEY_LEFT
         if mac && meta {
-            if left {
-                edit.move_line_start(mut ed, shift)
-            } else {
-                edit.move_line_end(mut ed, shift)
-            }
+            return line_edge(mut ed, !left, shift)
         } else if word {
             if left {
                 edit.move_word_left(mut ed, shift)
@@ -210,9 +228,9 @@ pub fn handle_key(mut ed: edit.TextEdit, codepoint: u32, key_code: u32, mods: u3
         return vertical(
             mut ed,
             if code == KEY_UP {
-                VertUp
+                MoveUp
             } else {
-                VertDown
+                MoveDown
             },
             shift,
         )
@@ -221,9 +239,9 @@ pub fn handle_key(mut ed: edit.TextEdit, codepoint: u32, key_code: u32, mods: u3
         return vertical(
             mut ed,
             if code == KEY_PAGE_UP {
-                VertPageUp
+                MovePageUp
             } else {
-                VertPageDown
+                MovePageDown
             },
             shift,
         )
@@ -236,12 +254,9 @@ pub fn handle_key(mut ed: edit.TextEdit, codepoint: u32, key_code: u32, mods: u3
             } else {
                 edit.move_doc_end(mut ed, shift)
             }
-        } else if home {
-            edit.move_line_start(mut ed, shift)
-        } else {
-            edit.move_line_end(mut ed, shift)
+            return outcome(true, false)
         }
-        return outcome(true, false)
+        return line_edge(mut ed, !home, shift)
     }
 
     if code == KEY_BACKSPACE {

@@ -1,0 +1,304 @@
+// Where a line of text may end: Unicode's line breaking rules (UAX #14, Unicode 17), all of
+// them, with the default resolution of the classes that depend on language.
+
+fn alphabetic(c: u32) -> bool noalloc {
+    c == ucd.LB_AL || c == ucd.LB_HL || c == ucd.LB_DOTTED
+}
+
+fn hard(c: u32) -> bool noalloc {
+    c == ucd.LB_BK || c == ucd.LB_CR || c == ucd.LB_LF || c == ucd.LB_NL
+}
+
+fn quote(c: u32) -> bool noalloc {
+    c == ucd.LB_QU || c == ucd.LB_PI || c == ucd.LB_PF
+}
+
+fn hyphen(c: u32) -> bool noalloc {
+    c == ucd.LB_HY || c == ucd.LB_HH
+}
+
+fn ideograph(c: u32) -> bool noalloc {
+    c == ucd.LB_ID || c == ucd.LB_EB || c == ucd.LB_EM
+}
+
+fn affix(c: u32) -> bool noalloc {
+    c == ucd.LB_PO || c == ucd.LB_PR
+}
+
+fn syllable(c: u32) -> bool noalloc {
+    c == ucd.LB_JL || c == ucd.LB_JV || c == ucd.LB_JT || c == ucd.LB_H2 || c == ucd.LB_H3
+}
+
+fn aksara(c: u32) -> bool noalloc {
+    c == ucd.LB_AK || c == ucd.LB_AS || c == ucd.LB_DOTTED
+}
+
+// A character with the marks that attach to it (rule LB9).
+type Unit {
+    at: u64,
+    class: u32,
+    wide: bool,
+    reserved: bool,
+    // It ends in a zero width joiner.
+    joins: bool,
+}
+
+const NOTHING: u32 = 255
+
+fn class_at(units: List[Unit], i: u64) -> u32 noalloc {
+    if i < list.len(units) {
+        units[i].class
+    } else {
+        NOTHING
+    }
+}
+
+fn collect(s: String) -> List[Unit] {
+    let mut units: List[Unit] = list.with_capacity(string.byte_len(s))
+    let mut at: u64 = 0
+    while let Some((ch, next)) = string.next_scalar(s, at) {
+        let raw = ucd.line(char.to_u32(ch))
+        let class = raw & 63
+        if class == ucd.LB_CM || class == ucd.LB_ZWJ {
+            let n = list.len(units)
+            let joins = class == ucd.LB_ZWJ
+            if n > 0 {
+                let on = units[n - 1].class
+                if !hard(on) && on != ucd.LB_SP && on != ucd.LB_ZW {
+                    units[n - 1].joins = joins
+                    at = next
+                    continue
+                }
+            }
+            list.push(
+                mut units,
+                Unit(at: at, class: ucd.LB_AL, wide: false, reserved: false, joins: joins),
+            )
+        } else {
+            list.push(
+                mut units,
+                Unit(
+                    at: at,
+                    class: class,
+                    wide: raw & ucd.LB_WIDE != 0,
+                    reserved: raw & ucd.LB_RESERVED_PICTOGRAPH != 0,
+                    joins: false,
+                ),
+            )
+        }
+        at = next
+    }
+    units
+}
+
+// Whether a line may end between units `i - 1` and `i`. `last` is the class of the unit
+// before `i` that is not a space and `last_at` its place; `number` is 1 when the units
+// before `i` are digits with their separators and 2 when a closing bracket follows those;
+// `flags` counts the regional indicators right before `i`.
+fn may_end(
+    units: List[Unit],
+    i: u64,
+    last: u32,
+    last_at: u64,
+    number: u32,
+    flags: u64,
+) -> bool noalloc {
+    let a = units[i - 1].class
+    let b = units[i].class
+    let after = class_at(units, i + 1)
+    let before = if i >= 2 {
+        units[i - 2].class
+    } else {
+        NOTHING
+    }
+    if hard(a) {
+        return !(a == ucd.LB_CR && b == ucd.LB_LF)
+    }
+    if hard(b) || b == ucd.LB_SP || b == ucd.LB_ZW {
+        return false
+    }
+    if last == ucd.LB_ZW {
+        return true
+    }
+    if units[i - 1].joins || a == ucd.LB_WJ || b == ucd.LB_WJ || a == ucd.LB_GL {
+        return false
+    }
+    if b == ucd.LB_GL && a != ucd.LB_SP && a != ucd.LB_BA && !hyphen(a) {
+        return false
+    }
+    if b == ucd.LB_CL || b == ucd.LB_CP || b == ucd.LB_EX || b == ucd.LB_SY || last == ucd.LB_OP {
+        return false
+    }
+    if last == ucd.LB_PI {
+        let lead = if last_at > 0 {
+            units[last_at - 1].class
+        } else {
+            NOTHING
+        }
+        if lead == NOTHING
+            || hard(lead)
+            || quote(lead)
+            || lead == ucd.LB_OP
+            || lead == ucd.LB_GL
+            || lead == ucd.LB_SP
+            || lead == ucd.LB_ZW {
+            return false
+        }
+    }
+    if b == ucd.LB_PF
+        && (
+            after == NOTHING
+                || hard(after)
+                || quote(after)
+                || after == ucd.LB_SP
+                || after == ucd.LB_GL
+                || after == ucd.LB_WJ
+                || after == ucd.LB_CL
+                || after == ucd.LB_CP
+                || after == ucd.LB_EX
+                || after == ucd.LB_IS
+                || after == ucd.LB_SY
+                || after == ucd.LB_ZW
+        ) {
+        return false
+    }
+    if b == ucd.LB_IS {
+        return a == ucd.LB_SP && after == ucd.LB_NU
+    }
+    if (last == ucd.LB_CL || last == ucd.LB_CP) && b == ucd.LB_NS {
+        return false
+    }
+    if last == ucd.LB_B2 && b == ucd.LB_B2 {
+        return false
+    }
+    if a == ucd.LB_SP {
+        return true
+    }
+    if b == ucd.LB_QU || b == ucd.LB_PF || a == ucd.LB_QU || a == ucd.LB_PI {
+        return false
+    }
+    if quote(b) && (!units[i - 1].wide || after == NOTHING || !units[i + 1].wide) {
+        return false
+    }
+    if quote(a) && (!units[i].wide || before == NOTHING || !units[i - 2].wide) {
+        return false
+    }
+    if a == ucd.LB_CB || b == ucd.LB_CB {
+        return true
+    }
+    if hyphen(a)
+        && alphabetic(b)
+        && (
+            before == NOTHING
+                || hard(before)
+                || before == ucd.LB_SP
+                || before == ucd.LB_ZW
+                || before == ucd.LB_CB
+                || before == ucd.LB_GL
+        ) {
+        return false
+    }
+    if b == ucd.LB_BA || hyphen(b) || b == ucd.LB_NS || a == ucd.LB_BB {
+        return false
+    }
+    if hyphen(a) && before == ucd.LB_HL && b != ucd.LB_HL {
+        return false
+    }
+    if (a == ucd.LB_SY && b == ucd.LB_HL) || b == ucd.LB_IN {
+        return false
+    }
+    if (alphabetic(a) && b == ucd.LB_NU) || (a == ucd.LB_NU && alphabetic(b)) {
+        return false
+    }
+    if (a == ucd.LB_PR && ideograph(b)) || (ideograph(a) && b == ucd.LB_PO) {
+        return false
+    }
+    if (affix(a) && alphabetic(b)) || (alphabetic(a) && affix(b)) {
+        return false
+    }
+    if (number > 0 && affix(b)) || (number == 1 && b == ucd.LB_NU) {
+        return false
+    }
+    if b == ucd.LB_NU && (affix(a) || a == ucd.LB_HY || a == ucd.LB_IS) {
+        return false
+    }
+    if affix(a)
+        && b == ucd.LB_OP
+        && (after == ucd.LB_NU || (after == ucd.LB_IS && class_at(units, i + 2) == ucd.LB_NU)) {
+        return false
+    }
+    if a == ucd.LB_JL && (b == ucd.LB_JL || b == ucd.LB_JV || b == ucd.LB_H2 || b == ucd.LB_H3) {
+        return false
+    }
+    if (a == ucd.LB_JV || a == ucd.LB_H2) && (b == ucd.LB_JV || b == ucd.LB_JT) {
+        return false
+    }
+    if (a == ucd.LB_JT || a == ucd.LB_H3) && b == ucd.LB_JT {
+        return false
+    }
+    if (syllable(a) && b == ucd.LB_PO) || (a == ucd.LB_PR && syllable(b)) {
+        return false
+    }
+    if alphabetic(a) && alphabetic(b) {
+        return false
+    }
+    if a == ucd.LB_AP && aksara(b) {
+        return false
+    }
+    if aksara(a) && (b == ucd.LB_VF || b == ucd.LB_VI || (aksara(b) && after == ucd.LB_VF)) {
+        return false
+    }
+    if a == ucd.LB_VI && aksara(before) && (b == ucd.LB_AK || b == ucd.LB_DOTTED) {
+        return false
+    }
+    if a == ucd.LB_IS && alphabetic(b) {
+        return false
+    }
+    if (alphabetic(a) || a == ucd.LB_NU) && b == ucd.LB_OP && !units[i].wide {
+        return false
+    }
+    if a == ucd.LB_CP && !units[i - 1].wide && (alphabetic(b) || b == ucd.LB_NU) {
+        return false
+    }
+    if a == ucd.LB_RI && b == ucd.LB_RI && flags % 2 == 1 {
+        return false
+    }
+    if b == ucd.LB_EM && (a == ucd.LB_EB || units[i - 1].reserved) {
+        return false
+    }
+    true
+}
+
+// The bytes of `s` before which a line may end or must, in order. The end of `s` is not
+// among them.
+pub fn opportunities(s: String) -> List[u64] {
+    let units = collect(s)
+    let mut out: List[u64] = list.new()
+    let mut last: u32 = NOTHING
+    let mut last_at: u64 = 0
+    let mut number: u32 = 0
+    let mut flags: u64 = 0
+    for i in 0 .. list.len(units) {
+        if i > 0 && may_end(units, i, last, last_at, number, flags) {
+            list.push(mut out, units[i].at)
+        }
+        let c = units[i].class
+        if c != ucd.LB_SP {
+            last = c
+            last_at = i
+        }
+        number = if c == ucd.LB_NU || (number == 1 && (c == ucd.LB_SY || c == ucd.LB_IS)) {
+            1
+        } else if number == 1 && (c == ucd.LB_CL || c == ucd.LB_CP) {
+            2
+        } else {
+            0
+        }
+        flags = if c == ucd.LB_RI {
+            flags + 1
+        } else {
+            0
+        }
+    }
+    out
+}

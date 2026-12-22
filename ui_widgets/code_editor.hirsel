@@ -218,7 +218,7 @@ pub fn code_editor_text(st: CodeEditor) -> String {
 pub fn code_editor_set_text(mut st: CodeEditor, text: String) {
     ui_edit.edit.set_text(mut st.area.edit, text)
     ui_edit.edit.set_cursor(mut st.area.edit, 0, false)
-    st.area.vmove = None
+    st.area.pending = None
     st.scroll_x = 0.0
     st.scroll_y = 0.0
     st.widest = 0.0
@@ -275,7 +275,7 @@ pub fn code_editor_takes_tab(st: CodeEditor) -> bool noalloc {
 // Puts the caret at byte `pos` and brings it into view at the next sync.
 pub fn code_editor_go_to(mut st: CodeEditor, pos: u64) {
     ui_edit.edit.set_cursor(mut st.area.edit, pos, false)
-    st.area.vmove = None
+    st.area.pending = None
     st.reveal = true
     bring_up_to_date(mut st)
 }
@@ -742,7 +742,7 @@ fn outcome(handled: bool, edited: bool) -> ui_edit.keys.KeyOutcome {
         blur: false,
         clipboard: None,
         wants_paste: false,
-        vertical: VertNone,
+        by_layout: MoveNone,
         extend: false,
     )
 }
@@ -782,8 +782,8 @@ pub fn code_editor_key(
     let bare = !ctrl && !alt && !meta
     let tab_was_out = st.tab_out
     st.tab_out = key_code == ui_edit.keys.KEY_ESCAPE
-    let from = st.area.edit.focus
-    st.area.vmove = None
+    let (from, affinity) = (st.area.edit.focus, st.area.edit.affinity)
+    st.area.pending = None
     let editable = !st.area.edit.read_only && !ui_edit.edit.is_composing(st.area.edit)
     let style = st.opts.indent
     let mut out = outcome(false, false)
@@ -835,18 +835,19 @@ pub fn code_editor_key(
     }
     if !done {
         out = ui_edit.keys.handle_key(mut st.area.edit, codepoint, key_code, mods)
-        if out.vertical == VertUp || out.vertical == VertDown {
+        if out.by_layout != MoveNone {
             // The engine moved by column; `code_editor_sync` redoes it by measure.
             st
                 .area
-                .vmove = Some(textarea.VMove(
+                .pending = Some(textarea.AreaMove(
                 from: from,
-                up: out.vertical == VertUp,
+                affinity: affinity,
+                way: out.by_layout,
                 extend: out.extend,
             ))
         }
-        if out.vertical == VertPageUp || out.vertical == VertPageDown {
-            let up = out.vertical == VertPageUp
+        if out.by_layout == MovePageUp || out.by_layout == MovePageDown {
+            let up = out.by_layout == MovePageUp
             let rows = page_rows(st)
             ui_edit.edit.move_lines(mut st.area.edit, rows, up, out.extend)
             let by: f32 = float.from_int(rows)
@@ -895,7 +896,7 @@ pub fn code_editor_paste(mut st: CodeEditor, text: String) {
     } else {
         let _ = ui_edit.edit.paste(mut st.area.edit, text)
     }
-    st.area.vmove = None
+    st.area.pending = None
     st.reveal = true
     bring_up_to_date(mut st)
 }
@@ -1121,7 +1122,7 @@ fn place[Msg](
             )
         }
     }
-    st.area.vmove = None
+    st.area.pending = None
     st.reveal = true
 }
 
@@ -1205,7 +1206,7 @@ pub fn code_editor_sync[Msg](
             st.scroll_y = bottom - st.view_h
         }
         // Sideways the caret keeps a few characters of room.
-        let x = textarea.area_x_of_stop(mut rr, st.area, st.area.edit.focus, look.area)
+        let x = textarea.area_x_of_caret(mut rr, st.area, look.area)
         let room = 4.0 * digit_w(st, look.area.font_size)
         if float.gt(x + 2.0 * PAD_X, st.widest + 2.0 * PAD_X) {
             st.widest = x
@@ -1262,7 +1263,7 @@ pub fn code_editor_caret_rect[Msg](
     look: CodeEditorLook,
 ) -> Option[ui_core.geom.Rect] {
     let r = ui_core.root.rect_of_key(rr, key)?
-    let x = textarea.area_x_of_stop(mut rr, st.area, st.area.edit.focus, look.area)
+    let x = textarea.area_x_of_caret(mut rr, st.area, look.area)
     let line: f32 = float.from_int(ui_edit.edit.line_of(st.area.edit, st.area.edit.focus))
     Some(ui_core.geom.rect(
         r.x + code_editor_gutter_width(st, look) + PAD_X + x - st.scroll_x,
