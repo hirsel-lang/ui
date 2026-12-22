@@ -1017,6 +1017,7 @@ typedef struct {
     uint64_t held;
     VkQueryPool stamps; // when the GPU began and ended the frame, if that can be told
     uint64_t traced;    // the recorder's number of the frame being drawn, or 0
+    VkBool32 untold;    // `stamps` are of a windowless frame nobody has asked about
 } FrameSlot;
 
 typedef struct {
@@ -2243,6 +2244,9 @@ static VkBool32 pick_device(LinuxGpuState *st) {
     PFN_vkGetPhysicalDeviceMemoryProperties pfn_mp =
         (PFN_vkGetPhysicalDeviceMemoryProperties)vkGetInstanceProcAddr(st->instance, "vkGetPhysicalDeviceMemoryProperties");
 
+    PFN_vkGetPhysicalDeviceProperties pfn_props =
+        (PFN_vkGetPhysicalDeviceProperties)vkGetInstanceProcAddr(st->instance, "vkGetPhysicalDeviceProperties");
+
     VkPhysicalDevice devs[16];
     uint32_t dev_count = 16u;
     if (pfn_enum(st->instance, &dev_count, devs) < 0) return VK_FALSE;
@@ -2257,6 +2261,9 @@ static VkBool32 pick_device(LinuxGpuState *st) {
             st->phys = devs[d];
             st->queue_family = q;
             st->stamp_bits = qps[q].timestampValidBits;
+            VkPhysicalDeviceProperties props;
+            pfn_props(st->phys, &props);
+            st->stamp_ns = props.timestampPeriod;
             pfn_mp(st->phys, &st->mem_props);
             return VK_TRUE;
         }
@@ -2295,11 +2302,6 @@ static const char *clock_extension(LinuxGpuState *st) {
         }
     }
     free(exts);
-    if (found) {
-        VkPhysicalDeviceProperties props;
-        ((PFN_vkGetPhysicalDeviceProperties)vkGetInstanceProcAddr(st->instance, "vkGetPhysicalDeviceProperties"))(st->phys, &props);
-        st->stamp_ns = props.timestampPeriod;
-    }
     return found;
 }
 
@@ -2371,7 +2373,7 @@ static VkResult open_slot(LinuxGpuState *st, FrameSlot *slot) {
     if (r == VK_SUCCESS) r = st->pfn_create_sem(st->device, &smci, NULL, &slot->img_avail);
     if (r == VK_SUCCESS) r = st->pfn_create_fence(st->device, &fci, NULL, &slot->retired);
     if (r == VK_SUCCESS) r = grow_mapped_buffer(st, &slot->instances, 0);
-    if (r == VK_SUCCESS && st->pfn_calibrate) {
+    if (r == VK_SUCCESS && (st->surface ? st->pfn_calibrate != NULL : st->stamp_bits != 0u)) {
         VkQueryPoolCreateInfo qpci = { VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, NULL, 0, VK_QUERY_TYPE_TIMESTAMP, 2, 0 };
         r = st->pfn_create_queries(st->device, &qpci, NULL, &slot->stamps);
     }
@@ -2408,6 +2410,12 @@ static VkResult ensure_still(LinuxGpuState *st) {
     return create_depth_target(st, ext, &st->still_depth, &st->still_depth_mem, &st->still_depth_view);
 }
 
+// The ticks from `from` to `to`, of which the device keeps `stamp_bits` bits.
+static double ticks_ns(const LinuxGpuState *st, uint64_t from, uint64_t to) {
+    uint64_t mask = st->stamp_bits >= 64u ? ~0ull : (1ull << st->stamp_bits) - 1u;
+    return (double)((to - from) & mask) * (double)st->stamp_ns;
+}
+
 // Records when the GPU drew the frame in `slot`, once it is done with it.
 static void trace_finished(LinuxGpuState *st, FrameSlot *slot) {
     if (!slot->traced || st->pfn_fence_status(st->device, slot->retired) != VK_SUCCESS) return;
@@ -2421,10 +2429,9 @@ static void trace_finished(LinuxGpuState *st, FrameSlot *slot) {
     if (!slot->stamps
         || st->pfn_query_results(st->device, slot->stamps, 0, 2, sizeof(ticks), ticks, sizeof(ticks[0]), VK_QUERY_RESULT_64_BIT) != VK_SUCCESS
         || st->pfn_calibrate(st->device, 2, infos, clocks, &deviation) != VK_SUCCESS) return;
-    uint64_t mask = st->stamp_bits >= 64u ? ~0ull : (1ull << st->stamp_bits) - 1u;
     TimingSlot *timing = trace_slot(st->trace, seq);
     for (uint32_t i = 0; i < 2u; i++) {
-        double age_ns = (double)((clocks[0] - ticks[i]) & mask) * (double)st->stamp_ns;
+        double age_ns = ticks_ns(st, ticks[i], clocks[0]);
         if (age_ns < (double)clocks[1])
             trace_publish(&timing->command[GPU_START_US - SCHEDULED_US + i], seq, (clocks[1] - (uint64_t)age_ns) / 1000u);
     }
@@ -2689,7 +2696,8 @@ static VkResult draw_frame(
     VkCommandBufferBeginInfo cbbi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, NULL, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, NULL };
     r = st->pfn_begin_cb(cmd, &cbbi);
     if (r != VK_SUCCESS) return r;
-    VkBool32 stamped = timing && slot->stamps;
+    VkBool32 stamped = (timing || !windowed) && slot->stamps;
+    slot->untold = VK_FALSE;
     if (stamped) {
         st->pfn_cmd_reset_queries(cmd, slot->stamps, 0, 2);
         st->pfn_cmd_stamp(cmd, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, slot->stamps, 0);
@@ -2733,6 +2741,7 @@ static VkResult draw_frame(
     }
     r = st->pfn_queue_submit(st->queue, 1, &si, slot->retired);
     if (r != VK_SUCCESS) return r;
+    slot->untold = stamped && !windowed;
     st->frame_slot = (st->frame_slot + 1u) % MAX_FRAMES_IN_FLIGHT;
     if (!windowed) return VK_SUCCESS;
 
@@ -2984,6 +2993,19 @@ int32_t hling_make_room(void *gpu) {
     if (st->pfn_fence_status(st->device, retired) == VK_SUCCESS) return 0;
     VkResult r = st->pfn_wait_fences(st->device, 1, &retired, VK_TRUE, ~0ULL);
     return r == VK_SUCCESS ? 1 : r;
+}
+
+// How long the GPU took over the windowless frame the next one is written over, once: 0 when it
+// was told before, is not done, or cannot be told.
+uint64_t hling_drawn_ns(void *gpu) {
+    LinuxGpuState *st = (LinuxGpuState *)gpu;
+    if (!st || !st->device) return 0u;
+    FrameSlot *slot = &st->slots[st->frame_slot];
+    uint64_t ticks[2];
+    if (!slot->untold || st->pfn_fence_status(st->device, slot->retired) != VK_SUCCESS) return 0u;
+    slot->untold = VK_FALSE;
+    if (st->pfn_query_results(st->device, slot->stamps, 0, 2, sizeof(ticks), ticks, sizeof(ticks[0]), VK_QUERY_RESULT_64_BIT) != VK_SUCCESS) return 0u;
+    return (uint64_t)ticks_ns(st, ticks[0], ticks[1]);
 }
 
 // Writes the names of the device and its driver, and says how long they are.

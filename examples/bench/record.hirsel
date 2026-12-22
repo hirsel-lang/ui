@@ -1,6 +1,6 @@
 // What one run of a workload was and did, as a line of JSON.
 
-pub const SCHEMA: String = "hirsel.ui.bench/2"
+pub const SCHEMA: String = "hirsel.ui.bench/3"
 
 // Two runs are of the same work when all of this is the same.
 pub type Inputs: key + codec {
@@ -71,6 +71,8 @@ pub type Record: codec {
     held_last: page.Held,
     // Frames before which the clock stood still until the GPU was done with an earlier one.
     held_back: u64,
+    // How long the GPU drew each of the timed frames it told of. The clock does not hold it.
+    gpu_ns: List[u64],
     picture: String,
     faults: List[String],
     // What a run without a window cannot see.
@@ -181,6 +183,13 @@ fn us(v: Option[u64]) -> String {
     }
 }
 
+fn middle(ns: List[u64]) -> Option[u64] {
+    if list.is_empty(ns) {
+        return None
+    }
+    Some(ui_test.cost.percentile(ui_test.cost.in_order(clone(ns)), 50))
+}
+
 fn over(r: Record, budget: u64) -> u64 {
     let mut n: u64 = 0
     for ns in each(r) {
@@ -198,6 +207,11 @@ pub fn brief(r: Record) -> String {
     string.push(
         mut out, "    a frame: \(w.views / ops) views, \(w.layout_nodes / ops) laid out, \(w.compose_nodes / ops) composed, \(w.painted_nodes / ops) painted, \(w.shaped_glyphs / ops) glyphs, \(w.sent_records / ops) of \(w.scene_records / ops) records changed; \(w.frames) drawn\n",
     )
+    if let Some(ns) = middle(r.gpu_ns) {
+        string.push(
+            mut out, "    the GPU drew for \(us(Some(ns))) us at p50, and was behind before \(r.held_back) frames\n",
+        )
+    }
     for f in r.faults {
         string.push(mut out, "    WRONG \(f)\n")
     }

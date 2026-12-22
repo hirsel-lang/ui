@@ -23,6 +23,7 @@ fn send(mut p: Page) -> Result[(), ui_host_linux.host.HostError] waits {
 type Run {
     timed: bench.stage.Timed,
     held_back: u64,
+    gpu_ns: List[u64],
     renderer: String,
     faults: List[String],
 }
@@ -36,6 +37,7 @@ fn timed(
     let mut p = take p
     let mut ns: List[u64] = list.with_capacity(s.samples)
     let mut held_back: u64 = 0
+    let mut gpu_ns: List[u64] = list.with_capacity(s.samples)
     send(mut p)?
     let samples = bench.stage.plan(s)
     for i in 0 .. list.len(samples) {
@@ -44,6 +46,12 @@ fn timed(
         for op in 0 .. ops {
             if ui_host_linux.host.make_room(mut p.gpu)? && i >= s.warmup {
                 held_back += 1
+            }
+            if let Some(took) = ui_host_linux.host.drawn_ns(mut p.gpu) {
+                // Room is made where the frame before the last one was drawn.
+                if i >= s.warmup + 2 {
+                    list.push(mut gpu_ns, took)
+                }
             }
             let t = host.mono_ns(clk)
             bench.dashboard.step(mut p.table, from + op)
@@ -59,6 +67,7 @@ fn timed(
     Ok(Run(
         timed: bench.stage.Timed(ns: take ns, shown: (frames, take words)),
         held_back: held_back,
+        gpu_ns: take gpu_ns,
         renderer: ui_host_linux.host.renderer(p.gpu),
         faults: take faults,
     ))
@@ -110,6 +119,7 @@ fn measured(
     let Run(
         timed: take t,
         held_back,
+        gpu_ns: take gpu_ns,
         renderer: take renderer,
         faults: take faults,
     ) = timed(clk, s, Page(table: take table, gpu: take gpu, sent: 0))?
@@ -119,7 +129,12 @@ fn measured(
         ask.files,
         clone(ask.origin),
         bench.stage.verified_table(s, ask.files, take t),
-        (string.from(bench.stage.SUBMITTED), take renderer, held_back),
+        bench.cli.End(
+            boundary: string.from(bench.stage.SUBMITTED),
+            renderer: take renderer,
+            held_back: held_back,
+            gpu_ns: take gpu_ns,
+        ),
         take faults,
     ))
 }
