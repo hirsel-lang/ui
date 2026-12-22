@@ -1,12 +1,12 @@
 // End-to-end pure-Hirsel tests for ui_test: CPU rasterization of rounded rects,
 // drop shadows, gradients, Windfoil text glyphs, per-pixel provenance, PNG output,
-// and virtual-clock interaction.
+// and frame-time interaction.
 
 type DemoMsg = Increment | Reset
 
-fn demo_app(count: u64) -> ui_core.vnode.View[DemoMsg] {
+fn demo_app(count: u64) -> ui_core.vnode.Element[DemoMsg] {
     let mut row_kids: List[
-        ui_core.vnode.View[DemoMsg],
+        ui_core.vnode.Element[DemoMsg],
     ] = [
         ui_core.vnode.button(
             ui_core.vnode.key_str("inc"),
@@ -39,7 +39,7 @@ fn demo_app(count: u64) -> ui_core.vnode.View[DemoMsg] {
     ]
 
     let mut card_kids: List[
-        ui_core.vnode.View[DemoMsg],
+        ui_core.vnode.Element[DemoMsg],
     ] = [
         ui_core.vnode.text_v(
             "Count: \(count)",
@@ -49,7 +49,7 @@ fn demo_app(count: u64) -> ui_core.vnode.View[DemoMsg] {
     ]
 
     let mut root_kids: List[
-        ui_core.vnode.View[DemoMsg],
+        ui_core.vnode.Element[DemoMsg],
     ] = [
         ui_core.vnode.col(
             [
@@ -124,30 +124,6 @@ fn motion_gate_detects_no_snaps_on_smooth_spring() -> Result[(), ()] {
         steps += 1
     }
     assert(float.lt(float.abs(sp.value - 100.0), 0.1f32))
-    Ok(())
-}
-
-@test
-fn virtual_clock_drives_spring_animation_deterministically() -> Result[(), ()] {
-    let (clk, hand0) = provide.clock(0u64, 0u64)
-    let mut hand = hand0
-    let mut sp = ui_core.machine.spring_new(0.0, 260.0, 26.0)
-    ui_core.machine.spring_retarget(mut sp, 100.0)
-    let mut last_ns = host.mono_ns(clk)
-    let frame_ns: u64 = 16666667
-
-    for f in 1u64 .. 61 {
-        clock.advance_to(mut hand, f * frame_ns)
-        let now = host.mono_ns(clk)
-        let dt_ns = now - last_ns
-        last_ns = now
-        let dt_f: f32 = float.from_int(dt_ns)
-        let dt_s = dt_f * 1.0e-9
-        let _ = ui_core.machine.spring_step(mut sp, dt_s)
-    }
-
-    assert(host.mono_ns(clk) == 60 * frame_ns)
-    assert(float.lt(float.abs(sp.value - 100.0), 0.25f32))
     Ok(())
 }
 
@@ -342,21 +318,13 @@ fn png_round_trip_into_image_store_and_kind_image_raster() -> Result[(), ()] {
 }
 
 @test
-fn virtual_clock_drives_render_root_spring_animations() -> Result[(), ()] {
-    let (clk, hand0) = provide.clock(0u64, 0u64)
-    let mut hand = hand0
+fn frame_times_drive_render_root_spring_animations() -> Result[(), ()] {
     let mut rr: ui_core.root.RenderRoot[DemoMsg] = ui_core.root.root_new(200.0f32, 100.0f32, 1.0f32)
     let k = ui_core.vnode.key_str("panel_slide")
     let _ = ui_core.root.animate_spring(mut rr, k, 0.0f32, 100.0f32, 260.0f32, 26.0f32)
-    let mut last_ns = host.mono_ns(clk)
-    let frame_ns: u64 = 16666667
 
-    for f in 1u64 .. 61 {
-        clock.advance_to(mut hand, f * frame_ns)
-        let now = host.mono_ns(clk)
-        let dt_f: f32 = float.from_int(now - last_ns)
-        last_ns = now
-        let _ = ui_core.root.tick_animations(mut rr, dt_f * 1.0e-9)
+    for _ in 0u64 .. 60 {
+        let _ = ui_core.root.tick_animations(mut rr, 0.016666667f32)
     }
 
     let settled = ui_core.root.animate_spring(mut rr, k, 0.0f32, 100.0f32, 260.0f32, 26.0f32)
@@ -499,7 +467,7 @@ fn a11y_audit_and_wire_packing_verify_labels_focus_and_encoding() -> Result[(), 
     assert(list.len(wire.utf8) > 0)
 
     // An unlabeled clickable button is flagged by audit_a11y!
-    let empty_kids: List[ui_core.vnode.View[DemoMsg]] = list.new()
+    let empty_kids: List[ui_core.vnode.Element[DemoMsg]] = list.new()
     let bad = ui_core.vnode.clickable(
         ui_core.vnode.key_str("unlabeled_btn"),
         [W(40.0), H(24.0)],

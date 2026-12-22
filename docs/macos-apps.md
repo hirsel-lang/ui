@@ -59,7 +59,7 @@ The only default grants are `DarwinWin`, `DarwinGpu` and `DarwinText`. A plugin 
 This view builder needs only `ui_core` and `ui_widgets`. With `maps` selected, add `office` to `app/app.hirsel`. In the starter’s `if plugins.HAS_MAPS` block replace the existing map construction with `list.push(mut children, office(size.w - 48.0))`. The starter’s `map_key()` identifies the view in the window and in the smoke check. The pin ID `1` identifies an annotation in that map.
 
 ```hirsel
-fn office[Msg](width: f32) -> ui_core.vnode.View[Msg] {
+fn office[Msg](width: f32) -> ui_core.vnode.Element[Msg] {
     let point = ui_core.desktop.Coordinate(latitude: 52.373, longitude: 4.893)
     let area = ui_core.desktop.MapRegion(center: point, latitude_delta: 0.06, longitude_delta: 0.08)
     ui_widgets.media.map(map_key(), [W(width), H(300.0)],
