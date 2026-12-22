@@ -4,10 +4,19 @@ set -euo pipefail
 # Builds the card field for the browser into dist/: the Wasm module and its TypeScript SDK,
 # the browser host and its shaders, and two fonts from this machine.
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-DIST="$ROOT/examples/card_field_web/dist"
+OUT="$ROOT/examples/card_field_web/dist"
 HIRSEL="${HIRSEL:-hirsel}"
 
-rm -rf "$DIST"
+# Everything goes to a fresh directory that takes the place of the last build only when all of it
+# worked.
+DIST="$(mktemp -d "$OUT.new.XXXXXX")"
+PRIOR="$DIST.prior"
+finish() {
+    if [ -e "$PRIOR" ] && [ ! -e "$OUT" ]; then mv "$PRIOR" "$OUT"; fi
+    rm -rf "$DIST" "$PRIOR"
+}
+trap finish EXIT
+chmod 755 "$DIST"
 mkdir -p "$DIST/web/shaders" "$DIST/fonts"
 
 echo "== Building card field WASM + TypeScript SDK =="
@@ -37,5 +46,9 @@ copy_first digits.ttf \
   "/System/Library/Fonts/Supplemental/Arial Bold.ttf" \
   "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf"
 
-echo "Built web bundle in $DIST:"
-ls -lh "$DIST" "$DIST/sdk"
+if [ -e "$OUT" ]; then mv "$OUT" "$PRIOR"; fi
+mv "$DIST" "$OUT"
+
+echo "Built web bundle in $OUT:"
+ls -lh "$OUT" "$OUT/sdk"
+

@@ -2,10 +2,19 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-DIST="$ROOT/examples/chat_web/dist"
+OUT="$ROOT/examples/chat_web/dist"
 HIRSEL="${HIRSEL:-hirsel}"
 
-rm -rf "$DIST"
+# Everything goes to a fresh directory that takes the place of the last build only when all of it
+# worked.
+DIST="$(mktemp -d "$OUT.new.XXXXXX")"
+PRIOR="$DIST.prior"
+finish() {
+    if [ -e "$PRIOR" ] && [ ! -e "$OUT" ]; then mv "$PRIOR" "$OUT"; fi
+    rm -rf "$DIST" "$PRIOR"
+}
+trap finish EXIT
+chmod 755 "$DIST"
 mkdir -p "$DIST/web/shaders" "$DIST/fonts"
 
 echo "== Building the chat examples WASM + TypeScript SDK =="
@@ -18,10 +27,17 @@ cp "$ROOT/ui_host_web/web/shaders/post.wgsl" "$DIST/web/shaders/"
 cp "$ROOT/examples/chat_web/index.html" "$DIST/"
 
 echo "== Copying system TTF fonts for pure-Hirsel Windfoil rendering =="
-cp /usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf "$DIST/fonts/"
-cp /usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf "$DIST/fonts/"
-cp /usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf "$DIST/fonts/"
-cp /usr/share/fonts/truetype/liberation/LiberationSans-Italic.ttf "$DIST/fonts/"
+fonts="/usr/share/fonts/truetype"
+cp "$fonts/liberation/LiberationSans-Regular.ttf" "$DIST/fonts/regular.ttf"
+cp "$fonts/liberation/LiberationSans-Bold.ttf" "$DIST/fonts/bold.ttf"
+cp "$fonts/liberation/LiberationSans-Italic.ttf" "$DIST/fonts/italic.ttf"
+mono="$fonts/noto/NotoSansMono-Regular.ttf"
+if [ ! -f "$mono" ]; then mono="$fonts/liberation/LiberationMono-Regular.ttf"; fi
+cp "$mono" "$DIST/fonts/mono.ttf"
 
-echo "Built web bundle in $DIST:"
-ls -lh "$DIST" "$DIST/sdk"
+if [ -e "$OUT" ]; then mv "$OUT" "$PRIOR"; fi
+mv "$DIST" "$OUT"
+
+echo "Built web bundle in $OUT:"
+ls -lh "$OUT" "$OUT/sdk"
+
