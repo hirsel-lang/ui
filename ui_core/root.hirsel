@@ -910,7 +910,7 @@ fn compose_pass[Msg](
     }
 
     let child_clip = if arena.clips(t, idx) {
-        geom.clip_intersect(clip, arena.clip_of(t, idx, arena.effective_visual(t, idx)))
+        geom.clip_intersect(clip, arena.clip_of(t, idx, arena.shown_edge(t, idx)))
     } else {
         clip
     }
@@ -1743,15 +1743,17 @@ pub fn focus_key[Msg](mut rr: RenderRoot[Msg], key: u64) -> bool {
     true
 }
 
-// The live node with `key`, or NONE_NODE.
-pub fn node_of_key[Msg](rr: RenderRoot[Msg], key: u64) -> u32 {
-    let n = list.len(rr.tree.links)
-    for i in 0 .. n {
-        if rr.tree.links[i].alive && rr.tree.links[i].key == key && in_scope(rr, int.narrow(i)) {
-            return int.narrow(i)
+// The live node with `key`, or NONE_NODE. The one in the lowest slot when several have it.
+pub fn node_of_key[Msg](rr: RenderRoot[Msg], key: u64) -> u32 noalloc {
+    let mut found = arena.NONE_NODE
+    let mut at = arena.first_of_key(rr.tree, key)
+    while at != arena.NONE_NODE {
+        if at < found && in_scope(rr, at) {
+            found = at
         }
+        at = rr.tree.same_key[int.widen(at)]
     }
-    arena.NONE_NODE
+    found
 }
 
 // Where the node with `key` was last laid out, in window coordinates.
@@ -4447,12 +4449,12 @@ fn stitch_paint_tree[Msg](mut rr: RenderRoot[Msg], id: u32) {
     let dx = wr.x - fr.cached_origin_x
     let dy = wr.y - fr.cached_origin_y
 
-    let vis = arena.effective_visual(rr.tree, idx)
+    let edge = arena.shown_edge(rr.tree, idx)
     let is_group_layer = rr.tree.links[idx].first_child != arena.NONE_NODE
-        && float.lt(vis.opacity, 0.999f32)
+        && float.lt(edge.opacity, 0.999f32)
     let layer_bounds = rr.tree.bounding_boxes[idx]
     if is_group_layer {
-        scene.scene_push_layer_begin(mut rr.scene, layer_bounds, vis.opacity, id)
+        scene.scene_push_layer_begin(mut rr.scene, layer_bounds, edge.opacity, id)
     }
 
     // Pre-paint (unclipped: shadow, background).
@@ -4468,7 +4470,7 @@ fn stitch_paint_tree[Msg](mut rr: RenderRoot[Msg], id: u32) {
     let st = rr.tree.styles[idx]
     let clips = arena.clips(rr.tree, idx)
     if clips {
-        scene.scene_push_clip(mut rr.scene, arena.clip_of(rr.tree, idx, vis))
+        scene.scene_push_clip(mut rr.scene, arena.clip_of(rr.tree, idx, edge))
     }
 
     // Content paint + children (clipped).
@@ -4502,30 +4504,31 @@ fn stitch_paint_tree[Msg](mut rr: RenderRoot[Msg], id: u32) {
     }
 
     if clips {
-        if st.overflow_y == OverflowScroll
-            && float.gt(vis.scroll_fade, 0.0f32)
-            && geom.color_is_visible(vis.scroll_surface) {
-            // Derive from the live offset on every stitch. Scrolling reuses
-            // child fragments, including the first frame after a resize.
-            let sc = rr.tree.scrolls[idx]
-            scroll_edge(
-                mut rr.scene,
-                wr,
-                vis.scroll_surface,
-                vis.scroll_fade,
-                sc.offset_y,
-                false,
-                id,
-            )
-            scroll_edge(
-                mut rr.scene,
-                wr,
-                vis.scroll_surface,
-                vis.scroll_fade,
-                sc.content_h - wr.h - sc.offset_y,
-                true,
-                id,
-            )
+        if st.overflow_y == OverflowScroll {
+            let vis = arena.effective_visual(rr.tree, idx)
+            if float.gt(vis.scroll_fade, 0.0f32) && geom.color_is_visible(vis.scroll_surface) {
+                // Derive from the live offset on every stitch. Scrolling reuses
+                // child fragments, including the first frame after a resize.
+                let sc = rr.tree.scrolls[idx]
+                scroll_edge(
+                    mut rr.scene,
+                    wr,
+                    vis.scroll_surface,
+                    vis.scroll_fade,
+                    sc.offset_y,
+                    false,
+                    id,
+                )
+                scroll_edge(
+                    mut rr.scene,
+                    wr,
+                    vis.scroll_surface,
+                    vis.scroll_fade,
+                    sc.content_h - wr.h - sc.offset_y,
+                    true,
+                    id,
+                )
+            }
         }
         flush_focus_ring(mut rr)
         scene.scene_pop_clip(mut rr.scene)

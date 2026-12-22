@@ -152,6 +152,10 @@ pub type RetainedTree[Msg] {
     // Counts the layout passes; 0 is no pass.
     layout_pass: u64,
     free_list: List[u32],
+    // The node made last with each key other than 0, and for each node the one before it with
+    // the same key.
+    by_key: Map[u64, u32],
+    same_key: List[u32],
     // Per-pass invalidation bitsets (Masonry zombie-flag discipline: clear on visit!).
     dirty_layout: std.bitset.BitSet,
     dirty_compose: std.bitset.BitSet,
@@ -262,6 +266,8 @@ pub fn tree_new[Msg]() -> RetainedTree[Msg] {
         text_shapes: 0,
         layout_pass: 0,
         free_list: take free_list,
+        by_key: map.new(),
+        same_key: list.new(),
         dirty_layout: std.bitset.new(64),
         dirty_compose: std.bitset.new(64),
         dirty_paint: std.bitset.new(64),
@@ -365,6 +371,7 @@ pub fn alloc_node[Msg](mut t: RetainedTree[Msg], kind: NodeKind, key: u64, paren
         t.window_rects[idx] = geom.rect_zero()
         t.bounding_boxes[idx] = geom.rect_zero()
         t.frag_ranges[idx] = frag_range_empty()
+        index_key(mut t, key, id)
         mark_dirty_all(mut t, id)
         return id
     }
@@ -427,8 +434,47 @@ pub fn alloc_node[Msg](mut t: RetainedTree[Msg], kind: NodeKind, key: u64, paren
     list.push(mut t.window_rects, geom.rect_zero())
     list.push(mut t.bounding_boxes, geom.rect_zero())
     list.push(mut t.frag_ranges, frag_range_empty())
+    list.push(mut t.same_key, NONE_NODE)
+    index_key(mut t, key, id)
     mark_dirty_all(mut t, id)
     id
+}
+
+fn index_key[Msg](mut t: RetainedTree[Msg], key: u64, id: u32) {
+    if key == 0 {
+        return
+    }
+    t.same_key[int.widen(id)] = first_of_key(t, key)
+    map.insert(mut t.by_key, key, id)
+}
+
+fn forget_key[Msg](mut t: RetainedTree[Msg], key: u64, id: u32) {
+    let mut at = first_of_key(t, key)
+    let next = t.same_key[int.widen(id)]
+    if at == id {
+        if next == NONE_NODE {
+            let _ = map.remove(mut t.by_key, key)
+        } else {
+            map.insert(mut t.by_key, key, next)
+        }
+        return
+    }
+    while at != NONE_NODE {
+        let after = t.same_key[int.widen(at)]
+        if after == id {
+            t.same_key[int.widen(at)] = next
+            return
+        }
+        at = after
+    }
+}
+
+// A live node with `key`, or NONE_NODE; `same_key` leads to the others.
+pub fn first_of_key[Msg](t: RetainedTree[Msg], key: u64) -> u32 noalloc {
+    match map.get(t.by_key, key) {
+        Some(id) => id,
+        None => NONE_NODE,
+    }
 }
 
 pub fn free_subtree[Msg](mut t: RetainedTree[Msg], id: u32) {
@@ -457,6 +503,7 @@ pub fn free_subtree[Msg](mut t: RetainedTree[Msg], id: u32) {
             }
         }
     }
+    forget_key(mut t, t.links[idx].key, id)
     t.links[idx].alive = false
     t.links[idx].first_child = NONE_NODE
     t.links[idx].next_sibling = NONE_NODE
@@ -601,36 +648,73 @@ pub fn in_top_layer[Msg](t: RetainedTree[Msg], id: u32) -> bool noalloc {
     }
 }
 
+type Shown = ShownRest | ShownHover | ShownPressed | ShownFocus
+
+// A press is the most immediate state, so its look wins over focus and hover.
+fn shown_look[Msg](t: RetainedTree[Msg], idx: u64) -> Shown noalloc {
+    let state = t.flags[idx]
+    if state.active && option.is_some(t.pressed_visuals[idx]) {
+        ShownPressed
+    } else if state.focused && option.is_some(t.focus_visuals[idx]) {
+        ShownFocus
+    } else if state.hovered && option.is_some(t.hover_visuals[idx]) {
+        ShownHover
+    } else {
+        ShownRest
+    }
+}
+
 // The look a node shows in the state it is in.
 pub fn effective_visual[Msg](t: RetainedTree[Msg], idx: u64) -> style.VisualStyle noalloc {
-    // A press is the most immediate state, so its look wins over focus and hover.
-    if t.flags[idx].active {
-        match t.pressed_visuals[idx] {
-            Some(pv) => {
-                return pv
-            },
-            None => {},
-        }
+    let special = match shown_look(t, idx) {
+        ShownRest => {
+            return t.visuals[idx]
+        },
+        ShownHover => t.hover_visuals[idx],
+        ShownPressed => t.pressed_visuals[idx],
+        ShownFocus => t.focus_visuals[idx],
     }
-    if t.flags[idx].focused {
-        match t.focus_visuals[idx] {
-            Some(fv) => fv,
-            None => if t.flags[idx].hovered {
-                match t.hover_visuals[idx] {
-                    Some(hv) => hv,
-                    None => t.visuals[idx],
-                }
-            } else {
-                t.visuals[idx]
-            },
-        }
-    } else if t.flags[idx].hovered {
-        match t.hover_visuals[idx] {
-            Some(hv) => hv,
-            None => t.visuals[idx],
-        }
-    } else {
-        t.visuals[idx]
+    match special {
+        Some(v) => v,
+        None => t.visuals[idx],
+    }
+}
+
+// The part of a look that the nodes inside it depend on.
+pub type Edge {
+    radii: geom.Corners,
+    border: f32,
+    opacity: f32,
+}
+
+fn edge_of(v: style.VisualStyle) -> Edge noalloc {
+    Edge(
+        radii: v.radii,
+        border: if geom.color_is_visible(v.border_color) {
+            v.border_width
+        } else {
+            0.0
+        },
+        opacity: v.opacity,
+    )
+}
+
+// `edge_of` the look the node shows, without a copy of the whole look.
+pub fn shown_edge[Msg](t: RetainedTree[Msg], idx: u64) -> Edge noalloc {
+    match shown_look(t, idx) {
+        ShownRest => edge_of(t.visuals[idx]),
+        ShownHover => match t.hover_visuals[idx] {
+            Some(v) => edge_of(v),
+            None => edge_of(t.visuals[idx]),
+        },
+        ShownPressed => match t.pressed_visuals[idx] {
+            Some(v) => edge_of(v),
+            None => edge_of(t.visuals[idx]),
+        },
+        ShownFocus => match t.focus_visuals[idx] {
+            Some(v) => edge_of(v),
+            None => edge_of(t.visuals[idx]),
+        },
     }
 }
 
@@ -641,9 +725,9 @@ pub fn clips[Msg](t: RetainedTree[Msg], idx: u64) -> bool noalloc {
         || t.links[idx].kind == KindTextInput
 }
 
-// The shape a node that clips cuts its content to, looking as `vis` does: the inside of its
+// The shape a node that clips cuts its content to when it has `edge`: the inside of its
 // border, or a text input's padded box.
-pub fn clip_of[Msg](t: RetainedTree[Msg], idx: u64, vis: style.VisualStyle) -> geom.Clip noalloc {
+pub fn clip_of[Msg](t: RetainedTree[Msg], idx: u64, edge: Edge) -> geom.Clip noalloc {
     let wr = t.window_rects[idx]
     if t.links[idx].kind == KindTextInput {
         let pad = t.styles[idx].pad
@@ -655,12 +739,7 @@ pub fn clip_of[Msg](t: RetainedTree[Msg], idx: u64, vis: style.VisualStyle) -> g
             std.float.max_f32(0.0f32, wr.h - pad.top - pad.bottom),
         ))
     }
-    let border = if geom.color_is_visible(vis.border_color) {
-        vis.border_width
-    } else {
-        0.0f32
-    }
-    geom.clip_inset(wr, vis.radii, border)
+    geom.clip_inset(wr, edge.radii, edge.border)
 }
 
 pub fn mark_dirty_layout[Msg](mut t: RetainedTree[Msg], id: u32) noalloc {
@@ -711,7 +790,8 @@ fn look_changed[Msg](mut t: RetainedTree[Msg], id: u32, was: style.VisualStyle) 
     if visual_style_eq(was, now) {
         return
     }
-    if clips(t, idx) && !geom.clip_eq(clip_of(t, idx, was), clip_of(t, idx, now)) {
+    if clips(t, idx)
+        && !geom.clip_eq(clip_of(t, idx, edge_of(was)), clip_of(t, idx, edge_of(now))) {
         mark_dirty_compose_only(mut t, id)
     }
     mark_dirty_paint_only(mut t, id)
