@@ -1,0 +1,538 @@
+// The rows of a list in order, with their heights: a B+ tree whose nodes know how many rows,
+// how much height and how many section headers are under them. Finding a row by its place or
+// by an offset, finding the place of a row, and putting rows in, taking them out or moving
+// them anywhere cost O(log n).
+//
+// A row is a slot that stays its own while the row moves about the list. Its id names the slot
+// and which use of the slot it is, so the id of a row that is gone never names a later one.
+// The first rows of a list have the ids 0, 1, 2 and so on.
+//
+// Heights are whole 64ths of a pixel, so sums over any number of rows are exact.
+
+const FAN: u64 = 32
+
+// How full a leaf is made when many rows go in at once, so that rows put in later find room.
+const FILL: u64 = 24
+
+const NONE: u32 = 0xFFFFFFFF
+
+type Sums {
+    rows: u64,
+    units: u64,
+    heads: u64,
+}
+
+pub type RowTree {
+    // By node: the node above it, how many children it has and what is under it.
+    up: List[u32],
+    leaf: List[bool],
+    fill: List[u64],
+    sums: List[Sums],
+    // `FAN` places for each node, for the nodes under it or, in a leaf, the rows.
+    kids: List[u32],
+    free_nodes: List[u32],
+    root: u32,
+    // By row: the leaf it is in, which use of the slot it is, its height, the measuring it
+    // was last measured in (0 for none) and whether it is a section header.
+    home: List[u32],
+    uses: List[u32],
+    units: List[u64],
+    seen: List[u32],
+    head: List[bool],
+    free_rows: List[u32],
+}
+
+pub fn tree_new() -> RowTree {
+    let mut t = RowTree(
+        up: list.new(),
+        leaf: list.new(),
+        fill: list.new(),
+        sums: list.new(),
+        kids: list.new(),
+        free_nodes: list.new(),
+        root: 0,
+        home: list.new(),
+        uses: list.new(),
+        units: list.new(),
+        seen: list.new(),
+        head: list.new(),
+        free_rows: list.new(),
+    )
+    let _ = node_new(mut t, true)
+    t
+}
+
+fn no_sums() -> Sums noalloc {
+    Sums(rows: 0, units: 0, heads: 0)
+}
+
+fn node_new(mut t: RowTree, leaf: bool) -> u32 {
+    if let Some(id) = list.pop(mut t.free_nodes) {
+        let n: u64 = int.widen(id)
+        t.up[n] = NONE
+        t.leaf[n] = leaf
+        t.fill[n] = 0
+        t.sums[n] = no_sums()
+        return id
+    }
+    let id: u32 = int.narrow(list.len(t.up))
+    list.push(mut t.up, NONE)
+    list.push(mut t.leaf, leaf)
+    list.push(mut t.fill, 0u64)
+    list.push(mut t.sums, no_sums())
+    for _ in 0 .. FAN {
+        list.push(mut t.kids, NONE)
+    }
+    id
+}
+
+fn row_new(mut t: RowTree, units: u64) -> u32 {
+    if let Some(row) = list.pop(mut t.free_rows) {
+        let s: u64 = int.widen(row)
+        t.units[s] = units
+        t.seen[s] = 0
+        t.head[s] = false
+        return row
+    }
+    let row: u32 = int.narrow(list.len(t.home))
+    list.push(mut t.home, NONE)
+    list.push(mut t.uses, 0u32)
+    list.push(mut t.units, units)
+    list.push(mut t.seen, 0u32)
+    list.push(mut t.head, false)
+    row
+}
+
+fn sums_of(t: RowTree, leaf: bool, kid: u32) -> Sums noalloc {
+    let k: u64 = int.widen(kid)
+    if leaf {
+        Sums(
+            rows: 1,
+            units: t.units[k],
+            heads: if t.head[k] {
+                1
+            } else {
+                0
+            },
+        )
+    } else {
+        t.sums[k]
+    }
+}
+
+// What is under `node` was `was` and is `now`.
+fn change(mut t: RowTree, node: u32, was: Sums, now: Sums) noalloc {
+    let mut at = node
+    while at != NONE {
+        let n: u64 = int.widen(at)
+        t.sums[n].rows = t.sums[n].rows + now.rows - was.rows
+        t.sums[n].units = t.sums[n].units + now.units - was.units
+        t.sums[n].heads = t.sums[n].heads + now.heads - was.heads
+        at = t.up[n]
+    }
+}
+
+fn place_in(t: RowTree, node: u32, kid: u32) -> u64 noalloc {
+    let base = int.widen(node) * FAN
+    let mut p: u64 = 0
+    while t.kids[base + p] != kid {
+        p += 1
+    }
+    p
+}
+
+fn set_kid(mut t: RowTree, node: u32, p: u64, kid: u32) noalloc {
+    let n: u64 = int.widen(node)
+    t.kids[n * FAN + p] = kid
+    if t.leaf[n] {
+        t.home[int.widen(kid)] = node
+    } else {
+        t.up[int.widen(kid)] = node
+    }
+}
+
+// Moves the children of `node` from `cut` on to a new node after it.
+fn split(mut t: RowTree, node: u32, cut: u64) -> u32 {
+    let n: u64 = int.widen(node)
+    if node == t.root {
+        let above = node_new(mut t, false)
+        t.sums[int.widen(above)] = t.sums[n]
+        t.fill[int.widen(above)] = 1
+        set_kid(mut t, above, 0, node)
+        t.root = above
+    }
+    let leaf = t.leaf[n]
+    let right = node_new(mut t, leaf)
+    let r: u64 = int.widen(right)
+    let mut moved = no_sums()
+    for p in cut .. t.fill[n] {
+        let kid = t.kids[n * FAN + p]
+        let s = sums_of(t, leaf, kid)
+        moved = Sums(
+            rows: moved.rows + s.rows,
+            units: moved.units + s.units,
+            heads: moved.heads + s.heads,
+        )
+        set_kid(mut t, right, p - cut, kid)
+    }
+    t.fill[r] = t.fill[n] - cut
+    t.fill[n] = cut
+    t.sums[r] = moved
+    let was = t.sums[n]
+    t.sums[
+        n
+    ] = Sums(
+        rows: was.rows - moved.rows,
+        units: was.units - moved.units,
+        heads: was.heads - moved.heads,
+    )
+    let above = t.up[n]
+    let after = place_in(t, above, node) + 1
+    put(mut t, above, after, right)
+    right
+}
+
+// Puts `kid` at place `p` of `node`. The sums stay as they are.
+fn put(mut t: RowTree, node: u32, p: u64, kid: u32) {
+    let mut to = node
+    let mut at = p
+    if t.fill[int.widen(node)] == FAN {
+        // Rows added at the end leave full nodes behind.
+        let cut = if p == FAN {
+            FAN
+        } else {
+            FAN / 2
+        }
+        let right = split(mut t, node, cut)
+        if p >= cut {
+            to = right
+            at = p - cut
+        }
+    }
+    let n: u64 = int.widen(to)
+    let mut q = t.fill[n]
+    while q > at {
+        t.kids[n * FAN + q] = t.kids[n * FAN + q - 1]
+        q -= 1
+    }
+    t.fill[n] += 1
+    set_kid(mut t, to, at, kid)
+}
+
+// Takes the child at place `p` out of `node`, and out of the tree every node left empty.
+fn take_out(mut t: RowTree, node: u32, p: u64) {
+    let n: u64 = int.widen(node)
+    t.fill[n] -= 1
+    for q in p .. t.fill[n] {
+        t.kids[n * FAN + q] = t.kids[n * FAN + q + 1]
+    }
+    if t.fill[n] == 0 {
+        if node == t.root {
+            t.leaf[n] = true
+            return
+        }
+        let above = t.up[n]
+        let at = place_in(t, above, node)
+        take_out(mut t, above, at)
+        list.push(mut t.free_nodes, node)
+        return
+    }
+    while !t.leaf[int.widen(t.root)] && t.fill[int.widen(t.root)] == 1 {
+        let old = t.root
+        t.root = t.kids[int.widen(old) * FAN]
+        t.up[int.widen(t.root)] = NONE
+        list.push(mut t.free_nodes, old)
+    }
+}
+
+type Spot {
+    leaf: u32,
+    p: u64,
+}
+
+// Where row `i` is, or goes when `i` is the count.
+fn spot(t: RowTree, i: u64) -> Spot noalloc {
+    let mut node = t.root
+    let mut left = i
+    loop {
+        let n: u64 = int.widen(node)
+        if t.leaf[n] {
+            return Spot(leaf: node, p: left)
+        }
+        let mut p: u64 = 0
+        loop {
+            let under = t.sums[int.widen(t.kids[n * FAN + p])].rows
+            if left < under || p + 1 == t.fill[n] {
+                break
+            }
+            left -= under
+            p += 1
+        }
+        node = t.kids[n * FAN + p]
+    }
+}
+
+pub fn count(t: RowTree) -> u64 noalloc {
+    t.sums[int.widen(t.root)].rows
+}
+
+pub fn total(t: RowTree) -> u64 noalloc {
+    t.sums[int.widen(t.root)].units
+}
+
+// Puts a row that `detach` took out before row `i`.
+pub fn attach(mut t: RowTree, i: u64, row: u32) {
+    let s = spot(t, i)
+    put(mut t, s.leaf, s.p, row)
+    let home = t.home[int.widen(row)]
+    let now = sums_of(t, true, row)
+    change(mut t, home, no_sums(), now)
+}
+
+// Takes row `i` out of the list and keeps it, to be put back or let go.
+pub fn detach(mut t: RowTree, i: u64) -> u32 {
+    let s = spot(t, i)
+    let row = t.kids[int.widen(s.leaf) * FAN + s.p]
+    let was = sums_of(t, true, row)
+    change(mut t, s.leaf, was, no_sums())
+    take_out(mut t, s.leaf, s.p)
+    t.home[int.widen(row)] = NONE
+    row
+}
+
+// Puts `n` new rows, each `units` high, before row `i`.
+pub fn insert(mut t: RowTree, i: u64, n: u64, units: u64) {
+    if n < FAN / 2 {
+        for k in 0 .. n {
+            let row = row_new(mut t, units)
+            attach(mut t, i + k, row)
+        }
+        return
+    }
+    let s = spot(t, i)
+    if s.p < t.fill[int.widen(s.leaf)] {
+        let _ = split(mut t, s.leaf, s.p)
+    }
+    let mut leaf = s.leaf
+    let mut left = n
+    while left > 0 {
+        let l: u64 = int.widen(leaf)
+        let held = t.fill[l]
+        if held >= FILL {
+            leaf = split(mut t, leaf, held)
+            continue
+        }
+        let more = if left < FILL - held {
+            left
+        } else {
+            FILL - held
+        }
+        for k in 0 .. more {
+            let row = row_new(mut t, units)
+            set_kid(mut t, leaf, held + k, row)
+        }
+        t.fill[l] = held + more
+        change(mut t, leaf, no_sums(), Sums(rows: more, units: more * units, heads: 0))
+        left -= more
+    }
+}
+
+// The row that `detach` took out does not come back.
+pub fn let_go(mut t: RowTree, row: u32) {
+    let s: u64 = int.widen(row)
+    t.uses[s] = int.wrapping_add(t.uses[s], 1u32)
+    list.push(mut t.free_rows, row)
+}
+
+// Takes out the `n` rows from row `i` on.
+pub fn remove(mut t: RowTree, i: u64, n: u64) {
+    for _ in 0 .. n {
+        let row = detach(mut t, i)
+        let_go(mut t, row)
+    }
+}
+
+fn slot(t: RowTree, i: u64) -> u64 noalloc {
+    let s = spot(t, i)
+    int.widen(t.kids[int.widen(s.leaf) * FAN + s.p])
+}
+
+pub fn id_at(t: RowTree, i: u64) -> u64 noalloc {
+    let s = slot(t, i)
+    int.widen(t.uses[s]) << 32 | s
+}
+
+fn slot_of(t: RowTree, id: u64) -> Option[u64] noalloc {
+    let s = id & 0xFFFFFFFF
+    if s < list.len(t.home) && t.home[s] != NONE && int.widen(t.uses[s]) == id >> 32 {
+        Some(s)
+    } else {
+        None
+    }
+}
+
+// The place of the row with `id` and the height of the rows before it. None when it is gone.
+pub fn find(t: RowTree, id: u64) -> Option[(u64, u64)] noalloc {
+    let s = match slot_of(t, id) {
+        Some(s) => s,
+        None => {
+            return None
+        },
+    }
+    let mut node = t.home[s]
+    let mut p = place_in(t, node, int.narrow(s))
+    let mut rows: u64 = 0
+    let mut units: u64 = 0
+    loop {
+        let n: u64 = int.widen(node)
+        for q in 0 .. p {
+            let before = sums_of(t, t.leaf[n], t.kids[n * FAN + q])
+            rows += before.rows
+            units += before.units
+        }
+        let above = t.up[n]
+        if above == NONE {
+            return Some((rows, units))
+        }
+        p = place_in(t, above, node)
+        node = above
+    }
+}
+
+// The height of the first `i` rows.
+pub fn before(t: RowTree, i: u64) -> u64 noalloc {
+    if i >= count(t) {
+        return total(t)
+    }
+    sums_before(t, i).units
+}
+
+fn sums_before(t: RowTree, i: u64) -> Sums noalloc {
+    let mut node = t.root
+    let mut left = i
+    let mut units: u64 = 0
+    let mut heads: u64 = 0
+    loop {
+        let n: u64 = int.widen(node)
+        let leaf = t.leaf[n]
+        let mut p: u64 = 0
+        while p < t.fill[n] {
+            let s = sums_of(t, leaf, t.kids[n * FAN + p])
+            if left < s.rows {
+                break
+            }
+            left -= s.rows
+            units += s.units
+            heads += s.heads
+            p += 1
+        }
+        if leaf || p == t.fill[n] {
+            return Sums(rows: i, units: units, heads: heads)
+        }
+        node = t.kids[n * FAN + p]
+    }
+}
+
+// The row at `units` of height into the list, and how far into the row that is. Past the end
+// it is the last row. The list has rows.
+pub fn row_at(t: RowTree, units: u64) -> (u64, u64) noalloc {
+    let all = t.sums[int.widen(t.root)]
+    if units >= all.units {
+        let last = all.rows - 1
+        return (last, units - all.units + t.units[slot(t, last)])
+    }
+    let mut node = t.root
+    let mut left = units
+    let mut i: u64 = 0
+    loop {
+        let n: u64 = int.widen(node)
+        let leaf = t.leaf[n]
+        let mut p: u64 = 0
+        loop {
+            let s = sums_of(t, leaf, t.kids[n * FAN + p])
+            if left < s.units {
+                break
+            }
+            left -= s.units
+            i += s.rows
+            p += 1
+        }
+        if leaf {
+            return (i, left)
+        }
+        node = t.kids[n * FAN + p]
+    }
+}
+
+pub fn units_at(t: RowTree, i: u64) -> u64 noalloc {
+    t.units[slot(t, i)]
+}
+
+pub fn set_units(mut t: RowTree, i: u64, units: u64) noalloc {
+    let s = slot(t, i)
+    if t.units[s] == units {
+        return
+    }
+    let was = sums_of(t, true, int.narrow(s))
+    t.units[s] = units
+    let now = sums_of(t, true, int.narrow(s))
+    change(mut t, t.home[s], was, now)
+}
+
+// The measuring row `i` was last measured in, or 0.
+pub fn seen_at(t: RowTree, i: u64) -> u32 noalloc {
+    t.seen[slot(t, i)]
+}
+
+pub fn set_seen(mut t: RowTree, i: u64, epoch: u32) noalloc {
+    t.seen[slot(t, i)] = epoch
+}
+
+pub fn is_head(t: RowTree, i: u64) -> bool noalloc {
+    t.head[slot(t, i)]
+}
+
+pub fn set_head(mut t: RowTree, i: u64, on: bool) noalloc {
+    let s = slot(t, i)
+    if t.head[s] == on {
+        return
+    }
+    let was = sums_of(t, true, int.narrow(s))
+    t.head[s] = on
+    let now = sums_of(t, true, int.narrow(s))
+    change(mut t, t.home[s], was, now)
+}
+
+pub fn head_count(t: RowTree) -> u64 noalloc {
+    t.sums[int.widen(t.root)].heads
+}
+
+// How many of the first `i` rows are section headers.
+pub fn heads_before(t: RowTree, i: u64) -> u64 noalloc {
+    sums_before(t, i).heads
+}
+
+// The place of section header `k`, counted from 0. There are more than `k`.
+pub fn head_at(t: RowTree, k: u64) -> u64 noalloc {
+    let mut node = t.root
+    let mut left = k
+    let mut i: u64 = 0
+    loop {
+        let n: u64 = int.widen(node)
+        let leaf = t.leaf[n]
+        let mut p: u64 = 0
+        loop {
+            let s = sums_of(t, leaf, t.kids[n * FAN + p])
+            if left < s.heads {
+                break
+            }
+            left -= s.heads
+            i += s.rows
+            p += 1
+        }
+        if leaf {
+            return i
+        }
+        node = t.kids[n * FAN + p]
+    }
+}

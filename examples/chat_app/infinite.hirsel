@@ -690,17 +690,11 @@ fn ask(mut st: State, loading: Loading, direction: Direction, cursor: u64, now: 
     list.push(mut st.requests, Request(direction: direction, cursor: cursor))
 }
 
-// The message whose place on screen a landing page must not change, and where its top is
-// below the top of the viewport.
-type Held {
-    index: u64,
-    dy: f32,
-}
-
-// The topmost message on screen. A reader waiting in the empty row above the messages is
-// held to the first message, one waiting in the empty row below them to the last: the row
-// they are in stands for the page about to take its place.
-fn hold(st: State) -> Held noalloc {
+// Holds the view by the topmost message on screen, which a landing page then leaves where it
+// is. A reader waiting in the empty row above the messages is held to the first message, one
+// waiting in the empty row below them to the last: the row they are in stands for the page
+// about to take its place.
+fn hold(mut st: State) noalloc {
     let y = ui_widgets.vrows.scroll_y(st.rows)
     let lead = lead_rows(st)
     let last = lead + list.len(st.msgs) - 1
@@ -712,16 +706,8 @@ fn hold(st: State) -> Held noalloc {
     } else {
         top
     }
-    Held(index: st.msgs[row - lead].index, dy: ui_widgets.vrows.offset_of(st.rows, row) - y)
-}
-
-fn restore(mut st: State, held: Held) noalloc {
-    match row_of_message(st, held.index) {
-        Some(row) => {
-            ui_widgets.vrows.hold_row(mut st.rows, row, 0.0 - held.dy)
-        },
-        None => {},
-    }
+    let above = y - ui_widgets.vrows.offset_of(st.rows, row)
+    ui_widgets.vrows.hold_row(mut st.rows, row, above)
 }
 
 // The page before the oldest one held arrives: its rows go in under the empty row, which
@@ -845,14 +831,13 @@ fn land(mut st: State, now: f64) -> bool {
     if st.loading == LoadRoute {
         land_route(mut st)
     } else {
-        let held = hold(st)
+        hold(mut st)
         if st.loading == LoadPrevious {
             land_previous(mut st)
         } else {
             land_next(mut st)
         }
         estimate_rows(mut st)
-        restore(mut st, held)
     }
     st.loading = LoadNone
     true

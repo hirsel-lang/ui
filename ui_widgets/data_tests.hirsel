@@ -38,6 +38,11 @@ fn log_key() -> u64 {
     ui_core.vnode.key_str("log")
 }
 
+// The row that holds the view.
+fn held_row(r: vrows.Rows) -> u64 {
+    option.unwrap_or(vrows.row_index(r, r.anchor), vrows.row_count(r))
+}
+
 fn log_view(r: vrows.Rows) -> ui_core.vnode.Element[DataMsg] {
     let win = vrows.window(r)
     let mut rows: List[ui_core.vnode.Element[DataMsg]] = list.new()
@@ -105,7 +110,7 @@ fn a_row_scrolled_to_stays_put_while_rows_above_it_are_measured() -> Result[(), 
     // Row 50,000 lands on the top edge although every row before it is still an estimate.
     vrows.scroll_to_row(mut r, 50000, AlignRowStart)
     settle_log(mut rr, mut r)
-    assert(near(rect_of(rr, vrows.row_key(log_key(), 50000)).y, top))
+    assert(near(rect_of(rr, vrows.row_key(log_key(), vrows.row_id(r, 50000))).y, top))
     // Above it only the two overscan rows were laid out; the rest are still estimates.
     assert(vrows.measured(r, 49998) && !vrows.measured(r, 49997))
     let before_wheel = vrows.offset_of(r, 50000)
@@ -115,27 +120,27 @@ fn a_row_scrolled_to_stays_put_while_rows_above_it_are_measured() -> Result[(), 
     // row the wheel left at the top edge stays exactly there.
     ui_core.root.handle_pointer_event(mut rr, PointerWheel(x: 150.0, y: 100.0, dx: 0.0, dy: 90.0))
     let _ = vrows.sync(mut r, rr, log_key())
-    let held = r.anchor
+    let held = held_row(r)
     let inset = r.inset
     assert(held < 50000)
     settle_log(mut rr, mut r)
-    assert(near(rect_of(rr, vrows.row_key(log_key(), held)).y, top - inset))
+    assert(near(rect_of(rr, vrows.row_key(log_key(), vrows.row_id(r, held))).y, top - inset))
     // The rows above it were corrected, which moved every offset below.
     assert(vrows.measured(r, 49997))
     assert(float.gt(vrows.offset_of(r, 50000), before_wheel + 4.0))
-    assert(near(rect_of(rr, vrows.row_key(log_key(), held)).h, real_h(held)))
+    assert(near(rect_of(rr, vrows.row_key(log_key(), vrows.row_id(r, held))).h, real_h(held)))
 
     // Bottom alignment, and "nearest" does nothing for a row already in view.
     vrows.scroll_to_row(mut r, 70000, AlignRowEnd)
     settle_log(mut rr, mut r)
-    let low = rect_of(rr, vrows.row_key(log_key(), 70000))
+    let low = rect_of(rr, vrows.row_key(log_key(), vrows.row_id(r, 70000)))
     assert(near(low.y + low.h, top + 200.0))
     let before = vrows.scroll_y(r)
     vrows.scroll_to_row(mut r, 69999, AlignRowNearest)
     assert(near(vrows.scroll_y(r), before))
     vrows.scroll_to_row(mut r, 69000, AlignRowNearest)
     settle_log(mut rr, mut r)
-    assert(near(rect_of(rr, vrows.row_key(log_key(), 69000)).y, top))
+    assert(near(rect_of(rr, vrows.row_key(log_key(), vrows.row_id(r, 69000))).y, top))
     Ok(())
 }
 
@@ -150,7 +155,7 @@ fn a_list_kept_at_its_end_follows_new_rows_until_the_user_scrolls_away() -> Resu
     vrows.set_count(mut r, 50)
     settle_log(mut rr, mut r)
     assert(vrows.following(r) && vrows.at_end(r))
-    let last = rect_of(rr, vrows.row_key(log_key(), 49))
+    let last = rect_of(rr, vrows.row_key(log_key(), vrows.row_id(r, 49)))
     assert(near(last.y + last.h, top + 200.0))
 
     // Scrolling up lets go of the end: new rows no longer move the view.
@@ -171,7 +176,7 @@ fn a_list_kept_at_its_end_follows_new_rows_until_the_user_scrolls_away() -> Resu
     assert(vrows.following(r))
     vrows.set_count(mut r, 61)
     settle_log(mut rr, mut r)
-    let newest = rect_of(rr, vrows.row_key(log_key(), 60))
+    let newest = rect_of(rr, vrows.row_key(log_key(), vrows.row_id(r, 60)))
     assert(near(newest.y + newest.h, top + 200.0))
     Ok(())
 }
@@ -691,8 +696,8 @@ fn settle_tall(mut rr: ui_core.root.RenderRoot[DataMsg], mut t: table.Table, now
     }
 }
 
-fn tall_row(rr: ui_core.root.RenderRoot[DataMsg], i: u64) -> ui_core.geom.Rect {
-    rect_of(rr, vrows.row_key(table.body_key(grid_key()), i))
+fn tall_row(rr: ui_core.root.RenderRoot[DataMsg], t: table.Table, i: u64) -> ui_core.geom.Rect {
+    rect_of(rr, vrows.row_key(table.body_key(grid_key()), vrows.row_id(t.rows, i)))
 }
 
 @test
@@ -710,9 +715,9 @@ fn table_rows_of_their_own_heights_are_measured_and_a_revealed_row_holds_its_pla
     settle_tall(mut rr, mut t, 0.0)
     // The rows built are as high as their cells make them and stack without gaps.
     let body = rect_of(rr, table.body_key(grid_key()))
-    let r0 = tall_row(rr, 0)
-    let r1 = tall_row(rr, 1)
-    let r2 = tall_row(rr, 2)
+    let r0 = tall_row(rr, t, 0)
+    let r1 = tall_row(rr, t, 1)
+    let r2 = tall_row(rr, t, 2)
     assert(
         near(r0.y, body.y)
             && near(r0.h, tall_h(0))
@@ -726,16 +731,16 @@ fn table_rows_of_their_own_heights_are_measured_and_a_revealed_row_holds_its_pla
     // A row far down is revealed whole at the bottom edge, estimates above it or not.
     table.reveal_row(mut t, 2000)
     settle_tall(mut rr, mut t, 1.0)
-    let far = tall_row(rr, 2000)
+    let far = tall_row(rr, t, 2000)
     assert(near(far.h, tall_h(2000)) && near(far.y + far.h, body.y + body.h))
 
     // The wheel scrolls it; the row left at the top stays there while rows above are measured.
     ui_core.root.handle_pointer_event(mut rr, PointerWheel(x: 100.0, y: 150.0, dx: 0.0, dy: 120.0))
     let _ = table.sync(mut t, rr, grid_key(), 2.0f64)
-    let held = t.rows.anchor
+    let held = held_row(t.rows)
     let inset = t.rows.inset
     settle_tall(mut rr, mut t, 2.0)
-    assert(held < 2000 && near(tall_row(rr, held).y, body.y - inset))
+    assert(held < 2000 && near(tall_row(rr, t, held).y, body.y - inset))
 
     // The vertical bar's thumb drags these rows too.
     let vb = rect_of(rr, table.vbar_key(grid_key()))
@@ -764,14 +769,14 @@ fn table_rows_of_their_own_heights_are_measured_and_a_revealed_row_holds_its_pla
     assert(float.gt(table.scroll_top(t), before + 1000.0))
 
     // Rows put in above the viewport leave what is on screen where it is.
-    let top_row = t.rows.anchor
+    let top_row = held_row(t.rows)
     let top_inset = t.rows.inset
     table.rows_inserted(mut t, 3, 7)
-    assert(t.total == 4007 && t.rows.anchor == top_row + 7)
+    assert(t.total == 4007 && held_row(t.rows) == top_row + 7)
     settle_tall(mut rr, mut t, 4.0)
-    assert(near(tall_row(rr, top_row + 7).y, body.y - top_inset))
+    assert(near(tall_row(rr, t, top_row + 7).y, body.y - top_inset))
     table.rows_removed(mut t, 0, 10)
-    assert(t.total == 3997 && t.rows.anchor == top_row - 3)
+    assert(t.total == 3997 && held_row(t.rows) == top_row - 3)
     Ok(())
 }
 
@@ -814,7 +819,7 @@ fn rows_are_measured_again_at_a_new_width_and_rows_come_and_go_anywhere_without_
     let top = rect_of(rr, log_key()).y
     // At 400 wide the four pieces of a row sit on one line.
     assert(near(vrows.row_height(r, 300), 20.0))
-    assert(near(rect_of(rr, vrows.row_key(log_key(), 300)).y, top))
+    assert(near(rect_of(rr, vrows.row_key(log_key(), vrows.row_id(r, 300))).y, top))
     assert(vrows.measured(r, 300))
 
     // At 200 wide they take two lines: the rows in view are read again, the row at the top
@@ -825,14 +830,14 @@ fn rows_are_measured_again_at_a_new_width_and_rows_come_and_go_anywhere_without_
     settle_wrap(mut rr, mut r, 200.0)
     assert(
         near(vrows.row_height(r, 600), 40.0)
-            && near(rect_of(rr, vrows.row_key(log_key(), 600)).y, top),
+            && near(rect_of(rr, vrows.row_key(log_key(), vrows.row_id(r, 600))).y, top),
     )
     assert(near(vrows.row_height(r, 601), 40.0))
     assert(!vrows.measured(r, 300) && near(vrows.row_height(r, 300), 20.0))
 
     // Five rows put in above the viewport: the row at the top edge is now 605 and has not moved.
     vrows.insert_rows(mut r, 10, 5)
-    assert(vrows.row_count(r) == 1005 && r.anchor == 605)
+    assert(vrows.row_count(r) == 1005 && held_row(r) == 605)
     assert(
         near(vrows.row_height(r, 605), 40.0)
             && near(vrows.row_height(r, 10), 24.0)
@@ -840,24 +845,24 @@ fn rows_are_measured_again_at_a_new_width_and_rows_come_and_go_anywhere_without_
     )
     assert(near(vrows.scroll_y(r), vrows.offset_of(r, 605)))
     settle_wrap(mut rr, mut r, 200.0)
-    assert(near(rect_of(rr, vrows.row_key(log_key(), 605)).y, top))
+    assert(near(rect_of(rr, vrows.row_key(log_key(), vrows.row_id(r, 605))).y, top))
     // The sums still answer exactly after the rebuild.
     let at = vrows.row_at(r, vrows.offset_of(r, 700) + 3.0)
     assert(at.index == 700 && near(at.inset, 3.0))
 
     // A hundred rows taken out above it.
     vrows.remove_rows(mut r, 0, 100)
-    assert(vrows.row_count(r) == 905 && r.anchor == 505)
+    assert(vrows.row_count(r) == 905 && held_row(r) == 505)
     settle_wrap(mut rr, mut r, 200.0)
-    assert(near(rect_of(rr, vrows.row_key(log_key(), 505)).y, top))
+    assert(near(rect_of(rr, vrows.row_key(log_key(), vrows.row_id(r, 505))).y, top))
     // The row at the top edge taken out: the one after it takes its place.
     vrows.remove_rows(mut r, 500, 10)
-    assert(r.anchor == 500 && near(r.inset, 0.0) && vrows.row_count(r) == 895)
+    assert(held_row(r) == 500 && near(r.inset, 0.0) && vrows.row_count(r) == 895)
     settle_wrap(mut rr, mut r, 200.0)
-    assert(near(rect_of(rr, vrows.row_key(log_key(), 500)).y, top))
+    assert(near(rect_of(rr, vrows.row_key(log_key(), vrows.row_id(r, 500))).y, top))
     // Rows put in at the end, and everything taken out.
     vrows.insert_rows(mut r, 895, 3)
-    assert(vrows.row_count(r) == 898 && r.anchor == 500)
+    assert(vrows.row_count(r) == 898 && held_row(r) == 500)
     vrows.remove_rows(mut r, 0, 898)
     assert(vrows.row_count(r) == 0 && near(vrows.total_height(r), 0.0))
     Ok(())
@@ -877,17 +882,17 @@ fn a_held_row_keeps_its_place_while_rows_put_in_above_it_are_measured() -> Resul
     vrows.hold_row(mut r, 60, -30.0)
     assert(!vrows.measured(r, 59))
     settle_wrap(mut rr, mut r, 400.0)
-    assert(near(rect_of(rr, vrows.row_key(log_key(), 60)).y, top + 30.0))
+    assert(near(rect_of(rr, vrows.row_key(log_key(), vrows.row_id(r, 60))).y, top + 30.0))
     assert(vrows.measured(r, 59) && near(vrows.row_height(r, 59), 20.0))
     assert(near(vrows.scroll_y(r), vrows.offset_of(r, 60) - 30.0))
 
     // Held with its top above the edge, and a row past the end is the last one.
     vrows.hold_row(mut r, 60, 8.0)
     settle_wrap(mut rr, mut r, 400.0)
-    assert(near(rect_of(rr, vrows.row_key(log_key(), 60)).y, top - 8.0))
+    assert(near(rect_of(rr, vrows.row_key(log_key(), vrows.row_id(r, 60))).y, top - 8.0))
     vrows.set_stick(mut r, true)
     vrows.hold_row(mut r, 500, 0.0)
-    assert(!vrows.following(r) && r.anchor == 109)
+    assert(!vrows.following(r) && held_row(r) == 109)
     Ok(())
 }
 
@@ -905,6 +910,385 @@ fn a_row_estimate_stands_until_the_row_is_laid_out() -> Result[(), ()] {
     vrows.estimate_height(mut r, 3, 100.0)
     vrows.estimate_height(mut r, 99, 100.0)
     assert(near(vrows.row_height(r, 3), 40.0) && near(vrows.total_height(r), 9.0 * 24.0 + 40.0))
+    Ok(())
+}
+
+// ============================================================================
+// rows that come, go and move
+// ============================================================================
+
+// What a list of rows ought to be, kept the plain way.
+type PlainRow {
+    name: u64,
+    h: u64,
+    head: bool,
+    seen: bool,
+}
+
+type Plain {
+    rows: List[PlainRow],
+    // Each name's row id, once it has one.
+    ids: Map[u64, u64],
+    next_name: u64,
+}
+
+fn roll(mut seed: u64, below: u64) -> u64 noalloc {
+    seed = int.wrapping_add(int.wrapping_mul(seed, 6364136223846793005u64), 1442695040888963407u64)
+    (seed >> 33) % below
+}
+
+fn new_plain(mut p: Plain) -> PlainRow {
+    p.next_name += 1
+    PlainRow(name: p.next_name, h: 24, head: false, seen: false)
+}
+
+fn names_of(rows: List[PlainRow]) -> List[u64] {
+    let mut out: List[u64] = list.with_capacity(list.len(rows))
+    for x in rows {
+        list.push(mut out, x.name)
+    }
+    out
+}
+
+fn check_plain(mut p: Plain, r: vrows.Rows, mut seed: u64) {
+    let n = list.len(p.rows)
+    assert(vrows.row_count(r) == n)
+    let probe = roll(mut seed, vrows_px(r) + 50)
+    let top: u64 = option.unwrap(result.ok(float.to_int(vrows.scroll_y(r))))
+    let mut y: u64 = 0
+    let mut heads: u64 = 0
+    let mut under: Option[(u64, u64)] = None
+    let mut pinned: Option[u64] = None
+    for i in 0 .. n {
+        let x = p.rows[i]
+        assert(near(vrows.offset_of(r, i), px_of(y)) && near(vrows.row_height(r, i), px_of(x.h)))
+        assert(vrows.measured(r, i) == x.seen && vrows.is_header(r, i) == x.head)
+        let id = vrows.row_id(r, i)
+        match map.get(p.ids, x.name) {
+            Some(had) => {
+                assert(had == id)
+            },
+            None => {
+                map.insert(mut p.ids, x.name, id)
+            },
+        }
+        assert(vrows.row_index(r, id) == Some(i))
+        if x.head {
+            assert(vrows.header_row(r, heads) == i)
+            heads += 1
+            if y <= top {
+                pinned = Some(i)
+            }
+        }
+        if probe >= y && (probe < y + x.h || i + 1 == n) {
+            under = Some((i, probe - y))
+        }
+        y += x.h
+    }
+    assert(vrows.header_count(r) == heads && near(vrows.total_height(r), px_of(y)))
+    assert(vrows.header_at(r) == pinned)
+    if let Some((i, into)) = under {
+        let at = vrows.row_at(r, px_of(probe))
+        assert(at.index == i && near(at.inset, px_of(into)))
+    }
+}
+
+fn px_of(h: u64) -> f32 noalloc {
+    let v: f32 = float.from_int(h)
+    v
+}
+
+fn vrows_px(r: vrows.Rows) -> u64 {
+    option.unwrap(result.ok(float.to_int(vrows.total_height(r))))
+}
+
+// Where on screen the rows of `r` in view are, by name.
+fn in_view(p: Plain, r: vrows.Rows) -> List[(u64, f32)] {
+    let y = vrows.scroll_y(r)
+    let mut out: List[(u64, f32)] = list.new()
+    let mut i = vrows.row_at(r, y).index
+    while i < vrows.row_count(r) && float.lt(vrows.offset_of(r, i) - y, r.viewport) {
+        list.push(mut out, (p.rows[i].name, vrows.offset_of(r, i) - y))
+        i += 1
+    }
+    out
+}
+
+@test
+fn rows_that_come_go_and_move_agree_with_a_plain_list_and_leave_the_view_where_it_was() -> Result[
+    (),
+    (),
+] {
+    let mut seed: u64 = 7
+    let mut p = Plain(rows: list.new(), ids: map.new(), next_name: 0)
+    let mut r = vrows.rows_new(0, 24.0, 2)
+    r.viewport = 400.0
+    let mut held: u64 = 0
+    for _ in 0u64 .. 260 {
+        let n = list.len(p.rows)
+        let y = vrows.scroll_y(r)
+        let before = in_view(p, r)
+        // The rows that stay keep their order.
+        let mut in_order = true
+        let mut shifts = false
+        let what = roll(mut seed, 8)
+        if what <= 1 || n == 0 {
+            // Rows put in, a few or enough to fill many leaves.
+            let at = roll(mut seed, n + 1)
+            let more = 1
+                + roll(
+                    mut seed,
+                    if what == 0 {
+                        300
+                    } else {
+                        5
+                    },
+                )
+            let old = replace(mut p.rows, list.new())
+            for i in 0 .. n + 1 {
+                if i == at {
+                    for _ in 0 .. more {
+                        let x = new_plain(mut p)
+                        list.push(mut p.rows, x)
+                    }
+                }
+                if i < n {
+                    list.push(mut p.rows, old[i])
+                }
+            }
+            vrows.insert_rows(mut r, at, more)
+            shifts = true
+        } else if what <= 3 {
+            let at = roll(mut seed, n)
+            let less = 1
+                + roll(
+                    mut seed,
+                    if what == 2 {
+                        250
+                    } else {
+                        5
+                    },
+                )
+            let old = replace(mut p.rows, list.new())
+            for i in 0 .. n {
+                if i < at || i >= at + less {
+                    list.push(mut p.rows, old[i])
+                }
+            }
+            vrows.remove_rows(mut r, at, less)
+            shifts = true
+        } else if what == 4 {
+            // Any rows changed about, some gone and some new.
+            let was = names_of(p.rows)
+            let from = roll(mut seed, n)
+            let span = 1 + roll(mut seed, 60)
+            for i in from .. from + span {
+                if i < n {
+                    let j = from + roll(mut seed, span)
+                    if j < n {
+                        let x = p.rows[i]
+                        p.rows[i] = p.rows[j]
+                        p.rows[j] = x
+                    }
+                }
+            }
+            let old = replace(mut p.rows, list.new())
+            for i in 0 .. n {
+                let k = roll(mut seed, 40)
+                if k == 0 {
+                    let x = new_plain(mut p)
+                    list.push(mut p.rows, x)
+                }
+                if k != 1 {
+                    list.push(mut p.rows, old[i])
+                }
+            }
+            vrows.set_rows(mut r, was, names_of(p.rows), HoldView)
+            in_order = false
+            shifts = true
+        } else if what == 5 {
+            for _ in 0u64 .. 40 {
+                let i = roll(mut seed, n)
+                let h = 10 + roll(mut seed, 90)
+                p.rows[i].h = h
+                p.rows[i].seen = true
+                let _ = vrows.set_height(mut r, i, px_of(h))
+            }
+        } else if what == 6 {
+            let mut heads: List[u64] = list.new()
+            for i in 0 .. n {
+                p.rows[i].head = roll(mut seed, 30) == 0
+                if p.rows[i].head {
+                    list.push(mut heads, i)
+                }
+            }
+            vrows.set_headers(mut r, take heads)
+            if roll(mut seed, 3) == 0 {
+                vrows.invalidate_all(mut r)
+                for i in 0 .. n {
+                    p.rows[i].seen = false
+                }
+            }
+        }
+        check_plain(mut p, r, mut seed)
+        // Away from the ends of the list the view stays with what it showed: the first row of it
+        // that is left, or when rows changed places one of them, is where it was.
+        let now = vrows.scroll_y(r)
+        let end = vrows.total_height(r) - r.viewport
+        let free = float.gt(y, 0.0) && float.gt(now, 0.0) && float.lt(now, end)
+        let mut still: List[bool] = list.new()
+        for (name, was_at) in before {
+            if let Some(i) = vrows.row_index(r, option.unwrap(map.get(p.ids, name))) {
+                assert(p.rows[i].name == name)
+                list.push(mut still, near(vrows.offset_of(r, i) - now, was_at))
+            }
+        }
+        if shifts && free && list.len(still) > 0 {
+            held += 1
+            assert(
+                if in_order {
+                    still[0]
+                } else {
+                    list.contains(still, true)
+                },
+            )
+        }
+        vrows.scrolled_to(mut r, px_of(roll(mut seed, vrows_px(r) + 1)))
+    }
+    assert(held > 60)
+    Ok(())
+}
+
+// A list of `names`, each row a button as high as its name and the width say.
+fn mail_h(name: u64, w: f32) -> f32 {
+    if float.lt(w, 350.0f32) {
+        real_h(name) * 2.0
+    } else {
+        real_h(name)
+    }
+}
+
+fn mail_key(name: u64) -> u64 {
+    ui_core.vnode.key_indexed("mail", name)
+}
+
+fn settle_mail(
+    mut rr: ui_core.root.RenderRoot[DataMsg],
+    mut r: vrows.Rows,
+    names: List[u64],
+    w: f32,
+) {
+    for _ in 0u64 .. 4 {
+        let mut rows: List[ui_core.vnode.Element[DataMsg]] = list.new()
+        for i in vrows.built(vrows.window(r)) {
+            let none: List[ui_core.vnode.Element[DataMsg]] = list.new()
+            list.push(
+                mut rows,
+                ui_core.vnode.clickable(
+                    mail_key(names[i]),
+                    [H(mail_h(names[i], w))],
+                    [],
+                    RowClick(names[i]),
+                    take none,
+                ),
+            )
+        }
+        let rows_node = vrows.rows_view(log_key(), [W(w), H(200.0)], r, "Mail", take rows)
+        ui_core.root.set_view(mut rr, ui_core.vnode.box_v([W(400.0), H(200.0)], [take rows_node]))
+        ui_core.root.redraw(mut rr)
+        let _ = vrows.sync(mut r, rr, log_key())
+    }
+}
+
+// The header being read, found by looking back from the row at the top of the view.
+fn mail_header(r: vrows.Rows, names: List[u64]) -> Option[u64] {
+    let mut i = vrows.row_at(r, vrows.scroll_y(r)).index + 1
+    while i > 0 {
+        i -= 1
+        if names[i] < 100000 && names[i] % 100 == 0 {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn cut(names: List[u64], from: u64, to: u64) -> List[u64] {
+    let mut out: List[u64] = list.with_capacity(to - from)
+    for i in from .. to {
+        list.push(mut out, names[i])
+    }
+    out
+}
+
+@test
+fn a_focused_row_of_a_hundred_thousand_stays_put_while_others_come_go_and_move_around_it() -> Result[
+    (),
+    (),
+] {
+    let mut rr: ui_core.root.RenderRoot[DataMsg] = ui_core.root.root_new(400.0f32, 200.0f32, 1.0f32)
+    let mut r = vrows.rows_new(100000, 24.0, 2)
+    let mut names: List[u64] = list.with_capacity(100200)
+    let mut heads: List[u64] = list.with_capacity(1000)
+    for i in 0u64 .. 100000 {
+        list.push(mut names, i)
+        if i % 100 == 0 {
+            list.push(mut heads, i)
+        }
+    }
+    vrows.set_headers(mut r, take heads)
+    vrows.hold_row(mut r, 50005, 7.0)
+    settle_mail(mut rr, mut r, names, 400.0)
+    let mine = mail_key(50007)
+    assert(ui_core.root.focus_key(mut rr, mine))
+    let node = ui_core.root.node_of_key(rr, mine)
+    let y = rect_of(rr, mine).y
+    assert(near(rect_of(rr, mail_key(50005)).y, -7.0) && vrows.header_at(r) == Some(50000))
+
+    // A hundred rows arrive at the top.
+    let mut arrived: List[u64] = list.with_capacity(100200)
+    for i in 100000u64 .. 100100 {
+        list.push(mut arrived, i)
+    }
+    list.append(mut arrived, names)
+    names = take arrived
+    vrows.insert_rows(mut r, 0, 100)
+    settle_mail(mut rr, mut r, names, 400.0)
+    assert(float.eq(rect_of(rr, mine).y, y) && ui_core.root.node_of_key(rr, mine) == node)
+    assert(ui_core.root.focused_key(rr) == mine)
+    assert(vrows.header_at(r) == Some(50100) && vrows.header_at(r) == mail_header(r, names))
+
+    // The row that holds the view goes.
+    assert(names[held_row(r)] == 50005)
+    let gone = held_row(r)
+    let mut left = cut(names, 0, gone)
+    list.append(mut left, cut(names, gone + 1, list.len(names)))
+    names = take left
+    vrows.remove_rows(mut r, gone, 1)
+    settle_mail(mut rr, mut r, names, 400.0)
+    assert(float.eq(rect_of(rr, mine).y, y) && ui_core.root.node_of_key(rr, mine) == node)
+    assert(ui_core.root.focused_key(rr) == mine && vrows.header_at(r) == mail_header(r, names))
+
+    // Fifty rows, the last of them the one that now holds the view, go to below the view.
+    let held = held_row(r)
+    assert(names[held] == 50006)
+    let mut moved = cut(names, 0, held - 49)
+    list.append(mut moved, cut(names, held + 1, held + 200))
+    list.append(mut moved, cut(names, held - 49, held + 1))
+    list.append(mut moved, cut(names, held + 200, list.len(names)))
+    vrows.set_rows(mut r, names, moved, HoldView)
+    names = take moved
+    settle_mail(mut rr, mut r, names, 400.0)
+    assert(float.eq(rect_of(rr, mine).y, y) && ui_core.root.node_of_key(rr, mine) == node)
+    assert(ui_core.root.focused_key(rr) == mine && names[held_row(r)] == 50007)
+    assert(vrows.header_at(r) == mail_header(r, names))
+    assert(names[option.unwrap(vrows.header_at(r))] == 49900)
+
+    // Every row is twice as high at half the width.
+    settle_mail(mut rr, mut r, names, 200.0)
+    let now = rect_of(rr, mine)
+    assert(float.eq(now.y, y) && near(now.h, mail_h(50007, 200.0)))
+    assert(ui_core.root.node_of_key(rr, mine) == node && ui_core.root.focused_key(rr) == mine)
+    assert(vrows.header_at(r) == mail_header(r, names))
     Ok(())
 }
 

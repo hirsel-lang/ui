@@ -78,15 +78,16 @@ and exporting Perfetto traces. See the [iteration guide](docs/interaction-lab.md
 
 ## Benchmarks
 
-Measured with `hirsel build --release -o out/bench examples/bench && ./out/bench` on Linux x86_64:
+Measured with `hirsel build --release -o out/bench examples/bench && ./out/bench` on Linux x86_64 with the direct compiler, on a host shared with other builds:
 
 | Workload | Result |
 | --- | --- |
-| 1,200-node grid incremental update (grid kept) | 145 us/frame (13.1 ms initial build) |
-| 10,000-row `virtual_list` (120-frame scroll sweep) | 171 us/frame, 44 peak live arena nodes |
-| `RichText` shaping + wrapping (1,040 glyphs) | 386 us |
-| `Simd[f32, 8]` `BoundsTree` (2,000 instances) | 1,656 us |
-| 50 concurrent springs x 240 frames at 120 Hz | 71 us total (0.30 us/frame) |
+| 1,200-node grid incremental update (grid kept) | 0.18 ms/frame (10-13 ms initial build) |
+| 10,000-row `virtual_list` (120-frame scroll sweep) | 0.32 ms/frame, 44 peak live arena nodes |
+| `RichText` shaping + wrapping (1,040 glyphs) | 0.66 ms |
+| Scene of 2,000 instances | 1.2 ms |
+| 50 concurrent springs x 240 frames at 120 Hz | 0.69 ms total (2.9 us/frame) |
+| 100,000 rows of differing height | 10-14 ms to make, 15 us for 100 in and out at the top, under 1 us for one row or a new width |
 
 ## Commands
 

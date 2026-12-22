@@ -3,14 +3,16 @@
 // A row's height is an estimate until the row has been laid out; `sync` then reads the real
 // one. The scroll position is kept as a row and a distance into it (the anchor), not as an
 // offset, so correcting the heights of rows above the viewport leaves what is on screen where
-// it was. `scroll_to_row` therefore lands exactly, however wrong the estimates in between.
-// With `set_stick` the list stays at its end as rows are added, until the user scrolls away,
-// and again once they come back to the end.
+// it was, and so does putting rows in, taking them out or moving them there. When the anchor
+// row itself goes, the row after it that stays holds the view where that row was seen.
+// `scroll_to_row` lands exactly, however wrong the estimates in between. With `set_stick` the
+// list stays at its end as rows are added, until the user scrolls away, and again once they
+// come back to the end.
 //
-// Heights are summed in a Fenwick tree, so finding the row at an offset and the offset of a
-// row take O(log n), as do adding and removing rows at the end; rows put in or taken out
-// elsewhere (`insert_rows`, `remove_rows`) rebuild the tree, which is O(n); the tree holds whole 64ths of a pixel, so sums over a hundred thousand
-// rows stay exact.
+// A row is named by its place, which changes, or by its id (`row_id`), which is its own for as
+// long as it is in the list. The node of a row has the row's id in its key, so what the user
+// focused, selected or typed in a row stays with the row when others come and go around it.
+// Rows are kept in a `row_tree`: finding, adding, removing and moving one costs O(log n).
 //
 // The app keeps a `Rows`, builds the rows of `built` and shows them with `rows_view`, and
 // calls `sync` after each layout. `vlist` remains the cheaper choice for uniform rows.
@@ -21,9 +23,12 @@
 //
 // The anchor model follows anomalyco/rune (MIT, Copyright (c) 2026 Anomaly):
 // crates/rune/tests/integration/virtual_rows_append.rs, virtual_rows_rekey.rs and
-// reveal_insert.rs describe the behaviour; the Fenwick tree is this module's own.
+// reveal_insert.rs describe the behaviour; the tree is this package's own.
 
 const UNIT: f32 = 64.0
+
+// The id of no row.
+pub const NO_ROW: u64 = 0xFFFFFFFFFFFFFFFF
 
 pub type RowAlign: key =
 // The row's top at the viewport's top.
@@ -35,22 +40,20 @@ pub type RowAlign: key =
     | AlignRowNearest
 
 pub type RowAim {
+    // The row's id.
     row: u64,
     align: RowAlign,
 }
 
 pub type Rows {
-    count: u64,
+    tree: row_tree.RowTree,
     // Height assumed for a row that has not been laid out yet.
     estimate: f32,
     // Rows built beyond each end of the viewport.
     overscan: u64,
-    // Each row's height in 64ths of a pixel, and whether it was measured.
-    units: List[u64],
-    known: List[bool],
-    // Fenwick tree over `units`, 1-based: `sums[i]` covers the rows `i - lowbit(i) .. i`.
-    sums: List[u64],
-    // The scroll position: `inset` pixels below the top of row `anchor`.
+    // Counts the widths the rows were laid out at: a height measured at another is an estimate.
+    epoch: u32,
+    // The scroll position: `inset` pixels below the top of the row with the id `anchor`.
     anchor: u64,
     inset: f32,
     // The list keeps to its end while the user leaves it there, and is there now.
@@ -62,8 +65,6 @@ pub type Rows {
     // Height at the top of the viewport that something covers (a pinned header): a row
     // scrolled to the start lands below it.
     lead: f32,
-    // The rows that are section headers, ascending.
-    headers: List[u64],
     // The scroll view's offset as `sync` last found it: one that is neither this nor
     // `scroll_y` was the user's doing.
     shown: f32,
@@ -87,89 +88,67 @@ fn to_px(u: u64) -> f32 noalloc {
     f / UNIT
 }
 
-fn lowbit(i: u64) -> u64 noalloc {
-    i - (i & (i - 1))
-}
-
-// Sum of the first `n` rows' heights.
-fn prefix(r: Rows, n: u64) -> u64 noalloc {
-    let mut s: u64 = 0
-    let mut j = if n < r.count {
-        n
-    } else {
-        r.count
-    }
-    while j > 0 {
-        s += r.sums[j]
-        j &= (j - 1)
-    }
-    s
-}
-
 pub fn rows_new(count: u64, estimate: f32, overscan: u64) -> Rows {
-    let est = std.float.max_f32(estimate, 1.0f32)
-    let u = to_units(est)
-    let mut units: List[u64] = list.with_capacity(count)
-    let mut known: List[bool] = list.with_capacity(count)
-    let mut sums: List[u64] = list.with_capacity(count + 1)
-    list.push(mut sums, 0u64)
-    for _ in 0 .. count {
-        list.push(mut units, u)
-        list.push(mut known, false)
-        list.push(mut sums, u)
-    }
-    let mut i: u64 = 1
-    while i <= count {
-        let j = i + lowbit(i)
-        if j <= count {
-            sums[j] = sums[j] + sums[i]
-        }
-        i += 1
-    }
-    Rows(
-        count: count,
-        estimate: est,
+    let mut r = Rows(
+        tree: row_tree.tree_new(),
+        estimate: std.float.max_f32(estimate, 1.0f32),
         overscan: overscan,
-        units: take units,
-        known: take known,
-        sums: take sums,
-        anchor: 0u64,
+        epoch: 1,
+        anchor: NO_ROW,
         inset: 0.0f32,
         stick: false,
         follow: false,
         viewport: 0.0f32,
         width: 0.0f32,
         lead: 0.0f32,
-        headers: list.new(),
         shown: 0.0f32,
         aim: None,
     )
+    insert_rows(mut r, 0, count)
+    r
 }
 
 pub fn row_count(r: Rows) -> u64 noalloc {
-    r.count
+    row_tree.count(r.tree)
+}
+
+// The id of row `i`, or `NO_ROW`.
+pub fn row_id(r: Rows, i: u64) -> u64 noalloc {
+    if i < row_count(r) {
+        row_tree.id_at(r.tree, i)
+    } else {
+        NO_ROW
+    }
+}
+
+// Where the row with `id` is now. None when it has left the list.
+pub fn row_index(r: Rows, id: u64) -> Option[u64] noalloc {
+    match row_tree.find(r.tree, id) {
+        Some((i, _)) => Some(i),
+        None => None,
+    }
 }
 
 pub fn total_height(r: Rows) -> f32 noalloc {
-    to_px(prefix(r, r.count))
+    to_px(row_tree.total(r.tree))
 }
 
 pub fn row_height(r: Rows, i: u64) -> f32 noalloc {
-    if i < r.count {
-        to_px(r.units[i])
+    if i < row_count(r) {
+        to_px(row_tree.units_at(r.tree, i))
     } else {
         0.0
     }
 }
 
-// Row `i` has been laid out at least once.
+// Row `i` has been laid out at the list's width.
 pub fn measured(r: Rows, i: u64) -> bool noalloc {
-    i < r.count && r.known[i]
+    i < row_count(r) && row_tree.seen_at(r.tree, i) == r.epoch
 }
 
 // Where row `i` starts in the content; the content's height for `i` at or past the end.
 pub fn offset_of(r: Rows, i: u64) -> f32 noalloc {
-    to_px(prefix(r, i))
+    to_px(row_tree.before(r.tree, i))
 }
 
 pub type RowAt {
@@ -180,28 +159,11 @@ pub type RowAt {
 
 // The row at offset `y` of the content. Past the end it is the last row.
 pub fn row_at(r: Rows, y: f32) -> RowAt noalloc {
-    if r.count == 0 {
+    if row_count(r) == 0 {
         return RowAt(index: 0u64, inset: 0.0f32)
     }
-    let mut rem = to_units(y)
-    let mut pos: u64 = 0
-    let mut step: u64 = 1
-    while step * 2 <= r.count {
-        step *= 2
-    }
-    while step > 0 {
-        let nx = pos + step
-        if nx <= r.count && r.sums[nx] <= rem {
-            pos = nx
-            rem -= r.sums[nx]
-        }
-        step /= 2
-    }
-    if pos >= r.count {
-        let last = r.count - 1
-        return RowAt(index: last, inset: to_px(r.units[last] + rem))
-    }
-    RowAt(index: pos, inset: to_px(rem))
+    let (i, into) = row_tree.row_at(r.tree, to_units(y))
+    RowAt(index: i, inset: to_px(into))
 }
 
 fn max_scroll(r: Rows) -> f32 noalloc {
@@ -214,7 +176,10 @@ pub fn scroll_y(r: Rows) -> f32 noalloc {
     if r.follow {
         return top
     }
-    std.float.clamp(offset_of(r, r.anchor) + r.inset, 0.0f32, top)
+    match row_tree.find(r.tree, r.anchor) {
+        Some((_, above)) => std.float.clamp(to_px(above) + r.inset, 0.0f32, top),
+        None => 0.0,
+    }
 }
 
 // The list is scrolled to its end.
@@ -227,220 +192,305 @@ pub fn following(r: Rows) -> bool noalloc {
     r.follow
 }
 
-fn set_units(mut r: Rows, i: u64, u: u64) noalloc {
-    let old = r.units[i]
-    if u == old {
-        return
-    }
-    r.units[i] = u
-    let mut j = i + 1
-    while j <= r.count {
-        r.sums[j] = if u > old {
-            r.sums[j] + (u - old)
-        } else {
-            r.sums[j] - (old - u)
-        }
-        j += lowbit(j)
-    }
-}
-
 // Row `i` was laid out `h` high. True when that changed its height.
 pub fn set_height(mut r: Rows, i: u64, h: f32) -> bool noalloc {
-    if i >= r.count {
+    if i >= row_count(r) {
         return false
     }
     let u = to_units(h)
-    let changed = u != r.units[i]
-    r.known[i] = true
-    set_units(mut r, i, u)
+    let changed = u != row_tree.units_at(r.tree, i)
+    row_tree.set_seen(mut r.tree, i, r.epoch)
+    row_tree.set_units(mut r.tree, i, u)
     changed
 }
 
 // Row `i` is expected to be `h` high: a better guess than the list's one estimate, for a row
 // whose content says something about its size. A row that has been laid out keeps its height.
 pub fn estimate_height(mut r: Rows, i: u64, h: f32) noalloc {
-    if i >= r.count || r.known[i] {
-        return
+    if i < row_count(r) && !measured(r, i) {
+        row_tree.set_units(mut r.tree, i, to_units(std.float.max_f32(h, 1.0f32)))
     }
-    set_units(mut r, i, to_units(std.float.max_f32(h, 1.0f32)))
+}
+
+// What row `i` shows changed and is now expected to be `h` high, until it is laid out again.
+pub fn expect_height(mut r: Rows, i: u64, h: f32) noalloc {
+    if i < row_count(r) {
+        row_tree.set_seen(mut r.tree, i, 0u32)
+        row_tree.set_units(mut r.tree, i, to_units(std.float.max_f32(h, 1.0f32)))
+    }
 }
 
 // Forgets every measured height, keeping the heights as estimates until the rows are laid
 // out again. `sync` does this itself when the list's width changes.
 pub fn invalidate_all(mut r: Rows) noalloc {
-    for i in 0 .. r.count {
-        r.known[i] = false
+    // 0 is the epoch of a row never laid out.
+    r.epoch = if r.epoch == 0xFFFFFFFF {
+        1
+    } else {
+        r.epoch + 1
     }
 }
 
-// Sums `units` into a fresh tree.
-fn rebuild(mut r: Rows) {
-    let n = list.len(r.units)
-    let mut sums: List[u64] = list.with_capacity(n + 1)
-    list.push(mut sums, 0u64)
-    for u in r.units {
-        list.push(mut sums, u)
+// Holds the view, scrolled to `y`, by another row: `next`, where it is on screen, or at the top
+// when it was not on screen; else `last`, with the list then at its end.
+fn hand_over(mut r: Rows, y: f32, next: Option[u64], last: Option[u64]) noalloc {
+    match next {
+        Some(i) => {
+            let above = y - offset_of(r, i)
+            r.anchor = row_id(r, i)
+            r.inset = if float.gt(above + r.viewport, 0.0f32) {
+                above
+            } else {
+                0.0
+            }
+        },
+        None => match last {
+            Some(i) => {
+                r.anchor = row_id(r, i)
+                r.inset = y - offset_of(r, i)
+            },
+            None => {
+                r.anchor = NO_ROW
+                r.inset = 0.0
+            },
+        },
     }
-    let mut i: u64 = 1
-    while i <= n {
-        let j = i + lowbit(i)
-        if j <= n {
-            sums[j] = sums[j] + sums[i]
+}
+
+fn drop_lost_aim(mut r: Rows) noalloc {
+    if let Some(a) = r.aim {
+        if row_index(r, a.row) == None {
+            r.aim = None
         }
-        i += 1
     }
-    r.sums = take sums
-    r.count = n
 }
 
 // Puts `n` new rows before row `at` (at the end when `at` is the row count), unmeasured.
 // What is on screen stays where it is: rows put in above the viewport push nothing down.
-// Costs O(rows); at the end, `set_count` is the cheaper way.
 pub fn insert_rows(mut r: Rows, at: u64, n: u64) {
     if n == 0 {
         return
     }
-    let pos = if at < r.count {
+    let had = row_count(r)
+    let pos = if at < had {
         at
     } else {
-        r.count
+        had
     }
-    let was_empty = r.count == 0
-    let u = to_units(r.estimate)
-    let mut units: List[u64] = list.with_capacity(r.count + n)
-    let mut known: List[bool] = list.with_capacity(r.count + n)
-    for i in 0 .. pos {
-        list.push(mut units, r.units[i])
-        list.push(mut known, r.known[i])
-    }
-    for _ in 0 .. n {
-        list.push(mut units, u)
-        list.push(mut known, false)
-    }
-    for i in pos .. r.count {
-        list.push(mut units, r.units[i])
-        list.push(mut known, r.known[i])
-    }
-    r.units = take units
-    r.known = take known
-    for k in 0 .. list.len(r.headers) {
-        if r.headers[k] >= pos {
-            r.headers[k] += n
-        }
-    }
-    rebuild(mut r)
-    if !was_empty && pos <= r.anchor {
-        r.anchor += n
-    }
-    match r.aim {
-        Some(a) => {
-            if pos <= a.row {
-                r.aim = Some(RowAim(row: a.row + n, align: a.align))
-            }
-        },
-        None => {},
+    row_tree.insert(mut r.tree, pos, n, to_units(r.estimate))
+    if had == 0 {
+        r.anchor = row_id(r, 0)
+        r.inset = 0.0
     }
 }
 
-// Takes out the `n` rows from row `at` on. Rows above the viewport leave without moving what
-// is on screen; when the row at the top of the viewport goes, the row after it takes its
-// place. Costs O(rows).
+// Takes out the `n` rows from row `at` on. What stays on screen stays where it is.
 pub fn remove_rows(mut r: Rows, at: u64, n: u64) {
-    if at >= r.count || n == 0 {
+    let count = row_count(r)
+    if at >= count || n == 0 {
         return
     }
-    let end = if at + n < r.count {
+    let end = if n < count - at {
         at + n
     } else {
-        r.count
+        count
     }
-    let gone = end - at
-    let mut units: List[u64] = list.with_capacity(r.count - gone)
-    let mut known: List[bool] = list.with_capacity(r.count - gone)
-    for i in 0 .. r.count {
-        if i < at || i >= end {
-            list.push(mut units, r.units[i])
-            list.push(mut known, r.known[i])
-        }
-    }
-    r.units = take units
-    r.known = take known
-    let mut headers: List[u64] = list.with_capacity(list.len(r.headers))
-    for h in r.headers {
-        if h < at {
-            list.push(mut headers, h)
-        } else if h >= end {
-            list.push(mut headers, h - gone)
-        }
-    }
-    r.headers = take headers
-    rebuild(mut r)
-    if r.anchor >= end {
-        r.anchor -= gone
-    } else if r.anchor >= at {
-        r.anchor = if at < r.count {
-            at
-        } else if r.count > 0 {
-            r.count - 1
-        } else {
-            0
-        }
-        r.inset = 0.0
-    }
-    match r.aim {
-        Some(a) => {
-            if a.row >= end {
-                r.aim = Some(RowAim(row: a.row - gone, align: a.align))
-            } else if a.row >= at {
-                r.aim = None
+    if let Some(held) = row_index(r, r.anchor) {
+        if held >= at && held < end {
+            let y = scroll_y(r)
+            let next = if end < count {
+                Some(end)
+            } else {
+                None
             }
-        },
-        None => {},
+            let last = if at > 0 {
+                Some(at - 1)
+            } else {
+                None
+            }
+            hand_over(mut r, y, next, last)
+        }
     }
+    row_tree.remove(mut r.tree, at, end - at)
+    drop_lost_aim(mut r)
 }
 
 // The list now has `n` rows. Rows are added and removed at the end; the rows that stay keep
 // their heights.
 pub fn set_count(mut r: Rows, n: u64) {
-    let u = to_units(r.estimate)
-    while r.count < n {
-        // The new tree node covers the rows `i - lowbit(i) .. i`, the new one last.
-        let i = r.count + 1
-        let covered = prefix(r, i - 1) - prefix(r, i - lowbit(i))
-        list.push(mut r.units, u)
-        list.push(mut r.known, false)
-        list.push(mut r.sums, covered + u)
-        r.count = i
+    let had = row_count(r)
+    if n > had {
+        insert_rows(mut r, had, n - had)
+    } else {
+        remove_rows(mut r, n, had - n)
     }
-    while r.count > n {
-        let _ = list.pop(mut r.units)
-        let _ = list.pop(mut r.known)
-        let _ = list.pop(mut r.sums)
-        r.count -= 1
+}
+
+// What a view that is held by a row does when that row goes elsewhere in the list.
+pub type RowMoved: key =
+// It stays where it is, by the rows around that did not move.
+    HoldView
+    // It goes along with the row.
+    | FollowRow
+
+const GONE: u64 = 0xFFFFFFFFFFFFFFFF
+
+// The rows the app knew as `was`, in order, are now `now`. A row in both is the same row: it
+// keeps its id, its height and whether it is a header, wherever it went. Names are unique in
+// each list. What is on screen stays where it is, and `moved` says what happens when the row
+// that holds the view is one that moved.
+pub fn set_rows[K: key](mut r: Rows, was: List[K], now: List[K], moved: RowMoved) {
+    assert(list.len(was) == row_count(r))
+    let mut lo: u64 = 0
+    while lo < list.len(was) && lo < list.len(now) && was[lo] == now[lo] {
+        lo += 1
     }
-    while list.len(r.headers) > 0 && r.headers[list.len(r.headers) - 1] >= n {
-        let _ = list.pop(mut r.headers)
+    let mut old_end = list.len(was)
+    let mut new_end = list.len(now)
+    while old_end > lo && new_end > lo && was[old_end - 1] == now[new_end - 1] {
+        old_end -= 1
+        new_end -= 1
     }
-    if r.count == 0 {
-        r.anchor = 0
-        r.inset = 0.0
-    } else if r.anchor >= r.count {
-        r.anchor = r.count - 1
-        r.inset = 0.0
+    if lo == old_end {
+        insert_rows(mut r, lo, new_end - lo)
+        return
     }
-    match r.aim {
-        Some(a) => {
-            if a.row >= r.count {
-                r.aim = None
+    if lo == new_end {
+        remove_rows(mut r, lo, old_end - lo)
+        return
+    }
+    let mut places: Map[K, u64] = map.new()
+    for i in lo .. old_end {
+        map.insert(mut places, was[i], i - lo)
+    }
+    // For each new row the place it had, or GONE.
+    let mut from: List[u64] = list.with_capacity(new_end - lo)
+    for j in lo .. new_end {
+        list.push(
+            mut from,
+            match map.remove(mut places, now[j]) {
+                Some(i) => i,
+                None => GONE,
+            },
+        )
+    }
+    let stays = in_order(from, old_end - lo)
+    if let Some(held) = row_index(r, r.anchor) {
+        if held >= lo && held < old_end && !stays[held - lo] {
+            let goes_along = moved == FollowRow && map.get(places, was[held]) == None
+            if !goes_along {
+                let y = scroll_y(r)
+                let mut next = held - lo + 1
+                while next < old_end - lo && !stays[next] {
+                    next += 1
+                }
+                let mut last = held - lo
+                while last > 0 && !stays[last - 1] {
+                    last -= 1
+                }
+                let below = if lo + next < list.len(was) {
+                    Some(lo + next)
+                } else {
+                    None
+                }
+                let over = if lo + last > 0 {
+                    Some(lo + last - 1)
+                } else {
+                    None
+                }
+                hand_over(mut r, y, below, over)
             }
-        },
-        None => {},
+        }
     }
+    let mut loose: List[u32] = list.with_capacity(old_end - lo)
+    let mut out: u64 = 0
+    for i in 0 .. old_end - lo {
+        if stays[i] {
+            list.push(mut loose, 0u32)
+        } else {
+            list.push(mut loose, row_tree.detach(mut r.tree, lo + i - out))
+            out += 1
+        }
+    }
+    let units = to_units(r.estimate)
+    let mut fresh: u64 = 0
+    for j in 0 .. list.len(from) {
+        let i = from[j]
+        if i == GONE {
+            fresh += 1
+            continue
+        }
+        row_tree.insert(mut r.tree, lo + j - fresh, fresh, units)
+        fresh = 0
+        if !stays[i] {
+            row_tree.attach(mut r.tree, lo + j, loose[i])
+        }
+    }
+    row_tree.insert(mut r.tree, lo + list.len(from) - fresh, fresh, units)
+    for (_, i) in places {
+        row_tree.let_go(mut r.tree, loose[i])
+    }
+    if r.anchor == NO_ROW {
+        r.anchor = row_id(r, 0)
+        r.inset = 0.0
+    }
+    drop_lost_aim(mut r)
+}
+
+// Which of `n` old rows can stay where they are while the others move around them: a longest
+// run of rows whose order in `from` is the order they had.
+fn in_order(from: List[u64], n: u64) -> List[bool] {
+    // `ends[k]` is the place in `from` where the best run of `k + 1` rows ends.
+    let mut ends: List[u64] = list.new()
+    let mut before: List[u64] = list.with_capacity(list.len(from))
+    for j in 0 .. list.len(from) {
+        if from[j] == GONE {
+            list.push(mut before, GONE)
+            continue
+        }
+        let mut lo: u64 = 0
+        let mut hi = list.len(ends)
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            if from[ends[mid]] < from[j] {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        list.push(
+            mut before,
+            if lo > 0 {
+                ends[lo - 1]
+            } else {
+                GONE
+            },
+        )
+        if lo == list.len(ends) {
+            list.push(mut ends, j)
+        } else {
+            ends[lo] = j
+        }
+    }
+    let mut stays: List[bool] = list.with_capacity(n)
+    for _ in 0 .. n {
+        list.push(mut stays, false)
+    }
+    let mut at = if list.len(ends) > 0 {
+        ends[list.len(ends) - 1]
+    } else {
+        GONE
+    }
+    while at != GONE {
+        stays[from[at]] = true
+        at = before[at]
+    }
+    stays
 }
 
 fn anchor_at(mut r: Rows, y: f32) noalloc {
     let at = row_at(r, std.float.clamp(y, 0.0f32, max_scroll(r)))
-    r.anchor = at.index
+    r.anchor = row_id(r, at.index)
     r.inset = at.inset
 }
 
@@ -455,7 +505,13 @@ pub fn scrolled_to(mut r: Rows, y: f32) noalloc {
 }
 
 fn apply_aim(mut r: Rows, a: RowAim) noalloc {
-    let h = to_px(r.units[a.row])
+    let i = match row_index(r, a.row) {
+        Some(i) => i,
+        None => {
+            return
+        },
+    }
+    let h = row_height(r, i)
     match a.align {
         AlignRowStart => {
             r.anchor = a.row;
@@ -471,7 +527,7 @@ fn apply_aim(mut r: Rows, a: RowAim) noalloc {
         },
         AlignRowNearest => {
             let y = scroll_y(r)
-            let top = offset_of(r, a.row)
+            let top = offset_of(r, i)
             if float.lt(top, y + r.lead) || float.gt(h, r.viewport - r.lead) {
                 r.anchor = a.row
                 r.inset = 0.0 - r.lead
@@ -486,20 +542,21 @@ fn apply_aim(mut r: Rows, a: RowAim) noalloc {
 // Scrolls so that row `i` shows as `align` says. The row stays there while rows around it
 // are measured.
 pub fn scroll_to_row(mut r: Rows, i: u64, align: RowAlign) noalloc {
-    if r.count == 0 {
+    let count = row_count(r)
+    if count == 0 {
         return
     }
-    let row = if i < r.count {
+    let row = if i < count {
         i
     } else {
-        r.count - 1
+        count - 1
     }
     r.follow = false
     // Leave the end first, so "nearest" measures from where the view really is.
     anchor_at(mut r, scroll_y(r))
-    let a = RowAim(row: row, align: align)
+    let a = RowAim(row: row_id(r, row), align: align)
     apply_aim(mut r, a)
-    r.aim = if r.known[row] {
+    r.aim = if measured(r, row) {
         None
     } else {
         Some(a)
@@ -507,20 +564,22 @@ pub fn scroll_to_row(mut r: Rows, i: u64, align: RowAlign) noalloc {
 }
 
 // Puts the top of row `i` `above` pixels above the top of the viewport (below it when
-// negative) and keeps it there while the rows around it are measured. For an app that puts
-// rows in or takes them out and knows which row the reader was looking at: read where that
-// row is (`offset_of` less `scroll_y`) before the change and hold it there after.
+// negative) and keeps it there while the rows around it are measured.
 pub fn hold_row(mut r: Rows, i: u64, above: f32) noalloc {
-    if r.count == 0 {
+    let count = row_count(r)
+    if count == 0 {
         return
     }
     r.follow = false
     r.aim = None
-    r.anchor = if i < r.count {
-        i
-    } else {
-        r.count - 1
-    }
+    r.anchor = row_id(
+        r,
+        if i < count {
+            i
+        } else {
+            count - 1
+        },
+    )
     r.inset = above
 }
 
@@ -529,43 +588,58 @@ pub fn set_lead(mut r: Rows, px: f32) noalloc {
     r.lead = std.float.max_f32(px, 0.0f32)
 }
 
-// The rows in `headers` (ascending) are section headers.
-pub fn set_headers(mut r: Rows, take headers: List[u64]) noalloc {
-    r.headers = take headers
+// Row `i` is a section header, or is not.
+pub fn set_header(mut r: Rows, i: u64, on: bool) noalloc {
+    if i < row_count(r) {
+        row_tree.set_head(mut r.tree, i, on)
+    }
 }
 
-// How many headers start at or above row `i`.
-fn headers_to(r: Rows, i: u64) -> u64 noalloc {
-    let mut lo: u64 = 0
-    let mut hi = list.len(r.headers)
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2
-        if r.headers[mid] <= i {
-            lo = mid + 1
-        } else {
-            hi = mid
-        }
+// The rows in `headers`, and no others, are section headers.
+pub fn set_headers(mut r: Rows, headers: List[u64]) noalloc {
+    while row_tree.head_count(r.tree) > 0 {
+        let i = row_tree.head_at(r.tree, 0)
+        row_tree.set_head(mut r.tree, i, false)
     }
-    lo
+    for i in headers {
+        set_header(mut r, i, true)
+    }
+}
+
+pub fn header_count(r: Rows) -> u64 noalloc {
+    row_tree.head_count(r.tree)
+}
+
+// The row that is section header `k`, counted from 0; the row count when there are not as many.
+pub fn header_row(r: Rows, k: u64) -> u64 noalloc {
+    if k < header_count(r) {
+        row_tree.head_at(r.tree, k)
+    } else {
+        row_count(r)
+    }
+}
+
+// The last section header at or above row `i`.
+fn header_to(r: Rows, i: u64) -> Option[u64] noalloc {
+    let n = row_tree.heads_before(r.tree, i + 1)
+    if n > 0 {
+        Some(row_tree.head_at(r.tree, n - 1))
+    } else {
+        None
+    }
 }
 
 // Row `i` is a section header.
 pub fn is_header(r: Rows, i: u64) -> bool noalloc {
-    let n = headers_to(r, i)
-    n > 0 && r.headers[n - 1] == i
+    i < row_count(r) && row_tree.is_head(r.tree, i)
 }
 
 // The row whose header holds at the top of the view. None above the first of them.
 pub fn header_at(r: Rows) -> Option[u64] noalloc {
-    if r.count == 0 {
+    if row_count(r) == 0 {
         return None
     }
-    let n = headers_to(r, row_at(r, scroll_y(r)).index)
-    if n > 0 {
-        Some(r.headers[n - 1])
-    } else {
-        None
-    }
+    header_to(r, row_at(r, scroll_y(r)).index)
 }
 
 // Turns keeping to the end on or off. On, the list goes to its end now.
@@ -602,7 +676,8 @@ pub type RowWindow {
 pub fn window(r: Rows) -> RowWindow noalloc {
     let total = total_height(r)
     let y = scroll_y(r)
-    if r.count == 0 {
+    let count = row_count(r)
+    if count == 0 {
         return RowWindow(
             start: 0u64,
             end: 0u64,
@@ -623,18 +698,19 @@ pub fn window(r: Rows) -> RowWindow noalloc {
         0u64
     }
     let end_raw = last + 1 + r.overscan
-    let end = if end_raw < r.count {
+    let end = if end_raw < count {
         end_raw
     } else {
-        r.count
+        count
     }
     let top = offset_of(r, start)
-    let n = headers_to(r, start)
-    let (header, above, between) = if n > 0 && r.headers[n - 1] < start {
-        let h = r.headers[n - 1]
-        (Some(h), offset_of(r, h), top - offset_of(r, h + 1))
-    } else {
-        (None, top, 0.0f32)
+    let (header, above, between) = match header_to(r, start) {
+        Some(h) => if h < start {
+            (Some(h), offset_of(r, h), top - offset_of(r, h + 1))
+        } else {
+            (None, top, 0.0f32)
+        },
+        None => (None, top, 0.0f32),
     }
     RowWindow(
         start: start,
@@ -645,7 +721,7 @@ pub fn window(r: Rows) -> RowWindow noalloc {
         bottom_spacer: std.float.max_f32(0.0f32, total - offset_of(r, end)),
         total_height: total,
         scroll_y: y,
-        count: r.count,
+        count: count,
     )
 }
 
@@ -664,11 +740,11 @@ pub fn built(win: RowWindow) -> List[u64] {
     out
 }
 
-// Key of the node `rows_view` wraps row `i` in; its height is the row's.
-pub fn row_key(key: u64, i: u64) -> u64 noalloc {
+// Key of the node `rows_view` wraps the row with `id` in; its height is the row's.
+pub fn row_key(key: u64, id: u64) -> u64 noalloc {
     ui_core.vnode.key_indexed(
         "vrows_row",
-        int.wrapping_add(int.wrapping_mul(key, 0x100000001b3u64), i),
+        int.wrapping_add(int.wrapping_mul(key, 0x100000001b3u64), id),
     )
 }
 
@@ -708,15 +784,10 @@ pub fn sync[Msg](mut r: Rows, rr: ui_core.root.RenderRoot[Msg], key: u64) -> boo
         changed = true
     }
     for i in shown {
-        match ui_core.root.rect_of_key(rr, row_key(key, i)) {
+        match ui_core.root.rect_of_key(rr, row_key(key, row_id(r, i))) {
             Some(rect) => {
-                let u = to_units(rect.h)
-                if !r.known[i] || u != r.units[i] {
-                    if u != r.units[i] {
-                        changed = true
-                    }
-                    r.known[i] = true
-                    set_units(mut r, i, u)
+                if set_height(mut r, i, rect.h) {
+                    changed = true
                 }
             },
             None => {},
@@ -725,8 +796,13 @@ pub fn sync[Msg](mut r: Rows, rr: ui_core.root.RenderRoot[Msg], key: u64) -> boo
     match r.aim {
         Some(a) => {
             apply_aim(mut r, a)
-            if r.known[a.row] {
-                r.aim = None
+            match row_index(r, a.row) {
+                Some(i) => {
+                    if measured(r, i) {
+                        r.aim = None
+                    }
+                },
+                None => {},
             }
         },
         None => {},
@@ -801,7 +877,10 @@ pub fn rows_view[Msg](
         if is_header(r, i) {
             list.push(mut own, StickyTop(0.0))
         }
-        list.push(mut wrapped, ui_core.vnode.keyed_box(row_key(key, i), take own, take one))
+        list.push(
+            mut wrapped,
+            ui_core.vnode.keyed_box(row_key(key, row_id(r, i)), take own, take one),
+        )
         n += 1
     }
     let content = ui_core.vnode.col([AlignItems(AlignStretch)], stacked(key, win, take wrapped))

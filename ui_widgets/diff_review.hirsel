@@ -570,15 +570,9 @@ fn estimate(r: Review, row: Row) -> f32 noalloc {
     }
 }
 
-// Works out the rows again after the files, the layout or the comments changed, keeping the
-// row at the top of the view where it is.
+// Works out the rows again after the files, the layout or the comments changed. A row that is
+// there before and after is the same row, and what is on screen stays where it is.
 fn rebuild(mut r: Review) {
-    let held = vrows.row_at(r.vr, vrows.scroll_y(r.vr))
-    let held_row: Option[Row] = if held.index < list.len(r.rows) {
-        Some(r.rows[held.index])
-    } else {
-        None
-    }
     let mut rows: List[Row] = list.new()
     let mut file_rows: List[u64] = list.new()
     let mut hunk_rows: List[u64] = list.new()
@@ -650,42 +644,17 @@ fn rebuild(mut r: Review) {
             }
         }
     }
-    let count = list.len(rows)
-    let mut vr = vrows.rows_new(count, LINE_H, 6)
-    vr.viewport = r.vr.viewport
-    vr.width = r.vr.width
-    vr.shown = r.vr.shown
-    vr.lead = r.vr.lead
-    vrows.set_headers(mut vr, take file_rows)
+    vrows.set_rows(mut r.vr, r.rows, rows, HoldView)
+    vrows.set_headers(mut r.vr, take file_rows)
     r.rows = take rows
     r.hunk_rows = take hunk_rows
     r.widest = widest
-    for i in 0 .. count {
-        vrows.estimate_height(mut vr, i, estimate(r, r.rows[i]))
+    for i in 0 .. list.len(r.rows) {
+        if !vrows.measured(r.vr, i) {
+            let h = estimate(r, r.rows[i])
+            vrows.estimate_height(mut r.vr, i, h)
+        }
     }
-    // The same row at the top as before, when it is still there.
-    let mut at = if held.index < count {
-        held.index
-    } else if count > 0 {
-        count - 1
-    } else {
-        0u64
-    }
-    let mut inset: f32 = 0.0
-    match held_row {
-        Some(was) => {
-            for i in 0 .. count {
-                if r.rows[i] == was {
-                    at = i
-                    inset = held.inset
-                    break
-                }
-            }
-        },
-        None => {},
-    }
-    vrows.hold_row(mut vr, at, inset)
-    r.vr = take vr
     r.hover = NO_ROW
     r.cursor = NO_ROW
     place_selection(mut r)
@@ -693,11 +662,11 @@ fn rebuild(mut r: Review) {
 
 // The row that shows line `at` of file `file`, when one does.
 fn row_of(r: Review, file: u64, at: LineRef) -> Option[u64] noalloc {
-    if file >= list.len(r.vr.headers) {
+    if file >= vrows.header_count(r.vr) {
         return None
     }
     let d = r.files[file].diff
-    let mut i = r.vr.headers[file] + 1
+    let mut i = vrows.header_row(r.vr, file) + 1
     let n = list.len(r.rows)
     while i < n {
         match r.rows[i] {
@@ -768,6 +737,7 @@ pub fn set_split(mut r: Review, on: bool) {
         return
     }
     r.split = on
+    vrows.invalidate_all(mut r.vr)
     rebuild(mut r)
 }
 
@@ -778,6 +748,7 @@ pub fn set_wrap(mut r: Review, on: bool) {
     }
     r.wrap = on
     r.x = 0.0
+    vrows.invalidate_all(mut r.vr)
     rebuild(mut r)
 }
 
@@ -862,7 +833,13 @@ pub fn set_note_height(mut r: Review, id: u64, h: f32) {
     if !found {
         list.push(mut r.note_sizes, NoteSize(id: id, h: h))
     }
-    rebuild(mut r)
+    for i in 0 .. list.len(r.rows) {
+        if let RowComment(file: _, id: note) = r.rows[i] {
+            if note == id {
+                vrows.expect_height(mut r.vr, i, h)
+            }
+        }
+    }
 }
 
 // Scrolls to line `at` of file `file`, under the pinned header, opening its file and the
@@ -914,11 +891,14 @@ pub fn apply(mut r: Review, action: Action) -> bool {
                 return false
             }
             // Folded from the pinned header, the file's own header comes to the top.
-            let inside = float.lt(vrows.offset_of(r.vr, r.vr.headers[f]), vrows.scroll_y(r.vr))
+            let inside = float.lt(
+                vrows.offset_of(r.vr, vrows.header_row(r.vr, f)),
+                vrows.scroll_y(r.vr),
+            )
             r.collapsed[f] = !r.collapsed[f]
             rebuild(mut r)
             if inside {
-                let at = r.vr.headers[f]
+                let at = vrows.header_row(r.vr, f)
                 vrows.hold_row(mut r.vr, at, 0.0)
             }
             true
@@ -1706,8 +1686,8 @@ pub fn sync[Msg](mut r: Review, rr: ui_core.root.RenderRoot[Msg], key: u64, now:
         let mut hover = NO_ROW
         for i in win.start .. win.end {
             // A press on the row's button keeps it there until it is let go.
-            if ui_core.root.hover_within(rr, vrows.row_key(key, i))
-                || ui_core.root.press_within(rr, vrows.row_key(key, i)) {
+            if ui_core.root.hover_within(rr, vrows.row_key(key, vrows.row_id(r.vr, i)))
+                || ui_core.root.press_within(rr, vrows.row_key(key, vrows.row_id(r.vr, i))) {
                 hover = i
             }
         }
@@ -1890,7 +1870,7 @@ pub fn navigate(mut r: Review, nav: Nav) -> bool noalloc {
     let files = nav == NavNextFile || nav == NavPrevFile
     let forward = nav == NavNextHunk || nav == NavNextFile
     let n = if files {
-        list.len(r.vr.headers)
+        vrows.header_count(r.vr)
     } else {
         list.len(r.hunk_rows)
     }
@@ -1902,7 +1882,7 @@ pub fn navigate(mut r: Review, nav: Nav) -> bool noalloc {
     let mut found = NO_ROW
     for k in 0 .. n {
         let row = if files {
-            r.vr.headers[k]
+            vrows.header_row(r.vr, k)
         } else {
             r.hunk_rows[k]
         }
@@ -3469,7 +3449,11 @@ fn row_view[Msg](
     if picked {
         list.push(mut ops, SemSelected(true))
     }
-    let v = ui_core.vnode.keyed_box(vrows.row_key(dr.key, i), take ops, take kids)
+    let v = ui_core.vnode.keyed_box(
+        vrows.row_key(dr.key, vrows.row_id(r.vr, i)),
+        take ops,
+        take kids,
+    )
     if string.byte_len(spoken) > 0 {
         ui_core.vnode.named(take v, take spoken)
     } else {

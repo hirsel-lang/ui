@@ -188,11 +188,41 @@ fn bench_scene_and_springs(clk: Clock) -> (u64, u64, u32) {
     (scene_us, springs_us, inst_n)
 }
 
+// A list of 100,000 rows, a tenth of them measured: 100 rows put in above and taken out again,
+// one row put in at the top, and every height made an estimate again by a new width.
+fn bench_rows(clk: Clock) -> (u64, u64, u64, u64) {
+    let t0 = host.mono_ns(clk)
+    let mut r = ui_widgets.vrows.rows_new(100000, 24.0, 4)
+    let t1 = host.mono_ns(clk)
+    for i in 0u64 .. 10000 {
+        let h: f32 = float.from_int(20 + i % 3 * 10)
+        let _ = ui_widgets.vrows.set_height(mut r, i * 10, h)
+    }
+    ui_widgets.vrows.scroll_to_row(mut r, 50000, AlignRowStart)
+    let t2 = host.mono_ns(clk)
+    for _ in 0u64 .. 20 {
+        ui_widgets.vrows.insert_rows(mut r, 0, 100)
+        ui_widgets.vrows.remove_rows(mut r, 0, 100)
+    }
+    let t3 = host.mono_ns(clk)
+    for _ in 0u64 .. 20 {
+        ui_widgets.vrows.insert_rows(mut r, 0, 1)
+    }
+    let t4 = host.mono_ns(clk)
+    for _ in 0u64 .. 20 {
+        ui_widgets.vrows.invalidate_all(mut r)
+    }
+    let t5 = host.mono_ns(clk)
+    ((t1 - t0) / 1000, (t3 - t2) / 20000, (t4 - t3) / 20000, (t5 - t4) / 20000)
+}
+
 pub fn main(clk: Clock, out_dir: Dir) -> Result[(), ()] waits {
     let (init_us, inc_us, kept) = bench_tree_diff(clk)
     let (vlist_us, peak_alive) = bench_virtual_list_scroll(clk)
     let (text_us, glyph_count) = bench_rich_text_1000_glyphs(clk)
     let (scene_us, springs_us, inst_n) = bench_scene_and_springs(clk)
+
+    let (rows_new_us, rows_batch_us, rows_one_us, rows_width_us) = bench_rows(clk)
 
     let mut report = "hirsel-ui benchmark report (release)\n"
     string.push(
@@ -204,6 +234,9 @@ pub fn main(clk: Clock, out_dir: Dir) -> Result[(), ()] waits {
     string.push(mut report, "3. RichText shaping + wrap (\(glyph_count) glyphs): \(text_us) us\n")
     string.push(
         mut report, "4. Scene (\(inst_n) instances): \(scene_us) us | 50 springs x 240 frames @ 120 Hz: \(springs_us) us\n",
+    )
+    string.push(
+        mut report, "5. 100,000 rows: made in \(rows_new_us) us | 100 in and out at the top: \(rows_batch_us) us | one in at the top: \(rows_one_us) us | new width: \(rows_width_us) us\n",
     )
 
     match std.file.write(out_dir, "bench_report.txt", string.as_bytes(report)) {
