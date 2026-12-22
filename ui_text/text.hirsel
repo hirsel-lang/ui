@@ -1350,6 +1350,7 @@ fn glyphs_before(glyphs: List[Glyph], byte: u64) -> u64 noalloc {
     lo
 }
 
+// `room` is how wide the text around it is, which text from right to left is drawn at the end of.
 fn lay_out(
     mut reg: FontRegistry,
     content: String,
@@ -1357,6 +1358,7 @@ fn lay_out(
     max_width: Option[f32],
     lh: f32,
     asc: f32,
+    room: f32,
 ) -> TextLayout {
     let limit = option.unwrap_or(max_width, UNLIMITED)
     let mut s = shape(mut reg, content, runs, None)
@@ -1387,7 +1389,7 @@ fn lay_out(
         underlines: [],
         strikes: [],
         fills: [],
-        width: 0.0,
+        width: room,
         height: 0.0,
         limit: limit,
     )
@@ -1421,7 +1423,254 @@ pub fn layout_text(
     let runs: List[
         Run,
     ] = [Run(end: string.byte_len(content), font_id: font_id, size_px: size_px, brush: brush_index)]
-    lay_out(mut reg, content, runs, max_width, lh, asc)
+    lay_out(mut reg, content, runs, max_width, lh, asc, 0.0)
+}
+
+// What a layout was made from, for `relayout_text`.
+pub type LaidText {
+    content: String,
+    font_id: u32,
+    size_px: f32,
+    // Fonts are only ever added.
+    faces: u64,
+    fallbacks: u64,
+    emoji: bool,
+}
+
+pub fn laid_text(reg: FontRegistry, content: String, font_id: u32, size_px: f32) -> LaidText {
+    LaidText(
+        content: string.from(content),
+        font_id: font_id,
+        size_px: size_px,
+        faces: list.len(reg.faces),
+        fallbacks: list.len(reg.fallbacks),
+        emoji: reg.emoji_enabled,
+    )
+}
+
+// Says whether laying `content` out now would break the same text into the same glyphs.
+pub fn is_laid(
+    reg: FontRegistry,
+    was: LaidText,
+    content: String,
+    font_id: u32,
+    size_px: f32,
+) -> bool noalloc {
+    same_fonts(reg, was, font_id, size_px) && was.content == content
+}
+
+// Says whether wrapping to `max_width` breaks the lines of `lay` where they are: it is the
+// width they were wrapped to, or one between that and the widest line.
+pub fn wraps_alike(lay: TextLayout, max_width: Option[f32]) -> bool noalloc {
+    let max = option.unwrap_or(max_width, UNLIMITED)
+    float.eq(max, lay.limit) || float.le(lay.width, max) && float.le(max, lay.limit)
+}
+
+fn same_fonts(reg: FontRegistry, was: LaidText, font_id: u32, size_px: f32) -> bool noalloc {
+    was.font_id == font_id
+        && float.eq(was.size_px, size_px)
+        && was.faces == list.len(reg.faces)
+        && was.fallbacks == list.len(reg.fallbacks)
+        && was.emoji == reg.emoji_enabled
+}
+
+// Makes `lay`, which `layout_text` made of `was` with brush 0, the layout of `content`. Only
+// the paragraphs that differ are shaped and wrapped again: a line feed is as far as anything
+// in a text reaches, but for how wide it is.
+pub fn relayout_text(
+    mut reg: FontRegistry,
+    mut lay: TextLayout,
+    mut was: LaidText,
+    content: String,
+    font_id: u32,
+    size_px: f32,
+    max_width: Option[f32],
+) {
+    if same_fonts(reg, was, font_id, size_px)
+        && float.eq(lay.limit, option.unwrap_or(max_width, UNLIMITED)) {
+        let (from, old_end, new_end) = changed_paragraphs(was.content, content)
+        if from == old_end && from == new_end
+            || splice_paragraphs(
+                mut reg,
+                mut lay,
+                was,
+                string.slice(content, from, new_end),
+                from,
+                old_end,
+                max_width,
+            ) {
+            string.truncate(mut was.content, from)
+            string.push(mut was.content, string.slice(content, from, string.byte_len(content)))
+            return
+        }
+    }
+    lay = layout_text(mut reg, content, font_id, size_px, 0, max_width)
+    was = laid_text(reg, content, font_id, size_px)
+}
+
+const LINE_FEED: u8 = 10
+
+// The whole paragraphs two texts differ in: where they start in both, and where they end in the
+// old and in the new one. All three are the same when the texts are.
+fn changed_paragraphs(old: String, new: String) -> (u64, u64, u64) noalloc {
+    let a = string.as_bytes(old)
+    let b = string.as_bytes(new)
+    let n = list.len(a)
+    let m = list.len(b)
+    let both = std.order.min(n, m)
+    let mut from: u64 = 0
+    while from + 8 <= both && list.word_le::[u64](a, from) == list.word_le::[u64](b, from) {
+        from += 8
+    }
+    while from < both && a[from] == b[from] {
+        from += 1
+    }
+    if from == n && from == m {
+        return (n, n, n)
+    }
+    let most = both - from
+    let mut same: u64 = 0
+    while same + 8 <= most
+        && list.word_le::[u64](a, n - same - 8) == list.word_le::[u64](b, m - same - 8) {
+        same += 8
+    }
+    while same < most && a[n - same - 1] == b[m - same - 1] {
+        same += 1
+    }
+    while from > 0 && a[from - 1] != LINE_FEED {
+        from -= 1
+    }
+    let mut end = n - same
+    while end < n && a[end] != LINE_FEED {
+        end += 1
+    }
+    (from, end, m - (n - end))
+}
+
+fn replace_range[T: plain](mut xs: List[T], lo: u64, hi: u64, by: List[T]) {
+    let n = list.len(xs)
+    let m = list.len(by)
+    let to = lo + m
+    if to > hi {
+        list.fill(mut xs, to - hi, by[0])
+    }
+    list.copy_within(mut xs, hi, to, n - hi)
+    list.truncate(mut xs, n - (hi - lo) + m)
+    list.copy_from_slice(mut xs, lo, by)
+}
+
+// Puts the paragraphs `middle` where bytes `from .. old_end` of the old text were. Says no, and
+// changes nothing, when text elsewhere that runs from right to left would have to move.
+fn splice_paragraphs(
+    mut reg: FontRegistry,
+    mut lay: TextLayout,
+    was: LaidText,
+    middle: String,
+    from: u64,
+    old_end: u64,
+    max_width: Option[f32],
+) -> bool {
+    let rows = list.len(lay.lines)
+    let mut first: u64 = 0
+    let mut last: u64 = rows
+    let mut room: f32 = 0.0
+    let mut backwards = false
+    for li in 0 .. rows {
+        let ln = lay.lines[li]
+        if ln.byte_start < from {
+            first = li + 1
+        } else if ln.byte_start <= old_end {
+            continue
+        } else if last == rows {
+            last = li
+        }
+        room = std.float.max_f32(room, ln.width)
+        backwards = backwards || ln.rtl
+    }
+    let lh = line_height_px(reg, was.font_id, was.size_px)
+    let asc = ascent_px(reg, was.font_id, was.size_px)
+    let runs: List[
+        Run,
+    ] = [Run(end: string.byte_len(middle), font_id: was.font_id, size_px: was.size_px, brush: 0)]
+    let mut part = lay_out(mut reg, middle, runs, max_width, lh, asc, room)
+    if backwards && !float.eq(part.width, lay.width) {
+        return false
+    }
+    let glyphs = list.len(lay.glyphs)
+    let glyph_from: u64 = if first < rows {
+        int.widen(lay.lines[first].glyph_start)
+    } else {
+        glyphs
+    }
+    let glyph_end: u64 = if last < rows {
+        int.widen(lay.lines[last].glyph_start)
+    } else {
+        glyphs
+    }
+    let mut stop_from: u64 = 0
+    let mut stop_end: u64 = 0
+    for st in lay.stops {
+        if int.widen(st.glyph) < glyph_from {
+            stop_from += 1
+        }
+        if int.widen(st.glyph) < glyph_end {
+            stop_end += 1
+        }
+    }
+    let part_rows = list.len(part.lines)
+    let part_glyphs = list.len(part.glyphs)
+    let part_stops = list.len(part.stops)
+    let new_end = from + string.byte_len(middle)
+    replace_range(mut lay.lines, first, last, part.lines)
+    replace_range(mut lay.glyphs, glyph_from, glyph_end, part.glyphs)
+    if part_stops > 0 || stop_end > stop_from {
+        replace_range(mut lay.stops, stop_from, stop_end, part.stops)
+    }
+    for li in first .. list.len(lay.lines) {
+        let ours = li < first + part_rows
+        let mut ln = lay.lines[li]
+        let row: f32 = float.from_int(li)
+        let y = row * lh + asc
+        if ours {
+            ln.byte_start += from
+            ln.byte_end += from
+            ln.glyph_start += int.narrow(glyph_from)
+        } else {
+            ln.byte_start = ln.byte_start - old_end + new_end
+            ln.byte_end = ln.byte_end - old_end + new_end
+            ln
+                .glyph_start = int.narrow(
+                int.widen(ln.glyph_start) - glyph_end + glyph_from + part_glyphs,
+            )
+        }
+        ln.baseline_y = y
+        lay.lines[li] = ln
+        let start: u64 = int.widen(ln.glyph_start)
+        for i in start .. start + int.widen(ln.glyph_count) {
+            let byte = lay.glyphs[i].byte_index
+            lay.glyphs[i].byte_index = if ours {
+                byte + from
+            } else {
+                byte - old_end + new_end
+            }
+            lay.glyphs[i].y = y
+        }
+    }
+    for i in stop_from .. list.len(lay.stops) {
+        let mut st = lay.stops[i]
+        if i < stop_from + part_stops {
+            st.glyph += int.narrow(glyph_from)
+            st.byte += from
+        } else {
+            st.glyph = int.narrow(int.widen(st.glyph) - glyph_end + glyph_from + part_glyphs)
+            st.byte = st.byte - old_end + new_end
+        }
+        lay.stops[i] = st
+    }
+    lay.width = part.width
+    let count: f32 = float.from_int(list.len(lay.lines))
+    lay.height = count * lh
+    true
 }
 
 // Moves the lines of a layout to `line_h` apart, each line's text centred in its slot.
@@ -1473,7 +1722,7 @@ pub fn layout_rich_text(
             ),
         )
     }
-    let mut lay = lay_out(mut reg, content, runs, max_width, lh, asc)
+    let mut lay = lay_out(mut reg, content, runs, max_width, lh, asc, 0.0)
     if let Some(want) = line_height {
         if float.gt(want, 0.0f32) {
             respace_lines(mut lay, want)

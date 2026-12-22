@@ -99,27 +99,8 @@ pub fn shape_text[Msg](
         )
     }
     if t.links[idx].kind == KindTextInput {
-        if let Some(ed) = t.edits[idx] {
-            let shown = ui_edit.edit.display_text(ed)
-            if string.byte_len(shown) > 0 {
-                return ui_text.text.layout_text(
-                    mut fonts,
-                    shown,
-                    vis.font_id,
-                    vis.font_size,
-                    0,
-                    wrap,
-                )
-            }
-        }
-        return ui_text.text.layout_text(
-            mut fonts,
-            t.placeholders[idx],
-            vis.font_id,
-            vis.font_size,
-            0,
-            wrap,
-        )
+        let shown = input_text(t, idx)
+        return ui_text.text.layout_text(mut fonts, shown, vis.font_id, vis.font_size, 0, wrap)
     }
     let mut lay = ui_text.text.layout_text(
         mut fonts,
@@ -135,12 +116,90 @@ pub fn shape_text[Msg](
     take lay
 }
 
+fn input_text[Msg](t: arena.RetainedTree[Msg], idx: u64) -> String {
+    if let Some(ed) = t.edits[idx] {
+        let shown = ui_edit.edit.display_text(ed)
+        if string.byte_len(shown) > 0 {
+            return take shown
+        }
+    }
+    string.from(t.placeholders[idx])
+}
+
+// Says whether the lines a text input has are what laying out `shown` for `wrap` gives.
+fn input_fits[Msg](
+    t: arena.RetainedTree[Msg],
+    fonts: ui_text.text.FontRegistry,
+    idx: u64,
+    shown: String,
+    wrap: Option[f32],
+) -> bool noalloc {
+    let vis = t.visuals[idx]
+    let (
+        Some(lay),
+        Some(was),
+    ) = (view t.text_layouts[idx], map.get(t.laid_inputs, int.narrow(idx))) else {
+        return false
+    }
+    ui_text.text.wraps_alike(lay, wrap)
+        && ui_text.text.is_laid(fonts, was, shown, vis.font_id, vis.font_size)
+}
+
+// Gives a text input the lines of what it shows now, made from those it has where it can.
+pub fn place_input[Msg](
+    mut t: arena.RetainedTree[Msg],
+    mut fonts: ui_text.text.FontRegistry,
+    idx: u64,
+    wrap: Option[f32],
+) {
+    let id: u32 = int.narrow(idx)
+    let shown = input_text(t, idx)
+    if input_fits(t, fonts, idx, shown, wrap) {
+        return
+    }
+    let vis = t.visuals[idx]
+    if !draft_fits(t, idx, wrap) {
+        if let (
+            Some(take lay0),
+            Some(take was0),
+        ) = (replace(mut t.text_layouts[idx], None), map.remove(mut t.laid_inputs, id)) {
+            let mut lay = take lay0
+            let mut was = take was0
+            t.text_shapes += 1
+            ui_text.text.relayout_text(
+                mut fonts,
+                mut lay,
+                mut was,
+                shown,
+                vis.font_id,
+                vis.font_size,
+                wrap,
+            )
+            t.text_layouts[idx] = Some(take lay)
+            map.insert(mut t.laid_inputs, id, take was)
+            return
+        }
+    }
+    let lay = placed_text(mut t, mut fonts, idx, wrap)
+    t.text_layouts[idx] = Some(take lay)
+    map.insert(
+        mut t.laid_inputs,
+        id,
+        ui_text.text.laid_text(fonts, shown, vis.font_id, vis.font_size),
+    )
+}
+
 fn measure_text[Msg](
     mut t: arena.RetainedTree[Msg],
     mut fonts: ui_text.text.FontRegistry,
     idx: u64,
     wrap: Option[f32],
 ) -> geom.Size {
+    if t.links[idx].kind == KindTextInput && input_fits(t, fonts, idx, input_text(t, idx), wrap) {
+        if let Some(lay) = t.text_layouts[idx] {
+            return geom.size(lay.width, lay.height)
+        }
+    }
     if !draft_fits(t, idx, wrap) {
         let lay = shape_text(mut t, mut fonts, idx, wrap)
         t.text_drafts[
@@ -796,8 +855,7 @@ pub fn layout_node[Msg](
         } else {
             None
         }
-        let lay = placed_text(mut t, mut fonts, idx, wrap_w)
-        t.text_layouts[idx] = Some(take lay)
+        place_input(mut t, mut fonts, idx, wrap_w)
         return laid_out
     }
 

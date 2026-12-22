@@ -1449,3 +1449,140 @@ fn arrows_go_by_the_text_when_all_of_it_runs_one_way() -> Result[(), ()] {
     }
     Ok(())
 }
+
+const EDIT_PIECES: Inline[
+    String,
+    16,
+] = [
+    "\n",
+    "a",
+    " ",
+    "\n\n",
+    "baffi AVA ",
+    "\u{633}\u{644}\u{627}\u{645} ",
+    "\u{5D0}\u{5D1} (\u{5D2})",
+    "12.5",
+    "ba\u{AD}ffi",
+    "unbreakablelongword",
+    "\u{930}\u{94D}\u{915}\u{93F}",
+    "\u{200D}",
+    "\u{301}",
+    "\u{1F469}\u{200D}\u{1F680}",
+    "\u{202B}x",
+    "\r",
+]
+
+fn scalar_start(s: String, near: u64) -> u64 {
+    let mut at: u64 = 0
+    while let Some((_, next)) = string.next_scalar(s, at) {
+        if next > near {
+            break
+        }
+        at = next
+    }
+    at
+}
+
+fn same_line(a: text.TextLine, b: text.TextLine) -> bool noalloc {
+    a.glyph_start == b.glyph_start
+        && a.glyph_count == b.glyph_count
+        && a.byte_start == b.byte_start
+        && a.byte_end == b.byte_end
+        && a.soft == b.soft
+        && a.rtl == b.rtl
+        && a.mixed == b.mixed
+        && float.eq(a.baseline_y, b.baseline_y)
+        && float.eq(a.x, b.x)
+        && float.eq(a.width, b.width)
+        && float.eq(a.height, b.height)
+}
+
+fn same_glyph(a: text.ShapedGlyph, b: text.ShapedGlyph) -> bool noalloc {
+    a.glyph_id == b.glyph_id
+        && a.font_id == b.font_id
+        && a.brush_index == b.brush_index
+        && a.byte_index == b.byte_index
+        && a.level == b.level
+        && float.eq(a.x, b.x)
+        && float.eq(a.y, b.y)
+        && float.eq(a.advance, b.advance)
+        && float.eq(a.size_px, b.size_px)
+        && float.eq(a.dx, b.dx)
+        && float.eq(a.dy, b.dy)
+}
+
+fn first_difference(a: text.TextLayout, b: text.TextLayout) -> Option[String] {
+    if !float.eq(a.width, b.width) || !float.eq(a.height, b.height) || !float.eq(a.limit, b.limit) {
+        return Some("size \(a.width) \(a.height), not \(b.width) \(b.height)")
+    }
+    if list.len(a.lines) != list.len(b.lines)
+        || list.len(a.glyphs) != list.len(b.glyphs)
+        || list.len(a.stops) != list.len(b.stops) {
+        return Some("as many lines, glyphs or stops")
+    }
+    for i in 0 .. list.len(a.lines) {
+        if !same_line(a.lines[i], b.lines[i]) {
+            return Some("line \(i)")
+        }
+    }
+    for i in 0 .. list.len(a.glyphs) {
+        if !same_glyph(a.glyphs[i], b.glyphs[i]) {
+            return Some("glyph \(i)")
+        }
+    }
+    for i in 0 .. list.len(a.stops) {
+        if a.stops[i].glyph != b.stops[i].glyph
+            || a.stops[i].byte != b.stops[i].byte
+            || !float.eq(a.stops[i].at, b.stops[i].at) {
+            return Some("stop \(i)")
+        }
+    }
+    None
+}
+
+fn edited_as_fresh(edits: List[(u64, u64, u64)], width: Option[f32]) -> Result[(), String] {
+    let mut reg = text.registry_new()
+    let fid = real_font(mut reg, shape_cases.dejavu_font())
+    let deva = real_font(mut reg, shape_cases.devanagari_font())
+    text.register_fallback(mut reg, deva)
+    text.enable_emoji(mut reg)
+    let mut content = "baffi AVA\n\u{633}\u{644}\u{627}\u{645} ab\n\nba\u{AD}ffi AVA baffi"
+    let mut lay = text.layout_text(mut reg, content, fid, 20.0, 0, width)
+    let mut was = text.laid_text(reg, content, fid, 20.0)
+    for (at, gone, piece) in edits {
+        let from = scalar_start(content, at)
+        let to = scalar_start(content, from + gone)
+        let mut next = string.from(string.slice(content, 0, from))
+        string.push(mut next, EDIT_PIECES[piece])
+        string.push(mut next, string.slice(content, to, string.byte_len(content)))
+        content = take next
+        text.relayout_text(mut reg, mut lay, mut was, content, fid, 20.0, width)
+        let fresh = text.layout_text(mut reg, content, fid, 20.0, 0, width)
+        if let Some(what) = first_difference(lay, fresh) {
+            return Error("\(what) differs from a new layout")
+        }
+    }
+    Ok(())
+}
+
+@test
+fn an_edited_layout_is_the_layout_of_the_edited_text() -> Result[(), ()] {
+    let mut c = std.prop.config()
+    c.cases = 150
+    c.gen_steps = 100000000
+    c.case_steps = 100000000000
+    c.case_bytes = 50331648
+    let edits = std.prop.list_of(
+        std.prop.triple(std.prop.u64_in(0, 120), std.prop.u64_in(0, 25), std.prop.u64_in(0, 15)),
+        1,
+        8,
+    )
+    std.prop.check(
+        c,
+        std.prop.pair(take edits, std.prop.u64_in(0, 3)),
+        fn(given: (List[(u64, u64, u64)], u64)) -> Result[(), String] {
+            let widths: List[Option[f32]] = [None, Some(200.0), Some(90.0), Some(30.0)]
+            edited_as_fresh(given.0, widths[given.1])
+        },
+    )
+}
