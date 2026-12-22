@@ -667,12 +667,12 @@ void hdarg_trace_begin(void *gpu, const uint32_t *events, uint64_t words, uint64
     DarwinGpuState *st = gpu;
     if (!st || count > words / 8) return;
     if (!st->trace) {
-        st->trace = calloc(1, sizeof(FrameTrace));
+        st->trace = trace_new(st->uploaded_bytes);
         if (!st->trace) return;
-        atomic_init(&st->trace->refs, 1);
     }
     trace_freeze(st->trace);
     st->trace->detail_kind = st->trace->capturing = 0;
+    st->trace->wakeups++;
     uint64_t *row = st->trace->pending;
     memset(row, 0, TRACE_FIELDS * sizeof(uint64_t));
     row[POLL_US] = trace_us();
@@ -689,6 +689,7 @@ void hdarg_trace_begin(void *gpu, const uint32_t *events, uint64_t words, uint64
             row[INPUT_US] = when;
         row[INPUT_MASK] |= 1ull << ev[0];
         row[INPUT_COUNT]++;
+        st->trace->inputs++;
     }
 }
 
@@ -703,6 +704,13 @@ void hdarg_trace_mark(void *gpu, uint32_t phase, uint64_t layout, uint64_t paint
         row[PAINT_NODES] = paint;
         row[REUSED_NODES] = reuse;
     }
+}
+
+void hdarg_trace_work(void *gpu, uint64_t views, uint64_t glyphs) {
+    DarwinGpuState *st = gpu;
+    if (!st || !st->trace) return;
+    st->trace->pending[VIEW_CALLS] = views;
+    st->trace->pending[SHAPED_GLYPHS] = glyphs;
 }
 
 uint32_t hdarg_input_pending(void *gpu, uint32_t limit_us) {
@@ -914,7 +922,7 @@ int32_t hdarg_submit_frame(
         return FAILED;
     }
     FrameTrace *history = st->trace;
-    TimingSlot *slot = trace_frame(history);
+    TimingSlot *slot = trace_frame(history, st->uploaded_bytes);
     uint64_t start = slot && !history->capturing ? trace_start(slot->row) : 0;
     if (slot) slot->row[ACQUIRE_START_US] = trace_us();
     id drawable = MSG0(id, st->layer, SEL_("nextDrawable"));

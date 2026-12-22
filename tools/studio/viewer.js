@@ -340,6 +340,14 @@ function showDiagnostics(f) {
   if (f.olderDisplays !== undefined) metric(metal,'Older frames awaiting display',f.olderDisplays);
   if (f.commit && f.scheduled >= f.commit) metric(metal,'Scheduled callback',ms(f.scheduled-f.commit));
   if (f.kernelStart && f.kernelEnd >= f.kernelStart) metric(metal,'Driver',ms(f.kernelEnd-f.kernelStart));
+  if (f.lastInput) metric(metal,'Last input','#'+f.lastInput);
+  if (f.wakeups !== undefined) {
+    metric(metal,'View calls',f.views);
+    metric(metal,'Shaped glyphs',f.glyphs);
+    metric(metal,'Uploaded',(f.uploaded/1024).toFixed(1)+' KiB');
+    metric(metal,'Wake-ups since the last frame',f.wakeups);
+    metric(metal,'Peak memory',(f.peakKib/1024).toFixed(1)+' MiB');
+  }
   if (f.longestKind) {
     detail.append(el('strong','','Longest dispatch step · '+detailNames[f.longestKind-1]+' · '+ms(f.longestDuration)));
     detailKeys.forEach((key,i) => metric(detail,detailNames[i],ms(f[key])));

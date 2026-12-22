@@ -84,3 +84,5 @@ Use the real toolkit and a reusable review inbox example. Drive 1,000 and 100,00
 | Continuous interaction | Under 1% missed refreshes and p95 input to confirmed presentation within one refresh of an equivalent native workload on the same display |
 
 Extend the existing Interaction Lab and hirsel prof capture with window, frame, clock origin and input identity. Record queue delay, view calls, layout nodes, shaped glyphs, upload bytes, resource waits, GPU and presentation timestamps, wakeups and peak memory. Report p50, p95 and p99 with dropped, unconfirmed and delayed samples separate. Report the synthetic gap separately. Check work counters headlessly and measure latency on real displays. Publish exact build, hardware, workload, refresh rate and sample counts with any performance claim. CPU scene construction alone cannot establish input-to-display latency.
+
+The macOS recorder writes all of these (`docs/interaction-lab.md`). Linux and the web have no such recorder yet.

@@ -6,6 +6,7 @@
 #include <string.h>
 #include <time.h>
 #include <stdatomic.h>
+#include <sys/resource.h>
 
 #define TRACE_SLOTS 640u
 #define TRACE_WINDOW_US 5000000ull
@@ -24,7 +25,9 @@ enum TraceField {
     PRESENTATION_MODE,
     // v4. Transaction scheduling is distinct from presentation. A zero
     // presentedTime on a delivered callback differs from a pending callback.
-    TRANSACTION_READY_US, PRESENT_CALLBACK_US, PRESENT_RESULT, TRACE_FIELDS
+    TRANSACTION_READY_US, PRESENT_CALLBACK_US, PRESENT_RESULT,
+    // v5. What the frame cost. The last input is a number that only grows.
+    LAST_INPUT, VIEW_CALLS, SHAPED_GLYPHS, UPLOAD_BYTES, WAKEUPS, PEAK_KIB, TRACE_FIELDS
 };
 
 typedef struct {
@@ -37,6 +40,9 @@ typedef struct {
     _Atomic unsigned refs, in_flight;
     _Atomic uint64_t hitch;
     uint64_t frames;
+    // Counted since the recorder began, since the last frame, and up to the last frame.
+    uint64_t inputs, wakeups, uploaded;
+    unsigned window;
     uint64_t pending[TRACE_FIELDS];
     uint64_t detail_start;
     unsigned detail_kind, capturing;
@@ -47,6 +53,22 @@ typedef struct {
 
 static uint64_t trace_us(void) {
     return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000u;
+}
+
+// Starts with one reference. The window number tells the captures of one process apart.
+static FrameTrace *trace_new(uint64_t uploaded) {
+    static _Atomic unsigned windows;
+    FrameTrace *t = calloc(1, sizeof(*t));
+    if (!t) return NULL;
+    atomic_init(&t->refs, 1);
+    t->window = atomic_fetch_add(&windows, 1) + 1;
+    t->uploaded = uploaded;
+    return t;
+}
+
+static uint64_t trace_peak_kib(void) {
+    struct rusage used;
+    return getrusage(RUSAGE_SELF, &used) ? 0 : (uint64_t)used.ru_maxrss / 1024u;
 }
 
 static void trace_release(FrameTrace *t) {
@@ -113,7 +135,7 @@ static void trace_freeze(FrameTrace *t) {
     last[TRIGGER] = !last[COMMIT_US] || last[COMMIT_US] > trace_start(last) + TRACE_HITCH_US ? 1 : 2;
 }
 
-static TimingSlot *trace_frame(FrameTrace *t) {
+static TimingSlot *trace_frame(FrameTrace *t, uint64_t uploaded) {
     if (!t) return NULL;
     trace_freeze(t);
     TimingSlot *slot = &t->slots[t->frames % TRACE_SLOTS];
@@ -125,6 +147,12 @@ static TimingSlot *trace_frame(FrameTrace *t) {
     memcpy(slot->row, t->pending, sizeof(t->pending));
     memset(t->pending, 0, sizeof(t->pending));
     slot->row[SEQ] = ++t->frames;
+    slot->row[LAST_INPUT] = t->inputs;
+    slot->row[UPLOAD_BYTES] = uploaded - t->uploaded;
+    slot->row[WAKEUPS] = t->wakeups;
+    slot->row[PEAK_KIB] = trace_peak_kib();
+    t->uploaded = uploaded;
+    t->wakeups = 0;
     atomic_store(&slot->display, ~t->frames);
     atomic_store(&slot->callback, ~t->frames);
     for (unsigned i = 0; i < 5; ++i) atomic_store(&slot->command[i], ~t->frames);
@@ -163,8 +191,9 @@ static int trace_stamp(unsigned j) {
 
 // Zero means unavailable, including an occluded window or a pending present.
 // Frozen time is anchored to the hitch, independent of when it is saved.
+// The origin is the uptime at time 0. Writes nothing without a frame to show.
 static uint32_t trace_dump(FrameTrace *t, uint8_t *buf, size_t cap, int frozen) {
-    if (!t || !buf || cap < 4) return 0;
+    if (!t || !buf) return 0;
     t->capturing = 1;
     trace_freeze(t);
     uint64_t end = trace_us();
@@ -185,15 +214,17 @@ static uint32_t trace_dump(FrameTrace *t, uint8_t *buf, size_t cap, int frozen) 
         }
     }
     uint64_t start = end > TRACE_WINDOW_US ? end - TRACE_WINDOW_US : 0;
-    size_t pos = 0;
-    buf[pos++] = '[';
+    int head = snprintf((char *)buf, cap, "{\"format\":\"hirsel.frame-trace.v5\",\"window\":%u,\"origin\":%llu,\"frames\":[",
+                        t->window, (unsigned long long)start);
+    if (head <= 0 || (size_t)head >= cap) return 0;
+    size_t first_row = (size_t)head, pos = first_row;
     for (uint64_t i = 0; i < count; ++i) {
         TimingSlot *slot = &t->slots[(first+i) % TRACE_SLOTS];
         uint64_t *row = frozen ? t->frozen[i] : slot->row;
         if (row[POLL_US] <= start && !row[TRIGGER]) continue;
         if (!frozen) trace_resolve(slot, row);
         if (cap - pos < 4) return 0;
-        if (pos > 1) buf[pos++] = ',';
+        if (pos > first_row) buf[pos++] = ',';
         buf[pos++] = '[';
         for (unsigned j = 0; j < TRACE_FIELDS; ++j) {
             uint64_t v = row[j];
@@ -204,6 +235,8 @@ static uint32_t trace_dump(FrameTrace *t, uint8_t *buf, size_t cap, int frozen) 
         }
         buf[pos++] = ']';
     }
+    if (pos == first_row || cap - pos < 2) return 0;
     buf[pos++] = ']';
+    buf[pos++] = '}';
     return (uint32_t)pos;
 }

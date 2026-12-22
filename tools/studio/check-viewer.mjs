@@ -120,6 +120,12 @@ try {
   await el('#metal').getByText('No presentation time').waitFor();
   assert.match(await el('#metal').innerText(),/Wait until scheduled/);
   assert.match(await el('#metal').innerText(),/Callback after submit/);
+  Object.assign(metal,{format:'hirsel.frame-trace.v5',window:1,origin:0});
+  metal.frames[0].push(1,1,40,2048,1,51200);
+  metal.frames[1].push(2,0,0,128,3,51200);
+  await load(metal);
+  assert.match(await el('#metal').innerText(),/Wake-ups since the last frame 3/);
+  assert.match(await el('#dispatchDetail').innerText(),/\S/);
   assert.deepEqual(errors,[]);
   console.log('Offline Studio viewer passed');
 } finally {

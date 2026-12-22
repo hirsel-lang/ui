@@ -108,12 +108,15 @@ switching between `TRACE_ROUTING`, `TRACE_ACTIONS`, `TRACE_RECONCILE` and
 `TRACE_HOST`. Call `trace_dispatch`, `trace_update` and `trace_layout` at the
 corresponding boundaries. The normal presentation path attaches Metal
 callbacks. Only request `trace_snapshot` or `hitch_snapshot` in response to
-the user's shortcut. Both return arrays of rows. The Mac Studio example
-wraps them in `{"format":"hirsel.frame-trace.v4","frames":[]}`. Apps using
-`pump_into_root` do not allocate a recorder.
+the user's shortcut. Both return the whole capture as JSON, or an empty string
+when there is no frame to show. Call `root.reset_stats` once per turn so that the
+counts are of that turn. Apps using `pump_into_root` do not allocate a recorder.
 
-Each v4 row contains 36 unsigned integers. Readers also accept v3 files
-with 33 columns, v2 with 32 columns and v1 with the first 15 columns.
+A v5 capture is `{"format":"hirsel.frame-trace.v5","window":1,"origin":0,"frames":[]}`.
+`window` numbers the traced windows of one process. `origin` is the uptime in
+microseconds at time 0, the clock of Metal and AppKit events, so captures of two
+windows line up in Perfetto. Each row contains 42 unsigned integers. Readers also
+accept v4 files with 36 columns, v3 with 33, v2 with 32 and v1 with the first 15.
 
 | Index | Meaning |
 | --- | --- |
@@ -136,6 +139,11 @@ with 33 columns, v2 with 32 columns and v1 with the first 15 columns.
 | 33 | Time the CPU returned from `waitUntilScheduled` for a resize transaction |
 | 34 | Time the Metal presentation callback arrived |
 | 35 | Presentation result (0 no submission, 1 awaiting callback, 2 timestamp reported, 3 callback without a presentation time) |
+| 36 | Number of the last input the recorder saw, counted from 1. The inputs of this frame are the last ones up to it |
+| 37–38 | View calls and glyphs shaped in this turn |
+| 39 | Bytes of instances, outlines and images written for the GPU since the frame before |
+| 40 | Polls that returned since the frame before, including this one |
+| 41 | Peak resident memory of the process in KiB |
 
 Standard uses display synchronization. An app can call
 `ui_host_darwin.host.set_low_latency(window, true)` on its initial thread
@@ -165,8 +173,8 @@ trace is unknown. The viewer and Perfetto export keep that distinction.
 
 Timestamps are microseconds from the start of the five-second window.
 A zero timestamp means unavailable. Older traces cannot distinguish a
-pending callback from one that returned zero. In v4, check column 35 for
-that distinction. The callback arrival and the wait for scheduling are
+pending callback from one that returned zero. Since v4, column 35 tells
+them apart. The callback arrival and the wait for scheduling are
 diagnostics and can overlap other phases. Only complete input, submit and
 display times contribute to latency percentiles. Several inputs can share one frame. Text input, key codes, pointer
 coordinates, window titles and pixels are absent.

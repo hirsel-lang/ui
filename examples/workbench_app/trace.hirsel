@@ -12,60 +12,56 @@ pub fn empty() -> Capture {
     Capture(json: "", attempts: 0, submitted: 0, displayed: 0, timed_ms: [], worst_us: 0)
 }
 
-// Match tools/studio/timing.mjs. Never use a submit as a proxy for display.
-pub fn decode(text: String) -> Option[Capture] {
-    if text == "" || text == "[]" {
-        return None
+// What the host's recorder writes (docs/interaction-lab.md).
+type Recording: codec {
+    format: String,
+    window: u64,
+    origin: u64,
+    frames: List[List[u64]],
+}
+
+const WINDOW_US: u64 = 5000000
+
+// Match tools/studio/timing.mjs.
+fn valid(row: List[u64], after: u64, last_row: bool) -> bool {
+    if list.len(row) != 42 || row[0] <= after || row[1] > 128 || row[2] > 32767 {
+        return false
     }
-    let fmt: std.json.Format[List[List[u64]]] = std.result.unwrap(std.json.interop(RejectUnknown))
-    if let Ok(take rows) = std.json.from_string(fmt, text, 2097152u64) {
-        let n = list.len(rows)
-        if n == 0 || n > 640 {
-            return None
+    for j in 3u64 .. 20 {
+        if row[j] > WINDOW_US && !(j >= 12 && j < 15) {
+            return false
         }
-        let width = list.len(rows[0])
-        if width != 15 && width != 32 && width != 33 && width != 36 {
+    }
+    row[21] <= WINDOW_US
+        && row[28] <= WINDOW_US
+        && row[30] <= 4
+        && row[31] <= 2
+        && (row[31] == 0 || last_row)
+        && row[32] <= 3
+        && row[33] <= WINDOW_US
+        && row[34] <= WINDOW_US
+        && row[35] <= 3
+        && (row[11] == 0 || row[35] == 2)
+}
+
+// Never use a submit as a proxy for display.
+pub fn decode(text: String) -> Option[Capture] {
+    let fmt: std.json.Format[Recording] = std.result.unwrap(std.json.interop(RejectUnknown))
+    if let Ok(take file) = std.json.from_string(fmt, text, 2097152u64) {
+        let n = list.len(file.frames)
+        if file.format != "hirsel.frame-trace.v5" || n == 0 || n > 640 {
             return None
         }
         let mut c = empty()
         c.attempts = n
         let mut last = 0u64
-        for row in rows {
-            if list.len(row) != width || row[0] <= last || row[1] > 128 || row[2] > 32767 {
+        let mut seen = 0u64
+        for row in file.frames {
+            seen += 1
+            if !valid(row, last, seen == n) {
                 return None
             }
             last = row[0]
-            for j in 3u64 .. 12 {
-                if row[j] > 5000000 {
-                    return None
-                }
-            }
-            if width >= 33 && row[32] > 3 {
-                return None
-            }
-            if width == 36
-                && (
-                    row[33] > 5000000
-                        || row[34] > 5000000
-                        || row[35] > 3
-                        || (row[11] != 0 && row[35] != 2)
-                ) {
-                return None
-            }
-            if width >= 32 {
-                for j in 15u64 .. 20 {
-                    if row[j] > 5000000 {
-                        return None
-                    }
-                }
-                if row[21] > 5000000
-                    || row[28] > 5000000
-                    || row[30] > 4
-                    || row[31] > 2
-                    || (row[31] != 0 && row[0] != rows[n - 1][0]) {
-                    return None
-                }
-            }
             if row[10] > 0 {
                 c.submitted += 1
             }
@@ -81,98 +77,48 @@ pub fn decode(text: String) -> Option[Capture] {
                 list.push(mut c.timed_ms, us / 1000.0)
             }
         }
-        let mut json = if width == 36 {
-            "{\"format\":\"hirsel.frame-trace.v4\",\"frames\":"
-        } else if width == 33 {
-            "{\"format\":\"hirsel.frame-trace.v3\",\"frames\":"
-        } else if width == 32 {
-            "{\"format\":\"hirsel.frame-trace.v2\",\"frames\":"
-        } else {
-            "{\"format\":\"hirsel.frame-trace.v1\",\"frames\":"
-        }
-        string.push(mut json, text)
-        string.push(mut json, "}")
-        c.json = take json
+        c.json = string.from(text)
         return Some(take c)
     }
     None
 }
 
+// A recording of `rows`, each the first 15 columns of a frame and its presentation result.
+pub fn recording(rows: List[(String, u32)]) -> String {
+    let mut out = "{\"format\":\"hirsel.frame-trace.v5\",\"window\":1,\"origin\":77,\"frames\":["
+    let mut sep = "["
+    for (row, result) in rows {
+        string.push(mut out, sep)
+        string.push(mut out, row)
+        string.push(
+            mut out, ",14,20,30,13,16,1,10,8333,8333,1,0,0,0,6,1,1,0,1,0,32500,\(result),1,1,9,128,2,4096]",
+        )
+        sep = ",["
+    }
+    string.push(mut out, "]}")
+    out
+}
+
 @test
 fn excludes_pending_display_and_untimed_polls() -> Result[(), ()] {
-    let rows =
-        "[[1,2,64,5,6,7,8,9,10,11,12,10005,0,1,1],[2,1,64,7,8,9,10,11,12,13,14,0,0,1,2],[3,0,0,0,11,12,13,14,15,16,17,10007,0,2,1]]"
-    if let Some(take sample) = decode(rows) {
+    let text = recording([
+        ("1,2,64,5,6,7,8,9,10,11,12,10005,0,1,1", 2),
+        ("2,1,64,7,8,9,10,11,12,13,14,0,0,1,2", 3),
+        ("3,0,0,0,11,12,13,14,15,16,17,10007,0,2,1", 2),
+    ])
+    if let Some(take sample) = decode(text) {
         assert(sample.attempts == 3 && sample.submitted == 3 && sample.displayed == 2)
         assert(list.len(sample.timed_ms) == 1 && sample.worst_us == 10000)
-        assert(sample.json != "")
+        assert(sample.json == text)
     } else {
         return Error(())
     }
-    for bad in ["", "[]", "[[1]]", "[[\"private\"]]"] {
+    // A frame cannot be shown without the callback that says so.
+    let unconfirmed = recording([("1,2,64,5,6,7,8,9,10,11,12,10005,0,1,1", 1)])
+    for bad in [unconfirmed, recording([]), "", "[]", "[[\"private\"]]"] {
         if let Some(_) = decode(bad) {
             return Error(())
         }
-    }
-    Ok(())
-}
-
-@test
-fn metal_trace_keeps_its_version_and_trigger() -> Result[(), ()] {
-    let rows =
-        "[[1,2,64,5,6,7,8,9,10,11,12,70005,0,1,1,14,20,30,13,16,1,10,8333,8333,1,0,0,0,6,1,1,2]]"
-    if let Some(take sample) = decode(rows) {
-        let mut expected = "{\"format\":\"hirsel.frame-trace.v2\",\"frames\":"
-        string.push(mut expected, rows)
-        string.push(mut expected, "}")
-        assert(sample.json == expected)
-        assert(sample.worst_us == 70000)
-    } else {
-        return Error(())
-    }
-    Ok(())
-}
-
-@test
-fn metal_trace_keeps_and_checks_the_presentation_mode() -> Result[(), ()] {
-    let rows =
-        "[[1,1,256,5,6,7,8,9,10,11,12,10005,0,1,1,14,20,30,13,16,1,10,8333,8333,1,0,0,0,6,1,1,0,3]]"
-    if let Some(take sample) = decode(rows) {
-        let mut expected = "{\"format\":\"hirsel.frame-trace.v3\",\"frames\":"
-        string.push(mut expected, rows)
-        string.push(mut expected, "}")
-        assert(sample.json == expected && sample.worst_us == 10000)
-    } else {
-        return Error(())
-    }
-    if let Some(
-        _,
-    ) = decode(
-        "[[1,1,256,5,6,7,8,9,10,11,12,10005,0,1,1,14,20,30,13,16,1,10,8333,8333,1,0,0,0,6,1,1,0,4]]",
-    ) {
-        return Error(())
-    }
-    Ok(())
-}
-
-@test
-fn metal_trace_keeps_callback_results_without_counting_them_as_display() -> Result[(), ()] {
-    let rows =
-        "[[1,1,256,5,6,7,8,9,10,11,12,0,0,1,1,14,20,30,13,16,1,10,8333,8333,1,0,0,0,6,1,1,0,3,17,32500,3]]"
-    if let Some(take sample) = decode(rows) {
-        let mut expected = "{\"format\":\"hirsel.frame-trace.v4\",\"frames\":"
-        string.push(mut expected, rows)
-        string.push(mut expected, "}")
-        assert(sample.json == expected && sample.displayed == 0 && list.len(sample.timed_ms) == 0)
-    } else {
-        return Error(())
-    }
-    if let Some(
-        _,
-    ) = decode(
-        "[[1,1,256,5,6,7,8,9,10,11,12,0,0,1,1,14,20,30,13,16,1,10,8333,8333,1,0,0,0,6,1,1,0,3,17,32500,4]]",
-    ) {
-        return Error(())
     }
     Ok(())
 }

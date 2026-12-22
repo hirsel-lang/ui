@@ -8,11 +8,13 @@ const metalFields = [...fields, 'scheduled','gpuStart','gpuEnd','kernelStart','k
 const detailNames = ['Event routing','Actions and focus','Rebuild layout','Host signals'];
 const detailKeys = ['routing','actions','reconcile','host'];
 const postPhases = ['GPU queue','GPU execution','Display wait'];
+const v4Fields = [...metalFields,'mode','transactionReady','presentCallback','presentResult'];
 const formats = new Map([
   ['hirsel.frame-trace.v1', fields],
   ['hirsel.frame-trace.v2', metalFields],
   ['hirsel.frame-trace.v3', [...metalFields,'mode']],
-  ['hirsel.frame-trace.v4', [...metalFields,'mode','transactionReady','presentCallback','presentResult']]
+  ['hirsel.frame-trace.v4', v4Fields],
+  ['hirsel.frame-trace.v5', [...v4Fields,'lastInput','views','glyphs','uploaded','wakeups','peakKib']]
 ]);
 export const presentationNames = ['Unavailable','Standard','Low latency','Live resize'];
 export const resultNames = ['No submission','Awaiting callback','Timestamp reported','No presentation time'];
@@ -23,7 +25,10 @@ export function readTrace(trace) {
       !trace.frames.length || trace.frames.length > 640) throw Error('Expected a Hirsel frame trace');
   const names = formats.get(trace.format);
   const metal = names !== fields;
-  let last = 0;
+  // The window tells the captures of one process apart. The origin is the uptime at time 0.
+  const capture = names.includes('lastInput') ? {window:trace.window, origin:trace.origin} : {};
+  if (Object.values(capture).some(n => !Number.isSafeInteger(n) || n < 0)) throw Error('Invalid capture');
+  let last = 0, lastInput = 0;
   let presentations = [];
   return trace.frames.map((row, i) => {
     if (!Array.isArray(row) || row.length !== names.length ||
@@ -31,10 +36,12 @@ export function readTrace(trace) {
         row[1] > 128 || row[2] > 0x7fff || row.slice(3,12).some(t => t > 5_000_000) ||
         (metal && (row.slice(15,20).some(t => t > 5_000_000) || row[21] > 5_000_000 ||
           row[28] > 5_000_000 || row[30] > 4 || row[31] > 2 || row[32] > 3 ||
-          (row.length === 36 && (row[33] > 5_000_000 || row[34] > 5_000_000 ||
-            row[35] > 3 || (row[11] && row[35] !== 2))) || (row[31] && i !== trace.frames.length-1))))
+          (row.length >= 36 && (row[33] > 5_000_000 || row[34] > 5_000_000 ||
+            row[35] > 3 || (row[11] && row[35] !== 2))) ||
+          (row.length === 42 && row[36] < lastInput + row[1]) || (row[31] && i !== trace.frames.length-1))))
       throw Error('Invalid frame sample');
     last = row[0];
+    lastInput = row[36] ?? 0;
     const f = Object.fromEntries(names.map((name,j) => [name, row[j]]));
     const stamps = row.slice(3, 12);
     const labels = phases.slice();
@@ -62,7 +69,7 @@ export function readTrace(trace) {
       f.olderDisplays = presentations.length;
       if (f.display > f.commit) presentations.push(f.display);
     }
-    return { ...f, labels, intervals, latency, gpuTimed };
+    return { ...f, ...capture, labels, intervals, latency, gpuTimed };
   });
 }
 
@@ -105,6 +112,11 @@ export function summary(frames) {
       stats.metal.transactionWait = dist(frames.filter(f => f.commit && f.transactionReady >= f.commit)
         .map(f => f.transactionReady-f.commit));
     }
+    if (frames[0].wakeups !== undefined) {
+      const total = key => frames.reduce((n,f) => n + f[key], 0);
+      stats.work = {viewCalls:total('views'), shapedGlyphs:total('glyphs'), uploadedBytes:total('uploaded'),
+        wakeups:total('wakeups'), peakKib:frames.at(-1).peakKib};
+    }
     const f = frames.find(r => r.trigger);
     if (f) stats.hitch = { frame:f.id, crossedBy:f.trigger === 1 ? 'CPU' : 'display',
       longestDispatchStep:detailNames[f.longestKind-1] ?? null, duration:f.longestDuration };
@@ -115,7 +127,9 @@ export function summary(frames) {
 export function perfetto(frames) {
   // Perfetto requires non-overlapping complete events on a single thread.
   // A new frame can be in flight while an earlier drawable awaits display.
-  const traceEvents = [{ name:'process_name', ph:'M', pid:1, tid:0, ts:0,
+  // With a known origin the times are uptimes, so captures of two windows line up.
+  const {window:pid = 1, origin = 0} = frames[0] ?? {};
+  const traceEvents = [{ name:'process_name', ph:'M', pid, tid:0, ts:0,
     args:{name:'Hirsel · Frame trace'} }];
   const tracks = new Map();
   let nextTid = 1;
@@ -127,7 +141,7 @@ export function perfetto(frames) {
       lane = { tid:nextTid++ };
       lanes.push(lane);
       const label = group + (lanes.length > 1 ? ' ' + lanes.length : '');
-      traceEvents.push({name:'thread_name', ph:'M', pid:1, tid:lane.tid, ts:0, args:{name:label}});
+      traceEvents.push({name:'thread_name', ph:'M', pid, tid:lane.tid, ts:0, args:{name:label}});
     }
     lane.free = start + duration;
     const args = {frame:frame.id, inputs:frame.inputs, input_mask:frame.mask, layout:frame.laidOut,
@@ -137,10 +151,12 @@ export function perfetto(frames) {
         refresh_us:frame.refresh, nominal_us:frame.nominal, trigger:frame.trigger});
       if (frame.mode) args.presentation = presentationNames[frame.mode];
       if (frame.presentResult !== undefined) args.present_result = resultNames[frame.presentResult];
+      if (frame.wakeups !== undefined) Object.assign(args, {last_input:frame.lastInput, view_calls:frame.views,
+        shaped_glyphs:frame.glyphs, uploaded_bytes:frame.uploaded, wakeups:frame.wakeups, peak_kib:frame.peakKib});
       if (name === 'Dispatch') detailKeys.forEach(key => args[key+'_us'] = frame[key]);
     }
-    traceEvents.push({name, cat:'hirsel', pid:1, tid:lane.tid,
-      ph:'X', ts:start, dur:duration, args});
+    traceEvents.push({name, cat:'hirsel', pid, tid:lane.tid,
+      ph:'X', ts:origin + start, dur:duration, args});
   }
   for (const f of frames) {
     if (f.latency !== null) interval('Input to display', 'Frame ' + f.id, f.input, f.latency, f);

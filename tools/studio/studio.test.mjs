@@ -187,3 +187,24 @@ test('v4 separates transaction scheduling, zero-time callbacks and pending frame
   }
   assert.throws(()=>readTrace({format,frames:[frames[0].slice(0,33)]}));
 });
+
+test('v5 names the window, the clock and the input, and says what the frames cost', () => {
+  const format = 'hirsel.frame-trace.v5';
+  const v5 = (id, ...cost) => [...metalRow(id),1,0,60009,2,...cost];
+  const frames = [v5(1,7,1,120,4096,3,51200), v5(2,9,0,0,128,1,51300)];
+  frames[1][1] = 2;
+  const capture = {format,window:4,origin:9_000_000_000,frames};
+  const samples = readTrace(capture);
+  assert.deepEqual(summary(samples).work,
+    {viewCalls:1, shapedGlyphs:120, uploadedBytes:4224, wakeups:4, peakKib:51300});
+  const shown = perfetto(samples).traceEvents.find(e=>e.name==='GPU execution' && e.args.frame===2);
+  assert.equal(shown.pid,4);
+  assert.equal(shown.ts,9_000_000_020);
+  assert.equal(shown.args.last_input,9);
+  // Two inputs since number 7 cannot end at number 8.
+  const lost = structuredClone(capture);
+  lost.frames[1][36] = 8;
+  assert.throws(()=>readTrace(lost));
+  assert.throws(()=>readTrace({...capture,origin:undefined}));
+  assert.throws(()=>readTrace({...capture,frames:[frames[0].slice(0,36)]}));
+});

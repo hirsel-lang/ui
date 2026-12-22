@@ -82,6 +82,7 @@ int main(void) {
             hdarg_trace_begin(gpu, events, 128*8, n, hdarw_trace_refresh(window, n));
             hdarg_trace_detail(gpu, 1);
             for (int phase=5; phase<=8; phase++) hdarg_trace_mark(gpu, phase, 10, 4, 6);
+            hdarg_trace_work(gpu, 1, frame);
             assert(hdarg_submit_frame(gpu, NULL, 0, 420, 220, meta[2]/120.0, 0x171820ff) == 0);
             hdarw_poll_events(window, 10, events, 128*8);
         }
@@ -105,17 +106,23 @@ int main(void) {
         uint8_t buf[262144];
         assert(!hdarg_trace_read(gpu, buf, 3, 0));
         uint32_t bytes = hdarg_trace_read(gpu, buf, sizeof(buf), 0);
-        NSArray *rows = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:buf length:bytes]
-                                                        options:0 error:nil];
+        NSDictionary *capture = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:buf length:bytes]
+                                                                options:0 error:nil];
+        assert([capture[@"window"] intValue] == 1 && [capture[@"origin"] longLongValue] > 0);
+        NSArray *rows = capture[@"frames"];
+        int inputs = 0;
         assert(rows.count == 25);
         NSUInteger displayed = 0, measured = 0, sampled = 0;
         for (NSArray<NSNumber *> *row in rows) {
-            assert(row.count == 36 && row[14].intValue == 6 && row[31].intValue == 0);
+            assert(row.count == 42 && row[14].intValue == 6 && row[31].intValue == 0);
             assert(row[21].intValue >= row[8].intValue && row[21].intValue <= row[9].intValue);
             assert(row[20].intValue >= 1);
             int seq = row[0].intValue;
             assert(row[32].intValue == (seq >= 9 && seq <= 16 ? 2 : 1));
             assert(row[33].intValue == 0);
+            inputs += row[1].intValue;
+            assert(row[36].intValue == inputs && row[37].intValue == 1 && row[38].intValue == seq-1);
+            assert(row[40].intValue == 1 && row[41].intValue > 0);
             assert(row[35].intValue >= 1 && row[35].intValue <= 3);
             if (row[11].longLongValue) assert(row[35].intValue == 2 && row[34].longLongValue > 0);
             if (row[22].intValue) sampled++;
@@ -129,7 +136,7 @@ int main(void) {
         }
         assert(displayed > 0 && measured > 0 && sampled > 0);
         fprintf(stderr, "Observed %lu Metal presentations, %lu submits\n", displayed, rows.count);
-        printf("{\"format\":\"hirsel.frame-trace.v4\",\"frames\":%.*s}\n", bytes, buf);
+        printf("%.*s\n", bytes, buf);
         // Test the allocation independently of the compositor's timing.
         // Narrow, grow past the initial bounds, change screens, then settle.
         layer.presentsWithTransaction = YES;

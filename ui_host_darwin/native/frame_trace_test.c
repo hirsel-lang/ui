@@ -3,10 +3,9 @@
 #include "frame_trace.h"
 
 int main(void) {
-    FrameTrace *t = calloc(1, sizeof(*t));
-    atomic_init(&t->refs, 1);
+    FrameTrace *t = trace_new(500);
     uint8_t bytes[262144];
-    assert(trace_dump(t, bytes, sizeof(bytes), 1) == 2);
+    assert(!trace_dump(t, bytes, sizeof(bytes), 1));
     uint64_t base = 10000000;
     assert(!trace_input_pending(NULL, base, 20000));
     assert(!trace_input_pending(t, base, 20000));
@@ -16,7 +15,10 @@ int main(void) {
     trace_detail(t, 3, base + 5);
     trace_detail(t, 1, base + 61005);
     trace_detail(t, 0, base + 61009);
-    TimingSlot *s = trace_frame(t);
+    t->inputs = 7;
+    t->wakeups = 3;
+    TimingSlot *s = trace_frame(t, 900);
+    assert(s->row[LAST_INPUT] == 7 && s->row[UPLOAD_BYTES] == 400 && s->row[WAKEUPS] == 3);
     assert(s->row[ROUTING_US] == 9 && s->row[RECONCILE_US] == 61000);
     assert(s->row[LONGEST_KIND] == 3 && s->row[LONGEST_START_US] == base + 5);
     assert(s->row[LONGEST_DURATION_US] == 61000);
@@ -36,7 +38,7 @@ int main(void) {
     assert(!trace_input_pending(t, base + 70100, 20000));
     for (unsigned i = 1; i <= TRACE_SLOTS; i++) {
         t->pending[POLL_US] = base + 70000 + 10000 * i;
-        trace_frame(t);
+        trace_frame(t, 900);
     }
     assert(!trace_publish(&s->display, 1, base + 80000));
     assert(!trace_publish(&s->callback, 1, base + 80100));
@@ -46,6 +48,11 @@ int main(void) {
     assert(t->frozen[0][GPU_END_US] == base + 63000);
     assert(t->frozen[0][PRESENT_RESULT] == 2 && t->frozen[0][PRESENT_CALLBACK_US] == base + 70100);
     assert(trace_dump(t, bytes, 10, 1) == 0);
+    // What a frame cost is counted since the one before it.
+    assert(!t->slots[(t->frames - 1) % TRACE_SLOTS].row[UPLOAD_BYTES] && !t->wakeups);
+    FrameTrace *other = trace_new(0);
+    assert(other->window != t->window);
+    trace_release(other);
     uint64_t seq = t->frames;
     uint64_t start = s->row[POLL_US];
     s->row[COMMIT_US] = start + 100;
@@ -56,15 +63,15 @@ int main(void) {
     assert(t->frozen_seq == seq && t->frozen_count == TRACE_SLOTS);
     assert(t->frozen[TRACE_SLOTS-1][TRIGGER] == 2);
     assert(trace_dump(t, bytes, sizeof(bytes), 1) > 2);
-    assert(trace_dump(t, bytes, sizeof(bytes), 0) == 2);
+    assert(!trace_dump(t, bytes, sizeof(bytes), 0));
     t->pending[POLL_US] = trace_us();
-    s = trace_frame(t);
+    s = trace_frame(t, 900);
     trace_commit(t, s, 0);
     assert(s->row[IN_FLIGHT] == 1 && trace_dump(t, bytes, sizeof(bytes), 0) > 2);
     assert(t->frozen_seq == seq);
     assert(!trace_input_pending(t, s->row[COMMIT_US]+1, 20000));
     t->pending[INPUT_COUNT] = 1;
-    s = trace_frame(t);
+    s = trace_frame(t, 900);
     trace_commit(t, s, 0);
     uint64_t at = s->row[COMMIT_US]+10;
     assert(trace_publish(&s->callback, s->row[SEQ], at));
