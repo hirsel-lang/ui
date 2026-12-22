@@ -1075,24 +1075,28 @@ static void on_kbd_key(void *data, struct wl_proxy *k, uint32_t s, uint32_t t, u
     note_time(st, t);
 }
 
-// Synthesizes the key presses of a held key that are due. Returns the milliseconds until the
-// next one, or -1 when no key repeats.
-static int pump_key_repeat(LinuxWinState *st) {
+// The milliseconds until the held key repeats, or -1 when none does.
+static int key_repeat_in_ms(const LinuxWinState *st) {
     if (st->repeat_key == 0u || st->repeat_rate <= 0 || !st->xkb_state) return -1;
+    uint64_t now = now_ms();
+    return now >= st->repeat_next_ms ? 0 : (int)(st->repeat_next_ms - now);
+}
+
+// Synthesizes the key press of a held key that is due. Only after reading what the compositor
+// sent: after a long frame the key's release may be waiting there.
+static void pump_key_repeat(LinuxWinState *st) {
+    if (key_repeat_in_ms(st) != 0) return;
     uint64_t now = now_ms();
     uint64_t interval = 1000u / (uint64_t)st->repeat_rate;
     if (interval == 0u) interval = 1u;
-    if (now >= st->repeat_next_ms) {
-        uint32_t xkb_key = st->repeat_key + 8u;
-        uint32_t sym = xkb_state_key_get_one_sym(st->xkb_state, xkb_key);
-        uint32_t cp = xkb_state_key_get_utf32(st->xkb_state, xkb_key);
-        push_event(st, EV_KEY_DOWN, text_codepoint(st, cp), core_key_code(st, xkb_key, sym), st->mods, 1);
-        note_time(st, (uint32_t)st->repeat_next_ms);
-        // A pump that fell behind does not replay the repeats it missed.
-        st->repeat_next_ms += interval;
-        if (st->repeat_next_ms <= now) st->repeat_next_ms = now + interval;
-    }
-    return (int)(st->repeat_next_ms - now);
+    uint32_t xkb_key = st->repeat_key + 8u;
+    uint32_t sym = xkb_state_key_get_one_sym(st->xkb_state, xkb_key);
+    uint32_t cp = xkb_state_key_get_utf32(st->xkb_state, xkb_key);
+    push_event(st, EV_KEY_DOWN, text_codepoint(st, cp), core_key_code(st, xkb_key, sym), st->mods, 1);
+    note_time(st, (uint32_t)st->repeat_next_ms);
+    // A pump that fell behind does not replay the repeats it missed.
+    st->repeat_next_ms += interval;
+    if (st->repeat_next_ms <= now) st->repeat_next_ms = now + interval;
 }
 
 static void on_kbd_mods(void *data, struct wl_proxy *k, uint32_t s, uint32_t dep, uint32_t lat, uint32_t lock, uint32_t grp) {
@@ -1601,7 +1605,7 @@ uint32_t hlinw_poll_events(void *win, uint32_t timeout_ms, uint32_t *ring_out_pt
     }
     wl_display_flush(st->display);
 
-    int repeat_in_ms = pump_key_repeat(st);
+    int repeat_in_ms = key_repeat_in_ms(st);
     if (repeat_in_ms >= 0 && (uint32_t)repeat_in_ms < timeout_ms) timeout_ms = (uint32_t)repeat_in_ms;
 
     if (st->ring_count == 0u) {
