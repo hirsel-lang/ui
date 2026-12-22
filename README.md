@@ -97,7 +97,7 @@ Every package here needs Hirsel 0.6.0, whose toolchain is written in Hirsel and 
 | Target | State |
 | --- | --- |
 | Linux x86-64 | Checks, the native archives, release builds, windows and the GPU work. All tests pass but one, `the_hub_orders_operations_and_tells_every_viewer` in `examples/card_field_store`, where the test runner stops at a timed receive on the real clock. The program itself works. Earlier seeds do not link the system libraries a program declares, so a program with a window crashes at start, and they keep a core busy while a window is idle. |
-| Web | No 0.6.0 compiler builds for `wasm32` yet, so the `build.sh` scripts of the web examples stop there and leave the last `dist/` in place. |
+| Web | The compiler knows `wasm32-unknown-unknown`, but `hirsel sdk ts` refuses packages with Compute exports ("standalone hirsel does not build yet"), and all three web examples have them. Their `build.sh` scripts stop there and leave the last `dist/` in place. |
 | macOS | Not tried on a Mac. The Apple Silicon seed has no link recipe, which [Pyra](docs/macos-apps.md) needs, and `hirsel build` accepts neither of the ways Pyra could name its installed Exec policy: `Exec` takes only a relative path and `InstalledExec` is refused. |
 
 Run a package's deterministic tests (cached on repeat runs). A `--workspace` run stops at the first package without an archive for your system, so CI goes through the packages one at a time:
@@ -174,7 +174,7 @@ hirsel build --release examples/card_field_darwin -o target/card_field_darwin
 `examples/card_field_app` is an endless canvas of control cards (a switch, a vertical slider and its value in three digits on each), with a macOS entry point (`examples/card_field_darwin`, above) and a browser one (`examples/card_field_web`). Scroll to zoom from about ten cards to hundreds of thousands, drag to pan, click to start a wave of colour. The cards are a single `ui_core.scene.CardField` instance (`KIND_CARD_FIELD`): the shader works out every card's state from its cell and the time for each pixel, so a frame costs the same at every zoom. The Metal, WebGPU and WebGL2 renderers draw this kind; the Vulkan shaders and the `ui_test` CPU reference skip it.
 
 ```bash
-./examples/card_field_web/build.sh          # needs a compiler that builds for wasm32
+./examples/card_field_web/build.sh          # needs `sdk ts` for Compute exports, see Commands
 (cd examples/card_field_web/dist && serve 8788)  # add ?renderer=webgl2 for the fallback
 ```
 

@@ -20,7 +20,7 @@ chmod 755 "$DIST"
 mkdir -p "$DIST/web/shaders" "$DIST/fonts"
 
 echo "== Building card field WASM + TypeScript SDK =="
-"$HIRSEL" sdk ts "$ROOT/examples/card_field_web" --target wasm32 -o "$DIST/sdk"
+"$HIRSEL" sdk ts "$ROOT/examples/card_field_web" --target wasm32-unknown-unknown -o "$DIST/sdk"
 
 echo "== Staging browser host runtime and WGSL shaders =="
 cp "$ROOT"/ui_host_web/web/*.js "$DIST/web/"

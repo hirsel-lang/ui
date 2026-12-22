@@ -18,7 +18,7 @@ chmod 755 "$DIST"
 mkdir -p "$DIST/web/shaders" "$DIST/fonts"
 
 echo "== Building the chat examples WASM + TypeScript SDK =="
-"$HIRSEL" sdk ts "$ROOT/examples/chat_web" --target wasm32 -o "$DIST/sdk"
+"$HIRSEL" sdk ts "$ROOT/examples/chat_web" --target wasm32-unknown-unknown -o "$DIST/sdk"
 
 echo "== Staging browser host runtime and WGSL shaders =="
 cp "$ROOT"/ui_host_web/web/*.js "$DIST/web/"
