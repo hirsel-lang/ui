@@ -240,8 +240,8 @@ pub type RenderRoot[Msg] {
     // it carries `flags.active`.
     pressed_node: u32,
     captured_node: u32,
-    // The capture belongs to a button waiting for its primary release.
-    button_armed: bool,
+    // What the held press will do if it is released on the same control, as the user saw it.
+    armed: Option[Intent[Msg]],
     drag_node: u32,
     // The key `drag_node` had at the press (0 for none): a rebuilt view may put that node
     // somewhere else among its siblings, and the drag goes with it.
@@ -285,6 +285,34 @@ pub type RenderRoot[Msg] {
     needs_redraw: bool,
     stats: PassStats,
 }
+
+// The control an action is meant for, as it was when the user chose it: the node, which
+// occupant of the slot that was, and the `SemRevision` it showed.
+pub type ActionTarget {
+    node: u32,
+    incarnation: u32,
+    revision: u64,
+}
+
+pub fn target_from_words(node: u32, incarnation: u32, low: u32, high: u32) -> ActionTarget noalloc {
+    let l: u64 = int.widen(low)
+    let h: u64 = int.widen(high)
+    ActionTarget(node: node, incarnation: incarnation, revision: (h << 32u64) | l)
+}
+
+type Intent[Msg] {
+    target: ActionTarget,
+    message: Msg,
+}
+
+pub type ActionResult: key =
+    ActionSent
+    | ActionFocused
+    | ActionGone
+    | ActionStale
+    | ActionDisabled
+    | ActionCovered
+    | ActionNone
 
 // The colours of the keyboard focus ring and of a text input's caret, selection and
 // placeholder. They belong to the app's theme; the default suits a dark one.
@@ -341,7 +369,7 @@ pub fn root_new[Msg](width: f32, height: f32, scale_factor: f32) -> RenderRoot[M
         hover_styled_node: arena.NONE_NODE,
         pressed_node: arena.NONE_NODE,
         captured_node: arena.NONE_NODE,
-        button_armed: false,
+        armed: None,
         drag_node: arena.NONE_NODE,
         drag_key: 0u64,
         drag_rect: geom.rect(0.0, 0.0, 0.0, 0.0),
@@ -553,13 +581,13 @@ pub fn set_view[Msg](mut rr: RenderRoot[Msg], take v: vnode.Element[Msg]) {
         && (
             !node_is_live(rr, held)
                 || rr.tree.links[int.widen(held)].generation != generation
-                || (rr.button_armed && !live_button(rr, held))
+                || !intent_holds(rr)
         ) {
         if rr.drag_key == 0 {
             let _ = end_drag(mut rr, true)
         }
         rr.captured_node = rr.drag_node
-        rr.button_armed = false
+        rr.armed = None
         sync_pressed(mut rr)
     }
     run_rewrite_passes(mut rr)
@@ -1757,51 +1785,60 @@ pub fn native_placement[Msg](rr: RenderRoot[Msg], key: u64) -> Option[(geom.Rect
     None
 }
 
-// Dispatch an assistive range step through the same message as its button.
-// Never synthesize a click at the thumb or move the user's keyboard focus.
-pub fn adjust_accessible[Msg: plain](mut rr: RenderRoot[Msg], node: u32, increase: bool) -> bool {
-    if !node_is_live(rr, node) {
-        return false
+// An assistive range step is the command of the slider's own step button.
+pub fn adjust_accessible[Msg: plain](
+    mut rr: RenderRoot[Msg],
+    target: ActionTarget,
+    increase: bool,
+) -> ActionResult {
+    if let Some(why) = refusal(rr, target) {
+        return why
     }
-    let idx: u64 = int.widen(node)
-    let sem = rr.tree.sems[idx]
+    let sem = rr.tree.sems[int.widen(target.node)]
+    if sem.read_only || sem.hidden {
+        return ActionDisabled
+    }
     if !sem.has_range
-        || sem.read_only
-        || sem.disabled
-        || sem.hidden
-        || rr.tree.flags[idx].disabled {
-        return false
-    }
-    if increase && !float.lt(sem.val_now, sem.val_max) {
-        return false
-    }
-    if !increase && !float.gt(sem.val_now, sem.val_min) {
-        return false
+        || (increase && !float.lt(sem.val_now, sem.val_max))
+        || (!increase && !float.gt(sem.val_now, sem.val_min)) {
+        return ActionNone
     }
     let key = if increase {
         sem.increment_key
     } else {
         sem.decrement_key
     }
-    let source = rr.tree.links[idx].key
-    if source == 0 || key == 0 || node_of_key(rr, source) != node {
-        return false
+    let button = if key == 0 {
+        arena.NONE_NODE
+    } else {
+        node_of_key(rr, key)
     }
-    let Some(_) = native_placement(rr, source) else {
-        return false
+    if button == arena.NONE_NODE {
+        return ActionNone
     }
-    let Some(_) = native_placement(rr, key) else {
-        return false
+    let step = target_of(rr, button)
+    activate(mut rr, step)
+}
+
+// The actions a host's assistive bridge can ask for.
+pub const ACCESSIBLE_PRESS: u32 = 0
+
+pub const ACCESSIBLE_INCREMENT: u32 = 1
+
+pub const ACCESSIBLE_DECREMENT: u32 = 2
+
+pub fn handle_accessible_action[Msg: plain](
+    mut rr: RenderRoot[Msg],
+    target: ActionTarget,
+    action: u32,
+) -> ActionResult {
+    if action == ACCESSIBLE_PRESS {
+        activate(mut rr, target)
+    } else if action == ACCESSIBLE_INCREMENT || action == ACCESSIBLE_DECREMENT {
+        adjust_accessible(mut rr, target, action == ACCESSIBLE_INCREMENT)
+    } else {
+        ActionNone
     }
-    let button = node_of_key(rr, key)
-    if !live_button(rr, button) {
-        return false
-    }
-    let Some(message) = rr.tree.clicks[int.widen(button)] else {
-        return false
-    }
-    list.push(mut rr.signals, SigAction(message))
-    true
 }
 
 // Where the node with `key` rests: `rect_of_key` without the node's own `Offset`, for code
@@ -2486,7 +2523,9 @@ fn accessible_range[Msg](
     let mut matches = false
     for item in rr.a11y.nodes {
         if item.node_id == node {
-            matches = item.role == RoleTextInput && item.value == current.text
+            matches = item.role == RoleTextInput
+                && item.incarnation == rr.tree.links[idx].generation
+                && item.value == current.text
             break
         }
     }
@@ -2733,7 +2772,7 @@ fn end_drag[Msg](mut rr: RenderRoot[Msg], cancelled: bool) -> bool {
     rr.drag_key = 0
     rr.drag_node = arena.NONE_NODE
     if cancelled {
-        rr.button_armed = false
+        rr.armed = None
         rr.captured_node = arena.NONE_NODE
         sync_pressed(mut rr)
     }
@@ -2883,44 +2922,156 @@ fn leave_pointer[Msg](mut rr: RenderRoot[Msg]) {
     rr.mouse_inside = false
     let _ = end_drag(mut rr, true)
     rr.captured_node = arena.NONE_NODE
-    rr.button_armed = false
+    rr.armed = None
     run_hit_test(mut rr)
     run_rewrite_passes(mut rr)
 }
 
-fn live_button[Msg](rr: RenderRoot[Msg], node: u32) -> bool noalloc {
+fn is_disabled[Msg](rr: RenderRoot[Msg], node: u32) -> bool noalloc {
+    let idx: u64 = int.widen(node)
+    rr.tree.sems[idx].disabled || rr.tree.flags[idx].disabled
+}
+
+// The control that answers for `node`: the nearest at or above it with a command, or the
+// disabled one in between, which answers with nothing.
+fn command_owner[Msg](rr: RenderRoot[Msg], node: u32) -> u32 noalloc {
+    let mut cur = node
+    while node_is_live(rr, cur) {
+        let idx: u64 = int.widen(cur)
+        if rr.tree.styles[idx].input_scope {
+            return arena.NONE_NODE
+        }
+        if is_disabled(rr, cur)
+            || rr.tree.styles[idx].release_inside
+            || option.is_some(rr.tree.clicks[idx]) {
+            return cur
+        }
+        cur = rr.tree.links[idx].parent
+    }
+    arena.NONE_NODE
+}
+
+// Whether a modal layer stands between the user and `node`.
+fn is_covered[Msg](rr: RenderRoot[Msg], node: u32) -> bool noalloc {
+    let mut i = list.len(rr.top_layers)
+    while i > 0 {
+        i -= 1
+        if is_inside(rr, node, rr.top_layers[i].node_id) {
+            return false
+        }
+        match rr.top_layers[i].dismiss {
+            DismissModal => {
+                return true
+            },
+            _ => {},
+        }
+    }
+    false
+}
+
+pub fn target_of[Msg](rr: RenderRoot[Msg], node: u32) -> ActionTarget noalloc {
     if !node_is_live(rr, node) {
-        return false
+        return ActionTarget(node: node, incarnation: 0, revision: 0)
     }
     let idx: u64 = int.widen(node)
-    rr.tree.styles[idx].release_inside
-        && !rr.tree.sems[idx].disabled
-        && !rr.tree.flags[idx].disabled
-        && option.is_some(rr.tree.clicks[idx])
+    ActionTarget(
+        node: node,
+        incarnation: rr.tree.links[idx].generation,
+        revision: rr.tree.sems[idx].revision,
+    )
+}
+
+// What keeps an action from its target now, if anything.
+fn refusal[Msg](rr: RenderRoot[Msg], target: ActionTarget) -> Option[ActionResult] noalloc {
+    if !node_is_live(rr, target.node) {
+        return Some(ActionGone)
+    }
+    let idx: u64 = int.widen(target.node)
+    if rr.tree.links[idx].generation != target.incarnation {
+        return Some(ActionGone)
+    }
+    if rr.tree.sems[idx].revision != target.revision {
+        return Some(ActionStale)
+    }
+    if is_disabled(rr, target.node) {
+        return Some(ActionDisabled)
+    }
+    if is_covered(rr, target.node) {
+        return Some(ActionCovered)
+    }
+    None
+}
+
+// Does what `target` does, without a pointer and without moving the keyboard focus. A text
+// field takes the focus instead. Assistive technology, the keyboard and tests all come here;
+// a press comes here through the control it lands on.
+pub fn activate[Msg: plain](mut rr: RenderRoot[Msg], target: ActionTarget) -> ActionResult {
+    if let Some(why) = refusal(rr, target) {
+        return why
+    }
+    if rr.tree.links[int.widen(target.node)].kind == KindTextInput {
+        enter_scope(mut rr, target.node)
+        set_focus(mut rr, target.node)
+        run_rewrite_passes(mut rr)
+        return ActionFocused
+    }
+    let owner = command_owner(rr, target.node)
+    if owner == arena.NONE_NODE {
+        return ActionNone
+    }
+    if is_disabled(rr, owner) {
+        return ActionDisabled
+    }
+    let Some(message) = rr.tree.clicks[int.widen(owner)] else {
+        return ActionNone
+    }
+    enter_scope(mut rr, owner)
+    list.push(mut rr.signals, SigAction(message))
+    ActionSent
+}
+
+// The keyboard is already in the control's scope, so it is not entered again.
+fn activate_focused[Msg: plain](mut rr: RenderRoot[Msg]) -> bool {
+    let owner = command_owner(rr, rr.focused_node)
+    if owner == arena.NONE_NODE || option.is_some(refusal(rr, target_of(rr, owner))) {
+        return false
+    }
+    if let Some(message) = rr.tree.clicks[int.widen(owner)] {
+        list.push(mut rr.signals, SigAction(message))
+        return true
+    }
+    false
+}
+
+// Whether the held press still means what it did: the same control, showing the same
+// revision and still able to act.
+fn intent_holds[Msg](rr: RenderRoot[Msg]) -> bool noalloc {
+    match rr.armed {
+        Some(
+            intent,
+        ) => option.is_none(refusal(rr, intent.target))
+            && option.is_some(rr.tree.clicks[int.widen(intent.target.node)]),
+        None => true,
+    }
 }
 
 // Use the new hit test, including clipping and overlays. A press on an icon
 // can finish on the label, but never on a nested or adjacent control.
-fn release_button[Msg: plain](mut rr: RenderRoot[Msg], target: u32) {
-    if !live_button(rr, target) {
-        return
-    }
+fn release_inside[Msg](rr: RenderRoot[Msg], target: u32) -> bool noalloc {
     let mut cur = rr.hovered_node
     while node_is_live(rr, cur) {
-        let idx: u64 = int.widen(cur)
         if cur == target {
-            if let Some(msg) = rr.tree.clicks[idx] {
-                list.push(mut rr.signals, SigAction(msg))
-            }
-            return
+            return true
         }
+        let idx: u64 = int.widen(cur)
         if rr.tree.styles[idx].release_inside
             || rr.tree.focus_meta[idx].focusable
             || rr.tree.styles[idx].draggable {
-            return
+            return false
         }
         cur = rr.tree.links[idx].parent
     }
+    false
 }
 
 pub fn handle_pointer_event[Msg: plain](mut rr: RenderRoot[Msg], ev: PointerEvent) {
@@ -2978,9 +3129,9 @@ pub fn handle_pointer_event[Msg: plain](mut rr: RenderRoot[Msg], ev: PointerEven
             run_rewrite_passes(mut rr)
         },
         PointerDown(x, y, button, mods, clicks) => {
-            if rr.button_armed {
+            if option.is_some(rr.armed) {
                 rr.captured_node = arena.NONE_NODE
-                rr.button_armed = false
+                rr.armed = None
             }
             rr.press_mods = mods
             rr.press_clicks = clicks
@@ -3055,13 +3206,15 @@ pub fn handle_pointer_event[Msg: plain](mut rr: RenderRoot[Msg], ev: PointerEven
                         rr.drag_node = cur
                     }
                     if !fired_click && !rr.tree.styles[idx].input_scope {
-                        if rr.tree.styles[idx].release_inside {
+                        if is_disabled(rr, cur) {
+                            rr.captured_node = arena.NONE_NODE
+                            fired_click = true
+                        } else if rr.tree.styles[idx].release_inside {
                             // Capture the button itself, never a transient label.
-                            if live_button(rr, cur) {
+                            rr.captured_node = arena.NONE_NODE
+                            if let Some(msg) = rr.tree.clicks[idx] {
                                 rr.captured_node = cur
-                                rr.button_armed = true
-                            } else {
-                                rr.captured_node = arena.NONE_NODE
+                                rr.armed = Some(Intent(target: target_of(rr, cur), message: msg))
                             }
                             break
                         } else if let Some(msg) = rr.tree.clicks[idx] {
@@ -3152,7 +3305,7 @@ pub fn handle_pointer_event[Msg: plain](mut rr: RenderRoot[Msg], ev: PointerEven
         PointerUp(x, y, button, mods) => {
             rr.held_mods = mods
             rr.mouse_pos = geom.pt(x, y)
-            let mut released = arena.NONE_NODE
+            let mut released: Option[Intent[Msg]] = None
             if button == BUTTON_PRIMARY {
                 // A host can coalesce the last move into the release. Apply that
                 // delta once, before the receiver commits its drop or resize.
@@ -3160,15 +3313,18 @@ pub fn handle_pointer_event[Msg: plain](mut rr: RenderRoot[Msg], ev: PointerEven
                     drag_to(mut rr, x, y)
                 }
                 let dragged = end_drag(mut rr, false)
-                if rr.button_armed && !dragged {
-                    released = rr.captured_node
+                let armed = replace(mut rr.armed, None)
+                if !dragged {
+                    released = take armed
                 }
-                rr.button_armed = false
                 rr.captured_node = arena.NONE_NODE
             }
             run_hit_test(mut rr)
-            if released != arena.NONE_NODE {
-                release_button(mut rr, released)
+            if let Some(intent) = released {
+                if release_inside(rr, intent.target.node)
+                    && option.is_none(refusal(rr, intent.target)) {
+                    list.push(mut rr.signals, SigAction(intent.message))
+                }
             }
             run_rewrite_passes(mut rr)
         },
@@ -3479,8 +3635,8 @@ pub fn handle_key_event[Msg: plain](mut rr: RenderRoot[Msg], ev: KeyEvent) {
             if !consumed && key_code == KEY_ESCAPE && end_drag(mut rr, true) {
                 consumed = true
             }
-            if !consumed && key_code == KEY_ESCAPE && rr.button_armed {
-                rr.button_armed = false
+            if !consumed && key_code == KEY_ESCAPE && option.is_some(rr.armed) {
+                rr.armed = None
                 rr.captured_node = arena.NONE_NODE
                 sync_pressed(mut rr)
                 consumed = true
@@ -3505,25 +3661,7 @@ pub fn handle_key_event[Msg: plain](mut rr: RenderRoot[Msg], ev: KeyEvent) {
                 && rr.focused_via_keyboard
                 && (key_code == KEY_ENTER || key_code == KEY_SPACE)
                 && rr.focused_node != arena.NONE_NODE {
-                let mut cur = rr.focused_node
-                while cur != arena.NONE_NODE {
-                    let idx: u64 = int.widen(cur)
-                    if idx >= list.len(rr.tree.links) || !rr.tree.links[idx].alive {
-                        break
-                    }
-                    if rr.tree.styles[idx].input_scope {
-                        break
-                    }
-                    if rr.tree.styles[idx].release_inside && !live_button(rr, cur) {
-                        break
-                    }
-                    if let Some(msg) = rr.tree.clicks[idx] {
-                        list.push(mut rr.signals, SigAction(msg))
-                        consumed = true
-                        break
-                    }
-                    cur = rr.tree.links[idx].parent
-                }
+                consumed = activate_focused(mut rr)
             }
 
             if !consumed && key_code == KEY_ESCAPE {

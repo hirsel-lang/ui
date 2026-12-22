@@ -3,7 +3,7 @@
 // invisible and take no pointer events; the canvas stays the thing the user sees and focuses.
 
 // ui_core.a11y.A11Y_NODE_WORDS.
-export const A11Y_WORDS = 20;
+export const A11Y_WORDS = 23;
 
 // ui_core.a11y.A11Y_FLAG_*.
 export const FLAG = {
@@ -98,6 +98,8 @@ export function decodeA11yNodes(bytes, utf8) {
       count: words[b + 17],
       selAnchor: words[b + 18],
       selFocus: words[b + 19],
+      incarnation: words[b + 20],
+      revision: [words[b + 21], words[b + 22]],
       parent,
       children: [],
     });
@@ -182,15 +184,17 @@ export function a11yAttributes(nodes) {
   return { attrs, texts };
 }
 
-const STATE = new WeakMap(); // mirror root -> { byId: Map(node id -> element), prefix }
+// mirror root -> { elements: Map(`id:incarnation` -> element), prefix }
+const STATE = new WeakMap();
 let nextMirror = 0;
 
-function elementId(prefix, nodeId) {
-  return `${prefix}${nodeId}`;
+// A later node in the slot `id` is another control, so it never inherits an element.
+function identity(n) {
+  return `${n.id}-${n.incarnation}`;
 }
 
 // Brings the mirror under `rootEl` in line with the frame's tree. An element lives as long as
-// its node id does and is updated in place, so a screen reader keeps its position.
+// its node does and is updated in place, so a screen reader keeps its position.
 //
 // Focus: the canvas (or the hidden IME field while text is typed) keeps the real DOM focus,
 // since key events come from there. `focusOwners` get aria-activedescendant naming the
@@ -200,7 +204,7 @@ export function syncA11yDom(rootEl, frame, onActivateNode, focusOwners = [], doc
   if (!rootEl || !frame.a11y_dirty) return;
   let st = STATE.get(rootEl);
   if (!st) {
-    st = { byId: new Map(), prefix: `hirsel-a11y-${nextMirror++}-` };
+    st = { elements: new Map(), prefix: `hirsel-a11y-${nextMirror++}-` };
     STATE.set(rootEl, st);
     if (!rootEl.id) rootEl.id = `${st.prefix}root`;
   }
@@ -211,21 +215,23 @@ export function syncA11yDom(rootEl, frame, onActivateNode, focusOwners = [], doc
   const els = new Array(nodes.length);
   for (let i = 0; i < nodes.length; i++) {
     const n = nodes[i];
-    let el = st.byId.get(n.id);
-    if (!el || seen.has(n.id)) {
+    const who = identity(n);
+    let el = st.elements.get(who);
+    if (!el || seen.has(who)) {
       el = doc.createElement('div');
-      el.id = elementId(st.prefix, n.id);
+      el.id = st.prefix + who;
       el.style.position = 'absolute';
       el.addEventListener('click', (ev) => {
         const cur = el.hirselNode;
-        if (!cur || !(cur.flags & FLAG.CLICKABLE) || (cur.flags & FLAG.DISABLED)) return;
+        if (!cur || (cur.flags & FLAG.DISABLED)) return;
+        if (!(cur.flags & FLAG.CLICKABLE) && cur.role !== ROLE.TEXT_INPUT) return;
         ev.preventDefault();
         ev.stopPropagation();
-        onActivateNode(cur.x + cur.w * 0.5, cur.y + cur.h * 0.5);
+        onActivateNode(cur);
       });
-      st.byId.set(n.id, el);
+      st.elements.set(who, el);
     }
-    seen.add(n.id);
+    seen.add(who);
     els[i] = el;
     el.hirselNode = n;
 
@@ -274,11 +280,11 @@ export function syncA11yDom(rootEl, frame, onActivateNode, focusOwners = [], doc
   for (let i = 0; i < nodes.length; i++) {
     if (nodes[i].children.length > 0) place(els[i], nodes[i].children.map((c) => els[c]));
   }
-  for (const id of Array.from(st.byId.keys())) {
-    if (!seen.has(id)) st.byId.delete(id);
+  for (const who of Array.from(st.elements.keys())) {
+    if (!seen.has(who)) st.elements.delete(who);
   }
 
-  const focusedEl = st.byId.get(frame.a11y_focused_id);
+  const focusedEl = els[nodes.findIndex((n) => n.id === frame.a11y_focused_id)];
   focusOwners.forEach((owner, k) => {
     if (!owner) return;
     if (k === 0 && owner.getAttribute('aria-owns') !== rootEl.id) {

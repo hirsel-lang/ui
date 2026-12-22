@@ -96,11 +96,11 @@ Each window holds 256 queued records. Hirsel takes up to 128 per batch. If full,
 
 ## Accessibility tree (`ui_core.a11y.pack_wire`)
 
-Each frame a host calls `ui_core.root.sync_a11y`; when `update_count` changed it packs the tree and hands it to the platform. The wire is `root_id`, `focused_id`, a list of `u32` words and a UTF-8 buffer. Nodes are in pre-order, 20 words each (`A11Y_NODE_WORDS`):
+Each frame a host calls `ui_core.root.sync_a11y`; when `update_count` changed it packs the tree and hands it to the platform. The wire is `root_id`, `focused_id`, a list of `u32` words and a UTF-8 buffer. Nodes are in pre-order, 23 words each (`A11Y_NODE_WORDS`):
 
 | Word | Meaning |
 |---|---|
-| `0` | Node id (stable for as long as the node lives) |
+| `0` | Node id: the slot the node is in, which a later node can take |
 | `1` | Role number (below) |
 | `2` | Flags (below) |
 | `3`..`6` | Bounds `x`, `y`, `w`, `h` as `f32` bits, in window points |
@@ -111,6 +111,8 @@ Each frame a host calls `ui_core.root.sync_a11y`; when `update_count` changed it
 | `15` | Level of a tree row or heading, from 1; `0` when not given |
 | `16`, `17` | Position (from 1) and count: a row's row number and the table's row count, a cell's column and the column count, otherwise the item's place in its set. `0` when not given |
 | `18`, `19` | Selection anchor and focus of a text input, as byte offsets into its value |
+| `20` | Incarnation: which node in the slot this is. The id and the incarnation together identify a node for as long as it lives |
+| `21`, `22` | The control's `SemRevision`, low word first; `0` when not given |
 
 Flags (`A11Y_FLAG_*`): `1` focused, `2` disabled, `4` has a checked state, `8` checked, `16` partly checked, `32` can be selected, `64` selected, `128` can be opened, `256` open, `512` toggle button, `1024` pressed, `2048` opens a popup, `4096` modal, `8192` read only, `16384` multi-line text, `32768` has a range, `65536` vertical, `131072` answers a press, `262144` can increment, `524288` can decrement.
 
@@ -118,10 +120,10 @@ Roles (`role_to_u32`): `0` window, `1` group, `2` button, `3` label, `4` text in
 
 - **What is left out**: the core lists only what says something. Hidden subtrees (`SemHidden`), boxes with neither a role nor a name (their children take their place), images and icons without a name, empty text, and the text and pictures inside a control that is read as one thing (`role_is_leaf`: its name is that text). A host adds no pruning of its own; the root is always node 0 with role `0`.
 - **Focus**: `focused_id` is the node assistive technology should treat as focused, and it is the only node with the focused flag. It is the item marked `SemActive` when there is one (the highlighted option of an open list), else the node holding keyboard focus, or the first listed node inside it when that node is itself left out. `0xffffffff` means none.
-- A **press** sends a primary click at the centre of a node's bounds. On macOS, only clickable nodes and text inputs can receive this action. The host checks that the element is enabled, its centre is inside the content and its window has no blocking sheet. Each window owns its own element identities.
-- A clickable popup also implements show-menu. The macOS range actions use tag 34 and `SemAdjust` keys. The root checks the tree version, visibility, modal state, disabled state and range bounds before activating the corresponding action.
+- An **action** goes back as words `0` and `20`..`22` of the node it is for, with a number: `0` press, `1` increment, `2` decrement (`ui_core.root.handle_accessible_action`). It runs the control's own command. No pointer event is made up, and the keyboard focus stays where it is, except that pressing a text input gives it the focus. The root does nothing when the node is gone, another node has its slot, its revision changed, it is disabled or a modal layer covers it. A rebuild that leaves the control as it was, or moves it, does not lose the action.
+- Clickable nodes and text inputs take a press. On macOS a clickable popup also takes show-menu, actions use tag 34 with the number in the sixth word, and a window with a blocking sheet takes none. Increment and decrement run the command of the step button `SemAdjust` names.
 - Tag 35 carries two `u32` UTF-8 byte offsets for a selection or UTF-8 text for a replacement. The native host converts AppKit’s UTF-16 ranges, refusing split surrogate pairs. The root checks focus, tree version, current value and visibility before applying an edit. Read-only fields permit selection only. Active IME compositions block changes.
-- **Hosts**: macOS builds one `NSAccessibilityElement` per node under the view (the root's children attach to the view, since the `NSWindow` is the accessibility window). The web builds one DOM element per node in `web/a11y_dom.js`; the canvas keeps DOM focus and names the focused node with `aria-activedescendant`. Linux stores the encoded tree but has no AT-SPI bridge.
+- **Hosts**: macOS builds one `NSAccessibilityElement` per node under the view (the root's children attach to the view, since the `NSWindow` is the accessibility window). The web builds one DOM element per node in `web/a11y_dom.js`; the canvas keeps DOM focus and names the focused node with `aria-activedescendant`. An element belongs to one node: a later node in the same slot gets a new one. Linux stores the encoded tree but has no AT-SPI bridge.
 
 ## Window commands (`ui_core.window.CMD_*`)
 

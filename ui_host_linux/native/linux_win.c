@@ -134,7 +134,7 @@ static const struct wl_interface xdg_surface_iface;
 static const struct wl_interface xdg_toplevel_iface;
 
 static const struct wl_interface *xdg_wm_base_get_xdg_surface_types[] = {
-    &xdg_surface_iface, &wl_surface_interface
+    &xdg_surface_iface, NULL
 };
 static const struct wl_message xdg_wm_base_requests[] = {
     { "destroy", "", xdg_types_none },
@@ -226,7 +226,7 @@ static const struct wl_interface zxdg_toplevel_decoration_v1_iface = {
 
 static const struct wl_interface wp_fractional_scale_v1_iface;
 static const struct wl_interface *wp_frac_mgr_get_types[] = {
-    &wp_fractional_scale_v1_iface, &wl_surface_interface
+    &wp_fractional_scale_v1_iface, NULL
 };
 static const struct wl_message wp_frac_mgr_requests[] = {
     { "destroy", "", xdg_types_none },
@@ -248,7 +248,7 @@ static const struct wl_interface wp_fractional_scale_v1_iface = {
 // Static wp_cursor_shape_v1 protocol definitions (zero unprefixed globals).
 static const struct wl_interface wp_cursor_shape_device_v1_iface;
 static const struct wl_interface *wp_cursor_mgr_get_ptr_types[] = {
-    &wp_cursor_shape_device_v1_iface, &wl_pointer_interface
+    &wp_cursor_shape_device_v1_iface, NULL
 };
 static const struct wl_message wp_cursor_mgr_requests[] = {
     { "destroy", "", xdg_types_none },
@@ -269,7 +269,7 @@ static const struct wl_interface wp_cursor_shape_device_v1_iface = {
 // Static zwp_text_input_v3 protocol definitions (zero unprefixed globals).
 static const struct wl_interface zwp_text_input_v3_iface;
 static const struct wl_interface *zwp_ti_mgr_get_types[] = {
-    &zwp_text_input_v3_iface, &wl_seat_interface
+    &zwp_text_input_v3_iface, NULL
 };
 static const struct wl_message zwp_ti_mgr_requests[] = {
     { "destroy", "", xdg_types_none },
@@ -288,7 +288,7 @@ static const struct wl_message zwp_ti_requests[] = {
     { "set_cursor_rectangle", "iiii", xdg_types_none },
     { "commit", "", xdg_types_none },
 };
-static const struct wl_interface *zwp_ti_enter_types[] = { &wl_surface_interface };
+static const struct wl_interface *zwp_ti_enter_types[] = { NULL };
 static const struct wl_message zwp_ti_events[] = {
     { "enter", "o", zwp_ti_enter_types },
     { "leave", "o", zwp_ti_enter_types },
@@ -304,9 +304,9 @@ static const struct wl_interface zwp_text_input_v3_iface = {
 // xdg_activation_v1: only `activate` is sent, with the token a notification click carried.
 static const struct wl_interface xdg_activation_token_v1_iface;
 static const struct wl_interface *xdg_activation_get_token_types[] = { &xdg_activation_token_v1_iface };
-static const struct wl_interface *xdg_activation_activate_types[] = { NULL, &wl_surface_interface };
-static const struct wl_interface *xdg_activation_token_serial_types[] = { NULL, &wl_seat_interface };
-static const struct wl_interface *xdg_activation_token_surface_types[] = { &wl_surface_interface };
+static const struct wl_interface *xdg_activation_activate_types[] = { NULL, NULL };
+static const struct wl_interface *xdg_activation_token_serial_types[] = { NULL, NULL };
+static const struct wl_interface *xdg_activation_token_surface_types[] = { NULL };
 static const struct wl_message xdg_activation_requests[] = {
     { "destroy", "", xdg_types_none },
     { "get_activation_token", "n", xdg_activation_get_token_types },
@@ -328,6 +328,19 @@ static const struct wl_message xdg_activation_token_events[] = {
 static const struct wl_interface xdg_activation_token_v1_iface = {
     "xdg_activation_token_v1", 1, 5, xdg_activation_token_requests, 1, xdg_activation_token_events
 };
+
+// libwayland's own interfaces live in its shared library, so their addresses are known only
+// at run time: a static table naming one would need an absolute relocation.
+static void bind_wayland_types(void) {
+    xdg_wm_base_get_xdg_surface_types[1] = &wl_surface_interface;
+    wp_frac_mgr_get_types[1] = &wl_surface_interface;
+    wp_cursor_mgr_get_ptr_types[1] = &wl_pointer_interface;
+    zwp_ti_mgr_get_types[1] = &wl_seat_interface;
+    zwp_ti_enter_types[0] = &wl_surface_interface;
+    xdg_activation_activate_types[1] = &wl_surface_interface;
+    xdg_activation_token_serial_types[1] = &wl_seat_interface;
+    xdg_activation_token_surface_types[0] = &wl_surface_interface;
+}
 #define XDG_ACTIVATION_ACTIVATE 2u
 
 // ============================================================================
@@ -503,14 +516,6 @@ typedef struct {
     SublayerSlot sublayers[MAX_SUBLAYERS];
     uint32_t sublayer_count;
 
-    // Latest packed accessibility tree (hlinw_sync_a11y).
-    uint32_t *a11y_words;
-    uint64_t a11y_word_count;
-    uint8_t *a11y_utf8;
-    uint64_t a11y_utf8_len;
-    uint32_t a11y_root_id;
-    uint32_t a11y_focused_id;
-    uint64_t a11y_seq;
 } LinuxWinState;
 
 static inline uint32_t f32_bits(float v) {
@@ -1272,6 +1277,7 @@ void *hlinw_open(
         }
     }
 
+    bind_wayland_types();
     st->display = wl_display_connect(NULL);
     if (!st->display) {
         close(st->wake_fd);
@@ -1387,8 +1393,6 @@ void hlinw_close(void *win) {
     if (st->xkb_keymap) xkb_keymap_unref(st->xkb_keymap);
     if (st->xkb_ctx) xkb_context_unref(st->xkb_ctx);
     if (st->wake_fd >= 0) close(st->wake_fd);
-    free(st->a11y_words);
-    free(st->a11y_utf8);
     free(st);
 }
 
@@ -1646,51 +1650,6 @@ uint32_t hlinw_sync_sublayers(void *win, const uint32_t *layers_ptr, uint64_t la
         }
     }
     return st->sublayer_count;
-}
-
-// Keeps the latest packed accessibility tree (ui_core.a11y.pack_wire: A11Y_WORDS words per
-// node) for the window. Nothing reads it yet: there is no AT-SPI bridge. Returns the node count.
-#define A11Y_WORDS 20u
-uint32_t hlinw_sync_a11y(
-    void *win,
-    uint32_t root_id,
-    uint32_t focused_id,
-    const uint32_t *nodes_ptr,
-    uint64_t nodes_len,
-    const uint8_t *utf8_ptr,
-    uint64_t utf8_len)
-{
-    LinuxWinState *st = (LinuxWinState *)win;
-    if (!st) return 0u;
-    uint32_t node_count = (uint32_t)(nodes_len / A11Y_WORDS);
-
-    if (nodes_len > 0u && nodes_ptr) {
-        size_t wbytes = (size_t)nodes_len * sizeof(uint32_t);
-        uint32_t *next_w = (uint32_t *)realloc(st->a11y_words, wbytes);
-        if (next_w) {
-            memcpy(next_w, nodes_ptr, wbytes);
-            st->a11y_words = next_w;
-            st->a11y_word_count = nodes_len;
-        }
-    } else {
-        st->a11y_word_count = 0u;
-    }
-
-    if (utf8_len > 0u && utf8_ptr) {
-        uint8_t *next_u = (uint8_t *)realloc(st->a11y_utf8, (size_t)utf8_len);
-        if (next_u) {
-            memcpy(next_u, utf8_ptr, (size_t)utf8_len);
-            st->a11y_utf8 = next_u;
-            st->a11y_utf8_len = utf8_len;
-        }
-    } else {
-        st->a11y_utf8_len = 0u;
-    }
-
-    st->a11y_root_id = root_id;
-    st->a11y_focused_id = focused_id;
-    st->a11y_seq += 1u;
-    return node_count;
 }
 
 // A descriptor the event pump also waits on (-1 for none): data on it ends the wait with an

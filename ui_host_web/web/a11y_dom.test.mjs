@@ -56,6 +56,7 @@ function wire(list, focused = 0xffffffff) {
     [words[b + 9], words[b + 10]] = put(n.value);
     words[b + 11] = n.kids || 0;
     f[b + 12] = n.now || 0; f[b + 13] = n.min || 0; f[b + 14] = n.max || 0;
+    words[b + 20] = n.incarnation || 1; words[b + 21] = n.revision || 0;
     words[b + 15] = n.level || 0; words[b + 16] = n.pos || 0; words[b + 17] = n.count || 0;
   });
   const utf8 = new Uint8Array(off);
@@ -112,10 +113,10 @@ test('the mirror nests, keeps elements across updates and follows focus', () => 
     { id: 1, role: ROLE.WINDOW, kids: 2, rect: [0, 0, 400, 300] },
     { id: 10, role: ROLE.TAB_LIST, label: 'Pages', kids: 2, rect: [20, 30, 200, 24] },
     { id: 11, role: ROLE.TAB, label: 'One', flags: FLAG.SELECTABLE | FLAG.SELECTED | FLAG.CLICKABLE, rect: [20, 30, 100, 24] },
-    { id: 12, role: ROLE.TAB, label: 'Two', flags: FLAG.SELECTABLE | FLAG.CLICKABLE, rect: [120, 30, 100, 24] },
+    { id: 12, role: ROLE.TAB, label: 'Two', incarnation: 3, revision: 9, flags: FLAG.SELECTABLE | FLAG.CLICKABLE, rect: [120, 30, 100, 24] },
     { id: 20, role: ROLE.LABEL, label: 'Hello', rect: [20, 80, 60, 16] },
   ], 11);
-  syncA11yDom(root, first, (x, y) => clicks.push([x, y]), [canvas], doc);
+  syncA11yDom(root, first, (n) => clicks.push([n.id, n.incarnation, n.revision[0]]), [canvas], doc);
   const win = root.children[0];
   const list = win.children[0];
   const [one, two] = list.children;
@@ -128,18 +129,18 @@ test('the mirror nests, keeps elements across updates and follows focus', () => 
   assert.equal(canvas.getAttribute('aria-owns'), root.id);
   assert.equal(canvas.getAttribute('aria-activedescendant'), one.id);
 
-  // A press from assistive technology is a click at the node's centre.
+  // A press from assistive technology names the node it is for.
   two.listeners.click({ preventDefault() {}, stopPropagation() {} });
-  assert.deepEqual(clicks, [[170, 42]]);
+  assert.deepEqual(clicks, [[12, 3, 9]]);
 
   // Selection moves, a tab goes away, the label is no longer clickable: same elements, updated.
   const second = wire([
     { id: 1, role: ROLE.WINDOW, kids: 2, rect: [0, 0, 400, 300] },
     { id: 10, role: ROLE.TAB_LIST, label: 'Pages', kids: 1, rect: [20, 30, 200, 24] },
-    { id: 12, role: ROLE.TAB, label: 'Two', flags: FLAG.SELECTABLE | FLAG.SELECTED, rect: [20, 30, 100, 24] },
+    { id: 12, role: ROLE.TAB, label: 'Two', incarnation: 3, flags: FLAG.SELECTABLE | FLAG.SELECTED, rect: [20, 30, 100, 24] },
     { id: 20, role: ROLE.LABEL, label: 'Bye', rect: [20, 80, 60, 16] },
   ]);
-  syncA11yDom(root, second, (x, y) => clicks.push([x, y]), [canvas], doc);
+  syncA11yDom(root, second, (n) => clicks.push([n.id, n.incarnation, n.revision[0]]), [canvas], doc);
   assert.equal(root.children[0], win);
   assert.deepEqual(win.children[0].children, [two]);
   assert.equal(two.getAttribute('aria-selected'), 'true');
@@ -147,6 +148,14 @@ test('the mirror nests, keeps elements across updates and follows focus', () => 
   assert.equal(canvas.getAttribute('aria-activedescendant'), null);
   two.listeners.click({ preventDefault() {}, stopPropagation() {} });
   assert.equal(clicks.length, 1);
+
+  // Another control takes the slot: a new element, so nothing held for the old one reaches it.
+  syncA11yDom(root, wire([
+    { id: 1, role: ROLE.WINDOW, kids: 1 },
+    { id: 12, role: ROLE.BUTTON, label: 'Delete', incarnation: 4, flags: FLAG.CLICKABLE },
+  ], 12), () => {}, [canvas], doc);
+  assert.notEqual(win.children[0], two);
+  assert.equal(canvas.getAttribute('aria-activedescendant'), win.children[0].id);
 
   // A clean frame changes nothing.
   syncA11yDom(root, { a11y_dirty: false }, () => {}, [canvas], doc);

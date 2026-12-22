@@ -37,6 +37,10 @@ pub fn click[Msg: plain](mut h: TestHarness[Msg], x: f32, y: f32) -> List[Msg] {
         PointerDown(x: x, y: y, button: 0, mods: 0u32, clicks: 1u32),
     )
     ui_core.root.handle_pointer_event(mut h.root, PointerUp(x: x, y: y, button: 0, mods: 0u32))
+    actions_sent(mut h)
+}
+
+fn actions_sent[Msg: plain](mut h: TestHarness[Msg]) -> List[Msg] {
     let sigs = ui_core.root.drain_signals(mut h.root)
     let mut actions: List[Msg] = list.new()
     for s in sigs {
@@ -52,7 +56,7 @@ pub fn click[Msg: plain](mut h: TestHarness[Msg], x: f32, y: f32) -> List[Msg] {
 
 // Semantic Accessibility queries (Playwright/Testing-Library style, backed by ui_core.a11y).
 pub type A11yMatch {
-    node_id: u32,
+    target: ui_core.root.ActionTarget,
     role: ui_core.a11y.A11yRole,
     bounds: ui_core.geom.Rect,
     label: String,
@@ -62,7 +66,7 @@ pub type A11yMatch {
 
 fn clone_a11y_match(n: ui_core.a11y.A11yNode) -> A11yMatch {
     A11yMatch(
-        node_id: n.node_id,
+        target: ui_core.a11y.target(n),
         role: n.role,
         bounds: n.bounds,
         label: string.from(n.label),
@@ -92,11 +96,17 @@ pub fn find_by_label[Msg](mut h: TestHarness[Msg], label: String) -> Option[A11y
     None
 }
 
+// Does what the control does for assistive technology (`ui_core.root.activate`), wherever it
+// is on the screen. `click` is the pointer's way.
+pub fn act[Msg: plain](mut h: TestHarness[Msg], target: ui_core.root.ActionTarget) -> List[Msg] {
+    let _ = ui_core.root.drain_signals(mut h.root)
+    let _ = ui_core.root.activate(mut h.root, target)
+    actions_sent(mut h)
+}
+
 pub fn click_label[Msg: plain](mut h: TestHarness[Msg], label: String) -> List[Msg] {
     if let Some(n) = find_by_label(mut h, label) {
-        let cx = n.bounds.x + n.bounds.w * 0.5
-        let cy = n.bounds.y + n.bounds.h * 0.5
-        return click(mut h, cx, cy)
+        return act(mut h, n.target)
     }
     let empty: List[Msg] = list.new()
     empty
@@ -109,10 +119,7 @@ pub fn click_role[Msg: plain](
 ) -> List[Msg] {
     let matches = find_by_role(mut h, role)
     if index < list.len(matches) {
-        let n = matches[index]
-        let cx = n.bounds.x + n.bounds.w * 0.5
-        let cy = n.bounds.y + n.bounds.h * 0.5
-        return click(mut h, cx, cy)
+        return act(mut h, matches[index].target)
     }
     let empty: List[Msg] = list.new()
     empty

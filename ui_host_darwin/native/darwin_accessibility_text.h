@@ -1,10 +1,6 @@
 // AX uses UTF-16. The retained editor stores UTF-8 byte offsets. Only
 // attributes the renderer has just published are used for translation.
 // Never mutate an accessibility mirror ahead of a successful edit.
-#define AX_TEXT_READ   (1u << 20)
-#define AX_TEXT_SELECT (1u << 21)
-#define AX_TEXT_EDIT   (1u << 22)
-
 static IMP base_set_value, base_set_range;
 
 static uint32_t ax_text_action(SEL selector) {

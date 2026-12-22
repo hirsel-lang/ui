@@ -55,14 +55,20 @@ pub type A11yNode {
     value: String,
     focused: bool,
     disabled: bool,
-    // The node answers a press (a click at its centre).
+    // The node answers a press (`root.activate`).
     clickable: bool,
     multiline: bool,
     // Role-specific state, as the view gave it (style.Sem* ops).
     sem: style.SemStyle,
     sel_anchor: u64,
     sel_focus: u64,
+    // Which occupant of the slot `node_id` this is: an action is for it, not for a later one.
+    incarnation: u32,
     children: List[u32],
+}
+
+pub fn target(n: A11yNode) -> root.ActionTarget noalloc {
+    root.ActionTarget(node: n.node_id, incarnation: n.incarnation, revision: n.sem.revision)
 }
 
 pub type A11yTree {
@@ -320,6 +326,7 @@ fn build_subtree[Msg](
             sem: sem,
             sel_anchor: sel_a,
             sel_focus: sel_f,
+            incarnation: t.links[idx].generation,
             children: take no_kids,
         ),
     )
@@ -464,7 +471,8 @@ pub fn audit(tree: A11yTree) -> List[A11yAuditIssue] {
 //   12: range now  13: range min  14: range max   (f32 bits; meaningful with A11Y_FLAG_RANGE)
 //   15: level      16: position in set (from 1, 0 = not given)   17: set size
 //   18: selection anchor  19: selection focus   (byte offsets into the value of a text input)
-pub const A11Y_NODE_WORDS: u64 = 20
+//   20: incarnation   21, 22: revision, low word first   (they go back with an action)
+pub const A11Y_NODE_WORDS: u64 = 23
 
 pub const A11Y_FLAG_FOCUSED: u32 = 1
 
@@ -502,7 +510,7 @@ pub const A11Y_FLAG_RANGE: u32 = 32768
 
 pub const A11Y_FLAG_VERTICAL: u32 = 65536
 
-// The node answers a press: a click at the centre of its bounds.
+// The node answers a press (`root.activate`).
 pub const A11Y_FLAG_CLICKABLE: u32 = 131072
 
 pub const A11Y_FLAG_INCREMENT: u32 = 262144
@@ -656,6 +664,9 @@ pub fn pack_wire(tree: A11yTree) -> A11yWire {
         let sel_f: u32 = int.narrow(node.sel_focus)
         list.push(mut words, sel_a)
         list.push(mut words, sel_f)
+        list.push(mut words, node.incarnation)
+        list.push(mut words, int.narrow(node.sem.revision & 0xffffffff))
+        list.push(mut words, int.narrow(node.sem.revision >> 32u64))
     }
     let cnt: u32 = int.narrow(n)
     A11yWire(

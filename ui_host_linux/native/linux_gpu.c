@@ -2087,9 +2087,7 @@ void *hling_create(
     uint64_t wl_display_ptr,
     uint64_t wl_surface_ptr,
     uint32_t width,
-    uint32_t height,
-    const uint8_t *vert_spv_ptr, uint64_t vert_spv_len,
-    const uint8_t *frag_spv_ptr, uint64_t frag_spv_len)
+    uint32_t height)
 {
     LinuxGpuState *st = (LinuxGpuState *)calloc(1, sizeof(LinuxGpuState));
     if (!st) return NULL;
@@ -2216,22 +2214,6 @@ void *hling_create(
             PFN_vkGetDeviceQueue pfn_q = (PFN_vkGetDeviceQueue)vkGetDeviceProcAddr(st->device, "vkGetDeviceQueue");
             if (pfn_q) pfn_q(st->device, chosen_qf, 0, &st->queue);
 
-            // Load precompiled SPIR-V shader modules.
-            if (st->pfn_create_shader && vert_spv_len >= 4u && (vert_spv_len % 4u) == 0u) {
-                VkShaderModuleCreateInfo smci = {0};
-                smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-                smci.codeSize = (size_t)vert_spv_len;
-                smci.pCode = (const uint32_t *)vert_spv_ptr;
-                st->pfn_create_shader(st->device, &smci, NULL, &st->vert_mod);
-            }
-            if (st->pfn_create_shader && frag_spv_len >= 4u && (frag_spv_len % 4u) == 0u) {
-                VkShaderModuleCreateInfo smci = {0};
-                smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-                smci.codeSize = (size_t)frag_spv_len;
-                smci.pCode = (const uint32_t *)frag_spv_ptr;
-                st->pfn_create_shader(st->device, &smci, NULL, &st->frag_mod);
-            }
-
             // Descriptor layout: binding 0 = Instance SSBO, binding 1 = OutlineStore SSBO, binding 2 = ImageStore SSBO.
             if (st->pfn_create_dsl && st->pfn_create_dp && st->pfn_alloc_ds && st->pfn_create_pl) {
                 VkDescriptorSetLayoutBinding bindings[3];
@@ -2313,12 +2295,37 @@ void *hling_create(
             if (st->surface != 0) {
                 create_swapchain_resources(st);
             }
-            create_graphics_pipelines(st);
-            create_post_pipelines(st);
         }
     }
 
     return st;
+}
+
+static VkShaderModule load_shader(LinuxGpuState *st, const uint8_t *spv, uint64_t len) {
+    VkShaderModule mod = 0;
+    if (!st->pfn_create_shader || len < 4u || (len % 4u) != 0u) return mod;
+    VkShaderModuleCreateInfo smci = {0};
+    smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    smci.codeSize = (size_t)len;
+    smci.pCode = (const uint32_t *)spv;
+    st->pfn_create_shader(st->device, &smci, NULL, &mod);
+    return mod;
+}
+
+// Builds every pipeline from the caller's SPIR-V. Called once, right after hling_create.
+int32_t hling_load_shaders(
+    void *gpu,
+    const uint8_t *vert_spv_ptr, uint64_t vert_spv_len,
+    const uint8_t *frag_spv_ptr, uint64_t frag_spv_len)
+{
+    LinuxGpuState *st = (LinuxGpuState *)gpu;
+    if (!st) return -1;
+    if (!st->device) return 0;
+    st->vert_mod = load_shader(st, vert_spv_ptr, vert_spv_len);
+    st->frag_mod = load_shader(st, frag_spv_ptr, frag_spv_len);
+    create_graphics_pipelines(st);
+    create_post_pipelines(st);
+    return 0;
 }
 
 void hling_destroy(void *gpu) {
@@ -2514,13 +2521,14 @@ int32_t hling_submit_frame(
 int32_t hling_render_offscreen(
     void *gpu,
     const uint32_t *instances_ptr, uint64_t instances_len,
-    uint32_t width, uint32_t height,
     float scale_factor,
     uint32_t bg_rgba,
     uint8_t *out_rgba_ptr, uint64_t out_rgba_len)
 {
     LinuxGpuState *st = (LinuxGpuState *)gpu;
-    if (!st || width == 0u || height == 0u || !out_rgba_ptr) return -1;
+    if (!st || !out_rgba_ptr) return -1;
+    uint32_t width = st->width;
+    uint32_t height = st->height;
     uint64_t byte_len = (uint64_t)width * (uint64_t)height * 4u;
     if (out_rgba_len < byte_len) return -2;
 

@@ -1548,6 +1548,164 @@ fn release_probe(key: u64, enabled: bool) -> vnode.Element[TestMsg] {
     )
 }
 
+type Request {
+    id: u64,
+    revision: u64,
+    message: u32,
+}
+
+// One approve button per request, then a spare one that keeps the list from being empty. A
+// modal sheet covers them all when `sheet` is on.
+fn approvals(requests: List[Request], sheet: bool) -> vnode.Element[TestMsg] {
+    let mut kids: List[vnode.Element[TestMsg]] = list.new()
+    for r in requests {
+        list.push(
+            mut kids,
+            vnode.button(
+                r.id, "Approve \(r.id)",
+                [W(120.0), H(30.0), SemRevision(r.revision)],
+                [],
+                Clicked(r.message),
+            ),
+        )
+    }
+    if sheet {
+        list.push(
+            mut kids,
+            vnode.popup(
+                90,
+                vnode.spec_popup(AnchorCenter, AnchorCenter, 0.0, 0.0, 100, DismissModal),
+                [],
+                Clicked(99),
+                vnode.col(
+                    [W(60.0), H(20.0)],
+                    [vnode.button(91, "Close", [W(60.0), H(20.0)], [], Clicked(91))],
+                ),
+            ),
+        )
+    }
+    vnode.col([W(300.0), H(200.0)], take kids)
+}
+
+fn approval_root() -> root.RenderRoot[TestMsg] {
+    let mut rr: root.RenderRoot[TestMsg] = root.root_new(300.0, 200.0, 1.0)
+    root.set_view(
+        mut rr,
+        approvals(
+            [Request(id: 7, revision: 1, message: 71), Request(id: 8, revision: 1, message: 81)],
+            false,
+        ),
+    )
+    rr
+}
+
+fn press_row(mut rr: root.RenderRoot[TestMsg], y: f32) {
+    root.handle_pointer_event(mut rr, PointerDown(x: 20.0, y: y, button: 0, mods: 0, clicks: 1))
+}
+
+fn release_row(mut rr: root.RenderRoot[TestMsg], y: f32) -> List[u32] {
+    root.handle_pointer_event(mut rr, PointerUp(x: 20.0, y: y, button: 0, mods: 0))
+    clicked_values(mut rr)
+}
+
+@test
+fn a_release_does_what_the_press_meant_or_nothing() -> Result[(), ()] {
+    // The view refreshes and the rows swap places: the press still means request 7, now in
+    // the second row, and what it meant when it was pressed.
+    let mut rr = approval_root()
+    press_row(mut rr, 10.0)
+    root.set_view(
+        mut rr,
+        approvals(
+            [Request(id: 8, revision: 1, message: 81), Request(id: 7, revision: 1, message: 72)],
+            false,
+        ),
+    )
+    let moved = release_row(mut rr, 40.0)
+    assert(list.len(moved) == 1 && moved[0] == 71)
+    assert(list.len(release_row(mut rr, 40.0)) == 0)
+
+    // The row now under the pointer never takes a press meant for the one it replaced.
+    let mut swapped = approval_root()
+    press_row(mut swapped, 10.0)
+    root.set_view(
+        mut swapped,
+        approvals(
+            [Request(id: 8, revision: 1, message: 81), Request(id: 7, revision: 1, message: 71)],
+            false,
+        ),
+    )
+    assert(list.len(release_row(mut swapped, 10.0)) == 0)
+
+    // A new revision under the pointer, even one that is taken back before the release.
+    let mut revised = approval_root()
+    press_row(mut revised, 10.0)
+    for revision in [2u64, 1u64] {
+        root.set_view(
+            mut revised,
+            approvals([Request(id: 7, revision: revision, message: 71)], false),
+        )
+    }
+    assert(list.len(release_row(mut revised, 10.0)) == 0)
+
+    // Removed and put back: the same key, but not the control that was pressed.
+    let mut returned = approval_root()
+    press_row(mut returned, 10.0)
+    root.set_view(mut returned, approvals([], false))
+    root.set_view(mut returned, approvals([Request(id: 7, revision: 1, message: 71)], false))
+    assert(list.len(release_row(mut returned, 10.0)) == 0)
+    Ok(())
+}
+
+fn target_named(mut rr: root.RenderRoot[TestMsg], name: String) -> root.ActionTarget {
+    let _ = root.sync_a11y(mut rr)
+    for n in rr.a11y.nodes {
+        if n.label == name {
+            return a11y.target(n)
+        }
+    }
+    fail("no \(name)")
+}
+
+@test
+fn a_delayed_assistive_action_reaches_the_control_it_was_for_or_nothing() -> Result[(), ()] {
+    let mut rr = approval_root()
+    let seven = target_named(mut rr, "Approve 7")
+    let eight = target_named(mut rr, "Approve 8")
+    // Rows move and other requests change: request 7 is still request 7.
+    root.set_view(
+        mut rr,
+        approvals(
+            [
+                Request(id: 9, revision: 1, message: 91),
+                Request(id: 8, revision: 2, message: 82),
+                Request(id: 7, revision: 1, message: 71),
+            ],
+            false,
+        ),
+    )
+    assert(root.activate(mut rr, seven) == ActionSent)
+    let sent = clicked_values(mut rr)
+    assert(list.len(sent) == 1 && sent[0] == 71)
+    assert(root.focused_key(rr) == 0)
+    assert(root.activate(mut rr, eight) == ActionStale)
+
+    // Behind a modal sheet the pointer cannot reach it, so neither can anything else.
+    root.set_view(mut rr, approvals([Request(id: 7, revision: 1, message: 71)], true))
+    assert(root.activate(mut rr, seven) == ActionCovered)
+    let close = target_named(mut rr, "Close")
+    assert(root.activate(mut rr, close) == ActionSent)
+    assert(list.len(clicked_values(mut rr)) == 1)
+
+    // A later node in the same slot is not the one that was listed.
+    root.set_view(mut rr, approvals([], false))
+    assert(root.activate(mut rr, seven) == ActionGone)
+    root.set_view(mut rr, approvals([Request(id: 7, revision: 1, message: 71)], false))
+    assert(root.activate(mut rr, seven) == ActionGone)
+    assert(list.len(clicked_values(mut rr)) == 0)
+    Ok(())
+}
+
 @test
 fn tab_reveals_a_wrapped_action_and_shift_tab_returns_to_the_first() -> Result[(), ()] {
     let mut rr: root.RenderRoot[TestMsg] = root.root_new(180.0, 40.0, 1.0)
@@ -1580,7 +1738,7 @@ fn button_only_commits_a_live_press_released_on_the_same_control() -> Result[(),
     let up: root.PointerEvent = PointerUp(x: 100.0, y: 30.0, button: 0, mods: 0)
     root.set_view(mut rr, release_probe(1, true))
     root.handle_pointer_event(mut rr, down)
-    assert(rr.button_armed && rr.pressed_node != arena.NONE_NODE)
+    assert(option.is_some(rr.armed) && rr.pressed_node != arena.NONE_NODE)
     assert(list.len(clicked_values(mut rr)) == 0)
     // Rebuilding and moving from the label to its padding keeps the press.
     root.set_view(mut rr, release_probe(1, true))
@@ -1604,7 +1762,7 @@ fn button_only_commits_a_live_press_released_on_the_same_control() -> Result[(),
     assert(list.len(clicked_values(mut rr)) == 0)
     root.handle_pointer_event(mut rr, down)
     root.set_view(mut rr, release_probe(1, false))
-    assert(!rr.button_armed && !root.focus_key(mut rr, 1))
+    assert(option.is_none(rr.armed) && !root.focus_key(mut rr, 1))
     root.set_view(mut rr, release_probe(1, true))
     root.handle_pointer_event(mut rr, up)
     root.handle_pointer_event(mut rr, down)

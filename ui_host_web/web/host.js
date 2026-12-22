@@ -206,10 +206,8 @@ export async function mountHirselApp({
       lastInstCount = frame.instance_count;
     }
     if (frame.a11y_dirty) {
-      syncA11yDom(a11yRoot, frame, (cx, cy) => {
-        pushEvent({ tag: 'EvPointerMove', values: [cx, cy] });
-        pushEvent({ tag: 'EvPointerDown', values: [cx, cy, 0, 0, 1] });
-        pushEvent({ tag: 'EvPointerUp', values: [cx, cy, 0, 0] });
+      syncA11yDom(a11yRoot, frame, (node) => {
+        pushEvent({ tag: 'EvAccessible', values: [node.id, node.incarnation, ...node.revision, 0] });
       }, [canvas, imeInput]);
     }
 

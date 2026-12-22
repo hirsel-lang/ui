@@ -73,7 +73,7 @@ enum {
     EV_PLATFORM_REPLY = 31, // channel, request, status, binary payload
     EV_PLATFORM_EVENT = 32, // channel, topic, binary payload
     EV_PLATFORM_FRAME = 33, // channel, pixel width and height
-    EV_ACCESSIBILITY_STEP = 34, // node, increment/decrement, tree version low/high
+    EV_ACCESSIBILITY_ACTION = 34, // node, incarnation, revision low/high, action
     EV_ACCESSIBILITY_EDIT = 35, // node, text action, tree version low/high
     EV_NATIVE_TAB = 36, // channel, reverse, layout key low/high
 };
@@ -117,7 +117,7 @@ enum {
 typedef struct { uint64_t location; uint64_t length; } NSRange;
 
 // ui_core.a11y.pack_wire: A11Y_NODE_WORDS words per node.
-#define A11Y_WORDS 20u
+#define A11Y_WORDS 23u
 #define A11Y_MAX 1024u
 #define A11Y_NONE 0xffffffffu
 #define A11Y_TOP 0xfffffffeu // stack marker: children attach directly to the view
@@ -226,6 +226,7 @@ typedef struct DarwinWinState {
     // across syncs by node id so assistive clients see stable elements.
     id a11y_elems[A11Y_MAX];
     uint32_t a11y_ids[A11Y_MAX];
+    uint32_t a11y_targets[A11Y_MAX][3]; // incarnation, revision low and high
     uint32_t a11y_actions[A11Y_MAX];
     uint64_t a11y_version;
     CGRect a11y_rects[A11Y_MAX]; // node bounds in view points, for frames and for presses
@@ -2033,6 +2034,10 @@ static float a11y_f32(uint32_t bits) {
 #define A11Y_CLICKABLE  (1u << 17)
 #define A11Y_INCREMENT  (1u << 18)
 #define A11Y_DECREMENT  (1u << 19)
+// What a text input also answers, past the wire flags.
+#define AX_TEXT_READ   (1u << 20)
+#define AX_TEXT_SELECT (1u << 21)
+#define AX_TEXT_EDIT   (1u << 22)
 
 // ui_core.a11y.role_to_u32.
 enum {
@@ -2163,31 +2168,20 @@ static BOOL a11y_activate(id self, uint32_t action, BOOL perform) {
         for (uint32_t k = 0; k < st->a11y_count; k++) {
             if (st->a11y_elems[k] != self) continue;
             if (!(st->a11y_actions[k] & action) || !SEND0(BOOL, self, "isAccessibilityEnabled")) return 0;
-            CGRect r = st->a11y_rects[k];
-            double cx = r.origin.x + r.size.width * 0.5, cy = r.origin.y + r.size.height * 0.5;
-            if (!(r.size.width > 0 && r.size.height > 0 &&
-                  cx >= 0 && cx < st->width && cy >= 0 && cy < st->height)) return 0;
-            if (native_hit(st, (CGPoint){cx, cy})) return 0;
             if (!perform) return 1;
-            if (action == A11Y_INCREMENT || action == A11Y_DECREMENT) {
-                push_event(st, EV_ACCESSIBILITY_STEP, st->a11y_ids[k], action == A11Y_INCREMENT ? 1 : 2,
-                           (uint32_t)st->a11y_version, (uint32_t)(st->a11y_version >> 32));
-                if (g_waiting) notify_wake();
-                return 1;
-            }
-            // Match a physical click outside a native child. Release its field
+            // A text field takes the keyboard. Release a native child's field
             // editor before the next key or paste can reach the old responder.
-            if (focused_plugin(st)) {
+            if ((st->a11y_actions[k] & AX_TEXT_READ) && focused_plugin(st)) {
                 if (!SEND1(BOOL, st->window, "makeFirstResponder:", id, st->view)) return 0;
                 sync_native_focus(st);
             }
-            // Press and Show Menu use the control's ordinary click.
-            uint32_t x = f32_bits((float)cx), y = f32_bits((float)cy);
-            push_event(st, EV_POINTER_MOVE, x, y, 0, 0);
-            push_event(st, EV_POINTER_DOWN, x, y, 0, 1u << 8);
-            push_event(st, EV_POINTER_UP, x, y, 0, 0);
-            // An idle pump is asleep in its event wait; hand it the click now.
-            if (g_on_fiber && g_dispatching == 0 && g_waiting) notify_wake();
+            // Press and Show Menu are the same command.
+            uint32_t command = action == A11Y_INCREMENT ? 1u : action == A11Y_DECREMENT ? 2u : 0u;
+            const uint32_t *target = st->a11y_targets[k];
+            if (!push_event(st, EV_ACCESSIBILITY_ACTION, st->a11y_ids[k], target[0], target[1], target[2])) return 0;
+            st->ring[ring_slot(st, st->ring_count - 1) * EV_WORDS + 5] = command;
+            // An idle pump is asleep in its event wait; hand it the action now.
+            if (g_waiting) notify_wake();
             return 1;
         }
     }
@@ -2254,6 +2248,7 @@ uint32_t hdarw_sync_a11y(
 
     static id elems[A11Y_MAX];
     static uint32_t ids[A11Y_MAX];
+    static uint32_t targets[A11Y_MAX][3];
     static uint32_t actions[A11Y_MAX];
     static uint8_t changed[A11Y_MAX];
     static CGRect rects[A11Y_MAX];
@@ -2306,7 +2301,7 @@ uint32_t hdarw_sync_a11y(
         // Keep the element this node had, so its identity survives the update.
         id el = NULL;
         for (uint32_t k = 0; k < st->a11y_count; k++) {
-            if (st->a11y_ids[k] == node_id && st->a11y_elems[k]) {
+            if (st->a11y_ids[k] == node_id && st->a11y_targets[k][0] == w[20] && st->a11y_elems[k]) {
                 el = st->a11y_elems[k];
                 st->a11y_elems[k] = NULL;
                 break;
@@ -2317,6 +2312,7 @@ uint32_t hdarw_sync_a11y(
         count += 1u;
         elems[idx] = el;
         ids[idx] = node_id;
+        memcpy(targets[idx], w + 20, sizeof targets[idx]);
         actions[idx] = (flags & A11Y_CLICKABLE) || role == AR_TEXT_INPUT ? A11Y_CLICKABLE : 0;
         if (flags & A11Y_CLICKABLE) actions[idx] |= flags & A11Y_POPUP;
         if ((flags & (A11Y_RANGE | A11Y_READ_ONLY)) == A11Y_RANGE)
@@ -2344,9 +2340,8 @@ uint32_t hdarw_sync_a11y(
         MSG1(void, el, sel_registerName("setAccessibilityRole:"), id, a11y_cstring(a11y_role_name(role, flags)));
         MSG1(void, el, sel_registerName("setAccessibilitySubrole:"), id, subrole ? a11y_cstring(subrole) : NULL);
 
-        // An element is reused for as long as its node id lives, and a node id can come back
-        // as a different kind of node: every attribute is set each time, to its value or to
-        // nothing.
+        // An element is reused for as long as its node lives: every attribute is set each
+        // time, to its value or to nothing.
         //
         // A title too would make VoiceOver read a control's name twice, so the name is the
         // label only; static text is read from its value.
@@ -2473,6 +2468,7 @@ uint32_t hdarw_sync_a11y(
     for (uint32_t i = 0; i < count; i++) {
         st->a11y_elems[i] = elems[i];
         st->a11y_ids[i] = ids[i];
+        memcpy(st->a11y_targets[i], targets[i], sizeof targets[i]);
         st->a11y_actions[i] = actions[i];
         st->a11y_rects[i] = rects[i];
     }
