@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Builds the FFI-3 archives of ui_host_darwin with the toolchain's Darwin foreign kit
-# (pinned clang + pinned Zig Darwin headers; no Xcode SDK is read) and pins them in hirsel.hdata.
+# Builds the FFI-3 archives of ui_host_darwin with a pinned Zig
+# (its clang and Darwin headers; no Xcode SDK is read) and pins them in hirsel.hdata.
 HIRSEL="${HIRSEL:-hirsel}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TRIPLE="aarch64-apple-darwin"
@@ -11,7 +11,7 @@ mkdir -p "$OUT_DIR"
 
 # shellcheck source=ui_host_darwin/native/setup-kit.sh
 . "$ROOT/native/setup-kit.sh"
-: "${stage:?}" "${darwin_kit:?}"
+: "${stage:?}"
 
 parts=(win storage images restore controls video html maps viewer pdf external auth bundle preferences text gpu document folder foundation)
 
@@ -37,8 +37,8 @@ cflags=(-std=c11 -O2 -fPIC -Wall -Wextra -Wno-unterminated-string-initialization
 
 for part in "${parts[@]}"; do
     echo "== Compiling darwin_$part.c -> libhirsel_darwin_$part.a =="
-    "$darwin_kit/darwin-cc" "${cflags[@]}" -fblocks -I"$ROOT/native" -c "$ROOT/native/darwin_$part.c" -o "$stage/darwin_$part.o"
-    "$darwin_kit/foreign-archive.sh" --native "$stage/libhirsel_darwin_$part.a" "$stage/darwin_$part.o"
+    darwin_cc "${cflags[@]}" -fblocks -I"$ROOT/native" -c "$ROOT/native/darwin_$part.c" -o "$stage/darwin_$part.o"
+    darwin_ar "$stage/libhirsel_darwin_$part.a" "$stage/darwin_$part.o"
 done
 
 # Some Xcode installs include the driver but omit the optional Metal

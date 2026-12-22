@@ -46,12 +46,12 @@ A box takes the pointer over its whole area even when it paints nothing. `NoPoin
 
 ## Which compiler to use
 
-Every package here needs Hirsel 0.6.0, whose toolchain is written in Hirsel and which has no release yet. Hirsel 0.5.2-pre refuses them. Until 0.6.0 is out, use the compiler seed CI pins, [bootstrap-c5906299](https://github.com/hirsel-lang/hirsel/releases/tag/bootstrap-c5906299). Unpack it, put its directory first on `PATH` and export `HIRSEL="$(command -v hirsel)"` for the build scripts. What was seen to work on 2026-12-22, with the seed before it (`bootstrap-53d77cb7`):
+Every package here needs Hirsel 0.6.0, whose toolchain is written in Hirsel and which has no release yet. Hirsel 0.5.2-pre refuses them. Until 0.6.0 is out, use the compiler seed CI pins, [bootstrap-f4c046c5](https://github.com/hirsel-lang/hirsel/releases/tag/bootstrap-f4c046c5). The card field store needs it or a later one, because the assets package it uses reads a file's inode. Unpack the seed, put its directory first on `PATH` and export `HIRSEL="$(command -v hirsel)"` for the build scripts. What was seen to work with it on 2026-12-22:
 
 | Target | State |
 | --- | --- |
-| Linux x86-64 | Checks, the native archives, release builds, windows, the GPU work and all tests. |
-| Web | `hirsel sdk ts` refuses packages with Compute exports ("standalone hirsel does not build yet"), and all three web examples have them. A compiler built from Hirsel main at `e09c93aa9e` builds all three, and they run in Chrome with WebGPU and with WebGL2. A `build.sh` that stops leaves the last `dist/` in place. |
-| macOS | The scroll tests of `ui_core` pass, and nothing else was tried. No app links: `hirsel build` refuses every archive that declares an Apple system library ("which is not a Linux system library"). The seed also has no link recipe, which [Pyra](macos-apps.md) needs. |
+| Linux x86-64 | Checks, release builds, the GPU work and all tests. |
+| Web | All three web examples build, and they run in Chrome with WebGPU and with WebGL2. A `build.sh` that stops leaves the last `dist/` in place. |
+| macOS | On a macOS 27.3 virtual machine, every test that is not for Linux only passes, all the apps build, and the reference scenes match on Metal. [Pyra](macos-apps.md) does not install and the Swift services do not build ([why](macos-verification.md#automated-checks)). |
 
 A `--workspace` test run stops at the first package without an archive for your system, so CI goes through the packages one at a time, as in `hirsel test ui_core --all`.

@@ -90,7 +90,7 @@ def bindings(slug: str, title: str, plugins: list) -> dict:
     name: "local/{slug}",
     version: "0.1.0",
     min_hirsel: "0.6.0",
-    charge: WorkspaceCharge,
+    charge: ChargeV1,
     sources: [
         ("main.hirsel", "main"),
         ("plugins.hirsel", "plugins"),
@@ -279,7 +279,7 @@ def create(installation: Installation, args):
         for pkg in PACKAGES:
             shutil.copytree(sdk / pkg, root / "vendor" / pkg)
         members = ["app", *["vendor/" + p for p in PACKAGES]]
-        workspace = f"pkg_v1.Workspace(\n    members: {json.dumps(members)},\n    charge: Some(ChargeV1),\n)\n"
+        workspace = f"pkg_v1.Workspace(\n    members: {json.dumps(members)},\n)\n"
         atomic(root / "hirsel.hdata", workspace.encode())
         atomic(root / "pyra.toml", manifest.encode())
         atomic(root / ".gitignore", b"/target/\n.DS_Store\n")

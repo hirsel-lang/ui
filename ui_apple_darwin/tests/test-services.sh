@@ -53,13 +53,12 @@ cd "$stage/work"
 cat >hirsel.hdata <<'HDATA'
 pkg_v1.Workspace(
     members: ["ui_text", "ui_edit", "ui_core", "ui_host_darwin", "ui_apple_darwin", "consumer"],
-    charge: Some(ChargeV1),
 )
 HDATA
 cp ui_apple_darwin/tests/consumer.hirsel consumer/main.hirsel
 cat >consumer/hirsel.hdata <<'HDATA'
 pkg_v1.Package(
-    name: "local/apple_test", version: "0.1.0", min_hirsel: "0.6.0", charge: WorkspaceCharge,
+    name: "local/apple_test", version: "0.1.0", min_hirsel: "0.6.0", charge: ChargeV1,
     sources: [("main.hirsel", "main")],
     dependencies: [
         ("ui_core", Path(package: "hirsel.ai/ui_core", major: 0, path: "../ui_core", authority: [])),
@@ -109,6 +108,7 @@ url_schemes = ["com.googleusercontent.apps.123-fixture"]
 fi
 
 # Gracefully missing without the app host.
+"$HIRSEL" lock .
 "$HIRSEL" build consumer -o plain
 if [ "${HIRSEL_TEST_NO_METAL:-0}" != 1 ]; then ./plain; fi
 app="target/bundle/macos/Swift Fixture.app"

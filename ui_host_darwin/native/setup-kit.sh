@@ -1,21 +1,20 @@
 # shellcheck shell=bash
-# Sourced by the archive build and the isolated native test.
-# Sets darwin_kit and creates a fresh stage directory for the caller.
-HIRSEL_BIN="$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$(command -v "$HIRSEL")")"
-darwin_kit="${HIRSEL_DARWIN_KIT:-$(dirname "$HIRSEL_BIN")/libexec/hirsel/darwin-foreign}"
-# A compiler outside an installation ships no kit; the standalone installation's kit carries the same pins.
-if [ ! -x "$darwin_kit/darwin-cc" ] && [ -x "$HOME/.hirsel/current/libexec/hirsel/darwin-foreign/darwin-cc" ]; then
-    darwin_kit="$HOME/.hirsel/current/libexec/hirsel/darwin-foreign"
-fi
-if [ ! -x "$darwin_kit/darwin-cc" ]; then
-    echo "no Darwin foreign kit at $darwin_kit; set HIRSEL_DARWIN_KIT" >&2
+# Sourced by the archive builds and the isolated native tests.
+# Hirsel ships no C toolchain. Zig carries clang and Darwin headers, so one pinned
+# release gives the same archive bytes on Linux and macOS without an Xcode SDK.
+# Defines darwin_cc and darwin_ar and creates a fresh stage directory for the caller.
+ZIG="${ZIG:-zig}"
+zig_version=0.16.0
+if [ "$("$ZIG" version 2>/dev/null)" != "$zig_version" ]; then
+    echo "Building Darwin archives needs Zig $zig_version on PATH, or its path in ZIG" >&2
     exit 1
 fi
-# The kit downloads its pinned compiler and headers here once and reuses them.
-SCRATCH="${HIRSEL_DARWIN_SCRATCH:-$HOME/.cache/hirsel-darwin-kit}"
-mkdir -p "$SCRATCH"
-. "$darwin_kit/foreign-env.sh"
-stage=""
-darwin_setup "$SCRATCH"
-: "${stage:?Darwin kit did not create its staging directory}"
-trap 'rm -rf "$stage"' EXIT
+darwin_cc() {
+    "$ZIG" cc -target aarch64-macos.26.0 -D_FORTIFY_SOURCE=0 -fstack-protector \
+        -fno-sanitize=undefined -fno-ident -fno-autolink -g0 "$@"
+}
+darwin_ar() { # archive object...
+    ZERO_AR_DATE=1 "$ZIG" ar --format=darwin rcsD "$@"
+}
+stage="$(mktemp -d "${TMPDIR:-/tmp}/hirsel-darwin.XXXXXX")"
+trap 'rm -rf "${stage:?}"' EXIT

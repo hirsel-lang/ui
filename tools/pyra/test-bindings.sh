@@ -15,12 +15,11 @@ cd "$work"
 cat >hirsel.hdata <<'HDATA'
 pkg_v1.Workspace(
     members: ["ui_text", "ui_edit", "ui_core", "ui_host_darwin", "probe"],
-    charge: Some(ChargeV1),
 )
 HDATA
 cat >probe/hirsel.hdata <<'HDATA'
 pkg_v1.Package(
-    name: "local/probe", version: "0.1.0", min_hirsel: "0.6.0", charge: WorkspaceCharge,
+    name: "local/probe", version: "0.1.0", min_hirsel: "0.6.0", charge: ChargeV1,
     sources: [("main.hirsel", "main"), ("probe_api.hirsel", "probe_api"), ("fixture.hirsel", "fixture")],
     foreign: Some([
         ("fixture", Native(symbols: "probe_", thread: Some(Any), archives: [
@@ -66,12 +65,13 @@ grep -q 'out of date' invalid.log
 (
     # shellcheck source=ui_host_darwin/native/setup-kit.sh
     . "$root/ui_host_darwin/native/setup-kit.sh"
-    : "${stage:?}" "${darwin_kit:?}"
+    : "${stage:?}"
+    "$HIRSEL" lock .
     "$HIRSEL" inspect probe --foreign-header local/probe@0/fixture >"$stage/probe_abi.h"
-    "$darwin_kit/darwin-cc" -std=c11 -O2 -Wall -Wextra -Werror -Wno-unterminated-string-initialization \
+    darwin_cc -std=c11 -O2 -Wall -Wextra -Werror -Wno-unterminated-string-initialization \
         -fPIC -I"$stage" -I"$work/ui_host_darwin/native" -I"$work/probe/native" \
         -c probe/probe.c -o "$stage/probe.o"
-    "$darwin_kit/foreign-archive.sh" --native "$stage/libprobe.a" "$stage/probe.o"
+    darwin_ar "$stage/libprobe.a" "$stage/probe.o"
     cp "$stage/libprobe.a" probe/libprobe.a
     digest=$(shasum -a 256 probe/libprobe.a | cut -d' ' -f1)
     sed -E -i '' "s/0{64}/$digest/" probe/hirsel.hdata

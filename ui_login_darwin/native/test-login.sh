@@ -21,12 +21,11 @@ mkdir "$stage/client"
 cat >"$stage/hirsel.hdata" <<'HDATA'
 pkg_v1.Workspace(
     members: ["ui_text", "ui_edit", "ui_core", "ui_host_darwin", "ui_login_darwin", "client"],
-    charge: Some(ChargeV1),
 )
 HDATA
 cat >"$stage/client/hirsel.hdata" <<'HDATA'
 pkg_v1.Package(
-    name: "local/login_test", version: "0.1.0", min_hirsel: "0.6.0", charge: WorkspaceCharge,
+    name: "local/login_test", version: "0.1.0", min_hirsel: "0.6.0", charge: ChargeV1,
     sources: [("main.hirsel", "main")],
     dependencies: [
         ("mac", Path(package: "hirsel.ai/ui_host_darwin", major: 0, path: "../ui_host_darwin", authority: [Foreign])),
@@ -60,5 +59,6 @@ pub fn main(
     Ok(())
 }
 HIRSEL
+(cd "$stage" && "$compiler" lock .)
 tools/pyra/macos-host build "$stage/client" -o "$stage/consumer"
 if [ "${HIRSEL_TEST_NO_METAL:-0}" != 1 ]; then "$stage/consumer"; fi
