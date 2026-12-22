@@ -53,7 +53,13 @@ fn vs_main(
     @builtin(vertex_index) vid: u32,
     @builtin(instance_index) iid: u32,
 ) -> VsOut {
-    let inst = insts[iid];
+    // The instance in window coordinates: it stands in the space its params name (`Space` in
+    // ui_core/scene.hirsel), whose own record says how far that is moved.
+    var inst = insts[iid];
+    if (inst.params.w != 0u) {
+        let shift = insts[inst.params.w - 1u].rect;
+        inst.rect = inst.rect + vec4<f32>(shift.xy, 0.0, 0.0);
+    }
     let is_opaque = (inst.aux.z & 1u) != 0u;
     var out: VsOut;
     if ((g.opaque_pass != 0u) != is_opaque) {
@@ -576,10 +582,13 @@ fn shade(inst: Instance, inst_id: u32, p: vec2<f32>) -> vec4<f32> {
     return vec4<f32>(0.0);
 }
 
-// Coverage of the instance's clip at p: 1 inside a square clip, and the rounded-box SDF of
-// the clip rect with the corner radii packed in aux.z (see ui_core/scene.hirsel) otherwise.
-fn clip_coverage(inst: Instance, p: vec2<f32>) -> f32 {
-    let flags = inst.aux.z;
+fn outside(clip: vec4<f32>, p: vec2<f32>) -> bool {
+    return p.x < clip.x || p.y < clip.y || p.x > clip.z || p.y > clip.w;
+}
+
+// Coverage of a clip at p: 1 inside a square one, and the rounded-box SDF of its rect with the
+// corner radii packed in its flags word (see ui_core/scene.hirsel) otherwise.
+fn clip_coverage(clip: vec4<f32>, flags: u32, p: vec2<f32>) -> f32 {
     if ((flags & 0xFFFFFFF0u) == 0u) { return 1.0; }
     let radii = vec4<f32>(
         f32((flags >> 4u) & 127u),
@@ -587,24 +596,36 @@ fn clip_coverage(inst: Instance, p: vec2<f32>) -> f32 {
         f32((flags >> 18u) & 127u),
         f32((flags >> 25u) & 127u),
     ) * 0.5;
-    let half_sz = (inst.clip.zw - inst.clip.xy) * 0.5;
-    let d = rounded_box_sdf(p - inst.clip.xy - half_sz, half_sz, radii);
+    let half_sz = (clip.zw - clip.xy) * 0.5;
+    let d = rounded_box_sdf(p - clip.xy - half_sz, half_sz, radii);
     return clamp(0.5 - d * g.scale_factor, 0.0, 1.0);
 }
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    let inst = insts[in.inst_id];
+    var inst = insts[in.inst_id];
     let p = in.local_pos;
-    if (p.x < inst.clip.x || p.y < inst.clip.y || p.x > inst.clip.z || p.y > inst.clip.w) {
-        discard;
+    let kind = inst.params.y;
+    var cov = 1.0;
+    if (inst.params.w != 0u) {
+        let space = inst.params.w - 1u;
+        let shift = insts[space].rect.xyxy;
+        let shown = insts[space].clip;
+        inst.rect = inst.rect + vec4<f32>(shift.xy, 0.0, 0.0);
+        inst.clip = inst.clip + shift;
+        if (kind == KIND_SHADOW || kind == KIND_INSET_SHADOW || kind == KIND_SEGMENT) {
+            inst.uv = inst.uv + shift;
+        }
+        if (outside(shown, p)) { discard; }
+        cov = clip_coverage(shown, insts[space].aux.z, p);
     }
+    if (outside(inst.clip, p)) { discard; }
+    cov = cov * clip_coverage(inst.clip, inst.aux.z, p);
     if (g.opaque_pass != 0u) {
         return inst.fill;
     }
-    let kind = inst.params.y;
     if (kind == KIND_LAYER || kind == KIND_LAYER_END || kind == KIND_FIELD_DATA) {
         discard;
     }
-    return shade(inst, in.inst_id, p) * clip_coverage(inst, p);
+    return shade(inst, in.inst_id, p) * cov;
 }

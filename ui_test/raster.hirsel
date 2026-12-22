@@ -548,8 +548,13 @@ pub fn render_scene_with_images(
 
     for ii in 0 .. n_inst {
         let base = ii * ui_core.scene.INSTANCE_WORDS
-        let rx = float.from_bits32(sc.words[base])
-        let ry = float.from_bits32(sc.words[base + 1])
+        let space = ui_core.scene.scene_space_of(sc.words, ii)
+        let (mx, my) = match space {
+            Some((x, y, _)) => (x, y),
+            None => (0.0f32, 0.0f32),
+        }
+        let rx = float.from_bits32(sc.words[base]) + mx
+        let ry = float.from_bits32(sc.words[base + 1]) + my
         let rw = float.from_bits32(sc.words[base + 2])
         let rh = float.from_bits32(sc.words[base + 3])
         let rtl = float.from_bits32(sc.words[base + 4])
@@ -567,14 +572,23 @@ pub fn render_scene_with_images(
         let border_w = float.from_bits32(sc.words[base + 16])
         let kind = sc.words[base + 17]
         let sigma = float.from_bits32(sc.words[base + 18])
-        let u0 = float.from_bits32(sc.words[base + 20])
-        let v0 = float.from_bits32(sc.words[base + 21])
-        let u1 = float.from_bits32(sc.words[base + 22])
-        let v1 = float.from_bits32(sc.words[base + 23])
-        let cx0 = float.from_bits32(sc.words[base + 24])
-        let cy0 = float.from_bits32(sc.words[base + 25])
-        let cx1 = float.from_bits32(sc.words[base + 26])
-        let cy1 = float.from_bits32(sc.words[base + 27])
+        // The uv of these is a place, which moves with the rect.
+        let placed = kind == ui_core.scene.KIND_SHADOW
+            || kind == ui_core.scene.KIND_INSET_SHADOW
+            || kind == ui_core.scene.KIND_SEGMENT
+        let (px, py) = if placed {
+            (mx, my)
+        } else {
+            (0.0f32, 0.0f32)
+        }
+        let u0 = float.from_bits32(sc.words[base + 20]) + px
+        let v0 = float.from_bits32(sc.words[base + 21]) + py
+        let u1 = float.from_bits32(sc.words[base + 22]) + px
+        let v1 = float.from_bits32(sc.words[base + 23]) + py
+        let cx0 = float.from_bits32(sc.words[base + 24]) + mx
+        let cy0 = float.from_bits32(sc.words[base + 25]) + my
+        let cx1 = float.from_bits32(sc.words[base + 26]) + mx
+        let cy1 = float.from_bits32(sc.words[base + 27]) + my
         let aux0 = sc.words[base + 28]
         let aux1 = sc.words[base + 29]
         let flags = sc.words[base + 30]
@@ -594,10 +608,17 @@ pub fn render_scene_with_images(
             continue
         }
 
-        let x0 = std.float.max_f32(rx, cx0) * scale
-        let y0 = std.float.max_f32(ry, cy0) * scale
-        let x1 = std.float.min_f32(rx + rw, cx1) * scale
-        let y1 = std.float.min_f32(ry + rh, cy1) * scale
+        let mut shown = ui_core.geom.rect_intersect(
+            ui_core.geom.rect(rx, ry, rw, rh),
+            ui_core.geom.rect(cx0, cy0, cx1 - cx0, cy1 - cy0),
+        )
+        if let Some((_, _, c)) = space {
+            shown = ui_core.geom.rect_intersect(shown, c.rect)
+        }
+        let x0 = shown.x * scale
+        let y0 = shown.y * scale
+        let x1 = (shown.x + shown.w) * scale
+        let y1 = (shown.y + shown.h) * scale
         if float.ge(x0, x1) || float.ge(y0, y1) {
             continue
         }
@@ -618,6 +639,16 @@ pub fn render_scene_with_images(
         let chy = (cy1 - cy0) * 0.5
         let cmx = cx0 + chx
         let cmy = cy0 + chy
+
+        // The corners of the space it is in, when they are round.
+        let round_space = match space {
+            Some((_, _, c)) => if ui_core.geom.corners_square(c.radii) {
+                None
+            } else {
+                Some(c)
+            },
+            None => None,
+        }
 
         if kind == ui_core.scene.KIND_BACKDROP_BLUR {
             apply_backdrop_blur(
@@ -824,6 +855,26 @@ pub fn render_scene_with_images(
                     sg = sg * ccov
                     sb = sb * ccov
                     sa = sa * ccov
+                }
+
+                if let Some(c) = round_space {
+                    let scx = c.rect.w * 0.5
+                    let scy = c.rect.h * 0.5
+                    let sd = rounded_box_sdf(
+                        lx - c.rect.x - scx,
+                        ly - c.rect.y - scy,
+                        scx,
+                        scy,
+                        c.radii.tl,
+                        c.radii.tr,
+                        c.radii.br,
+                        c.radii.bl,
+                    )
+                    let scov = std.float.clamp(0.5f32 - sd * scale, 0.0f32, 1.0f32)
+                    sr = sr * scov
+                    sg = sg * scov
+                    sb = sb * scov
+                    sa = sa * scov
                 }
 
                 if float.gt(sa, 1.0e-4f32) {

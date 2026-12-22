@@ -43,6 +43,9 @@ void main() {
     return;
   }
   vec4 rect = uintBitsToFloat(rect_u);
+  // It stands in the space its params name (Space in ui_core/scene.hirsel).
+  uint space = load_inst_vec(iid, 4u).w;
+  if (space != 0u) rect.xy += uintBitsToFloat(load_inst_vec(space - 1u, 0u)).xy;
   vec2 corner = vec2(float(gl_VertexID & 1), float((gl_VertexID >> 1) & 1));
   vec2 pos = rect.xy + corner * rect.zw;
   vec2 ndc = vec2(
@@ -519,8 +522,12 @@ vec4 shade(uint iid, vec4 rect, vec4 radii, vec4 fill, vec4 border, uvec4 params
   return vec4(0.0);
 }
 
-// Coverage of the instance's clip at p: 1 inside a square clip, and the rounded-box SDF of
-// the clip rect with the corner radii packed in aux.z (see ui_core/scene.hirsel) otherwise.
+bool outside(vec4 clip, vec2 p) {
+  return p.x < clip.x || p.y < clip.y || p.x > clip.z || p.y > clip.w;
+}
+
+// Coverage of a clip at p: 1 inside a square one, and the rounded-box SDF of its rect with the
+// corner radii packed in its flags word (see ui_core/scene.hirsel) otherwise.
 float clip_coverage(vec4 clip, uint flags, vec2 p) {
   if ((flags & 0xFFFFFFF0u) == 0u) return 1.0;
   vec4 radii = vec4(
@@ -546,15 +553,26 @@ void main() {
   uvec4 aux = load_inst_vec(iid, 7u);
 
   vec2 p = v_local_pos;
-  if (p.x < clip.x || p.y < clip.y || p.x > clip.z || p.y > clip.w) discard;
+  uint kind = params.y;
+  float cov = 1.0;
+  if (params.w != 0u) {
+    vec4 shift = uintBitsToFloat(load_inst_vec(params.w - 1u, 0u)).xyxy;
+    vec4 shown = uintBitsToFloat(load_inst_vec(params.w - 1u, 6u));
+    rect.xy += shift.xy;
+    clip += shift;
+    if (kind == KIND_SHADOW || kind == KIND_INSET_SHADOW || kind == KIND_SEGMENT) uv += shift;
+    if (outside(shown, p)) discard;
+    cov = clip_coverage(shown, load_inst_vec(params.w - 1u, 7u).z, p);
+  }
+  if (outside(clip, p)) discard;
+  cov *= clip_coverage(clip, aux.z, p);
   if (u_opaque_pass != 0) {
     out_color = fill;
     return;
   }
-  uint kind = params.y;
   // Layers and backdrop blur are the post passes' work (POST_FS_SRC); field data is never drawn.
   if (kind == KIND_LAYER || kind == KIND_LAYER_END || kind == KIND_BACKDROP_BLUR || kind == KIND_FIELD_DATA) discard;
-  out_color = shade(iid, rect, radii, fill, border, params, uv, aux, p) * clip_coverage(clip, aux.z, p);
+  out_color = shade(iid, rect, radii, fill, border, params, uv, aux, p) * cov;
 }
 `;
 

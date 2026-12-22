@@ -39,12 +39,16 @@ pub const KIND_FIELD_DATA: u32 = 13
 // with the angles in turns clockwise from 12 o'clock, half its thickness in border_w.
 pub const KIND_ARC: u32 = 14
 
+// Draws nothing: where the records that name it stand. See `Space`.
+pub const KIND_SPACE: u32 = 15
+
 // Instance word offsets (8 x vec4 = 32 x u32 = 128 bytes):
 //  0..4 : rect     [x, y, w, h] (f32)
 //  4..8 : radii    [tl, tr, br, bl] (f32; negative encodes continuous squircle)
 //  8..12: fill     [r, g, b, a] premultiplied (f32)
 // 12..16: border   [r, g, b, a] premultiplied (f32) OR bottom gradient color / glyph y_min,y_max
-// 16..20: params   [border_w_f32, kind_u32, sigma_or_em_per_px_f32, 0]
+// 16..20: params   [border_w_f32, kind_u32, sigma_or_em_per_px_f32, space_u32]
+//                  space: 0 for window coordinates, else 1 + the index of a KIND_SPACE record
 // 20..24: uv       [u0, v0, u1, v1] (f32) OR glyph em bounds [em_x0, em_y0, em_x1, em_y1]
 // 24..28: clip     [cx0, cy0, cx1, cy1] pre-intersected scissor rect (f32)
 // 28..32: aux      [aux0_u32, aux1_u32, aux2_u32, aux3_u32] (e.g. glyph band_base, band_count, flags, node_id)
@@ -91,12 +95,63 @@ pub fn clip_radii_unpack(word: u32) -> geom.Corners noalloc {
 
 // A flags word under a clip with packed radii `radii`. Under a rounded clip an instance is
 // drawn blended, since the opaque pre-pass writes whole pixels and cannot round its corners.
-fn flags_under_clip(flags: u32, radii: u32) -> u32 noalloc {
+fn flags_under_clip(flags: u32, radii: u32, space: Space) -> u32 noalloc {
     if radii == 0 {
-        flags & FLAG_OPAQUE
+        if geom.corners_square(space.clip.radii) {
+            flags & FLAG_OPAQUE
+        } else {
+            0
+        }
     } else {
         (flags & ~CLIP_RADII_MASK & ~FLAG_OPAQUE) | radii
     }
+}
+
+// What scrolls stands in a space of its own: its records keep the coordinates they have when
+// nothing is scrolled, and one KIND_SPACE record before them says how far they are moved (its
+// x and y) and which part of the window they show in (its clip, corner radii included). A
+// scroll then changes that one record, and no renderer is sent the others again.
+//
+// A renderer adds the space's x and y to a record's rect, to its clip and, for the shadows and
+// segments, to its uv, and cuts it to both clips. Layers and backdrop blurs, which the hosts
+// read, are always in window coordinates.
+pub type Space {
+    // As in a record's params: 0 for the window itself.
+    id: u32,
+    dx: f32,
+    dy: f32,
+    // In window coordinates.
+    clip: geom.Clip,
+    // The part of the space whose records are kept, in its own coordinates.
+    keep: geom.Rect,
+}
+
+// Where records are being added: the space, and the clip inside it, in its coordinates.
+pub type Frame {
+    space: Space,
+    clip: geom.Clip,
+}
+
+// The id of a space that keeps nothing, so that no record names.
+const NO_SPACE: u32 = 0xFFFFFFFF
+
+const FAR: f32 = 1.0e9
+
+pub fn everywhere() -> geom.Rect noalloc {
+    geom.rect(-FAR, -FAR, FAR * 2.0, FAR * 2.0)
+}
+
+fn window_frame(viewport: geom.Rect) -> Frame noalloc {
+    Frame(
+        space: Space(
+            id: 0,
+            dx: 0.0,
+            dy: 0.0,
+            clip: geom.clip_rect(everywhere()),
+            keep: everywhere(),
+        ),
+        clip: geom.clip_rect(viewport),
+    )
 }
 
 // ============================================================================
@@ -117,34 +172,36 @@ pub type Scene {
     // Flat 32-word (128-byte) instance records ready for zero-copy FFI-5 upload.
     words: List[u32],
     layers: List[VisualLayer],
-    // The clips outside the current one.
-    clip_stack: List[geom.Clip],
-    current_clip: geom.Clip,
+    // The frames outside the current one.
+    outer: List[Frame],
+    frame: Frame,
     // The current clip's corner radii, packed as in the flags word (0 when it is square).
     current_clip_radii: u32,
     opaque_count: u32,
+    // Goes up with every record that depends on where its space is in the window.
+    bound: u64,
 }
 
 pub fn scene_new(viewport: geom.Rect) -> Scene {
     let words: List[u32] = list.new()
     let layers: List[VisualLayer] = list.new()
-    let clip_stack: List[geom.Clip] = list.new()
+    let outer: List[Frame] = list.new()
     Scene(
         words: take words,
         layers: take layers,
-        clip_stack: take clip_stack,
-        current_clip: geom.clip_rect(viewport),
+        outer: take outer,
+        frame: window_frame(viewport),
         current_clip_radii: 0,
         opaque_count: 0,
+        bound: 0,
     )
 }
 
 pub fn scene_reset(mut sc: Scene, viewport: geom.Rect) {
     list.clear(mut sc.words)
     list.clear(mut sc.layers)
-    list.clear(mut sc.clip_stack)
-    sc.current_clip = geom.clip_rect(viewport)
-    sc.current_clip_radii = 0
+    list.clear(mut sc.outer)
+    let _ = scene_swap_frame(mut sc, window_frame(viewport))
     sc.opaque_count = 0
 }
 
@@ -154,20 +211,114 @@ pub fn scene_instance_count(sc: Scene) -> u32 noalloc {
 
 // Clips what follows to `c`, inside the current clip.
 pub fn scene_push_clip(mut sc: Scene, c: geom.Clip) {
-    list.push(mut sc.clip_stack, sc.current_clip)
-    let next = geom.clip_intersect(sc.current_clip, c)
-    set_clip(mut sc, next)
+    let old = sc.frame
+    list.push(mut sc.outer, old)
+    let _ = scene_swap_frame(
+        mut sc,
+        Frame(space: old.space, clip: geom.clip_intersect(old.clip, c)),
+    )
 }
 
-pub fn scene_pop_clip(mut sc: Scene) {
-    if let Some(prev) = list.pop(mut sc.clip_stack) {
-        set_clip(mut sc, prev)
+// Goes back to what was current before the last `scene_push_clip` or `scene_enter_space`.
+pub fn scene_pop(mut sc: Scene) {
+    if let Some(prev) = list.pop(mut sc.outer) {
+        let _ = scene_swap_frame(mut sc, prev)
     }
 }
 
-fn set_clip(mut sc: Scene, c: geom.Clip) noalloc {
-    sc.current_clip = c
-    sc.current_clip_radii = clip_radii_pack(c.radii)
+// Continues in `f` and returns the frame current until now.
+pub fn scene_swap_frame(mut sc: Scene, f: Frame) -> Frame noalloc {
+    let old = sc.frame
+    sc.frame = f
+    sc.current_clip_radii = clip_radii_pack(f.clip.radii)
+    old
+}
+
+// What follows is in a space moved by (`dx`, `dy`) from the window and cut to the current
+// clip. Its records outside `keep`, in its own coordinates, are dropped.
+pub fn scene_enter_space(mut sc: Scene, dx: f32, dy: f32, keep: geom.Rect) {
+    let old = sc.frame
+    let clip = window_clip(old)
+    sc.bound += 1
+    list.push(mut sc.outer, old)
+    let mut id = NO_SPACE
+    if !geom.rect_is_empty(keep) {
+        id = scene_instance_count(sc) + 1
+        list.append(mut sc.words, blank_record())
+        let at = list.len(sc.words) - INSTANCE_WORDS
+        sc.words[at] = float.to_bits32(dx)
+        sc.words[at + 1] = float.to_bits32(dy)
+        sc.words[at + 17] = KIND_SPACE
+        sc.words[at + 24] = float.to_bits32(clip.rect.x)
+        sc.words[at + 25] = float.to_bits32(clip.rect.y)
+        sc.words[at + 26] = float.to_bits32(clip.rect.x + clip.rect.w)
+        sc.words[at + 27] = float.to_bits32(clip.rect.y + clip.rect.h)
+        sc.words[at + 30] = clip_radii_pack(clip.radii)
+    }
+    let _ = scene_swap_frame(
+        mut sc,
+        Frame(
+            space: Space(id: id, dx: dx, dy: dy, clip: clip, keep: keep),
+            clip: geom.clip_rect(everywhere()),
+        ),
+    )
+}
+
+fn blank_record() -> List[u32] {
+    let mut out: List[u32] = list.with_capacity(INSTANCE_WORDS)
+    list.fill(mut out, INSTANCE_WORDS, 0u32)
+    out
+}
+
+fn moved(r: geom.Rect, dx: f32, dy: f32) -> geom.Rect noalloc {
+    geom.rect(r.x + dx, r.y + dy, r.w, r.h)
+}
+
+// What `f` lets through, in window coordinates.
+fn window_clip(f: Frame) -> geom.Clip noalloc {
+    if f.space.id == 0 {
+        return f.clip
+    }
+    let own = geom.Clip(rect: moved(f.clip.rect, f.space.dx, f.space.dy), radii: f.clip.radii)
+    geom.clip_intersect(f.space.clip, own)
+}
+
+// What the current frame lets through, in the current space's coordinates.
+pub fn scene_shown(sc: Scene) -> geom.Rect noalloc {
+    let s = sc.frame.space
+    moved(window_clip(sc.frame).rect, -s.dx, -s.dy)
+}
+
+// The frame that lets the same through, in the window's own space.
+fn as_window(f: Frame) -> Frame noalloc {
+    let mut out = window_frame(geom.rect_zero())
+    out.clip = window_clip(f)
+    out
+}
+
+// How far the record `i` is moved, and what its space is cut to.
+pub fn scene_space_of(words: List[u32], i: u64) -> Option[(f32, f32, geom.Clip)] noalloc {
+    let id = words[i * INSTANCE_WORDS + 19]
+    if id == 0 {
+        return None
+    }
+    Some(space_at(words, int.widen(id - 1)))
+}
+
+fn space_at(words: List[u32], index: u64) -> (f32, f32, geom.Clip) noalloc {
+    let at = index * INSTANCE_WORDS
+    let x0 = float.from_bits32(words[at + 24])
+    let y0 = float.from_bits32(words[at + 25])
+    let x1 = float.from_bits32(words[at + 26])
+    let y1 = float.from_bits32(words[at + 27])
+    (
+        float.from_bits32(words[at]),
+        float.from_bits32(words[at + 1]),
+        geom.Clip(
+            rect: geom.rect(x0, y0, x1 - x0, y1 - y0),
+            radii: clip_radii_unpack(words[at + 30]),
+        ),
+    )
 }
 
 pub fn scene_push_raw(
@@ -189,8 +340,9 @@ pub fn scene_push_raw(
     aux2: u32,
     aux3: u32,
 ) {
-    let clipped = geom.rect_intersect(r, sc.current_clip.rect)
-    if geom.rect_is_empty(clipped) && kind != KIND_LAYER && kind != KIND_LAYER_END {
+    let kept = !geom.rect_is_empty(geom.rect_intersect(r, sc.frame.clip.rect))
+        && !geom.rect_is_empty(geom.rect_intersect(r, sc.frame.space.keep))
+    if !kept && kind != KIND_LAYER && kind != KIND_LAYER_END {
         return
     }
     let r_sign = if squircle {
@@ -223,20 +375,20 @@ pub fn scene_push_raw(
     list.push(mut sc.words, float.to_bits32(border_w))
     list.push(mut sc.words, kind)
     list.push(mut sc.words, float.to_bits32(sigma))
-    list.push(mut sc.words, 0u32)
+    list.push(mut sc.words, sc.frame.space.id)
     // 20..24: uv / glyph em box
     list.push(mut sc.words, float.to_bits32(u0))
     list.push(mut sc.words, float.to_bits32(v0))
     list.push(mut sc.words, float.to_bits32(u1))
     list.push(mut sc.words, float.to_bits32(v1))
     // 24..28: pre-intersected clip
-    let clip = sc.current_clip.rect
+    let clip = sc.frame.clip.rect
     list.push(mut sc.words, float.to_bits32(clip.x))
     list.push(mut sc.words, float.to_bits32(clip.y))
     list.push(mut sc.words, float.to_bits32(clip.x + clip.w))
     list.push(mut sc.words, float.to_bits32(clip.y + clip.h))
     // 28..32: aux
-    let flags = flags_under_clip(aux2, sc.current_clip_radii)
+    let flags = flags_under_clip(aux2, sc.current_clip_radii, sc.frame.space)
     list.push(mut sc.words, aux0)
     list.push(mut sc.words, aux1)
     list.push(mut sc.words, flags)
@@ -597,7 +749,11 @@ pub fn scene_push_backdrop_blur(
     )
 }
 
+// `r` is in window coordinates, as in `scene_push_layer_end`.
 pub fn scene_push_layer_begin(mut sc: Scene, r: geom.Rect, opacity: f32, node_id: u32) {
+    sc.bound += 1
+    let window = as_window(sc.frame)
+    let held = scene_swap_frame(mut sc, window)
     scene_push_raw(
         mut sc,
         r,
@@ -617,9 +773,12 @@ pub fn scene_push_layer_begin(mut sc: Scene, r: geom.Rect, opacity: f32, node_id
         0,
         node_id,
     )
+    let _ = scene_swap_frame(mut sc, held)
 }
 
 pub fn scene_push_layer_end(mut sc: Scene, r: geom.Rect, node_id: u32) {
+    let window = as_window(sc.frame)
+    let held = scene_swap_frame(mut sc, window)
     scene_push_raw(
         mut sc,
         r,
@@ -639,6 +798,7 @@ pub fn scene_push_layer_end(mut sc: Scene, r: geom.Rect, node_id: u32) {
         0,
         node_id,
     )
+    let _ = scene_swap_frame(mut sc, held)
 }
 
 // ============================================================================
@@ -729,7 +889,7 @@ fn push_field_data(
 
 // Emits the field and the data records it reads: its waves, then its digit outlines.
 pub fn scene_push_card_field(mut sc: Scene, f: CardField) {
-    let clipped = geom.rect_intersect(f.rect, sc.current_clip.rect)
+    let clipped = geom.rect_intersect(f.rect, sc.frame.clip.rect)
     if geom.rect_is_empty(clipped) || !float.gt(f.pitch, 0.0f32) {
         return
     }
@@ -848,7 +1008,8 @@ fn instance_clip_radii(src: geom.Rect, flags: u32, outer: geom.Clip) -> u32 noal
     clip_radii_pack(geom.clip_intersect(own, outer).radii)
 }
 
-// Re-appends a cached fragment slice with an (dx, dy) translation for zero-repaint compose.
+// Re-appends a cached fragment slice, which names no space, with an (dx, dy) translation for
+// zero-repaint compose.
 pub fn scene_append_translated(
     mut dst: Scene,
     src_words: List[u32],
@@ -860,14 +1021,33 @@ pub fn scene_append_translated(
     let start_u64: u64 = int.widen(start_inst)
     let count_u64: u64 = int.widen(count)
     let shifted = float.to_bits32(dx) != 0 || float.to_bits32(dy) != 0
-    let cclip = dst.current_clip.rect
+    let space = dst.frame.space
+    let cclip = dst.frame.clip.rect
     let ccx1 = cclip.x + cclip.w
     let ccy1 = cclip.y + cclip.h
-    let shows = float.gt(ccx1, cclip.x) && float.gt(ccy1, cclip.y)
+    let near = geom.rect_intersect(cclip, space.keep)
+    let near_x1 = near.x + near.w
+    let near_y1 = near.y + near.h
+    let shows = !geom.rect_is_empty(near)
 
     for i in 0 .. count_u64 {
         let base = (start_u64 + i) * INSTANCE_WORDS
         let kind = src_words[base + 17]
+        if kind == KIND_BACKDROP_BLUR && space.id != 0 {
+            dst.bound += 1
+            let window = as_window(dst.frame)
+            let held = scene_swap_frame(mut dst, window)
+            scene_append_translated(
+                mut dst,
+                src_words,
+                start_inst + int.narrow(i),
+                1,
+                dx + space.dx,
+                dy + space.dy,
+            )
+            let _ = scene_swap_frame(mut dst, held)
+            continue
+        }
         let rx = float.from_bits32(src_words[base]) + dx
         let ry = float.from_bits32(src_words[base + 1]) + dy
         if kind != KIND_LAYER && kind != KIND_LAYER_END {
@@ -876,10 +1056,10 @@ pub fn scene_append_translated(
             if !shows
                 || float.le(rx1, rx)
                 || float.le(ry1, ry)
-                || float.le(rx1, cclip.x)
-                || float.le(ry1, cclip.y)
-                || float.ge(rx, ccx1)
-                || float.ge(ry, ccy1) {
+                || float.le(rx1, near.x)
+                || float.le(ry1, near.y)
+                || float.ge(rx, near_x1)
+                || float.ge(ry, near_y1) {
                 continue
             }
         }
@@ -896,6 +1076,7 @@ pub fn scene_append_translated(
                 shift_word(mut dst.words, at + 23, dy)
             }
         }
+        dst.words[at + 19] = space.id
         let ocx0 = float.from_bits32(src_words[base + 24]) + dx
         let ocy0 = float.from_bits32(src_words[base + 25]) + dy
         let ocx1 = float.from_bits32(src_words[base + 26]) + dx
@@ -905,11 +1086,14 @@ pub fn scene_append_translated(
             && float.le(ocx1, ccx1)
             && float.le(ocy1, ccy1)
         let mut flags = src_words[base + 30]
-        if shifted || !inside_clip || dst.current_clip_radii != 0 {
+        if shifted
+            || !inside_clip
+            || dst.current_clip_radii != 0
+            || !geom.corners_square(space.clip.radii) {
             let src_clip = geom.rect(ocx0, ocy0, ocx1 - ocx0, ocy1 - ocy0)
             let merged = geom.rect_intersect(src_clip, cclip)
-            let radii = instance_clip_radii(src_clip, flags, dst.current_clip)
-            flags = flags_under_clip(flags, radii)
+            let radii = instance_clip_radii(src_clip, flags, dst.frame.clip)
+            flags = flags_under_clip(flags, radii, space)
             dst.words[at + 24] = float.to_bits32(merged.x)
             dst.words[at + 25] = float.to_bits32(merged.y)
             dst.words[at + 26] = float.to_bits32(merged.x + merged.w)
@@ -918,6 +1102,49 @@ pub fn scene_append_translated(
         }
         if (flags & FLAG_OPAQUE) != 0 {
             dst.opaque_count += 1
+        }
+    }
+}
+
+// Adds `count` records of an earlier scene as they are, `solid` of them opaque.
+pub fn scene_append_same(mut dst: Scene, src_words: List[u32], from: u32, count: u32, solid: u32) {
+    let at: u64 = int.widen(from)
+    let n: u64 = int.widen(count)
+    list.append(
+        mut dst.words,
+        list.slice(src_words, at * INSTANCE_WORDS, (at + n) * INSTANCE_WORDS),
+    )
+    dst.opaque_count += solid
+}
+
+// Adds the whole scene `src_words` holds, moved by (`dx`, `dy`), its spaces included.
+pub fn scene_append_scene(mut dst: Scene, src_words: List[u32], dx: f32, dy: f32) {
+    let mut spaces: List[(u32, u32)] = list.new()
+    let n: u32 = int.narrow(list.len(src_words) / INSTANCE_WORDS)
+    for i in 0u32 .. n {
+        let index: u64 = int.widen(i)
+        let base = index * INSTANCE_WORDS
+        let id = src_words[base + 19]
+        if src_words[base + 17] == KIND_SPACE {
+            let (sx, sy, clip) = space_at(src_words, index)
+            let own = geom.Clip(rect: moved(clip.rect, dx, dy), radii: clip.radii)
+            scene_push_clip(mut dst, own)
+            scene_enter_space(mut dst, sx + dx, sy + dy, everywhere())
+            list.push(mut spaces, (i + 1, dst.frame.space.id))
+            scene_pop(mut dst)
+            scene_pop(mut dst)
+        } else if id == 0 {
+            scene_append_translated(mut dst, src_words, i, 1, dx, dy)
+        } else {
+            for (was, now) in spaces {
+                if was == id {
+                    let at = list.len(dst.words)
+                    list.append(mut dst.words, list.slice(src_words, base, base + INSTANCE_WORDS))
+                    dst.words[at + 19] = now
+                    dst.opaque_count += src_words[base + 30] & FLAG_OPAQUE
+                    break
+                }
+            }
         }
     }
 }

@@ -33,7 +33,7 @@ struct Instance {
     float4 radii;
     float4 fill;
     float4 border;
-    uint4  params; // [as_type<uint>(border_w), kind, as_type<uint>(sigma), order]
+    uint4  params; // [as_type<uint>(border_w), kind, as_type<uint>(sigma), space]
     float4 uv;
     float4 clip;
     uint4  aux;    // [band_base, band_count, flags, node_id]
@@ -171,6 +171,30 @@ static float eval_windfoil_coverage(
     return clamp(total * 0.25f, 0.0f, 1.0f);
 }
 
+// The instance in window coordinates: it stands in the space its params name (`Space` in
+// ui_core/scene.hirsel), whose own record says how far that is moved.
+static Instance placed(device const Instance* insts, uint id) {
+    Instance inst = insts[id];
+    if (inst.params.w != 0u) {
+        float4 shift = insts[inst.params.w - 1u].rect.xyxy;
+        uint kind = inst.params.y;
+        inst.rect += float4(shift.xy, 0.0f, 0.0f);
+        inst.clip += shift;
+        if (kind == KIND_SHADOW || kind == KIND_INSET_SHADOW || kind == KIND_SEGMENT) inst.uv += shift;
+    }
+    return inst;
+}
+
+static bool outside(float4 clip, float2 p) {
+    return p.x < clip.x || p.y < clip.y || p.x > clip.z || p.y > clip.w;
+}
+
+// Whether the instance, already placed, is cut away at p by its clip or its space's.
+static bool cut_away(device const Instance* insts, Instance inst, float2 p) {
+    return outside(inst.clip, p)
+        || (inst.params.w != 0u && outside(insts[inst.params.w - 1u].clip, p));
+}
+
 // A solid fill can still have partially covered device pixels. Leave
 // fractional edges to the blended SDF pass, including text underlines.
 static bool opaque_quad(Instance inst, constant Globals& g) {
@@ -187,7 +211,7 @@ vertex VertexOut vs_opaque(
     device const Instance* insts [[buffer(1)]]
 ) {
     VertexOut out;
-    Instance inst = insts[iid];
+    Instance inst = placed(insts, iid);
     if (!opaque_quad(inst, g)) {
         out.position = float4(-2.0f, -2.0f, 0.0f, 1.0f);
         out.local_pos = float2(0.0f);
@@ -209,9 +233,8 @@ fragment float4 fs_opaque(
     VertexOut in [[stage_in]],
     device const Instance* insts [[buffer(1)]]
 ) {
-    Instance inst = insts[in.inst_id];
-    if (in.local_pos.x < inst.clip.x || in.local_pos.y < inst.clip.y ||
-        in.local_pos.x > inst.clip.z || in.local_pos.y > inst.clip.w) {
+    Instance inst = placed(insts, in.inst_id);
+    if (cut_away(insts, inst, in.local_pos)) {
         discard_fragment();
     }
     return inst.fill;
@@ -225,7 +248,7 @@ vertex VertexOut vs_main(
     device const Instance* insts [[buffer(1)]]
 ) {
     VertexOut out;
-    Instance inst = insts[iid];
+    Instance inst = placed(insts, iid);
     // Opaque instances were drawn by the pre-pass; field data records are read, never drawn.
     if (opaque_quad(inst, g) || inst.params.y == KIND_FIELD_DATA) {
         out.position = float4(-2.0f, -2.0f, 0.0f, 1.0f);
@@ -631,10 +654,9 @@ static float4 shade(
     return float4(0.0f);
 }
 
-// Coverage of the instance's clip at p: 1 inside a square clip, and the rounded-box SDF of
-// the clip rect with the corner radii packed in aux.z (see ui_core/scene.hirsel) otherwise.
-static float clip_coverage(Instance inst, float2 p, float scale) {
-    uint flags = inst.aux.z;
+// Coverage of a clip at p: 1 inside a square one, and the rounded-box SDF of its rect with the
+// corner radii packed in its flags word (see ui_core/scene.hirsel) otherwise.
+static float clip_coverage(float4 clip, uint flags, float2 p, float scale) {
     if ((flags & 0xFFFFFFF0u) == 0u) return 1.0f;
     float4 radii = float4(
         float((flags >> 4u) & 127u),
@@ -642,8 +664,8 @@ static float clip_coverage(Instance inst, float2 p, float scale) {
         float((flags >> 18u) & 127u),
         float((flags >> 25u) & 127u)
     ) * 0.5f;
-    float2 half_sz = (inst.clip.zw - inst.clip.xy) * 0.5f;
-    float d = rounded_box_sdf(p - inst.clip.xy - half_sz, half_sz, radii);
+    float2 half_sz = (clip.zw - clip.xy) * 0.5f;
+    float d = rounded_box_sdf(p - clip.xy - half_sz, half_sz, radii);
     return clamp(0.5f - d * scale, 0.0f, 1.0f);
 }
 
@@ -652,10 +674,15 @@ static float4 shade_main(
     device const uint4* outlines, device const uint* image_pixels,
     bool has_frame, float4 frame
 ) {
-    Instance inst = insts[in.inst_id];
+    Instance inst = placed(insts, in.inst_id);
     float2 p = in.local_pos;
-    if (p.x < inst.clip.x || p.y < inst.clip.y || p.x > inst.clip.z || p.y > inst.clip.w) {
+    if (cut_away(insts, inst, p)) {
         discard_fragment();
+    }
+    float cov = clip_coverage(inst.clip, inst.aux.z, p, g.scale_factor);
+    if (inst.params.w != 0u) {
+        device const Instance& space = insts[inst.params.w - 1u];
+        cov *= clip_coverage(space.clip, space.aux.z, p, g.scale_factor);
     }
     uint kind = inst.params.y;
     // Backdrop blur is drawn by the host's post passes (vs_post / fs_post), never as an uber
@@ -663,7 +690,7 @@ static float4 shade_main(
     if (kind == KIND_BACKDROP_BLUR || kind == KIND_LAYER || kind == KIND_LAYER_END || kind == KIND_FIELD_DATA) {
         discard_fragment();
     }
-    return shade(inst, in.inst_id, g, insts, outlines, image_pixels, p, has_frame, frame) * clip_coverage(inst, p, g.scale_factor);
+    return shade(inst, in.inst_id, g, insts, outlines, image_pixels, p, has_frame, frame) * cov;
 }
 
 fragment float4 fs_main(
@@ -700,7 +727,7 @@ fragment float4 fs_frames(
     constant uint4* posters [[buffer(4)]],
     array<texture2d<float>, 16> frames [[texture(0)]]
 ) {
-    Instance inst = insts[in.inst_id];
+    Instance inst = placed(insts, in.inst_id);
     bool found = false;
     float4 frame = 0.0f;
     if (inst.params.y == KIND_IMAGE) {

@@ -252,6 +252,9 @@ pub type RenderRoot[Msg] {
     // The person asked for less movement: what would travel is at its place at once.
     reduce_motion: bool,
     scene: scene.Scene,
+    // The words of the frame before the one in `scene`, and how many frames were drawn.
+    last_words: List[u32],
+    frames: u64,
     transition: Option[Transition],
     // Drawn under the whole view when set (`set_card_field`).
     card_field: Option[scene.CardField],
@@ -369,13 +372,15 @@ pub fn focus_look_default() -> FocusLook noalloc {
 }
 
 // A focus ring is painted once everything else inside its clip is: a later sibling (the
-// next header of an accordion, a rule) must not paint over it. `depth` is how many clips
+// next header of an accordion, a rule) must not paint over it. `depth` is how many frames
 // were pushed when it was made; it goes out as that many are about to be popped.
 type PendingRing {
     rect: geom.Rect,
     radii: geom.Corners,
     squircle: bool,
     depth: u64,
+    // Where `rect` is, and what cuts it.
+    frame: scene.Frame,
     id: u32,
 }
 
@@ -394,6 +399,8 @@ pub fn root_new[Msg](width: f32, height: f32, scale_factor: f32) -> RenderRoot[M
         now: 0.0f64,
         reduce_motion: false,
         scene: scene.scene_new(geom.rect(0.0, 0.0, width, height)),
+        last_words: list.new(),
+        frames: 1,
         transition: None,
         card_field: None,
         focus_look: focus_look_default(),
@@ -590,7 +597,7 @@ pub fn set_focus_look[Msg](mut rr: RenderRoot[Msg], look: FocusLook) -> bool {
     // Text inputs keep their caret, selection and placeholder in their cached paint.
     for i in 0 .. list.len(rr.tree.links) {
         if rr.tree.links[i].alive && rr.tree.links[i].kind == KindTextInput {
-            rr.tree.frag_ranges[i].valid = false
+            arena.mark_dirty_paint_only(mut rr.tree, int.narrow(i))
         }
     }
     rr.needs_redraw = true
@@ -603,6 +610,8 @@ pub fn set_viewport[Msg](mut rr: RenderRoot[Msg], width: f32, height: f32, scale
         || !float.eq(scale_factor, rr.scale_factor) {
         rr.transition = None
         rr.view_due = true
+        // What was drawn at another scale is not where it would be now.
+        rr.frames += 1
     }
     rr.viewport = geom.size(width, height)
     rr.scale_factor = scale_factor
@@ -976,6 +985,28 @@ fn scroll_shift[Msg](t: arena.RetainedTree[Msg], idx: u64, scale: f32) -> (f32, 
     (-geom.snap_px(sc.offset_x, scale), -geom.snap_px(sc.offset_y, scale))
 }
 
+// Where a node stands whose parent's content starts at (`ox`, `oy`).
+fn place[Msg](
+    t: arena.RetainedTree[Msg],
+    id: u32,
+    scale: f32,
+    ox: f32,
+    oy: f32,
+) -> geom.Point noalloc {
+    let idx: u64 = int.widen(id)
+    let lr = t.local_rects[idx]
+    let st = t.styles[idx]
+    let (slid_x, slid_y) = if st.thumb_of != 0 {
+        thumb_shift(t, id)
+    } else {
+        (0.0f32, 0.0f32)
+    }
+    geom.pt(
+        ox + lr.x + geom.snap_px(st.offset_x, scale) + slid_x,
+        oy + lr.y + geom.snap_px(st.offset_y, scale) + slid_y,
+    )
+}
+
 // Compose pass: recomputes window_rects, clipped BVH bounding_boxes, and collects hitboxes
 // WITHOUT marking dirty_paint (so scrolling/transform animation skips widget repaint!).
 // A scroll and an `Offset` move by whole device pixels, whatever fraction their value has:
@@ -1006,17 +1037,8 @@ fn compose_pass[Msg](
 
     let lr = t.local_rects[idx]
     let st = t.styles[idx]
-    let (slid_x, slid_y) = if st.thumb_of != 0 {
-        thumb_shift(t, id)
-    } else {
-        (0.0f32, 0.0f32)
-    }
-    let wr = geom.rect(
-        parent_ox + lr.x + geom.snap_px(st.offset_x, scale) + slid_x,
-        parent_oy + lr.y + geom.snap_px(st.offset_y, scale) + slid_y,
-        lr.w,
-        lr.h,
-    )
+    let at = place(t, id, scale, parent_ox, parent_oy)
+    let wr = geom.rect(at.x, at.y, lr.w, lr.h)
     t.window_rects[idx] = wr
     std.bitset.clear(mut t.dirty_compose, idx)
     std.bitset.clear(mut t.needs_compose, idx)
@@ -1040,7 +1062,7 @@ fn compose_pass[Msg](
     }
 
     let child_clip = if arena.clips(t, idx) {
-        geom.clip_intersect(clip, arena.clip_of(t, idx, arena.shown_edge(t, idx)))
+        geom.clip_intersect(clip, arena.clip_of(t, idx, wr, arena.shown_edge(t, idx)))
     } else {
         clip
     }
@@ -4666,15 +4688,58 @@ fn scroll_edge(
     }
 }
 
-fn stitch_paint_tree[Msg](mut rr: RenderRoot[Msg], id: u32) {
+// The part of what `port` shows, moved by (`dx`, `dy`) inside it, whose records are kept: the
+// screenful it is in, the next one and one more on each side. It changes once in a screenful
+// of scrolling, and never for a list that mounts no more than a screenful around its port.
+fn kept_part(port: geom.Rect, dx: f32, dy: f32) -> geom.Rect noalloc {
+    let left = float.floor(-dx / port.w) - 1.0
+    let top = float.floor(-dy / port.h) - 1.0
+    geom.rect(port.x + left * port.w, port.y + top * port.h, port.w * 4.0, port.h * 4.0)
+}
+
+// Where the records of the node around the one being drawn begin: in this frame, and in the
+// last one, or `arena.NO_RUN` where that frame has nothing to copy from.
+type Around {
+    now: u32,
+    was: u32,
+}
+
+const NOTHING_AROUND: Around = Around(now: arena.NO_RUN, was: arena.NO_RUN)
+
+// Paints the node `id` and what it holds. (`x`, `y`) is where it stands in the space being
+// drawn: in the window but for what the scroll views around it have moved. What did not change
+// since the last frame and stands in the same place of its space is copied from that frame.
+fn stitch_paint_tree[Msg](mut rr: RenderRoot[Msg], id: u32, x: f32, y: f32, around: Around) {
     if id == arena.NONE_NODE {
         return
     }
     let idx: u64 = int.widen(id)
+    let last = rr.tree.runs[idx]
+    rr.tree.runs[idx] = arena.run_none()
     if rr.tree.flags[idx].stashed {
         std.bitset.clear(mut rr.tree.needs_paint, idx)
         return
     }
+    let from = scene.scene_instance_count(rr.scene)
+    let was = if around.was == arena.NO_RUN || last.from == arena.NO_RUN {
+        arena.NO_RUN
+    } else {
+        around.was + last.from
+    }
+    if was != arena.NO_RUN
+        && last.whole
+        && float.eq(last.x, x)
+        && float.eq(last.y, y)
+        && !std.bitset.get(rr.tree.needs_paint, idx) {
+        scene.scene_append_same(mut rr.scene, rr.last_words, was, last.count, last.solid)
+        rr.stats.reused_fragments += last.nodes
+        rr.tree.runs[idx] = last
+        rr.tree.runs[idx].from = from - around.now
+        return
+    }
+    let bound = rr.scene.bound
+    let solid = rr.scene.opaque_count
+    let nodes = rr.stats.painted_nodes + rr.stats.reused_fragments
     std.bitset.clear(mut rr.tree.needs_paint, idx)
 
     if !rr.tree.frag_ranges[idx].valid || std.bitset.get(rr.tree.dirty_paint, idx) {
@@ -4693,8 +4758,9 @@ fn stitch_paint_tree[Msg](mut rr: RenderRoot[Msg], id: u32) {
 
     let fr = rr.tree.frag_ranges[idx]
     let wr = rr.tree.window_rects[idx]
-    let dx = wr.x - fr.cached_origin_x
-    let dy = wr.y - fr.cached_origin_y
+    let here = geom.rect(x, y, wr.w, wr.h)
+    let dx = x - fr.cached_origin_x
+    let dy = y - fr.cached_origin_y
 
     let edge = arena.shown_edge(rr.tree, idx)
     let is_group_layer = rr.tree.links[idx].first_child != arena.NONE_NODE
@@ -4715,9 +4781,17 @@ fn stitch_paint_tree[Msg](mut rr: RenderRoot[Msg], id: u32) {
     )
 
     let st = rr.tree.styles[idx]
+    if st.thumb_of != 0 {
+        rr.scene.bound += 1
+    }
     let clips = arena.clips(rr.tree, idx)
+    let mut within = if clips || around.now == arena.NO_RUN {
+        NOTHING_AROUND
+    } else {
+        Around(now: from, was: was)
+    }
     if clips {
-        scene.scene_push_clip(mut rr.scene, arena.clip_of(rr.tree, idx, edge))
+        scene.scene_push_clip(mut rr.scene, arena.clip_of(rr.tree, idx, here, edge))
     }
 
     // Content paint + children (clipped).
@@ -4730,6 +4804,43 @@ fn stitch_paint_tree[Msg](mut rr: RenderRoot[Msg], id: u32) {
         dy,
     )
 
+    let scrolls = rr.tree.links[idx].kind == KindScroll
+    if scrolls {
+        let (sx, sy) = scroll_shift(rr.tree, idx, rr.scale_factor)
+        let outer = rr.scene.frame.space
+        let shown = !geom.rect_is_empty(here)
+            && !geom.rect_is_empty(geom.rect_intersect(here, outer.keep))
+        scene.scene_enter_space(
+            mut rr.scene,
+            outer.dx + sx,
+            outer.dy + sy,
+            if shown {
+                kept_part(here, sx, sy)
+            } else {
+                geom.rect_zero()
+            },
+        )
+        if shown {
+            let space = rr.scene.frame.space
+            let square = geom.corners_square(space.clip.radii)
+            let port = rr.tree.ports[idx]
+            let same = port.frame + 1 == rr.frames
+                && port.space == space.id
+                && port.square == square
+                && geom.rect_eq(port.keep, space.keep)
+            within = Around(
+                now: space.id,
+                was: if same {
+                    space.id
+                } else {
+                    arena.NO_RUN
+                },
+            )
+            rr.tree.ports[
+                idx
+            ] = arena.Port(frame: rr.frames, space: space.id, keep: space.keep, square: square)
+        }
+    }
     let mut sticky = arena.NONE_NODE
     let mut ch = rr.tree.links[idx].first_child
     while ch != arena.NONE_NODE {
@@ -4737,17 +4848,24 @@ fn stitch_paint_tree[Msg](mut rr: RenderRoot[Msg], id: u32) {
         // Top-layer overlays and raised nodes are painted after the whole tree (`redraw`).
         if !arena.in_top_layer(rr.tree, ch) {
             if !rr.tree.styles[int.widen(ch)].sticky {
-                stitch_paint_tree(mut rr, ch)
+                let at = place(rr.tree, ch, rr.scale_factor, x, y)
+                stitch_paint_tree(mut rr, ch, at.x, at.y, within)
             } else if sticky == arena.NONE_NODE {
                 sticky = ch
             }
+        } else {
+            rr.tree.runs[int.widen(ch)] = arena.run_none()
         }
         ch = next
     }
     while sticky != arena.NONE_NODE {
         let next = next_sticky(rr.tree, sticky)
-        stitch_paint_tree(mut rr, sticky)
+        let at = place(rr.tree, sticky, rr.scale_factor, x, y)
+        stitch_sticky(mut rr, sticky, at)
         sticky = next
+    }
+    if scrolls {
+        scene.scene_pop(mut rr.scene)
     }
 
     if clips {
@@ -4759,7 +4877,7 @@ fn stitch_paint_tree[Msg](mut rr: RenderRoot[Msg], id: u32) {
                 let sc = rr.tree.scrolls[idx]
                 scroll_edge(
                     mut rr.scene,
-                    wr,
+                    here,
                     vis.scroll_surface,
                     vis.scroll_fade,
                     sc.offset_y,
@@ -4768,7 +4886,7 @@ fn stitch_paint_tree[Msg](mut rr: RenderRoot[Msg], id: u32) {
                 )
                 scroll_edge(
                     mut rr.scene,
-                    wr,
+                    here,
                     vis.scroll_surface,
                     vis.scroll_fade,
                     sc.content_h - wr.h - sc.offset_y,
@@ -4778,7 +4896,7 @@ fn stitch_paint_tree[Msg](mut rr: RenderRoot[Msg], id: u32) {
             }
         }
         flush_focus_ring(mut rr)
-        scene.scene_pop_clip(mut rr.scene)
+        scene.scene_pop(mut rr.scene)
     }
 
     // Post-paint (unclipped: the border over the children, then keyboard-only focus rings).
@@ -4795,7 +4913,8 @@ fn stitch_paint_tree[Msg](mut rr: RenderRoot[Msg], id: u32) {
     let edits_text = rr.tree.links[idx].kind == KindTextInput
         || (rr.tree.sems[idx].has_role && rr.tree.sems[idx].role == RoleTextInput)
     if rr.focused_via_keyboard && id == rr.focused_node && !edits_text {
-        rr.pending_ring = Some(focus_ring_of(rr, idx, id))
+        rr.pending_ring = Some(focus_ring_of(rr, idx, id, here))
+        rr.scene.bound += 1
     }
 
     if is_group_layer {
@@ -4804,6 +4923,7 @@ fn stitch_paint_tree[Msg](mut rr: RenderRoot[Msg], id: u32) {
 
     // Emit native compositor layer sync signal when requested (Raph Levien / Next 100 GUIs).
     if st.compositor_layer {
+        rr.scene.bound += 1
         let layer_id: u64 = int.widen(id)
         list.push(
             mut rr.signals,
@@ -4814,30 +4934,73 @@ fn stitch_paint_tree[Msg](mut rr: RenderRoot[Msg], id: u32) {
             ),
         )
     }
+    if around.now != arena.NO_RUN {
+        rr.tree.runs[
+            idx
+        ] = arena.Run(
+            from: from - around.now,
+            count: scene.scene_instance_count(rr.scene) - from,
+            solid: rr.scene.opaque_count - solid,
+            nodes: rr.stats.painted_nodes + rr.stats.reused_fragments - nodes,
+            x: x,
+            y: y,
+            whole: rr.scene.bound == bound,
+        )
+    }
 }
 
-// The keyboard focus ring of the focused node `idx`, under the clip its ancestors set. A
+// Paints a sticky node whose place is `at`. Inside a scroll view it has a space of its own,
+// since it is held while the rest of the content moves.
+fn stitch_sticky[Msg](mut rr: RenderRoot[Msg], id: u32, at: geom.Point) {
+    let around = rr.scene.frame.space
+    if around.id == 0 {
+        stitch_paint_tree(mut rr, id, at.x, at.y, NOTHING_AROUND)
+        return
+    }
+    let wr = rr.tree.window_rects[int.widen(id)]
+    let held = geom.rect(wr.x - around.dx, wr.y - around.dy, wr.w, wr.h)
+    let keep = if geom.rect_is_empty(geom.rect_intersect(held, around.keep)) {
+        geom.rect_zero()
+    } else {
+        scene.everywhere()
+    }
+    scene.scene_enter_space(mut rr.scene, wr.x - at.x, wr.y - at.y, keep)
+    stitch_paint_tree(mut rr, id, at.x, at.y, NOTHING_AROUND)
+    scene.scene_pop(mut rr.scene)
+}
+
+// The keyboard focus ring of the focused node `idx`, at `here`, under the clip its ancestors set. A
 // `focusable` wrapper has no look of its own, so the ring follows the control it wraps: its
 // rect, its corners and its ring ops. The ring goes around the control unless the control
 // asks for it inside (`FocusRingInset`) or the clip would cut it off where the control
 // itself shows whole: a tab in a strip just its height, the first row of a list.
-fn focus_ring_of[Msg](rr: RenderRoot[Msg], idx: u64, id: u32) -> PendingRing {
+fn focus_ring_of[Msg](rr: RenderRoot[Msg], idx: u64, id: u32, here: geom.Rect) -> PendingRing {
     let mut src = idx
+    let mut r = here
     if rr.tree.links[idx].kind == KindFocusable {
         let ch = rr.tree.links[idx].first_child
         if ch != arena.NONE_NODE && rr.tree.links[int.widen(ch)].next_sibling == arena.NONE_NODE {
             src = int.widen(ch)
+            let at = place(rr.tree, ch, rr.scale_factor, here.x, here.y)
+            r = geom.rect(at.x, at.y, rr.tree.local_rects[src].w, rr.tree.local_rects[src].h)
         }
     }
-    let r = rr.tree.window_rects[src]
     let vis = arena.effective_visual(rr.tree, src)
-    let clip = rr.scene.current_clip.rect
+    let clip = scene.scene_shown(rr.scene)
     let out = vis.focus_ring_gap + 2.0
     let outer = geom.rect(r.x - out, r.y - out, r.w + out * 2.0, r.h + out * 2.0)
     let inset = vis.focus_ring_inset || (rect_within(r, clip) && !rect_within(outer, clip))
-    let depth = list.len(rr.scene.clip_stack)
+    let depth = list.len(rr.scene.outer)
+    let frame = rr.scene.frame
     if inset {
-        PendingRing(rect: r, radii: vis.radii, squircle: vis.squircle, depth: depth, id: id)
+        PendingRing(
+            rect: r,
+            radii: vis.radii,
+            squircle: vis.squircle,
+            depth: depth,
+            frame: frame,
+            id: id,
+        )
     } else {
         let radii = geom.Corners(
             tl: vis.radii.tl + out,
@@ -4845,7 +5008,14 @@ fn focus_ring_of[Msg](rr: RenderRoot[Msg], idx: u64, id: u32) -> PendingRing {
             br: vis.radii.br + out,
             bl: vis.radii.bl + out,
         )
-        PendingRing(rect: outer, radii: radii, squircle: vis.squircle, depth: depth, id: id)
+        PendingRing(
+            rect: outer,
+            radii: radii,
+            squircle: vis.squircle,
+            depth: depth,
+            frame: frame,
+            id: id,
+        )
     }
 }
 
@@ -4861,8 +5031,10 @@ fn rect_within(r: geom.Rect, outer: geom.Rect) -> bool noalloc {
 // pass is over), above everything else that clip holds.
 fn flush_focus_ring[Msg](mut rr: RenderRoot[Msg]) {
     if let Some(ring) = rr.pending_ring {
-        if ring.depth == list.len(rr.scene.clip_stack) {
+        if ring.depth >= list.len(rr.scene.outer) {
             rr.pending_ring = None
+            rr.scene.bound += 1
+            let held = scene.scene_swap_frame(mut rr.scene, ring.frame)
             scene.scene_push_rect(
                 mut rr.scene,
                 ring.rect,
@@ -4873,6 +5045,7 @@ fn flush_focus_ring[Msg](mut rr: RenderRoot[Msg]) {
                 2.0,
                 ring.id,
             )
+            let _ = scene.scene_swap_frame(mut rr.scene, held)
         }
     }
 }
@@ -4949,12 +5122,16 @@ pub fn transition_frame[Msg](mut rr: RenderRoot[Msg], opacity: f32, dx: f32, dy:
 }
 
 fn replay_frame(mut sc: scene.Scene, frame: Transition) {
-    let n: u32 = int.narrow(list.len(frame.words) / scene.INSTANCE_WORDS)
     scene.scene_push_clip(mut sc, geom.clip_rect(frame.area))
     scene.scene_push_layer_begin(mut sc, frame.area, frame.opacity, arena.NONE_NODE)
-    scene.scene_append_translated(mut sc, frame.words, 0, n, frame.dx, frame.dy)
+    scene.scene_append_scene(mut sc, frame.words, frame.dx, frame.dy)
     scene.scene_push_layer_end(mut sc, frame.area, arena.NONE_NODE)
-    scene.scene_pop_clip(mut sc)
+    scene.scene_pop(mut sc)
+}
+
+fn stitch_in_window[Msg](mut rr: RenderRoot[Msg], id: u32) {
+    let wr = rr.tree.window_rects[int.widen(id)]
+    stitch_paint_tree(mut rr, id, wr.x, wr.y, NOTHING_AROUND)
 }
 
 pub fn redraw[Msg](mut rr: RenderRoot[Msg]) {
@@ -4964,13 +5141,19 @@ pub fn redraw[Msg](mut rr: RenderRoot[Msg]) {
     if list.len(rr.tree.frag_words) > list.len(rr.scene.words) * 4 + 262144 {
         compact_fragments(mut rr.tree)
     }
+    let spare = replace(mut rr.last_words, list.new())
+    rr.last_words = replace(mut rr.scene.words, take spare)
+    rr.frames += 1
+    if rr.focused_via_keyboard && rr.focused_node != arena.NONE_NODE {
+        arena.bubble_paint(mut rr.tree, rr.focused_node)
+    }
     scene.scene_reset(mut rr.scene, vp)
     rr.pending_ring = None
     if let Some(field) = rr.card_field {
         scene.scene_push_card_field(mut rr.scene, field)
     }
     if rr.tree.root != arena.NONE_NODE {
-        stitch_paint_tree(mut rr, rr.tree.root)
+        stitch_in_window(mut rr, rr.tree.root)
         flush_focus_ring(mut rr)
         if let Some(frame) = rr.transition {
             replay_frame(mut rr.scene, frame)
@@ -4992,7 +5175,7 @@ pub fn redraw[Msg](mut rr: RenderRoot[Msg]) {
                         top_id,
                     )
                 }
-                stitch_paint_tree(mut rr, top_id)
+                stitch_in_window(mut rr, top_id)
                 flush_focus_ring(mut rr)
             }
         }

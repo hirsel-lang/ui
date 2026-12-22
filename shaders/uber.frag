@@ -273,10 +273,27 @@ vec4 shade(Instance inst, vec2 p) {
     return vec4(0.0);
 }
 
-// Coverage of the instance's clip at p: 1 inside a square clip, and the rounded-box SDF of
-// the clip rect with the corner radii packed in aux.z (see ui_core/scene.hirsel) otherwise.
-float clip_coverage(Instance inst, vec2 p) {
-    uint flags = inst.aux.z;
+// The instance in window coordinates: it stands in the space its params name (`Space` in
+// ui_core/scene.hirsel), whose own record says how far that is moved.
+Instance placed(uint id) {
+    Instance inst = insts[id];
+    if (inst.params.w != 0u) {
+        vec4 shift = insts[inst.params.w - 1u].rect.xyxy;
+        uint kind = inst.params.y;
+        inst.rect.xy += shift.xy;
+        inst.clip += shift;
+        if (kind == KIND_SHADOW || kind == KIND_INSET_SHADOW || kind == KIND_SEGMENT) inst.uv += shift;
+    }
+    return inst;
+}
+
+bool outside(vec4 clip, vec2 p) {
+    return p.x < clip.x || p.y < clip.y || p.x > clip.z || p.y > clip.w;
+}
+
+// Coverage of a clip at p: 1 inside a square one, and the rounded-box SDF of its rect with the
+// corner radii packed in its flags word (see ui_core/scene.hirsel) otherwise.
+float clip_coverage(vec4 clip, uint flags, vec2 p) {
     if ((flags & 0xFFFFFFF0u) == 0u) return 1.0;
     vec4 radii = vec4(
         float((flags >> 4u) & 127u),
@@ -284,16 +301,20 @@ float clip_coverage(Instance inst, vec2 p) {
         float((flags >> 18u) & 127u),
         float((flags >> 25u) & 127u)
     ) * 0.5;
-    vec2 half_sz = (inst.clip.zw - inst.clip.xy) * 0.5;
-    float d = rounded_box_sdf(p - inst.clip.xy - half_sz, half_sz, radii);
+    vec2 half_sz = (clip.zw - clip.xy) * 0.5;
+    float d = rounded_box_sdf(p - clip.xy - half_sz, half_sz, radii);
     return clamp(0.5 - d * g.scale_factor, 0.0, 1.0);
 }
 
 void main() {
-    Instance inst = insts[v_inst_id];
+    Instance inst = placed(v_inst_id);
     vec2 p = v_local_pos;
-    if (p.x < inst.clip.x || p.y < inst.clip.y || p.x > inst.clip.z || p.y > inst.clip.w) {
-        discard;
+    if (outside(inst.clip, p)) discard;
+    float cov = clip_coverage(inst.clip, inst.aux.z, p);
+    if (inst.params.w != 0u) {
+        uint space = inst.params.w - 1u;
+        if (outside(insts[space].clip, p)) discard;
+        cov *= clip_coverage(insts[space].clip, insts[space].aux.z, p);
     }
     if (g.opaque_pass != 0u) {
         out_color = inst.fill;
@@ -303,5 +324,5 @@ void main() {
     if (kind == KIND_LAYER || kind == KIND_LAYER_END) {
         discard;
     }
-    out_color = shade(inst, p) * clip_coverage(inst, p);
+    out_color = shade(inst, p) * cov;
 }

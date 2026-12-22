@@ -30,6 +30,7 @@ layout(location = 1) flat out uint v_inst_id;
 void main() {
     uint iid = uint(gl_InstanceIndex);
     Instance inst = insts[iid];
+    if (inst.params.w != 0u) inst.rect.xy += insts[inst.params.w - 1u].rect.xy;
     bool is_opaque = (inst.aux.z & 1u) != 0u;
     if ((g.opaque_pass != 0u) != is_opaque) {
         gl_Position = vec4(-2.0, -2.0, 0.0, 1.0);

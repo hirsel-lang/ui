@@ -62,6 +62,39 @@ pub type FragmentRange {
     valid: bool,
 }
 
+// The records a node and what it holds took in the last frame that drew it inside a space.
+pub type Run {
+    // Where they began, counted from where its parent's did (from the space's own record for
+    // what stands right in it). `NO_RUN` when it was not drawn in a space.
+    from: u32,
+    count: u32,
+    // How many of them are opaque.
+    solid: u32,
+    nodes: u64,
+    x: f32,
+    y: f32,
+    // They would be the same wherever the space is moved, so they can be copied.
+    whole: bool,
+}
+
+pub const NO_RUN: u32 = 0xFFFFFFFF
+
+pub fn run_none() -> Run noalloc {
+    Run(from: NO_RUN, count: 0, solid: 0, nodes: 0, x: 0.0, y: 0.0, whole: false)
+}
+
+// What a scroll view's content was drawn in, and in which frame.
+pub type Port {
+    frame: u64,
+    space: u32,
+    keep: geom.Rect,
+    square: bool,
+}
+
+pub fn port_none() -> Port noalloc {
+    Port(frame: 0, space: 0, keep: geom.rect_zero(), square: true)
+}
+
 pub type ScrollState {
     // Only scroll_free owns its offsets across layouts. Virtual rows supply estimates.
     retained: bool,
@@ -147,6 +180,8 @@ pub type RetainedTree[Msg] {
     bounding_boxes: List[geom.Rect],
     frag_ranges: List[FragmentRange],
     frag_words: List[u32],
+    runs: List[Run],
+    ports: List[Port],
     regions: reuse.Regions,
     // How many times a text or rich text node was shaped and broken into lines: what a
     // change of colour, selection or position must not add to.
@@ -264,6 +299,8 @@ pub fn tree_new[Msg]() -> RetainedTree[Msg] {
         bounding_boxes: take bounding_boxes,
         frag_ranges: take frag_ranges,
         frag_words: take frag_words,
+        runs: list.new(),
+        ports: list.new(),
         regions: reuse.regions_new(),
         text_shapes: 0,
         layout_pass: 0,
@@ -374,6 +411,8 @@ pub fn alloc_node[Msg](mut t: RetainedTree[Msg], kind: NodeKind, key: u64, paren
         t.window_rects[idx] = geom.rect_zero()
         t.bounding_boxes[idx] = geom.rect_zero()
         t.frag_ranges[idx] = frag_range_empty()
+        t.runs[idx] = run_none()
+        t.ports[idx] = port_none()
         index_key(mut t, key, id)
         mark_dirty_all(mut t, id)
         return id
@@ -444,6 +483,8 @@ pub fn alloc_node[Msg](mut t: RetainedTree[Msg], kind: NodeKind, key: u64, paren
     list.push(mut t.window_rects, geom.rect_zero())
     list.push(mut t.bounding_boxes, geom.rect_zero())
     list.push(mut t.frag_ranges, frag_range_empty())
+    list.push(mut t.runs, run_none())
+    list.push(mut t.ports, port_none())
     list.push(mut t.same_key, NONE_NODE)
     index_key(mut t, key, id)
     mark_dirty_all(mut t, id)
@@ -539,6 +580,7 @@ fn move_children[Msg](mut t: RetainedTree[Msg], from: u32, to: u32) noalloc {
     let mut ch = t.links[i].first_child
     while ch != NONE_NODE {
         t.links[int.widen(ch)].parent = to
+        t.runs[int.widen(ch)] = run_none()
         ch = t.links[int.widen(ch)].next_sibling
     }
 }
@@ -735,10 +777,14 @@ pub fn clips[Msg](t: RetainedTree[Msg], idx: u64) -> bool noalloc {
         || t.links[idx].kind == KindTextInput
 }
 
-// The shape a node that clips cuts its content to when it has `edge`: the inside of its
-// border, or a text input's padded box.
-pub fn clip_of[Msg](t: RetainedTree[Msg], idx: u64, edge: Edge) -> geom.Clip noalloc {
-    let wr = t.window_rects[idx]
+// The shape a node that clips cuts its content to when it is at `wr` and has `edge`: the
+// inside of its border, or a text input's padded box.
+pub fn clip_of[Msg](
+    t: RetainedTree[Msg],
+    idx: u64,
+    wr: geom.Rect,
+    edge: Edge,
+) -> geom.Clip noalloc {
     if t.links[idx].kind == KindTextInput {
         let pad = t.styles[idx].pad
         return geom
@@ -801,7 +847,10 @@ fn look_changed[Msg](mut t: RetainedTree[Msg], id: u32, was: style.VisualStyle) 
         return
     }
     if clips(t, idx)
-        && !geom.clip_eq(clip_of(t, idx, edge_of(was)), clip_of(t, idx, edge_of(now))) {
+        && !geom.clip_eq(
+            clip_of(t, idx, t.window_rects[idx], edge_of(was)),
+            clip_of(t, idx, t.window_rects[idx], edge_of(now)),
+        ) {
         mark_dirty_compose_only(mut t, id)
     }
     mark_dirty_paint_only(mut t, id)
