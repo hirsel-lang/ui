@@ -1146,6 +1146,42 @@ fn view_key[Msg](v: vnode.Element[Msg]) -> u64 noalloc {
     }
 }
 
+// What tells one unkeyed overlay from another: the key of what it holds.
+fn view_held[Msg](v: vnode.Element[Msg]) -> u64 noalloc {
+    match v {
+        OverlayNode(key: 0, child, ..) => view_held(child),
+        _ => view_key(v),
+    }
+}
+
+fn node_held[Msg](t: RetainedTree[Msg], id: u32) -> u64 noalloc {
+    let mut at = id
+    while at != NONE_NODE
+        && t.links[int.widen(at)].kind == KindOverlay
+        && t.links[int.widen(at)].key == 0 {
+        at = t.links[int.widen(at)].first_child
+    }
+    if at == NONE_NODE {
+        0
+    } else {
+        t.links[int.widen(at)].key
+    }
+}
+
+// Whether an unkeyed node can go on as the unkeyed `v`.
+fn same_place[Msg](
+    t: RetainedTree[Msg],
+    old: u32,
+    kind: NodeKind,
+    v: vnode.Element[Msg],
+) -> bool noalloc {
+    let was = t.links[int.widen(old)].kind
+    if kind == KindOverlay && was == KindOverlay {
+        return node_held(t, old) == view_held(v)
+    }
+    kind == was || kind != KindOverlay && was != KindOverlay
+}
+
 // Stores a node's accessibility state and marks the accessibility tree stale when it changed.
 fn set_sem[Msg](
     mut t: RetainedTree[Msg],
@@ -1468,16 +1504,22 @@ fn reconcile_children[Msg](
     // Keep the remaining old siblings linked until matched. Taking the head
     // is the common case. On insertion or reorder, a keyed subtree (including
     // its focused descendants and scroll state) follows its key, not its slot.
-    // Key zero consumes the next unkeyed sibling in order. Never reuse a node
-    // twice, even if a view contains duplicate keys.
+    // Key zero consumes the next unkeyed sibling in order. An unkeyed overlay has
+    // no place among them and follows the key of what it holds. Never reuse a
+    // node twice, even if a view contains duplicate keys.
     t.links[pidx].first_child = NONE_NODE
     t.links[pidx].child_count = 0
 
     for take kv in take kids {
         let key = view_key(kv)
+        let kind = view_kind(kv)
         let mut existing = cur
         let mut prev = NONE_NODE
-        while existing != NONE_NODE && t.links[int.widen(existing)].key != key {
+        while existing != NONE_NODE
+            && (
+                t.links[int.widen(existing)].key != key
+                    || key == 0 && !same_place(t, existing, kind, kv)
+            ) {
             prev = existing
             existing = t.links[int.widen(existing)].next_sibling
         }
@@ -1491,7 +1533,7 @@ fn reconcile_children[Msg](
                 t.links[int.widen(prev)].next_sibling = next
                 structure_changed = true
             }
-            if t.links[idx].kind != view_kind(kv) {
+            if t.links[idx].kind != kind {
                 structure_changed = true
             }
         } else {

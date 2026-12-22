@@ -49,6 +49,16 @@ fn grow_weight(spec: style.SizeSpec) -> f32 noalloc {
     }
 }
 
+// Snapping a box and the box around it to whole pixels can take this much from the width a
+// text was measured for. Its lines may run over by as much, or they would break again.
+fn snap_room[Msg](t: arena.RetainedTree[Msg], idx: u64) -> f32 noalloc {
+    if t.links[idx].kind == KindTextInput {
+        0.0
+    } else {
+        1.25
+    }
+}
+
 // What measuring laid out for node `idx` was made in this pass and is what wrapping to
 // `wrap` would give again: the same constraint, or one between the widest line and the width
 // it was wrapped to, where no line breaks elsewhere. The measure and the layout of one pass
@@ -57,7 +67,7 @@ fn draft_fits[Msg](t: arena.RetainedTree[Msg], idx: u64, wrap: Option[f32]) -> b
     match t.text_drafts[idx] {
         Some(d) => d.pass == t.layout_pass
             && match wrap {
-                Some(w) => float.le(d.layout.width, w)
+                Some(w) => float.le(d.layout.width, w + snap_room(t, idx))
                     && match d.wrap {
                         Some(was) => float.le(w, was),
                         None => true,
@@ -72,10 +82,14 @@ pub fn shape_text[Msg](
     mut t: arena.RetainedTree[Msg],
     mut fonts: ui_text.text.FontRegistry,
     idx: u64,
-    wrap: Option[f32],
+    wrap0: Option[f32],
 ) -> ui_text.text.TextLayout {
     t.text_shapes += 1
     let vis = t.visuals[idx]
+    let wrap = match wrap0 {
+        Some(w) => Some(w + snap_room(t, idx)),
+        None => None,
+    }
     if t.links[idx].kind == KindRichText {
         return ui_text.text.layout_rich_text(
             mut fonts,
