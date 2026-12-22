@@ -117,6 +117,8 @@ pub type RetainedTree[Msg] {
     labels: List[String],
     values: List[String],
     edits: List[Option[ui_edit.edit.TextEdit]],
+    edit_sessions: List[session.EditSession],
+    sessions: session.SessionStore,
     underlines: Map[u32, EditorUnderlines],
     text_layouts: List[Option[ui_text.text.TextLayout]],
     // The pass and the wrap width `text_layouts` was made in (`layout.text_fits`).
@@ -235,6 +237,8 @@ pub fn tree_new[Msg]() -> RetainedTree[Msg] {
         labels: take labels,
         values: take values,
         edits: take edits,
+        edit_sessions: list.new(),
+        sessions: session.store_new(),
         underlines: map.new(),
         text_layouts: take text_layouts,
         text_wraps: take text_wraps,
@@ -319,6 +323,7 @@ pub fn alloc_node[Msg](mut t: RetainedTree[Msg], kind: NodeKind, key: u64, paren
         t.labels[idx] = string.new()
         t.values[idx] = string.new()
         t.edits[idx] = None
+        t.edit_sessions[idx] = session.none()
         t.text_layouts[idx] = None
         t.clicks[idx] = None
         t.submits[idx] = None
@@ -394,6 +399,7 @@ pub fn alloc_node[Msg](mut t: RetainedTree[Msg], kind: NodeKind, key: u64, paren
     list.push(mut t.labels, string.new())
     list.push(mut t.values, string.new())
     list.push(mut t.edits, None)
+    list.push(mut t.edit_sessions, session.none())
     list.push(mut t.text_layouts, None)
     list.push(mut t.text_wraps, TextWrap(pass: 0, wrapped: false, w: 0.0))
     list.push(mut t.clicks, None)
@@ -456,8 +462,7 @@ pub fn free_subtree[Msg](mut t: RetainedTree[Msg], id: u32) {
     t.clicks[idx] = None
     t.dismisses[idx] = None
     t.submits[idx] = None
-    t.edits[idx] = None
-    let _ = map.remove(mut t.underlines, id)
+    session.park(mut t, id)
     t.text_layouts[idx] = None
     let cleared_spans: List[vnode.RichSpan] = list.new()
     t.rich_spans[idx] = take cleared_spans
@@ -950,6 +955,7 @@ pub fn reconcile_root[Msg](mut t: RetainedTree[Msg], take v: vnode.Element[Msg])
     let old_root = t.root
     let next_root = reconcile_node(mut t, old_root, NONE_NODE, take v)
     t.root = next_root
+    session.settle(mut t)
 }
 
 fn reconcile_node[Msg](
@@ -1054,16 +1060,10 @@ fn reconcile_node[Msg](
             focus_style,
             on_submit: take os,
             label: take lb,
+            source,
         ) => {
             set_sem(mut t, id, rs.sem, take lb, string.new())
-            let value_changed = match t.edits[idx] {
-                None => true,
-                Some(ed) => ed.text != value,
-            }
-            if value_changed {
-                t.edits[idx] = Some(ui_edit.edit.new(take value))
-                let _ = map.remove(mut t.underlines, id)
-            }
+            let value_changed = session.offer(mut t, id, source, take value)
             let ph_changed = t.placeholders[idx] != placeholder
             if ph_changed {
                 t.placeholders[idx] = take placeholder

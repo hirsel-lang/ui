@@ -866,6 +866,55 @@ pub fn replace_range(mut ed: TextEdit, a: u64, b: u64, text: String, kind: EditK
     replace_marked(mut ed, a, b, text, take marks, kind)
 }
 
+// How many bytes at the start and at the end two texts share, whole characters only and
+// none counted twice.
+fn shared_ends(a: String, b: String) -> (u64, u64) noalloc {
+    let n = string.byte_len(a)
+    let m = string.byte_len(b)
+    let shorter = std.order.min(n, m)
+    let old = string.as_bytes(a)
+    let next = string.as_bytes(b)
+    let mut head: u64 = 0
+    while head < shorter && old[head] == next[head] {
+        head += 1
+    }
+    while !string.is_boundary(a, head) || !string.is_boundary(b, head) {
+        head -= 1
+    }
+    let mut tail: u64 = 0
+    while tail < shorter - head && old[n - 1 - tail] == next[m - 1 - tail] {
+        tail += 1
+    }
+    while !string.is_boundary(a, n - tail) || !string.is_boundary(b, m - tail) {
+        tail -= 1
+    }
+    (head, tail)
+}
+
+// Makes the text `text`, as someone other than the person editing did: only the part that
+// differs changes, in one undo step, and the caret, the selection and a composition stay on
+// the text they were on. A buffer nobody may type in takes it too. False when it is the same.
+pub fn adopt(mut ed: TextEdit, text: String) -> bool {
+    if ed.text == text {
+        return false
+    }
+    let (lo, tail) = shared_ends(ed.text, text)
+    let m = string.byte_len(text)
+    let hi = string.byte_len(ed.text) - tail
+    let ins = string.slice(text, lo, m - tail)
+    let marks = insert_marks(ed, lo, hi)
+    let anchor = moved_by(ed.anchor, lo, hi, m - tail - lo)
+    let focus = moved_by(ed.focus, lo, hi, m - tail - lo)
+    open_step(mut ed, EkOther)
+    apply(mut ed, lo, hi, ins, take marks)
+    ed.anchor = anchor
+    ed.focus = focus
+    ed.affinity = Downstream
+    forget_transient(mut ed)
+    close_step(mut ed)
+    true
+}
+
 // Replaces the whole document, history included: what an app does when it loads text.
 pub fn set_text(mut ed: TextEdit, text: String) {
     let cleaned = clean_text(text, ed.single_line)

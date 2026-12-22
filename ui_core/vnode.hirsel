@@ -146,6 +146,12 @@ pub type Surface {
     data: Bytes,
 }
 
+// Whose text a text input shows (`edits_document`).
+pub type EditSource {
+    document: u64,
+    seen: Option[u64],
+}
+
 // Closed declarative Element[Msg] tree. Plain functions compose components naturally:
 //   fn counter_card(count: u64) -> vnode.Element[AppMsg] { ... }
 pub type Element[
@@ -172,6 +178,7 @@ pub type Element[
         focus_style: Option[style.ResolvedStyle],
         on_submit: Option[Msg],
         label: String,
+        source: EditSource,
     )
     | ImageNode(key: u64, image_id: u32, style: style.ResolvedStyle, label: String)
     | IconNode(key: u64, icon_id: u32, size: f32, style: style.ResolvedStyle, label: String)
@@ -450,6 +457,7 @@ pub fn text_input[Msg](
         focus_style: Some(foc),
         on_submit: take on_submit,
         label: string.new(),
+        source: EditSource(document: 0, seen: None),
     )
 }
 
@@ -472,7 +480,24 @@ pub fn text_area[Msg](
         focus_style: Some(foc),
         on_submit: take on_submit,
         label: string.new(),
+        source: EditSource(document: 0, seen: None),
     )
+}
+
+// Says which `document` the text input edits, and with `seen` which of its changes the value
+// already contains (the `revision` of the last `SigTextChanged` that went into it). The
+// field's undo history, selection and marked text belong to the document: another one starts
+// afresh, and one that comes back finds its own again. An app that takes changes in later,
+// after a round trip, passes `seen` so that an old value never undoes newer typing.
+pub fn edits_document[Msg](take v: Element[Msg], document: u64, seen: Option[u64]) -> Element[Msg] {
+    let mut el = take v
+    match el {
+        TextInputNode(source: mut s, ..) => {
+            s = EditSource(document: document, seen: seen)
+        },
+        _ => {},
+    }
+    take el
 }
 
 pub fn button[Msg](
@@ -731,6 +756,7 @@ pub fn described[Msg](take v: Element[Msg], take name: String, take val: String)
             focus_style,
             on_submit: take os,
             label: _,
+            source,
         ) => TextInputNode(
             key: key,
             value: take cur,
@@ -739,6 +765,7 @@ pub fn described[Msg](take v: Element[Msg], take name: String, take val: String)
             focus_style: focus_style,
             on_submit: take os,
             label: take name,
+            source: source,
         ),
         ImageNode(
             key,
@@ -852,6 +879,7 @@ pub fn map_msg[A, B](take v: Element[A], f: fn(take A) -> B) -> Element[B] {
             focus_style,
             on_submit: take os,
             label: take lb,
+            source,
         ) => {
             let mapped_sub = match take os {
                 Some(take m) => Some(f(take m)),
@@ -865,6 +893,7 @@ pub fn map_msg[A, B](take v: Element[A], f: fn(take A) -> B) -> Element[B] {
                 focus_style: focus_style,
                 on_submit: take mapped_sub,
                 label: take lb,
+                source: source,
             )
         },
         ImageNode(

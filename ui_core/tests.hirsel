@@ -2828,7 +2828,7 @@ fn an_app_taking_text_itself_gets_the_input_method_and_its_commits_as_keys() -> 
     let mut changed = false
     for s in root.drain_signals(mut rr) {
         match s {
-            SigTextChanged(key: _, value: v) => {
+            SigTextChanged(key: _, value: v, ..) => {
                 changed = v == "né"
             },
             SigKey(..) => assert(false),
@@ -3598,7 +3598,7 @@ fn assistive_text_requests_respect_the_live_field_and_unicode_boundaries() -> Re
     let _ = root.sync_a11y(mut rr)
     let mut count = 0u32
     for sig in root.drain_signals(mut rr) {
-        if let SigTextChanged(key: _, value) = sig {
+        if let SigTextChanged(key: _, value, ..) = sig {
             assert(value == "apcafé!")
             count += 1
         }
@@ -3647,7 +3647,7 @@ fn ime_replacements_commit_once_and_abandon_unfinished_compositions_on_blur() ->
     root.handle_ime_replacement(mut rr, 5, 10, ImeCommit(text: "日本"))
     let mut changes = 0u32
     for sig in root.drain_signals(mut rr) {
-        if let SigTextChanged(key: _, value) = sig {
+        if let SigTextChanged(key: _, value, ..) = sig {
             assert(value == "a😀日本!")
             changes += 1
         }
@@ -5029,5 +5029,133 @@ fn a_sticky_header_holds_and_is_pushed_out_by_a_scroll_that_paints_nothing() -> 
         let told = option.unwrap(a11y_find(rr, RoleLabel, "Section \(section)"))
         assert(float.eq(rr.a11y.nodes[told].bounds.y, top))
     }
+    Ok(())
+}
+
+fn moving_field(
+    wide: bool,
+    document: u64,
+    take value: String,
+    seen: Option[u64],
+) -> vnode.Element[TestMsg] {
+    let field: vnode.Element[
+        TestMsg,
+    ] = vnode.edits_document(
+        vnode.text_input(vnode.key_str("field"), take value, "", [W(200.0), H(30.0)], [], None),
+        document,
+        seen,
+    )
+    if wide {
+        let side: vnode.Element[TestMsg] = vnode.keyed_box(11, [W(80.0)], [])
+        let main: vnode.Element[TestMsg] = vnode.keyed_box(12, [], [take field])
+        vnode.keyed_box(1, [Row], [take side, take main])
+    } else {
+        let sheet: vnode.Element[TestMsg] = vnode.keyed_box(13, [], [take field])
+        vnode.keyed_box(1, [Col], [take sheet])
+    }
+}
+
+fn type_text(mut rr: root.RenderRoot[TestMsg], text: String) {
+    root.handle_ime_event(mut rr, ImeCommit(text: string.from(text)))
+}
+
+fn field_text(rr: root.RenderRoot[TestMsg]) -> String {
+    root.text_input_value(rr, root.node_of_key(rr, vnode.key_str("field")))
+}
+
+fn undo_key(mut rr: root.RenderRoot[TestMsg]) {
+    root.handle_key_event(mut rr, KeyDown(codepoint: 0, key_code: root.KEY_Z, mods: root.MOD_CTRL))
+}
+
+fn last_change(mut rr: root.RenderRoot[TestMsg]) -> (u64, String, u64) {
+    let mut count: u64 = 0
+    let mut text = ""
+    let mut newest: u64 = 0
+    for take sig in root.drain_signals(mut rr) {
+        if let SigTextChanged(value: take v, revision, ..) = take sig {
+            count += 1
+            text = take v
+            newest = revision
+        }
+    }
+    (count, take text, newest)
+}
+
+@test
+fn an_editor_keeps_its_session_when_the_layout_moves_it() -> Result[(), ()] {
+    let mut rr: root.RenderRoot[TestMsg] = root.root_new(400.0, 200.0, 1.0)
+    root.set_view(mut rr, moving_field(true, 0, "one", None))
+    assert(root.focus_key(mut rr, vnode.key_str("field")))
+    type_text(mut rr, " two")
+    root.handle_ime_event(mut rr, ImePreedit(text: "ni", cursor_start: 2, cursor_end: 2))
+    let _ = last_change(mut rr)
+    root.set_view(mut rr, moving_field(false, 0, "one two", None))
+    assert(count_ime(root.drain_signals(mut rr)) == (0u64, 0u64))
+    assert(root.focused_key(rr) == vnode.key_str("field"))
+    type_text(mut rr, "日")
+    let (commits, text, _) = last_change(mut rr)
+    assert(commits == 1 && text == "one two日")
+    undo_key(mut rr)
+    undo_key(mut rr)
+    undo_key(mut rr)
+    assert(field_text(rr) == "one")
+    // A press that is selecting text goes along as well.
+    let at = option.unwrap(root.rect_of_key(rr, vnode.key_str("field")))
+    root.handle_pointer_event(
+        mut rr,
+        PointerDown(x: at.x + 1.0, y: at.y + 15.0, button: root.BUTTON_PRIMARY, mods: 0, clicks: 1),
+    )
+    root.set_view(mut rr, moving_field(true, 0, "one", None))
+    let to = option.unwrap(root.rect_of_key(rr, vnode.key_str("field")))
+    root.handle_pointer_event(mut rr, PointerMove(x: to.x + 190.0, y: to.y + 15.0))
+    let (_, _, lo, hi) = option.unwrap(root.ime_context(rr))
+    assert((lo, hi) == (0u64, 3u64))
+    Ok(())
+}
+
+@test
+fn an_old_value_never_takes_back_newer_typing() -> Result[(), ()] {
+    let mut rr: root.RenderRoot[TestMsg] = root.root_new(400.0, 200.0, 1.0)
+    root.set_view(mut rr, moving_field(false, 1, "", None))
+    assert(root.focus_key(mut rr, vnode.key_str("field")))
+    type_text(mut rr, "a")
+    let (_, _, first) = last_change(mut rr)
+    type_text(mut rr, "b")
+    let (_, _, second) = last_change(mut rr)
+    root.set_view(mut rr, moving_field(false, 1, "a", Some(first)))
+    assert(field_text(rr) == "ab")
+    // The answer that has both is the app's word, even where it differs from what was typed.
+    root.set_view(mut rr, moving_field(false, 1, "Zab", Some(second)))
+    assert(field_text(rr) == "Zab" && caret_of(rr) == 3)
+    undo_key(mut rr)
+    assert(field_text(rr) == "ab" && caret_of(rr) == 2)
+    let _ = last_change(mut rr)
+    // A view built before the app read the change does not know of it, whoever built it.
+    type_text(mut rr, "c")
+    root.set_view(mut rr, moving_field(false, 1, "ab", None))
+    assert(field_text(rr) == "abc")
+    // One built after can clear the field, though the field was empty once before.
+    let _ = last_change(mut rr)
+    root.set_view(mut rr, moving_field(false, 1, "", None))
+    assert(field_text(rr) == "")
+    Ok(())
+}
+
+@test
+fn each_document_has_its_own_undo_history() -> Result[(), ()] {
+    let mut rr: root.RenderRoot[TestMsg] = root.root_new(400.0, 200.0, 1.0)
+    root.set_view(mut rr, moving_field(false, 1, "one", None))
+    assert(root.focus_key(mut rr, vnode.key_str("field")))
+    type_text(mut rr, "!")
+    root.handle_ime_event(mut rr, ImePreedit(text: "ni", cursor_start: 2, cursor_end: 2))
+    let _ = root.drain_signals(mut rr)
+    root.set_view(mut rr, moving_field(false, 2, "two", None))
+    // The input method starts over: what it was composing was for the other document.
+    assert(count_ime(root.drain_signals(mut rr)) == (1u64, 1u64))
+    undo_key(mut rr)
+    assert(field_text(rr) == "two")
+    root.set_view(mut rr, moving_field(true, 1, "one!", None))
+    undo_key(mut rr)
+    assert(field_text(rr) == "one")
     Ok(())
 }

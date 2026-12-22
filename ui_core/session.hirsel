@@ -1,0 +1,200 @@
+// Editor sessions: the text, selection, marked text and undo history behind a text input.
+// A session belongs to a document and a field, not to the node that shows it. A layout that
+// moves the field to another container moves the session with it.
+
+// Sessions of named documents kept after their field left the view.
+pub const SESSIONS_KEPT: u64 = 32
+
+pub type EditSession {
+    document: u64,
+    // Unlike any other session's of this tree.
+    serial: u64,
+    // The newest change to the text that went out to the app.
+    reported: u64,
+}
+
+pub type ParkedSession {
+    field: u64,
+    session: EditSession,
+    edit: ui_edit.edit.TextEdit,
+    underlines: Option[arena.EditorUnderlines],
+    node: u32,
+    generation: u32,
+}
+
+pub type MountedField {
+    node: u32,
+    seen: Option[u64],
+}
+
+// The session node `from` had when its generation was `generation` is node `to`'s now.
+pub type MovedSession {
+    from: u32,
+    generation: u32,
+    to: u32,
+}
+
+pub type SessionStore {
+    serial: u64,
+    reports: u64,
+    // Oldest first.
+    parked: List[ParkedSession],
+    mounted: List[MountedField],
+    moved: List[MovedSession],
+    // Fields whose last change the app has not been handed yet, so no view knows of it.
+    unread: List[u64],
+}
+
+pub fn none() -> EditSession noalloc {
+    EditSession(document: 0, serial: 0, reported: 0)
+}
+
+pub fn store_new() -> SessionStore {
+    SessionStore(
+        serial: 0,
+        reports: 0,
+        parked: list.new(),
+        mounted: list.new(),
+        moved: list.new(),
+        unread: list.new(),
+    )
+}
+
+// Takes the node's session out of it, for a field of the same document to pick up.
+pub fn park[Msg](mut t: arena.RetainedTree[Msg], id: u32) {
+    let idx: u64 = int.widen(id)
+    let Some(take edit) = replace(mut t.edits[idx], None) else {
+        return
+    }
+    let underlines = map.remove(mut t.underlines, id)
+    let field = t.links[idx].key
+    if field == 0 {
+        return
+    }
+    list.push(
+        mut t.sessions.parked,
+        ParkedSession(
+            field: field,
+            session: t.edit_sessions[idx],
+            edit: take edit,
+            underlines: take underlines,
+            node: id,
+            generation: t.links[idx].generation,
+        ),
+    )
+}
+
+// Gives the node what the view says its field holds. True when the shown text changed.
+pub fn offer[Msg](
+    mut t: arena.RetainedTree[Msg],
+    id: u32,
+    source: vnode.EditSource,
+    take value: String,
+) -> bool {
+    let idx: u64 = int.widen(id)
+    if t.edit_sessions[idx].document != source.document {
+        park(mut t, id)
+    }
+    if option.is_some(t.edits[idx]) {
+        return accept(mut t, id, source.seen, value)
+    }
+    t.sessions.serial += 1
+    t.edits[idx] = Some(ui_edit.edit.new(take value))
+    t.edit_sessions[
+        idx
+    ] = EditSession(document: source.document, serial: t.sessions.serial, reported: 0)
+    list.push(mut t.sessions.mounted, MountedField(node: id, seen: source.seen))
+    true
+}
+
+// A view that names the change it has seen, or that was built while a change was still on
+// its way out, cannot take back what was typed after. Any other value is the app's word: an
+// edit like any other, so undo, the selection and a composition elsewhere outlive it.
+fn accept[Msg](mut t: arena.RetainedTree[Msg], id: u32, seen: Option[u64], value: String) -> bool {
+    let idx: u64 = int.widen(id)
+    let stale = match seen {
+        Some(at) => at < t.edit_sessions[idx].reported,
+        None => {
+            let mut unread = false
+            for field in t.sessions.unread {
+                unread = unread || field == t.links[idx].key
+            }
+            unread
+        },
+    }
+    if stale {
+        return false
+    }
+    match t.edits[idx] {
+        Some(mut ed) => ui_edit.edit.adopt(mut ed, value),
+        None => false,
+    }
+}
+
+// A field in a hidden subtree only shows what a field looked like, as a panel does while it
+// fades out. The session, and with it the focus, is not its to take.
+fn is_picture[Msg](t: arena.RetainedTree[Msg], id: u32) -> bool noalloc {
+    let mut cur = id
+    while cur != arena.NONE_NODE {
+        let idx: u64 = int.widen(cur)
+        if t.sems[idx].hidden {
+            return true
+        }
+        cur = t.links[idx].parent
+    }
+    false
+}
+
+// Hands parked sessions to the fields this pass mounted. It waits for the end of the pass
+// because a container is often built before the one it replaces is let go.
+pub fn settle[Msg](mut t: arena.RetainedTree[Msg]) {
+    let mounted = replace(mut t.sessions.mounted, list.new())
+    for m in mounted {
+        let idx: u64 = int.widen(m.node)
+        if !t.links[idx].alive || t.links[idx].key == 0 || is_picture(t, m.node) {
+            continue
+        }
+        let mut i = list.len(t.sessions.parked)
+        while i > 0 {
+            i -= 1
+            if t.sessions.parked[i].field == t.links[idx].key
+                && t.sessions.parked[i].session.document == t.edit_sessions[idx].document {
+                unpark(mut t, i, m)
+                break
+            }
+        }
+    }
+    let mut i: u64 = 0
+    while i < list.len(t.sessions.parked) {
+        if t.sessions.parked[i].session.document == 0 {
+            let _ = list.remove(mut t.sessions.parked, i)
+        } else {
+            t.sessions.parked[i].edit.composition = None
+            i += 1
+        }
+    }
+    while list.len(t.sessions.parked) > SESSIONS_KEPT {
+        let _ = list.remove(mut t.sessions.parked, 0)
+    }
+}
+
+fn unpark[Msg](mut t: arena.RetainedTree[Msg], at: u64, m: MountedField) {
+    let idx: u64 = int.widen(m.node)
+    let ParkedSession(
+        field: _,
+        session,
+        edit: take edit,
+        underlines: take underlines,
+        node,
+        generation,
+    ) = list.remove(mut t.sessions.parked, at)
+    let Some(take fresh) = replace(mut t.edits[idx], Some(take edit)) else {
+        return
+    }
+    t.edit_sessions[idx] = session
+    if let Some(take lines) = take underlines {
+        map.insert(mut t.underlines, m.node, take lines)
+    }
+    let _ = accept(mut t, m.node, m.seen, fresh.text)
+    list.push(mut t.sessions.moved, MovedSession(from: node, generation: generation, to: m.node))
+}

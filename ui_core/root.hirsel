@@ -13,7 +13,9 @@ pub type RenderRootSignal[Msg] =
     | SigKey(codepoint: u32, key_code: u32, mods: u32)
     | SigEscape
     | SigRightClick(key: u64, x: f32, y: f32)
-    | SigTextChanged(key: u64, value: String)
+    // The field with `key` now holds `value`. `revision` counts up over all such changes; an
+    // app that takes them in later hands it back with `vnode.edits_document`.
+    | SigTextChanged(key: u64, value: String, revision: u64)
     // A press on a `Draggable` node, and each move of the pointer while it is held.
     | SigPointerDrag(PointerDrag)
     // The drag is over. `cancelled`: Escape or a lost pointer ended it, not a release; put
@@ -555,6 +557,35 @@ pub fn set_viewport[Msg](mut rr: RenderRoot[Msg], width: f32, height: f32, scale
     run_rewrite_passes(mut rr)
 }
 
+fn focused_is_composing[Msg](rr: RenderRoot[Msg]) -> bool noalloc {
+    if !focused_is_text_input(rr) {
+        return false
+    }
+    match rr.tree.edits[int.widen(rr.focused_node)] {
+        Some(ed) => ui_edit.edit.is_composing(ed),
+        None => false,
+    }
+}
+
+// The focus, and a press that is selecting text, go with an editor that changed containers.
+// True when the press on `held`, which was at `generation`, went along.
+fn follow_sessions[Msg](mut rr: RenderRoot[Msg], held: u32, generation: u32) -> bool {
+    let mut followed = false
+    let moved = replace(mut rr.tree.sessions.moved, list.new())
+    for m in moved {
+        if m.from == rr.focused_node && m.generation == rr.focused_gen {
+            rr.focused_node = m.to
+            rr.focused_gen = rr.tree.links[int.widen(m.to)].generation
+            rr.tree.flags[int.widen(m.to)].focused = rr.window_focused
+        }
+        if m.from == held && m.generation == generation && rr.captured_node == held {
+            rr.captured_node = m.to
+            followed = true
+        }
+    }
+    followed
+}
+
 pub fn set_view[Msg](mut rr: RenderRoot[Msg], take v: vnode.Element[Msg]) {
     let held = rr.captured_node
     let generation = if held == arena.NONE_NODE {
@@ -562,7 +593,31 @@ pub fn set_view[Msg](mut rr: RenderRoot[Msg], take v: vnode.Element[Msg]) {
     } else {
         rr.tree.links[int.widen(held)].generation
     }
+    for sig in rr.signals {
+        if let SigTextChanged(key, ..) = sig {
+            list.push(mut rr.tree.sessions.unread, key)
+        }
+    }
+    let editing = if focused_is_text_input(rr) {
+        rr.tree.edit_sessions[int.widen(rr.focused_node)].serial
+    } else {
+        0u64
+    }
+    let composing = focused_is_composing(rr)
     arena.reconcile_root(mut rr.tree, take v)
+    list.clear(mut rr.tree.sessions.unread)
+    let followed = follow_sessions(mut rr, held, generation)
+    // The input method was composing for a document that is no longer in the field.
+    if composing
+        && rr.window_focused
+        && focused_is_text_input(rr)
+        && (
+            rr.tree.edit_sessions[int.widen(rr.focused_node)].serial != editing
+                || !focused_is_composing(rr)
+        ) {
+        list.push(mut rr.signals, SigEndIme)
+        list.push(mut rr.signals, SigStartIme)
+    }
     // Nodes are matched to the new view by their place among their siblings, so a keyed node
     // being dragged may now be another node: the drag follows its key.
     if rr.drag_key != 0
@@ -578,6 +633,7 @@ pub fn set_view[Msg](mut rr: RenderRoot[Msg], take v: vnode.Element[Msg]) {
     // A view change may have recycled the pressed slot or disabled its
     // action. Re-enabling a control later must not revive the press.
     if held != arena.NONE_NODE
+        && !followed
         && (
             !node_is_live(rr, held)
                 || rr.tree.links[int.widen(held)].generation != generation
@@ -2376,11 +2432,32 @@ pub fn ime_context[Msg](
         }
         return None
     }
-    let Some(ed) = rr.tree.edits[int.widen(rr.focused_node)] else {
+    let idx: u64 = int.widen(rr.focused_node)
+    let Some(ed) = rr.tree.edits[idx] else {
         return None
     }
     let (lo, hi) = ui_edit.edit.selection(ed)
-    Some((view ed.text, ed.revision, lo, hi))
+    // Two documents shown by one field never share a token.
+    let token = int.wrapping_add(rr.tree.edit_sessions[idx].serial << 32u64, ed.revision)
+    Some((view ed.text, token, lo, hi))
+}
+
+fn report_text[Msg](mut rr: RenderRoot[Msg], node: u32) {
+    let idx: u64 = int.widen(node)
+    let Some(ed) = rr.tree.edits[idx] else {
+        return
+    }
+    rr.tree.sessions.reports += 1
+    let revision = rr.tree.sessions.reports
+    rr.tree.edit_sessions[idx].reported = revision
+    list.push(
+        mut rr.signals,
+        SigTextChanged(
+            key: rr.tree.links[idx].key,
+            value: string.from(ed.text),
+            revision: revision,
+        ),
+    )
 }
 
 fn abandon_composition[Msg](mut rr: RenderRoot[Msg], node: u32) {
@@ -2626,18 +2703,10 @@ fn input_ime_event[Msg](
         }
         let changed = ui_edit.edit.ime_step(mut ed, take ev)
         let committed = revision != ed.revision
-        let next_val = if committed {
-            string.from(ed.text)
-        } else {
-            string.new()
-        }
         rr.tree.edits[idx] = Some(take ed)
         if committed {
             arena.mark_dirty_a11y(mut rr.tree, fid)
-            list.push(
-                mut rr.signals,
-                SigTextChanged(key: rr.tree.links[idx].key, value: take next_val),
-            )
+            report_text(mut rr, fid)
         }
         if changed || committed {
             relayout_text_input(mut rr, fid)
@@ -2706,10 +2775,9 @@ pub fn handle_paste[Msg](mut rr: RenderRoot[Msg], text: String) {
         let mut ed = take ed0
         ed.single_line = !rr.tree.styles[idx].multiline
         let _ = ui_edit.edit.paste(mut ed, text)
-        let next_val = string.from(ed.text)
         rr.tree.edits[idx] = Some(take ed)
         arena.mark_dirty_a11y(mut rr.tree, fid)
-        list.push(mut rr.signals, SigTextChanged(key: rr.tree.links[idx].key, value: take next_val))
+        report_text(mut rr, fid)
         relayout_text_input(mut rr, fid)
         run_rewrite_passes(mut rr)
     }
@@ -3550,19 +3618,11 @@ fn handle_text_input_key[Msg: plain](
     }
     let text_mutated = ed.revision != revision
     let cursor_mutated = ed.visual != visual
-    let next_val = if text_mutated {
-        string.from(ed.text)
-    } else {
-        string.new()
-    }
     rr.tree.edits[fidx] = Some(take ed)
 
     if text_mutated {
         arena.mark_dirty_a11y(mut rr.tree, fid)
-        list.push(
-            mut rr.signals,
-            SigTextChanged(key: rr.tree.links[fidx].key, value: take next_val),
-        )
+        report_text(mut rr, fid)
         relayout_text_input(mut rr, fid)
     } else if cursor_mutated {
         ensure_text_input_caret_visible(mut rr, fid)
@@ -4864,11 +4924,9 @@ pub fn editor_action[Msg](mut rr: RenderRoot[Msg], key: u64, action: EditorActio
         Undo => ui_edit.edit.undo(mut ed),
         Redo => ui_edit.edit.redo(mut ed),
     }
-    if changed {
-        list.push(mut rr.signals, SigTextChanged(key, value: string.from(ed.text)))
-    }
     rr.tree.edits[i] = Some(take ed)
     if changed {
+        report_text(mut rr, id)
         arena.mark_dirty_a11y(mut rr.tree, id)
         relayout_text_input(mut rr, id)
         run_rewrite_passes(mut rr)
