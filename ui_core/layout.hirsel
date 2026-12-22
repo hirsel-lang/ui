@@ -126,23 +126,36 @@ fn input_text[Msg](t: arena.RetainedTree[Msg], idx: u64) -> String {
     string.from(t.placeholders[idx])
 }
 
-// Says whether the lines a text input has are what laying out `shown` for `wrap` gives.
-fn input_fits[Msg](
+// Says whether the lines the node has are what laying it out for `wrap` gives. A text and its
+// look are kept with their lines, which a change of either drops; what an input shows is not.
+fn lines_fit[Msg](
     t: arena.RetainedTree[Msg],
     fonts: ui_text.text.FontRegistry,
     idx: u64,
-    shown: String,
     wrap: Option[f32],
-) -> bool noalloc {
-    let vis = t.visuals[idx]
-    let (
-        Some(lay),
-        Some(was),
-    ) = (view t.text_layouts[idx], map.get(t.laid_inputs, int.narrow(idx))) else {
+) -> bool {
+    let Some(lay) = t.text_layouts[idx] else {
         return false
     }
-    ui_text.text.wraps_alike(lay, wrap)
-        && ui_text.text.is_laid(fonts, was, shown, vis.font_id, vis.font_size)
+    let vis = t.visuals[idx]
+    let max = match wrap {
+        Some(w) => Some(w + snap_room(t, idx)),
+        None => None,
+    }
+    if vis.ellipsis || !ui_text.text.still_fits(fonts, lay, max) {
+        return false
+    }
+    if t.links[idx].kind != KindTextInput {
+        return true
+    }
+    match map.get(t.laid_inputs, int.narrow(idx)) {
+        Some(
+            was,
+        ) => was.font_id == vis.font_id
+            && float.eq(was.size_px, vis.font_size)
+            && was.content == input_text(t, idx),
+        None => false,
+    }
 }
 
 // Gives a text input the lines of what it shows now, made from those it has where it can.
@@ -153,10 +166,10 @@ pub fn place_input[Msg](
     wrap: Option[f32],
 ) {
     let id: u32 = int.narrow(idx)
-    let shown = input_text(t, idx)
-    if input_fits(t, fonts, idx, shown, wrap) {
+    if lines_fit(t, fonts, idx, wrap) {
         return
     }
+    let shown = input_text(t, idx)
     let vis = t.visuals[idx]
     if !draft_fits(t, idx, wrap) {
         if let (
@@ -185,7 +198,7 @@ pub fn place_input[Msg](
     map.insert(
         mut t.laid_inputs,
         id,
-        ui_text.text.laid_text(fonts, shown, vis.font_id, vis.font_size),
+        ui_text.text.LaidText(content: take shown, font_id: vis.font_id, size_px: vis.font_size),
     )
 }
 
@@ -195,7 +208,7 @@ fn measure_text[Msg](
     idx: u64,
     wrap: Option[f32],
 ) -> geom.Size {
-    if t.links[idx].kind == KindTextInput && input_fits(t, fonts, idx, input_text(t, idx), wrap) {
+    if lines_fit(t, fonts, idx, wrap) {
         if let Some(lay) = t.text_layouts[idx] {
             return geom.size(lay.width, lay.height)
         }
@@ -828,8 +841,10 @@ pub fn layout_node[Msg](
             t.text_layouts[idx] = Some(take lay)
             return laid_out
         }
-        let lay = placed_text(mut t, mut fonts, idx, wrap_w)
-        t.text_layouts[idx] = Some(take lay)
+        if !lines_fit(t, fonts, idx, wrap_w) {
+            let lay = placed_text(mut t, mut fonts, idx, wrap_w)
+            t.text_layouts[idx] = Some(take lay)
+        }
         return laid_out
     }
 
@@ -839,8 +854,10 @@ pub fn layout_node[Msg](
         } else {
             Some(inner_w)
         }
-        let lay = placed_text(mut t, mut fonts, idx, wrap_w)
-        t.text_layouts[idx] = Some(take lay)
+        if !lines_fit(t, fonts, idx, wrap_w) {
+            let lay = placed_text(mut t, mut fonts, idx, wrap_w)
+            t.text_layouts[idx] = Some(take lay)
+        }
         return laid_out
     }
 

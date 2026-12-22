@@ -1512,7 +1512,7 @@ fn same_glyph(a: text.ShapedGlyph, b: text.ShapedGlyph) -> bool noalloc {
 }
 
 fn first_difference(a: text.TextLayout, b: text.TextLayout) -> Option[String] {
-    if !float.eq(a.width, b.width) || !float.eq(a.height, b.height) || !float.eq(a.limit, b.limit) {
+    if !float.eq(a.width, b.width) || !float.eq(a.height, b.height) {
         return Some("size \(a.width) \(a.height), not \(b.width) \(b.height)")
     }
     if list.len(a.lines) != list.len(b.lines)
@@ -1548,7 +1548,7 @@ fn edited_as_fresh(edits: List[(u64, u64, u64)], width: Option[f32]) -> Result[(
     text.enable_emoji(mut reg)
     let mut content = "baffi AVA\n\u{633}\u{644}\u{627}\u{645} ab\n\nba\u{AD}ffi AVA baffi"
     let mut lay = text.layout_text(mut reg, content, fid, 20.0, 0, width)
-    let mut was = text.laid_text(reg, content, fid, 20.0)
+    let mut was = text.LaidText(content: string.from(content), font_id: fid, size_px: 20.0)
     for (at, gone, piece) in edits {
         let from = scalar_start(content, at)
         let to = scalar_start(content, from + gone)
@@ -1558,8 +1558,29 @@ fn edited_as_fresh(edits: List[(u64, u64, u64)], width: Option[f32]) -> Result[(
         content = take next
         text.relayout_text(mut reg, mut lay, mut was, content, fid, 20.0, width)
         let fresh = text.layout_text(mut reg, content, fid, 20.0, 0, width)
+        if !float.eq(lay.limit, fresh.limit) {
+            return Error("the limit differs from a new layout")
+        }
         if let Some(what) = first_difference(lay, fresh) {
             return Error("\(what) differs from a new layout")
+        }
+        let kept: List[
+            Option[f32],
+        ] = [
+            None,
+            Some(lay.width),
+            Some(lay.width + 4.0),
+            Some(lay.width - 1.0),
+            Some(200.0),
+            Some(90.0),
+        ]
+        for other in kept {
+            if text.still_fits(reg, lay, other) {
+                let there = text.layout_text(mut reg, content, fid, 20.0, 0, other)
+                if let Some(what) = first_difference(lay, there) {
+                    return Error("\(what) differs from a layout for a width said to fit")
+                }
+            }
         }
     }
     Ok(())

@@ -558,6 +558,8 @@ pub type TextLayout {
     height: f32,
     // The width it was wrapped to.
     limit: f32,
+    // The `fonts_state` it was made with.
+    fonts: u64,
 }
 
 const UNLIMITED: f32 = 1.0e30
@@ -1392,6 +1394,7 @@ fn lay_out(
         width: room,
         height: 0.0,
         limit: limit,
+        fonts: fonts_state(reg),
     )
     let mut start: u64 = 0
     let mut byte: u64 = 0
@@ -1431,47 +1434,44 @@ pub type LaidText {
     content: String,
     font_id: u32,
     size_px: f32,
-    // Fonts are only ever added.
-    faces: u64,
-    fallbacks: u64,
-    emoji: bool,
 }
 
-pub fn laid_text(reg: FontRegistry, content: String, font_id: u32, size_px: f32) -> LaidText {
-    LaidText(
-        content: string.from(content),
-        font_id: font_id,
-        size_px: size_px,
-        faces: list.len(reg.faces),
-        fallbacks: list.len(reg.fallbacks),
-        emoji: reg.emoji_enabled,
-    )
+// Changes whenever a text may be laid out in other glyphs than before: fonts are only added.
+pub fn fonts_state(reg: FontRegistry) -> u64 noalloc {
+    let emoji: u64 = if reg.emoji_enabled {
+        1
+    } else {
+        0
+    }
+    list.len(reg.faces) + list.len(reg.fallbacks) + emoji
 }
 
-// Says whether laying `content` out now would break the same text into the same glyphs.
-pub fn is_laid(
-    reg: FontRegistry,
-    was: LaidText,
-    content: String,
-    font_id: u32,
-    size_px: f32,
-) -> bool noalloc {
-    same_fonts(reg, was, font_id, size_px) && was.content == content
-}
-
-// Says whether wrapping to `max_width` breaks the lines of `lay` where they are: it is the
-// width they were wrapped to, or one between that and the widest line.
-pub fn wraps_alike(lay: TextLayout, max_width: Option[f32]) -> bool noalloc {
+// Says whether laying the text of `lay` out for `max_width` now gives the same lines: they are
+// no wider and none would be longer, or it never wrapped.
+pub fn still_fits(reg: FontRegistry, lay: TextLayout, max_width: Option[f32]) -> bool noalloc {
     let max = option.unwrap_or(max_width, UNLIMITED)
-    float.eq(max, lay.limit) || float.le(lay.width, max) && float.le(max, lay.limit)
-}
-
-fn same_fonts(reg: FontRegistry, was: LaidText, font_id: u32, size_px: f32) -> bool noalloc {
-    was.font_id == font_id
-        && float.eq(was.size_px, size_px)
-        && was.faces == list.len(reg.faces)
-        && was.fallbacks == list.len(reg.fallbacks)
-        && was.emoji == reg.emoji_enabled
+    if lay.fonts != fonts_state(reg) {
+        return false
+    }
+    if float.eq(max, lay.limit) {
+        return true
+    }
+    if float.lt(max, lay.width) {
+        return false
+    }
+    if float.le(max, lay.limit) {
+        return true
+    }
+    // Spaces that end a text hang past its limit, so at the limit it may have been wider.
+    if float.ge(lay.width, lay.limit) {
+        return false
+    }
+    for ln in lay.lines {
+        if ln.soft {
+            return false
+        }
+    }
+    true
 }
 
 // Makes `lay`, which `layout_text` made of `was` with brush 0, the layout of `content`. Only
@@ -1486,7 +1486,9 @@ pub fn relayout_text(
     size_px: f32,
     max_width: Option[f32],
 ) {
-    if same_fonts(reg, was, font_id, size_px)
+    if lay.fonts == fonts_state(reg)
+        && was.font_id == font_id
+        && float.eq(was.size_px, size_px)
         && float.eq(lay.limit, option.unwrap_or(max_width, UNLIMITED)) {
         let (from, old_end, new_end) = changed_paragraphs(was.content, content)
         if from == old_end && from == new_end
@@ -1505,7 +1507,7 @@ pub fn relayout_text(
         }
     }
     lay = layout_text(mut reg, content, font_id, size_px, 0, max_width)
-    was = laid_text(reg, content, font_id, size_px)
+    was = LaidText(content: string.from(content), font_id: font_id, size_px: size_px)
 }
 
 const LINE_FEED: u8 = 10
