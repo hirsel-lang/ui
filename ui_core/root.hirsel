@@ -2115,6 +2115,16 @@ pub fn rich_text_line_edge[Msg](
     }
 }
 
+// The rich text under the node with `key` as it was last laid out. None when there is no such
+// text.
+pub fn rich_text_layout[Msg](rr: RenderRoot[Msg], key: u64) -> Option[ui_text.text.TextLayout] {
+    let id = rich_text_under(rr, key)
+    if id == arena.NONE_NODE {
+        return None
+    }
+    clone(rr.tree.text_layouts[int.widen(id)])
+}
+
 // Where a caret before byte `byte` of the rich text under the node with `key` stands in
 // the window, as the text was last laid out. None when there is no such text.
 pub fn rich_text_caret[Msg](
@@ -3820,7 +3830,8 @@ fn handle_text_input_key[Msg: plain](
     ed.enter_submits = rr.tree.styles[fidx].enter_submits
     ed.mac_keys = rr.mac_keys
     // Return confirms the input method's candidate. Wait for its commit.
-    if key_code == KEY_ENTER && ui_edit.edit.is_composing(ed) {
+    let composing = ui_edit.edit.is_composing(ed)
+    if key_code == KEY_ENTER && composing {
         rr.tree.edits[fidx] = Some(take ed)
         return true
     }
@@ -3835,7 +3846,15 @@ fn handle_text_input_key[Msg: plain](
     let revision = ed.revision
     let visual = ed.visual
     let mut consumed = false
-    if is_multiline && !chord && (key_code == KEY_UP || key_code == KEY_DOWN) {
+    if !chord
+        && !composing
+        && (key_code == KEY_LEFT || key_code == KEY_RIGHT)
+        && option.is_some(rr.tree.text_layouts[fidx]) {
+        if let Some(lay) = rr.tree.text_layouts[fidx] {
+            ui_edit.edit.move_beside(mut ed, lay, key_code == KEY_RIGHT, has_shift)
+        }
+        consumed = true
+    } else if is_multiline && !chord && (key_code == KEY_UP || key_code == KEY_DOWN) {
         // The text wraps: Up and Down go by the lines as laid out.
         if let Some(lay) = rr.tree.text_layouts[fidx] {
             ui_edit.edit.move_visual(mut ed, lay, key_code == KEY_UP, has_shift)

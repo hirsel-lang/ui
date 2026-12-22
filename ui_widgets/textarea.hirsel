@@ -25,9 +25,10 @@
 // and crates/rune-kit/examples/rich_editor.rs (how blocks are drawn). The editing itself is
 // `ui_edit`, ported from crates/rune-edit.
 
-// A move the engine made by column or by paragraph, for `area_sync` to redo by the lines as
-// laid out.
+// A move the engine made by the order of the text, by column or by paragraph, for `area_sync`
+// to redo by the lines as laid out: from a selection between `anchor` and `from`.
 pub type AreaMove {
+    anchor: u64,
     from: u64,
     affinity: ui_text.text.Affinity,
     way: ui_edit.keys.LayoutMove,
@@ -159,7 +160,7 @@ pub fn textarea_place(mut st: TextAreaState, line: u64, col: u64, extend: bool) 
 const PAGE_LINES: u64 = 10
 
 // A key press, as `SigKey` carries it, with everything the engine reports back: `submit`
-// for Enter in a composer, `blur` for Escape, the clipboard commands. Up, Down, Home and
+// for Enter in a composer, `blur` for Escape, the clipboard commands. The arrows, Home and
 // End are placed by the lines as laid out at the next `textarea_sync`.
 pub fn textarea_key(
     mut st: TextAreaState,
@@ -167,7 +168,7 @@ pub fn textarea_key(
     key_code: u32,
     mods: u32,
 ) -> ui_edit.keys.KeyOutcome {
-    let (from, affinity) = (st.edit.focus, st.edit.affinity)
+    let (anchor, from, affinity) = (st.edit.anchor, st.edit.focus, st.edit.affinity)
     let out = ui_edit.keys.handle_key(mut st.edit, codepoint, key_code, mods)
     st.pending = None
     if out.by_layout == MovePageUp {
@@ -175,6 +176,7 @@ pub fn textarea_key(
     } else if out.by_layout != MoveNone && out.by_layout != MovePageDown {
         st
             .pending = Some(AreaMove(
+            anchor: anchor,
             from: from,
             affinity: affinity,
             way: out.by_layout,
@@ -1497,19 +1499,21 @@ fn text_left(look: AreaLook) -> f32 noalloc {
     look.pad + ROW_PAD + look.gutter
 }
 
-// The caret stop of line `line` nearest to `x` from the left edge of its text.
-fn stop_at_x[Msg](
+// The caret stop of line `line` nearest to `x` pixels right of where its text begins, for
+// an area whose lines do not wrap. The line is shaped, so it need not be mounted.
+pub fn area_stop_at_x[Msg](
     mut rr: ui_core.root.RenderRoot[Msg],
     st: TextAreaState,
     line: u64,
     look: AreaLook,
     x: f32,
-) -> u64 {
+) -> (u64, ui_text.text.Affinity) {
     let lay = shaped(mut rr, st, line, look)
-    let byte = row_byte(st.edit, line, ui_text.text.hit_test(lay, x, 0.0).0)
+    let (shown, affinity) = ui_text.text.hit_test(lay, x, 0.0)
+    let byte = row_byte(st.edit, line, shown)
     let lo = ui_edit.edit.snap(st.edit, byte)
     if lo == byte {
-        return lo
+        return (lo, affinity)
     }
     // Inside a cluster or a pill: whichever end of it is nearer.
     let start = ui_edit.edit.line_start(st.edit, line)
@@ -1517,9 +1521,9 @@ fn stop_at_x[Msg](
     let x_lo = ui_text.text.caret_pos(lay, lo - start, Downstream).x
     let x_hi = ui_text.text.caret_pos(lay, hi - start, Upstream).x
     if float.lt(float.abs(x - x_lo), float.abs(x - x_hi)) {
-        lo
+        (lo, Downstream)
     } else {
-        hi
+        (hi, Upstream)
     }
 }
 
@@ -1530,21 +1534,10 @@ fn x_in_line[Msg](
     st: TextAreaState,
     line: u64,
     shown: u64,
+    affinity: ui_text.text.Affinity,
     look: AreaLook,
 ) -> f32 {
-    ui_text.text.caret_pos(shaped(mut rr, st, line, look), shown, Downstream).x
-}
-
-// The caret stop of line `line` nearest to `x` pixels right of where its text begins, for
-// an area whose lines do not wrap. The line is shaped, so it need not be mounted.
-pub fn area_stop_at_x[Msg](
-    mut rr: ui_core.root.RenderRoot[Msg],
-    st: TextAreaState,
-    line: u64,
-    look: AreaLook,
-    x: f32,
-) -> u64 {
-    stop_at_x(mut rr, st, line, look, x)
+    ui_text.text.caret_pos(shaped(mut rr, st, line, look), shown, affinity).x
 }
 
 // How far right of where its line's text begins the caret shows, for an area whose lines do
@@ -1555,7 +1548,7 @@ pub fn area_x_of_caret[Msg](
     look: AreaLook,
 ) -> f32 {
     let (line, shown) = caret_place(st.edit)
-    x_in_line(mut rr, st, line, shown, look)
+    x_in_line(mut rr, st, line, shown, st.edit.affinity, look)
 }
 
 // The line whose row is under window height `y`, among the rows mounted: rows are found
@@ -1617,7 +1610,7 @@ fn point[Msg](
         },
         Error(_) => 0u64
     }
-    (stop_at_x(mut rr, st, line, look, x - r.x - text_left(look)), Downstream)
+    area_stop_at_x(mut rr, st, line, look, x - r.x - text_left(look))
 }
 
 // A press or a drag step at (`x`, `y`) of the window on the view with `key`: the caret
@@ -1662,7 +1655,7 @@ pub fn area_caret_rect[Msg](
     if look.wrap {
         return ui_core.root.rich_text_caret(rr, row_key(key, line), shown, st.edit.affinity)
     }
-    let x = x_in_line(mut rr, st, line, shown, look)
+    let x = x_in_line(mut rr, st, line, shown, st.edit.affinity, look)
     let row: f32 = float.from_int(line)
     Some(ui_core.geom.rect(
         r.x + text_left(look) + x,
@@ -1765,9 +1758,135 @@ fn wrapped_target[Msg](
     Some((row_byte(ed, next, shown), affinity, Some(x)))
 }
 
+// Line `line` as it is laid out. None when it is not mounted, or its row does not show the
+// text as it is now.
+fn row_layout[Msg](
+    mut rr: ui_core.root.RenderRoot[Msg],
+    st: TextAreaState,
+    key: u64,
+    line: u64,
+    look: AreaLook,
+) -> Option[ui_text.text.TextLayout] {
+    let long = ui_edit.edit.line_end(st.edit, line) - ui_edit.edit.line_start(st.edit, line)
+    let lay = if long == 0 {
+        // The row of an empty line may show something in its place.
+        ui_text.text.layout_text(mut rr.fonts, "", look.font, look.font_size, 0, None)
+    } else if look.wrap {
+        ui_core.root.rich_text_layout(rr, row_key(key, line))?
+    } else {
+        shaped(mut rr, st, line, look)
+    }
+    let n = list.len(lay.lines)
+    if n == 0 || lay.lines[n - 1].byte_end != long {
+        return None
+    }
+    Some(take lay)
+}
+
+// Whether line `line` reads from right to left at its row `row`; an empty line as the text
+// before it, or else as the text after it.
+fn line_reads_rtl[Msg](
+    mut rr: ui_core.root.RenderRoot[Msg],
+    st: TextAreaState,
+    key: u64,
+    line: u64,
+    row: u64,
+    look: AreaLook,
+) -> bool {
+    let mut i = line
+    loop {
+        if let Some(lay) = row_layout(mut rr, st, key, i, look) {
+            if let Some(rtl) = ui_text.text.reads_rtl(
+                lay,
+                if i == line {
+                    row
+                } else {
+                    list.len(lay.lines) - 1
+                },
+            ) {
+                return rtl
+            }
+        }
+        if i == 0 {
+            break
+        }
+        i -= 1
+    }
+    for k in line + 1 .. ui_edit.edit.line_count(st.edit) {
+        if let Some(lay) = row_layout(mut rr, st, key, k, look) {
+            if let Some(rtl) = ui_text.text.reads_rtl(lay, 0) {
+                return rtl
+            }
+        }
+    }
+    false
+}
+
+// Where a Left or a Right lands: one place on in the row as it is drawn, or at the near side
+// of the next line of the text that way. None when the row is not mounted.
+fn beside_target[Msg](
+    mut rr: ui_core.root.RenderRoot[Msg],
+    st: TextAreaState,
+    key: u64,
+    look: AreaLook,
+    v: AreaMove,
+) -> Option[(u64, ui_text.text.Affinity)] {
+    let right = v.way == MoveRight
+    let line = ui_edit.edit.line_of(st.edit, v.from)
+    let start = ui_edit.edit.line_start(st.edit, line)
+    let lay = row_layout(mut rr, st, key, line, look)?
+    let row = ui_text.text.line_of_byte(lay, v.from - start, v.affinity)
+    let (lo, hi) = (std.order.min(v.anchor, v.from), std.order.max(v.anchor, v.from))
+    if !v.extend && lo < hi {
+        if ui_edit.edit.line_of(st.edit, lo) == ui_edit.edit.line_of(st.edit, hi) {
+            let (shown, affinity) = ui_text.text.selection_side(lay, lo - start, hi - start, right)
+            return Some((start + shown, affinity))
+        }
+        return if line_reads_rtl(mut rr, st, key, line, row, look) == right {
+            Some((lo, Downstream))
+        } else {
+            Some((hi, Upstream))
+        }
+    }
+    if let Some(place) = ui_edit.edit.stop_beside(st.edit, lay, start, v.from, v.affinity, right) {
+        return Some(place)
+    }
+    let onward = line_reads_rtl(mut rr, st, key, line, row, look) != right
+    if (onward && line + 1 == ui_edit.edit.line_count(st.edit)) || (!onward && line == 0) {
+        return Some((v.from, v.affinity))
+    }
+    let to = if onward {
+        line + 1
+    } else {
+        line - 1
+    }
+    let next_start = ui_edit.edit.line_start(st.edit, to)
+    let Some(next) = row_layout(mut rr, st, key, to, look) else {
+        return Some((
+            if onward {
+                next_start
+            } else {
+                ui_edit.edit.line_end(st.edit, to)
+            },
+            Downstream,
+        ))
+    }
+    let (shown, affinity) = ui_text.text.line_side(
+        next,
+        if onward {
+            0
+        } else {
+            list.len(next.lines) - 1
+        },
+        !right,
+    )
+    Some((next_start + shown, affinity))
+}
+
 // Call once the root is at hand after keys were handled (an app does it where it reads
 // layout back): an Up or Down then lands under where the caret was, by measure, and keeps
-// that place across lines too short to reach it; and a caret that moved out of a
+// that place across lines too short to reach it; a Left or Right lands beside where the caret
+// was, whichever way the text there runs; and a caret that moved out of a
 // scrolling area's sight is brought back. True when the caret moved.
 pub fn area_sync[Msg](
     mut st: TextAreaState,
@@ -1784,7 +1903,11 @@ pub fn area_sync[Msg](
             if ui_edit.edit.is_composing(st.edit) {
                 return false
             }
-            if look.wrap {
+            if v.way == MoveLeft || v.way == MoveRight {
+                if let Some((pos, affinity)) = beside_target(mut rr, st, key, look, v) {
+                    ui_edit.edit.set_cursor_at(mut st.edit, pos, affinity, v.extend)
+                }
+            } else if look.wrap {
                 match wrapped_target(rr, st.edit, key, v) {
                     Some((pos, affinity, x)) => land(mut st, pos, affinity, v.extend, x),
                     None => {},
@@ -1795,7 +1918,7 @@ pub fn area_sync[Msg](
                 let from = v.from - ui_edit.edit.line_start(st.edit, from_line)
                 let x = match st.edit.goal_x {
                     Some(kept) => kept,
-                    None => x_in_line(mut rr, st, from_line, from, look),
+                    None => x_in_line(mut rr, st, from_line, from, v.affinity, look),
                 }
                 let up = v.way == MoveUp
                 let line = ui_edit.edit.line_of(st.edit, st.edit.focus)
@@ -1807,8 +1930,8 @@ pub fn area_sync[Msg](
                     )
                 // A move off the first or last line went to the text's end: it stays there.
                 if !ends {
-                    let pos = stop_at_x(mut rr, st, line, look, x)
-                    land(mut st, pos, Downstream, v.extend, Some(x))
+                    let (pos, affinity) = area_stop_at_x(mut rr, st, line, look, x)
+                    land(mut st, pos, affinity, v.extend, Some(x))
                 } else {
                     ui_edit.edit.keep_goal_x(mut st.edit, x)
                 }

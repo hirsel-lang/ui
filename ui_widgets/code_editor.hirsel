@@ -782,7 +782,7 @@ pub fn code_editor_key(
     let bare = !ctrl && !alt && !meta
     let tab_was_out = st.tab_out
     st.tab_out = key_code == ui_edit.keys.KEY_ESCAPE
-    let (from, affinity) = (st.area.edit.focus, st.area.edit.affinity)
+    let (anchor, from, affinity) = (st.area.edit.anchor, st.area.edit.focus, st.area.edit.affinity)
     st.area.pending = None
     let editable = !st.area.edit.read_only && !ui_edit.edit.is_composing(st.area.edit)
     let style = st.opts.indent
@@ -836,10 +836,11 @@ pub fn code_editor_key(
     if !done {
         out = ui_edit.keys.handle_key(mut st.area.edit, codepoint, key_code, mods)
         if out.by_layout != MoveNone {
-            // The engine moved by column; `code_editor_sync` redoes it by measure.
+            // `code_editor_sync` redoes the engine's move by measure.
             st
                 .area
                 .pending = Some(textarea.AreaMove(
+                anchor: anchor,
                 from: from,
                 affinity: affinity,
                 way: out.by_layout,
@@ -1023,7 +1024,7 @@ fn hit[Msg](
     look: CodeEditorLook,
     x: f32,
     y: f32,
-) -> (u64, u64, bool) {
+) -> (u64, (u64, ui_text.text.Affinity), bool) {
     let n = ui_edit.edit.line_count(st.area.edit)
     let gutter = code_editor_gutter_width(st, look)
     let row = to_rows((y - rect.y - PAD_Y + st.scroll_y) / pitch(st))
@@ -1033,8 +1034,8 @@ fn hit[Msg](
         n - 1
     }
     let in_gutter = float.lt(x, rect.x + gutter)
-    let pos = if in_gutter {
-        ui_edit.edit.line_start(st.area.edit, line)
+    let place: (u64, ui_text.text.Affinity) = if in_gutter {
+        (ui_edit.edit.line_start(st.area.edit, line), Downstream)
     } else {
         textarea.area_stop_at_x(
             mut rr,
@@ -1044,7 +1045,7 @@ fn hit[Msg](
             x - rect.x - gutter - PAD_X + st.scroll_x,
         )
     }
-    (line, pos, in_gutter)
+    (line, place, in_gutter)
 }
 
 // A text drop needs the same measured UTF-8 stop as a press, without
@@ -1063,7 +1064,7 @@ pub fn code_editor_byte_at[Msg](
     if !ui_core.geom.rect_contains(rect, ui_core.geom.pt(x, y)) {
         return None
     }
-    let (_, pos, _) = hit(st, mut rr, rect, look, x, y)
+    let (_, (pos, _), _) = hit(st, mut rr, rect, look, x, y)
     Some(pos)
 }
 
@@ -1075,7 +1076,7 @@ fn place[Msg](
     look: CodeEditorLook,
     p: Press,
 ) {
-    let (line, pos, in_gutter) = hit(st, mut rr, rect, look, p.x, p.y)
+    let (line, (pos, affinity), in_gutter) = hit(st, mut rr, rect, look, p.x, p.y)
     let start = ui_edit.edit.line_start(st.area.edit, line)
     let end = ui_edit.edit.line_end(st.area.edit, line)
     if p.first {
@@ -1088,7 +1089,7 @@ fn place[Msg](
             DragChars
         }
         if st.drag_mode == DragChars {
-            ui_edit.edit.set_cursor(mut st.area.edit, pos, p.shift)
+            ui_edit.edit.set_cursor_at(mut st.area.edit, pos, affinity, p.shift)
         } else {
             if st.drag_mode == DragWords {
                 ui_edit.edit.select_word_at(mut st.area.edit, pos)
@@ -1100,7 +1101,7 @@ fn place[Msg](
             st.drag_hi = hi
         }
     } else if st.drag_mode == DragChars {
-        ui_edit.edit.set_cursor(mut st.area.edit, pos, true)
+        ui_edit.edit.set_cursor_at(mut st.area.edit, pos, affinity, true)
     } else {
         // The unit under the pointer joins what the press selected.
         let (a, b) = if st.drag_mode == DragWords {

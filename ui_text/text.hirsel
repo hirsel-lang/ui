@@ -481,8 +481,13 @@ pub type ShapedGlyph {
     // Where the characters it shows start. Several glyphs in a row may show the same ones.
     // Glyphs stay in the order of the text; `x` alone says where each is drawn.
     byte_index: u64,
-    // Read from right to left: the edge it starts at is its right one.
-    rtl: bool,
+    // The bidi level it is drawn at. At an odd one it reads from right to left: the edge it
+    // starts at is its right one. Neighbours of one level are drawn side by side.
+    level: u32,
+}
+
+fn rtl(level: u32) -> bool noalloc {
+    level % 2 == 1
 }
 
 pub type StyledSpan {
@@ -938,7 +943,7 @@ fn shape_segment(
     size: f32,
 ) {
     let one = pieces[from]
-    let rtl = one.level % 2 == 1
+    let rtl = rtl(one.level)
     let face: u64 = int.widen(one.font_id)
     let mut glyph = Glyph(
         gid: 0,
@@ -1245,20 +1250,6 @@ fn break_lines(content: String, mut s: Shaped, max: f32, mut hyphens: List[u64])
     cuts
 }
 
-// The order a line's glyphs are drawn in, when some run from right to left.
-fn drawn_order(s: Shaped, start: u64, end: u64, base: u32) -> List[u64] {
-    let mut levels: List[u32] = list.with_capacity(end - start)
-    for i in start .. end {
-        list.push(mut levels, s.glyphs[i].level)
-    }
-    let mut i = end
-    while i > start && s.glyphs[i - 1].flags & BLANK != 0 {
-        i -= 1
-        levels[i - start] = base
-    }
-    bidi.visual_order(levels)
-}
-
 // Places every line's glyphs, `lh` apart with the first baseline `asc` down.
 fn place(mut lay: TextLayout, s: Shaped, runs: List[Run], lh: f32, asc: f32) {
     for ln in lay.lines {
@@ -1289,8 +1280,17 @@ fn place(mut lay: TextLayout, s: Shaped, runs: List[Run], lh: f32, asc: f32) {
             }
             continue
         }
+        let mut levels: List[u32] = list.with_capacity(end - start)
         for i in start .. end {
             list.push(mut lay.glyphs, placed(s.glyphs[i], runs, 0.0, y))
+            list.push(mut levels, s.glyphs[i].level)
+        }
+        // Blanks at the end of a line stand at its end, whatever they follow.
+        let mut blank = end
+        while blank > start && s.glyphs[blank - 1].flags & BLANK != 0 {
+            blank -= 1
+            lay.glyphs[blank].level = base
+            levels[blank - start] = base
         }
         if ln.rtl {
             lay.lines[li].x = lay.width - ln.width
@@ -1302,9 +1302,8 @@ fn place(mut lay: TextLayout, s: Shaped, runs: List[Run], lh: f32, asc: f32) {
                 }
             }
         }
-        let order = drawn_order(s, start, end, base)
         let mut before: Option[u64] = None
-        for spot in order {
+        for spot in bidi.visual_order(levels) {
             let i = start + spot
             if let Some(b) = before {
                 if b + 1 == i || i + 1 == b {
@@ -1333,7 +1332,7 @@ fn placed(g: Glyph, runs: List[Run], x: f32, y: f32) -> ShapedGlyph noalloc {
         dx: g.dx,
         dy: g.dy,
         byte_index: g.byte,
-        rtl: g.level % 2 == 1,
+        level: g.level,
     )
 }
 
@@ -1507,7 +1506,7 @@ fn rich_marks(mut lay: TextLayout, spans: List[StyledSpan]) {
             let mut x1 = from.x
             while gi < end
                 && lay.glyphs[gi].brush_index == brush
-                && lay.glyphs[gi].rtl == from.rtl {
+                && lay.glyphs[gi].level == from.level {
                 x0 = std.float.min_f32(x0, lay.glyphs[gi].x)
                 x1 = std.float.max_f32(x1, lay.glyphs[gi].x + lay.glyphs[gi].advance)
                 gi += 1
@@ -1629,7 +1628,7 @@ fn group_of(lay: TextLayout, ln: TextLine, k: u64) -> (u64, u64) noalloc {
 fn group_width(lay: TextLayout, from: u64, to: u64) -> f32 noalloc {
     let a = lay.glyphs[from]
     let b = lay.glyphs[to - 1]
-    if a.rtl {
+    if rtl(a.level) {
         a.x + a.advance - b.x
     } else {
         b.x + b.advance - a.x
@@ -1638,7 +1637,7 @@ fn group_width(lay: TextLayout, from: u64, to: u64) -> f32 noalloc {
 
 // The x of a place `at` pixels into glyph `g` from the edge it starts at.
 fn into_glyph(g: ShapedGlyph, at: f32) -> f32 noalloc {
-    if g.rtl {
+    if rtl(g.level) {
         g.x + g.advance - at
     } else {
         g.x + at
@@ -1687,7 +1686,7 @@ fn caret_x(lay: TextLayout, ln: TextLine, byte: u64, affinity: Affinity) -> f32 
     if k > start {
         let g = lay.glyphs[k - 1]
         if here {
-            if affinity == Upstream && g.rtl != lay.glyphs[k].rtl {
+            if affinity == Upstream && g.level != lay.glyphs[k].level {
                 x = into_glyph(g, g.advance)
             }
         } else {
@@ -1785,7 +1784,7 @@ pub fn hit_test(lay: TextLayout, x: f32, y: f32) -> (u64, Affinity) noalloc {
     let (first, mut next) = group_of(lay, ln, at)
     let wide = group_width(lay, first, next)
     let g = lay.glyphs[first]
-    let into = if g.rtl {
+    let into = if rtl(g.level) {
         g.x + g.advance - x
     } else {
         x - g.x
@@ -1815,12 +1814,230 @@ pub fn hit_test(lay: TextLayout, x: f32, y: f32) -> (u64, Affinity) noalloc {
     }
     (
         lay.glyphs[next].byte_index,
-        if lay.glyphs[next].rtl != g.rtl {
+        if lay.glyphs[next].level != g.level {
             Upstream
         } else {
             Downstream
         },
     )
+}
+
+// The characters between two neighbouring places on a line where a cursor may stand, and the
+// left edge of where they are drawn. Marks and hidden characters belong to what they follow.
+type Step {
+    lo: u64,
+    hi: u64,
+    x: f32,
+    level: u32,
+}
+
+// The steps of line `ln` in the order of the text.
+fn line_steps(lay: TextLayout, ln: TextLine) -> List[Step] {
+    let mut out: List[Step] = list.new()
+    let (start, end) = line_glyphs(ln)
+    let mut past = start
+    while past < end {
+        let (first, to) = group_of(lay, ln, past)
+        past = to
+        let g = lay.glyphs[first]
+        let wide = group_width(lay, first, to)
+        if float.le(wide, 0.0) {
+            continue
+        }
+        let n = list.len(out)
+        if n > 0 {
+            out[n - 1].hi = g.byte_index
+        }
+        let mut from: f32 = 0.0
+        let mut lo = g.byte_index
+        let mut s = first_stop(lay, first)
+        while s < list.len(lay.stops) && int.widen(lay.stops[s].glyph) == first {
+            let stop = lay.stops[s]
+            list.push(mut out, step_between(g, from, stop.at, lo, stop.byte))
+            from = stop.at
+            lo = stop.byte
+            s += 1
+        }
+        list.push(mut out, step_between(g, from, wide, lo, ln.byte_end))
+    }
+    out
+}
+
+fn step_between(g: ShapedGlyph, from: f32, to: f32, lo: u64, hi: u64) -> Step noalloc {
+    Step(
+        lo: lo,
+        hi: hi,
+        x: std.float.min_f32(into_glyph(g, from), into_glyph(g, to)),
+        level: g.level,
+    )
+}
+
+// The cursor place on the right or the left side of step `i` of line `li`.
+fn step_side(
+    lay: TextLayout,
+    li: u64,
+    steps: List[Step],
+    i: u64,
+    right: bool,
+) -> (u64, Affinity) noalloc {
+    if rtl(steps[i].level) == right {
+        return (steps[i].lo, Downstream)
+    }
+    if i + 1 == list.len(steps) {
+        return line_edge(lay, li, true)
+    }
+    (
+        steps[i].hi,
+        if steps[i + 1].level != steps[i].level {
+            Upstream
+        } else {
+            Downstream
+        },
+    )
+}
+
+// The step next to step `i` on the right or the left.
+fn step_beside(steps: List[Step], i: u64, right: bool) -> Option[u64] noalloc {
+    let mut best: Option[u64] = None
+    for k in 0u64 .. list.len(steps) {
+        let beyond = if right {
+            float.gt(steps[k].x, steps[i].x)
+        } else {
+            float.lt(steps[k].x, steps[i].x)
+        }
+        let nearer = match best {
+            Some(b) => float.lt(steps[k].x, steps[b].x) == right,
+            None => true,
+        }
+        if beyond && nearer {
+            best = Some(k)
+        }
+    }
+    best
+}
+
+// The cursor place at the right or the left side of line `li`, whichever way it reads.
+pub fn line_side(lay: TextLayout, li: u64, right: bool) -> (u64, Affinity) {
+    if li >= list.len(lay.lines) {
+        return (0u64, Downstream)
+    }
+    let steps = line_steps(lay, lay.lines[li])
+    if list.len(steps) == 0 {
+        return line_edge(lay, li, false)
+    }
+    let mut far: u64 = 0
+    while let Some(k) = step_beside(steps, far, right) {
+        far = k
+    }
+    step_side(lay, li, steps, far, right)
+}
+
+// Whether line `li` reads from right to left. An empty line reads as the text before it, or
+// else as the text after it; None when all of it is empty.
+pub fn reads_rtl(lay: TextLayout, li: u64) -> Option[bool] noalloc {
+    let n = list.len(lay.lines)
+    let mut i = std.order.min(li + 1, n)
+    while i > 0 {
+        i -= 1
+        if lay.lines[i].glyph_count > 0 {
+            return Some(lay.lines[i].rtl)
+        }
+    }
+    for k in li .. n {
+        if lay.lines[k].glyph_count > 0 {
+            return Some(lay.lines[k].rtl)
+        }
+    }
+    None
+}
+
+// The cursor place one step to the right or the left of the one before `byte`. Past the side
+// of a line it goes on at the other side of the next line, or of the one before when that way
+// leads back to where the line starts. None when that leaves the text.
+pub fn place_beside(
+    lay: TextLayout,
+    byte: u64,
+    affinity: Affinity,
+    right: bool,
+) -> Option[(u64, Affinity)] {
+    if list.len(lay.lines) == 0 {
+        return None
+    }
+    let li = line_of_byte(lay, byte, affinity)
+    if let Some(place) = step_on_line(lay, li, byte, affinity, right) {
+        // Where a line wraps, its far side and the near side of the next are one place.
+        let ln = lay.lines[li]
+        if ln.soft && right != ln.rtl && place.0 == ln.byte_end {
+            let next = line_side(lay, li + 1, !right)
+            if next.0 == place.0 && line_side(lay, li, right) == place {
+                return Some(next)
+            }
+        }
+        return Some(place)
+    }
+    let onward = option.unwrap_or(reads_rtl(lay, li), false) != right
+    if (onward && li + 1 == list.len(lay.lines)) || (!onward && li == 0) {
+        return None
+    }
+    let to = if onward {
+        li + 1
+    } else {
+        li - 1
+    }
+    let place = line_side(lay, to, !right)
+    // Both sides of a wrap are one place in the text.
+    if place.0 == byte {
+        if let Some(past) = step_on_line(lay, to, place.0, place.1, right) {
+            return Some(past)
+        }
+    }
+    Some(place)
+}
+
+fn step_on_line(
+    lay: TextLayout,
+    li: u64,
+    byte: u64,
+    affinity: Affinity,
+    right: bool,
+) -> Option[(u64, Affinity)] {
+    let steps = line_steps(lay, lay.lines[li])
+    let n = list.len(steps)
+    if n == 0 {
+        return None
+    }
+    // The step the cursor stands at the start of, or else at the end of.
+    let mut i: u64 = 0
+    while i < n && steps[i].lo < byte {
+        i += 1
+    }
+    let after = i == n || (i > 0 && affinity == Upstream && steps[i - 1].level != steps[i].level)
+    if after {
+        i -= 1
+    }
+    let at_left = rtl(steps[i].level) == after
+    let crossed = if at_left == right {
+        i
+    } else {
+        step_beside(steps, i, right)?
+    }
+    Some(step_side(lay, li, steps, crossed, right))
+}
+
+// The end of the selected bytes `lo .. hi` that is on the right or the left.
+pub fn selection_side(lay: TextLayout, lo: u64, hi: u64, right: bool) -> (u64, Affinity) noalloc {
+    let a = caret_pos(lay, lo, Downstream)
+    let b = caret_pos(lay, hi, Upstream)
+    let at_end = if a.line_index == b.line_index {
+        float.gt(b.x, a.x) == right
+    } else {
+        option.unwrap_or(reads_rtl(lay, a.line_index), false) != right
+    }
+    if at_end {
+        (hi, Upstream)
+    } else {
+        (lo, Downstream)
+    }
 }
 
 // The boxes behind the selected bytes `lo .. hi`, from left to right and top to bottom. A

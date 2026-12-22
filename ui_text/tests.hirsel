@@ -1322,3 +1322,116 @@ fn a_soft_hyphen_shows_only_at_the_end_of_a_line() -> Result[(), ()] {
     assert(shown > 0)
     Ok(())
 }
+
+// The places a cursor can be drawn on line `li` of `s`, from left to right.
+fn drawn_places(lay: text.TextLayout, s: String, li: u64) -> List[f32] {
+    let mut out: List[f32] = list.new()
+    let ln = lay.lines[li]
+    let mut at = ln.byte_start
+    let mut places: List[f32] = list.new()
+    while at < ln.byte_end {
+        let next = grapheme.next_boundary(s, at)
+        list.push(mut places, text.caret_pos(lay, at, Downstream).x)
+        list.push(mut places, text.caret_pos(lay, next, Upstream).x)
+        at = next
+    }
+    for x in places {
+        let mut k = list.len(out)
+        while k > 0 && float.gt(out[k - 1], x + 0.02) {
+            k -= 1
+        }
+        if k == 0 || !near(out[k - 1], x) {
+            list.insert(mut out, k, x)
+        }
+    }
+    out
+}
+
+// Going right visits every place on a line from left to right, and going left the same places
+// back, whichever way the text runs. Only the side a line wraps at may be left out: it is the
+// start of the next line as well.
+@test
+fn arrows_visit_places_in_the_order_they_are_drawn() -> Result[(), ()] {
+    let mut reg = text.registry_new()
+    let fid = real_font(mut reg, shape_cases.dejavu_font())
+    let widths: List[Option[f32]] = [None, Some(90.0), Some(45.0)]
+    let samples = [
+        "baffi AVA",
+        "a \u{633}\u{644}\u{627}\u{645} b",
+        "\u{633}\u{644}\u{627}\u{645} baffi 12 \u{628}\u{64E}\u{633}",
+        "\u{628}\u{64E}\u{633}\u{650}\u{651}\u{633}\u{645} \u{633}\u{644}\u{627}\u{645}",
+        "ab \u{633}\u{644} \u{627}\u{645}\u{628} cd",
+    ]
+    for s in samples {
+        for width in widths {
+            let lay = text.layout_text(mut reg, s, fid, 20.0, 0, width)
+            for li in 0 .. list.len(lay.lines) {
+                let want = drawn_places(lay, s, li)
+                let n = list.len(want)
+                for right in [true, false] {
+                    let mut seen: List[f32] = list.new()
+                    let mut next = Some(text.line_side(lay, li, !right))
+                    while let Some((byte, side)) = next {
+                        let cp = text.caret_pos(lay, byte, side)
+                        if cp.line_index != li {
+                            break
+                        }
+                        // Spaces that hang over the edge share its place.
+                        if list.len(seen) == 0 || !near(seen[list.len(seen) - 1], cp.x) {
+                            list.push(mut seen, cp.x)
+                        }
+                        next = text.place_beside(lay, byte, side, right)
+                    }
+                    let m = list.len(seen)
+                    assert(m == n || (lay.lines[li].soft && m + 1 == n))
+                    for i in 0 .. m {
+                        assert(near(
+                            seen[i],
+                            want[
+                                if right {
+                                    i
+                                } else {
+                                    n - 1 - i
+                                }
+                            ],
+                        ))
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+// In text of one direction the arrows go by the text, across wraps, line feeds and empty
+// lines, and stop at its ends.
+@test
+fn arrows_go_by_the_text_when_all_of_it_runs_one_way() -> Result[(), ()] {
+    let mut reg = text.registry_new()
+    let fid = real_font(mut reg, shape_cases.dejavu_font())
+    let widths: List[Option[f32]] = [None, Some(60.0), Some(25.0)]
+    let samples = [
+        ("baffi AVA baf\n\nfi", true),
+        ("\u{633}\u{644}\u{627}\u{645} \u{628}\u{64E}\u{633}\n\n\u{633}\u{645} \u{633}", false),
+    ]
+    for (s, onward) in samples {
+        for width in widths {
+            let lay = text.layout_text(mut reg, s, fid, 20.0, 0, width)
+            let end = string.byte_len(s)
+            let mut place: (u64, text.Affinity) = (0, Downstream)
+            while place.0 < end {
+                let next = grapheme.next_boundary(s, place.0)
+                place = option.unwrap(text.place_beside(lay, place.0, place.1, onward))
+                assert(place.0 == next)
+            }
+            assert(text.place_beside(lay, place.0, place.1, onward) == None)
+            while place.0 > 0 {
+                let before = grapheme.prev_boundary(s, place.0)
+                place = option.unwrap(text.place_beside(lay, place.0, place.1, !onward))
+                assert(place.0 == before)
+            }
+            assert(text.place_beside(lay, place.0, place.1, !onward) == None)
+        }
+    }
+    Ok(())
+}
