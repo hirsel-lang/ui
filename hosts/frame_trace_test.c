@@ -6,8 +6,39 @@
 #include <assert.h>
 #include "frame_trace.h"
 
+// A run keeps its first frame when the history would have lost it and the five seconds are over.
+static void whole_run(void) {
+    const uint64_t frames = TRACE_SLOTS + 260u, base = 20000000;
+    FrameTrace *t = trace_new(0, frames);
+    for (uint64_t i = 1; i <= frames; i++) {
+        t->pending[POLL_US] = base + 100000 * i;
+        TimingSlot *s = trace_frame(t, 100 * i);
+        s->row[COMMIT_US] = base + 100000 * i + 60000;
+        trace_detect(t, i, base + 100000 * i, s->row[COMMIT_US]);
+    }
+    assert(trace_publish(&trace_slot(t, 1)->display, 1, base + 170000));
+    // As much later as a report could come.
+    uint64_t size = trace_size(t);
+    char *json = calloc(1, size + 1), start[128];
+    assert(trace_dump(t, (uint8_t *)json, size, 0) > 2 && !trace_dump(t, (uint8_t *)json + size, 0, 0));
+    int n = snprintf(start, sizeof(start), "{\"format\":\"hirsel.frame-trace.v5\",\"window\":%u,\"origin\":%llu,\"run\":%llu,\"alone\":false,\"frames\":[[1,",
+                     t->window, (unsigned long long)base + 99999, (unsigned long long)frames);
+    assert(n > 0 && !strncmp(json, start, (size_t)n));
+    uint64_t rows = 0;
+    for (char *p = strstr(json, "\"frames\":[") + 10; (p = strchr(p, '[')); p++) {
+        unsigned long long id, poll;
+        assert(sscanf(p, "[%llu,0,0,0,%llu,", &id, &poll) == 2);
+        rows++;
+        assert(id == rows && poll == 100000 * (rows - 1) + 1);
+    }
+    assert(rows == frames);
+    free(json);
+    trace_release(t);
+}
+
 int main(void) {
-    FrameTrace *t = trace_new(500);
+    whole_run();
+    FrameTrace *t = trace_new(500, 0);
     uint8_t bytes[262144];
     assert(!trace_dump(t, bytes, sizeof(bytes), 1));
     uint64_t base = 10000000;
@@ -54,7 +85,7 @@ int main(void) {
     assert(trace_dump(t, bytes, 10, 1) == 0);
     // What a frame cost is counted since the one before it.
     assert(!t->slots[(t->frames - 1) % TRACE_SLOTS].row[UPLOAD_BYTES] && !t->wakeups);
-    FrameTrace *other = trace_new(0);
+    FrameTrace *other = trace_new(0, 0);
     assert(other->window != t->window);
     trace_release(other);
     uint64_t seq = t->frames;

@@ -353,13 +353,19 @@ function showDiagnostics(f) {
     detailKeys.forEach((key,i) => metric(detail,detailNames[i],ms(f[key])));
   }
 }
+// Long runs share a bar between neighbours, which shows the slowest of them.
+const perBar = () => Math.ceil(samples.length / 640);
+const shown = s => s.run ? s.run.cpu.total : {...s, samples:s.inputSamples};
+const barTime = f => f.run ? cpuTime(f) : f.latency;
 function pickFrame(i) {
   const sample = samples[i];
   $('scrub').value = i;
-  Array.from($('bars').children).forEach((b,j)=>active(b, i===j));
-  $('frameLabel').textContent = 'Frame ' + sample.id + ' · ' + (sample.latency !== null ? ms(sample.latency) : sample.display?'No timed input':'Display unconfirmed');
+  const bar = Math.floor(i / perBar());
+  Array.from($('bars').children).forEach((b,j)=>active(b, j===bar));
+  $('frameLabel').textContent = 'Frame ' + sample.id + ' · ' + (sample.run ? 'CPU ' + ms(cpuTime(sample)) :
+    sample.latency !== null ? ms(sample.latency) : sample.display?'No timed input':'Display unconfirmed');
   $('counter').textContent = sample.inputs + (sample.inputs === 1 ? ' input · ' : ' inputs · ') + sample.laidOut + ' laid out · ' + sample.painted + ' painted · ' + sample.reused + ' reused';
-  const base = Math.min(...[sample.input, sample.poll, ...sample.intervals.map(t=>t?.start)].filter(Boolean), 5_000_000);
+  const base = Math.min(...[sample.input, sample.poll, ...sample.intervals.map(t=>t?.start)].filter(Boolean));
   const span = Math.max(1,...sample.intervals.map(t=>t ? t.start+t.duration-base:0));
   $('phases').replaceChildren();
   showDiagnostics(sample);
@@ -389,7 +395,9 @@ function drawTrace() {
   $('traceView').hidden = !samples.length;
   if (!samples.length) return;
   const s = summary(samples);
-  $('traceName').textContent = traceFile + ' · ' + s.submitted + ' submitted · ' + s.displayed + ' displayed';
+  const times = shown(s);
+  $('timed').textContent = s.run ? 'CPU per frame' : 'Input to display';
+  $('traceName').textContent = traceFile + ' · ' + (s.run ? 'whole run, ' + s.run.mode + ' · ' : '') + s.submitted + ' submitted · ' + s.displayed + ' displayed';
   $('pin').textContent = pinned ? 'Unpin baseline' : 'Pin baseline';
   $('baseline').hidden = !pinned;
   if (pinned) {
@@ -397,13 +405,13 @@ function drawTrace() {
       ' · Import or paste another trace to compare.' : ' · Deltas show current minus baseline. Use the same workload and display.');
   }
   $('stats').replaceChildren();
-  for (const [label, key] of [['Timed samples','inputSamples'],['Median','p50'],['p95','p95'],['p99','p99'],['Slowest','max']]) {
+  for (const [label, key] of [['Timed samples','samples'],['Median','p50'],['p95','p95'],['p99','p99'],['Slowest','max']]) {
     const entry = el('div');
-    const format = key === 'inputSamples' ? String : ms;
-    entry.append(el('small','',label),el('b','',format(s[key])));
-    if (pinned && pinned.samples !== samples) {
-      const before = pinned.stats[key];
-      const delta = s[key] === null || before === null ? null : s[key]-before;
+    const format = key === 'samples' ? String : ms;
+    entry.append(el('small','',label),el('b','',format(times[key])));
+    if (pinned && pinned.samples !== samples && !pinned.stats.run === !s.run) {
+      const before = shown(pinned.stats)[key];
+      const delta = times[key] === null || before === null ? null : times[key]-before;
       const change = delta === null ? '—' : (delta>0?'+':'')+format(delta);
       entry.append(el('small','',change+'  ·  was '+format(before)));
     }
@@ -411,27 +419,34 @@ function drawTrace() {
   }
   $('bars').replaceChildren();
   $('bars').classList.toggle('dense',samples.length>240);
-  samples.forEach((f,i)=>{
-    const b = el('button', f.latency === null ? 'pending':'');
+  for (let first = 0; first < samples.length; first += perBar()) {
+    let i = first;
+    for (let j = first + 1; j < Math.min(first + perBar(),samples.length); j++)
+      if (barTime(samples[j]) > barTime(samples[i])) i = j;
+    const f = samples[i], time = barTime(f);
+    const b = el('button', time === null ? 'pending':'');
     if (f.trigger) b.classList.add('hitch');
-    b.style.height = f.latency === null ? '4px' : 100*f.latency/Math.max(1,s.max) + '%';
-    b.title = 'Frame ' + f.id + ' · ' + ms(f.latency) + (f.trigger ? ' · Hitch' : '');
+    b.style.height = time === null ? '4px' : 100*time/Math.max(1,times.max) + '%';
+    b.title = 'Frame ' + f.id + ' · ' + ms(time) + (f.trigger ? ' · Hitch' : '');
     b.setAttribute('aria-label',b.title);
     b.tabIndex = -1;
     b.onclick = () => pickFrame(i);
     $('bars').append(b);
-  });
+  }
   const trigger = samples.findIndex(f => f.trigger);
   $('trigger').hidden = trigger < 0;
   $('trigger').onclick = () => pickFrame(trigger);
-  $('timingNote').textContent = 'Gray marks frames without a complete timing sample.' +
+  $('timingNote').textContent = s.run ?
+    'GPU ' + ms(s.run.gpu.execution.p50) + ' median, ' + ms(s.run.gpu.execution.p95) + ' p95. ' +
+    (s.displayed ? s.displayed + ' frames have a presentation time.' : 'No frame has a presentation time.') :
+    'Gray marks frames without a complete timing sample.' +
     (trigger < 0 ? '' : ' The marked hitch is frame ' + samples[trigger].id + '.');
   $('scrub').max = samples.length-1;
   $('scrub').oninput = () => pickFrame(Number($('scrub').value));
-  $('worst').disabled = s.max === null;
-  $('worst').onclick = () => pickFrame(samples.findIndex(f=>f.latency === s.max));
+  $('worst').disabled = times.max === null;
+  $('worst').onclick = () => pickFrame(samples.findIndex(f=>barTime(f) === times.max));
   if (trigger >= 0) pickFrame(trigger);
-  else if (s.max === null) pickFrame(0);
+  else if (times.max === null) pickFrame(0);
   else $('worst').onclick();
 }
 $('export').onclick = () => {
@@ -464,7 +479,7 @@ function showError(message) {
 document.addEventListener('paste', e => {
   if (e.target.closest?.('input,textarea,[contenteditable]')) return;
   const text = e.clipboardData?.getData('text/plain') || '';
-  if (text.length > 262144 || !text.includes('hirsel.frame-trace.v')) return;
+  if (text.length > 64*1024*1024 || !text.includes('hirsel.frame-trace.v')) return;
   e.preventDefault();
   try {
     samples = readTrace(JSON.parse(text));

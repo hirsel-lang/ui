@@ -21,22 +21,32 @@ export const resultNames = ['No submission','Awaiting callback','Timestamp repor
 export const isTrace = format => formats.has(format);
 
 export function readTrace(trace) {
-  if (!isTrace(trace?.format) || !Array.isArray(trace.frames) ||
-      !trace.frames.length || trace.frames.length > 640) throw Error('Expected a Hirsel frame trace');
+  if (!isTrace(trace?.format) || !Array.isArray(trace.frames) || !trace.frames.length)
+    throw Error('Expected a Hirsel frame trace');
+  // A run says how many frames it has. Anything else is the end of a longer history.
+  const run = trace.run;
+  if (run === undefined ? trace.frames.length > 640 : !Number.isSafeInteger(run) || run < 1 ||
+      run > 100_000 || typeof trace.alone !== 'boolean') throw Error('Expected a Hirsel frame trace');
+  const latest = run === undefined ? 5_000_000 : 3_600_000_000;
   const names = formats.get(trace.format);
   const metal = names !== fields;
   // The window tells the captures of one process apart. The origin is the uptime at time 0.
   const capture = names.includes('lastInput') ? {window:trace.window, origin:trace.origin} : {};
+  if (run !== undefined) {
+    const whole = names.includes('lastInput') && trace.frames.length === run &&
+      trace.frames.every((row,i) => row?.[0] === i + 1 && row[10] && row[35] !== 1);
+    if (!whole) throw Error('This run is not complete');
+  }
   if (Object.values(capture).some(n => !Number.isSafeInteger(n) || n < 0)) throw Error('Invalid capture');
   let last = 0, lastInput = 0;
   let presentations = [];
   return trace.frames.map((row, i) => {
     if (!Array.isArray(row) || row.length !== names.length ||
         row.some(n => !Number.isSafeInteger(n) || n < 0) || row[0] <= last ||
-        row[1] > 128 || row[2] > 0x7fff || row.slice(3,12).some(t => t > 5_000_000) ||
-        (metal && (row.slice(15,20).some(t => t > 5_000_000) || row[21] > 5_000_000 ||
-          row[28] > 5_000_000 || row[30] > 4 || row[31] > 2 || row[32] > 3 ||
-          (row.length >= 36 && (row[33] > 5_000_000 || row[34] > 5_000_000 ||
+        row[1] > 128 || row[2] > 0x7fff || row.slice(3,12).some(t => t > latest) ||
+        (metal && (row.slice(15,20).some(t => t > latest) || row[21] > latest ||
+          row[28] > latest || row[30] > 4 || row[31] > 2 || row[32] > 3 ||
+          (row.length >= 36 && (row[33] > latest || row[34] > latest ||
             row[35] > 4 || (row[11] && row[35] !== 2))) ||
           (row.length === 42 && row[36] < lastInput + row[1]) || (row[31] && i !== trace.frames.length-1))))
       throw Error('Invalid frame sample');
@@ -77,13 +87,17 @@ export function readTrace(trace) {
       f.olderDisplays = presentations.length;
       if (f.display > f.commit) presentations.push(f.display);
     }
-    return { ...f, ...capture, labels, intervals, latency, gpuTimed };
+    return { ...f, ...capture, ...(run !== undefined && {run, alone:trace.alone}), labels, intervals, latency, gpuTimed };
   });
 }
 
 function quantile(values, p) {
   return values[Math.ceil(values.length * p / 100) - 1] ?? null;
 }
+
+// Waiting for a drawable is not work.
+const submitTime = f => f.commit - f.paint - (f.acquire - f.acquireStart);
+export const cpuTime = f => f.paint - f.poll + submitTime(f);
 
 export function summary(frames) {
   const values = frames.map(r => r.latency).filter(n => n !== null).sort((a,b) => a - b);
@@ -97,6 +111,23 @@ export function summary(frames) {
       numbers.sort((a,b)=>a-b);
       return { samples:numbers.length, p50:quantile(numbers,50), p95:quantile(numbers,95) };
     };
+    // A run is timed whether or not anybody touched the window. What the CPU and the GPU took
+    // says nothing about when a frame was seen, so only confirmed presentations count there.
+    if (frames[0].run !== undefined) {
+      const wide = numbers => ({...dist(numbers), p99:quantile(numbers,99), max:quantile(numbers,100)});
+      const drawn = frames.filter(f => f.gpuTimed);
+      const seen = frames.filter(f => f.display).sort((a,b) => a.display - b.display);
+      stats.run = {
+        mode: frames[0].alone ? 'each frame alone' : 'pipelined',
+        cpu: { app:wide(frames.map(f => f.paint-f.poll)), submit:wide(frames.map(submitTime)),
+          total:wide(frames.map(cpuTime)) },
+        drawableWait: wide(frames.map(f => f.acquire-f.acquireStart)),
+        gpu: { execution:wide(drawn.map(f => f.gpuEnd-f.gpuStart)),
+          commitToDone:wide(drawn.map(f => f.gpuEnd-f.commit)) },
+        presentation: { gap:wide(seen.slice(1).map((f,i) => f.display-seen[i].display)),
+          turnToDisplay:wide(seen.map(f => f.display-f.poll)) }
+      };
+    }
     stats.metal = {
       inputToCommit: dist(timed.map(f => f.commit-f.input)),
       commitToDisplay: dist(timed.map(f => f.display-f.commit)),

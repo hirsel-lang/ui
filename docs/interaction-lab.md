@@ -36,6 +36,49 @@ the current summary when you import the next capture. Match the build profile,
 hardware, refresh rate, window size and workload. Repeat runs and compare
 sample counts. A high percentile from a small sample can describe a single frame.
 
+## Record a whole run
+
+The histories above end with the last 640 frames. To compare two builds of the
+renderer, record every frame of a fixed workload instead. On Linux
+`examples/grid_linux` does this for the control grid that `examples/bench`
+measures without a window, 16 by 36 cells of real widgets.
+
+```sh
+hirsel build --release examples/grid_linux -o out/grid_linux
+out/grid_linux mixed changing > /tmp/run.json
+out/grid_linux mixed changing 2880 alone > /tmp/alone.json
+node tools/studio/lab.mjs trace --trace /tmp/run.json
+node tools/studio/lab.mjs report --trace /tmp/run.json --output /tmp/run.html
+```
+
+`plain` has six simple kinds of control and `mixed` has twelve others. The
+pointer goes to the next cell each turn. With `pointing` nothing else happens.
+With `changing` a few values change each turn and half of them every 36, with
+`one_edit` one control changes, and with `everything` all of them do.
+A lap over every cell comes first and is not recorded. The number of frames
+defaults to 2,880, five laps. Leave the pointer and the window alone while it
+runs.
+
+A run is a v5 capture with `run`, the number of frames, and `alone` in its
+header. The reader takes it only when every frame from 1 to `run` is there, was
+submitted and is not waiting for its callback. A run that lost a sample is an
+error and never a shorter run.
+
+The summary keeps three things apart under `run`:
+
+- `cpu` is the time of the app's turn, of submitting the frame and of both. Waiting for a swapchain image is not in it and has its own line, `drawableWait`.
+- `gpu` is what the timestamp queries report. In a normal run frames overlap. With `alone` the next frame starts when the GPU is done with the last one, so nothing else is in the way.
+- `presentation` counts only frames whose display time the display hardware reported. Without any it has no samples, and the run says nothing about what a person would see.
+
+An app records itself with `ui_host_linux.host.trace_run(window, frames, alone)`
+and takes the capture with `trace_snapshot`. The macOS and web recorders keep
+the 640-frame history only.
+
+`examples/bench` counts the bytes of the same workload. `painted` was built in
+that frame, and the rest of `scene` was copied from the frame before. The hosts
+compare all of `scene` with what the GPU has. `changed` is the most they would
+upload, and column 39 below is what they did upload.
+
 ## Record a regression
 
 A suite supplies a factory for the compiled application, a list of scenes and
@@ -120,7 +163,8 @@ counts are of that turn. Apps using `pump_into_root` do not allocate a recorder.
 A v5 capture is `{"format":"hirsel.frame-trace.v5","window":1,"origin":0,"frames":[]}`.
 `window` numbers the traced windows of one process. `origin` is the uptime in
 microseconds at time 0, so captures of two windows line up in Perfetto. It is
-the clock of Metal and AppKit events on macOS and `CLOCK_MONOTONIC` on Linux. Each row contains 42 unsigned integers. Readers also
+the clock of Metal and AppKit events on macOS and `CLOCK_MONOTONIC` on Linux.
+A whole run also has `run` and `alone`. Each row contains 42 unsigned integers. Readers also
 accept v4 files with 36 columns, v3 with 33, v2 with 32 and v1 with the first 15.
 
 | Index | Meaning |
@@ -170,8 +214,8 @@ whose time is not within the last five seconds of `CLOCK_MONOTONIC` counts
 as an untimed input. Whole milliseconds make the event queue up to 1 ms longer
 than it was.
 
-`hosts/frame_trace_test.c` checks the ring, the frozen history and late
-callbacks. `ui_host_linux/native/gpu_test.c` checks that each row keeps its
+`hosts/frame_trace_test.c` checks the ring, the frozen history, whole runs and
+late callbacks. `ui_host_linux/native/gpu_test.c` checks that each row keeps its
 own input, submission, GPU and display times through lost surfaces and devices.
 Neither measures the latency of a display.
 

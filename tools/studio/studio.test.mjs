@@ -208,3 +208,48 @@ test('v5 names the window, the clock and the input, and says what the frames cos
   assert.throws(()=>readTrace({...capture,origin:undefined}));
   assert.throws(()=>readTrace({...capture,frames:[frames[0].slice(0,36)]}));
 });
+
+test('a run longer than the history is read whole or not at all', () => {
+  const count = 700, frames = [];
+  for (let id = 1; id <= count; id++) {
+    // Every turn starts 20 ms after the one before, so the run lasts far over five seconds.
+    const at = 20_000 * id, f = new Array(42).fill(0);
+    f[0] = id;
+    f[4] = at;
+    f[8] = at + 300;
+    f[21] = at + 310;
+    f[9] = at + 9_310;
+    f[10] = at + 9_400;
+    f[16] = at + 9_500;
+    f[17] = at + 9_500 + id;
+    f[35] = 3;
+    f[40] = 1;
+    frames.push(f);
+  }
+  // Only two of them were confirmed on screen, 40 ms apart.
+  for (const id of [5,7]) {
+    frames[id-1][11] = 20_000 * id + 15_000;
+    frames[id-1][35] = 2;
+  }
+  const capture = {format:'hirsel.frame-trace.v5', window:1, origin:0, run:count, alone:false, frames};
+  const {run} = summary(readTrace(capture));
+  assert.equal(run.mode, 'pipelined');
+  assert.deepEqual(run.cpu.app, {samples:700, p50:300, p95:300, p99:300, max:300});
+  assert.deepEqual(run.cpu.submit, {samples:700, p50:100, p95:100, p99:100, max:100});
+  assert.equal(run.drawableWait.p50, 9_000);
+  assert.deepEqual(run.gpu.execution, {samples:700, p50:350, p95:665, p99:693, max:700});
+  assert.deepEqual(run.presentation.gap, {samples:1, p50:40_000, p95:40_000, p99:40_000, max:40_000});
+  assert.equal(run.presentation.turnToDisplay.samples, 2);
+
+  const broken = change => {
+    const copy = structuredClone(capture);
+    change(copy);
+    assert.throws(() => readTrace(copy));
+  };
+  broken(c => c.frames.splice(300,1));
+  broken(c => c.frames.pop());
+  broken(c => { c.run--; c.frames.shift(); });
+  broken(c => { c.frames[99][10] = 0; });
+  broken(c => { c.frames[699][35] = 1; });
+  broken(c => { delete c.run; });
+});

@@ -10,6 +10,7 @@
 #include <sys/resource.h>
 
 #define TRACE_SLOTS 640u
+#define TRACE_RUN_MOST 100000u
 #define TRACE_WINDOW_US 5000000ull
 #define TRACE_HITCH_US 50000ull
 enum TraceField {
@@ -54,9 +55,14 @@ typedef struct {
     unsigned detail_kind, capturing;
     // Nothing tells this host when a frame is on screen.
     unsigned unseen;
-    TimingSlot slots[TRACE_SLOTS];
+    // The length of a run that is kept whole, or 0 for the recorder of the last seconds. Alone,
+    // every frame of the run waits until the GPU is done with it.
+    uint64_t run;
+    unsigned alone;
     uint64_t frozen[TRACE_SLOTS][TRACE_FIELDS];
     uint64_t frozen_seq, frozen_count;
+    uint64_t capacity;
+    TimingSlot slots[];
 } FrameTrace;
 
 // The clock of the platform's input events and presentation times.
@@ -70,10 +76,14 @@ static uint64_t trace_us(void) {
 }
 
 // Starts with one reference. The window number tells the captures of one process apart.
-static FrameTrace *trace_new(uint64_t uploaded) {
+static FrameTrace *trace_new(uint64_t uploaded, uint64_t run) {
     static _Atomic unsigned windows;
-    FrameTrace *t = calloc(1, sizeof(*t));
+    if (run > TRACE_RUN_MOST) return NULL;
+    uint64_t capacity = run > TRACE_SLOTS ? run : TRACE_SLOTS;
+    FrameTrace *t = calloc(1, sizeof(*t) + capacity * sizeof(t->slots[0]));
     if (!t) return NULL;
+    t->run = run;
+    t->capacity = capacity;
     atomic_init(&t->refs, 1);
     t->window = atomic_fetch_add(&windows, 1) + 1;
     t->uploaded = uploaded;
@@ -88,6 +98,11 @@ static uint64_t trace_peak_kib(void) {
 #else
     return (uint64_t)used.ru_maxrss;
 #endif
+}
+
+// Where the frame of this number is, while the ring has not come round to it.
+static TimingSlot *trace_slot(FrameTrace *t, uint64_t seq) {
+    return &t->slots[(seq - 1u) % t->capacity];
 }
 
 static void trace_release(FrameTrace *t) {
@@ -121,7 +136,7 @@ static void trace_resolve(TimingSlot *slot, uint64_t *row) {
 // frame, and an occluded window cannot suppress animation indefinitely.
 static inline int trace_input_pending(FrameTrace *t, uint64_t now, uint32_t limit_us) {
     if (!t || !t->frames) return 0;
-    TimingSlot *s = &t->slots[(t->frames - 1) % TRACE_SLOTS];
+    TimingSlot *s = trace_slot(t, t->frames);
     uint64_t commit = s->row[COMMIT_US];
     return s->row[INPUT_COUNT] && commit && now >= commit && now - commit < limit_us
         && atomic_load(&s->display) == ~s->row[SEQ];
@@ -140,13 +155,14 @@ static void trace_detect(FrameTrace *t, uint64_t seq, uint64_t start, uint64_t e
 }
 
 static void trace_freeze(FrameTrace *t) {
+    if (t->run) return;
     uint64_t seq = atomic_load(&t->hitch);
     if (seq <= t->frozen_seq || seq > t->frames || t->frames - seq >= TRACE_SLOTS) return;
     uint64_t first = t->frames > TRACE_SLOTS ? t->frames - TRACE_SLOTS : 0;
     t->frozen_count = 0;
     t->frozen_seq = seq;
     for (uint64_t i = first; i < seq; ++i) {
-        TimingSlot *slot = &t->slots[i % TRACE_SLOTS];
+        TimingSlot *slot = trace_slot(t, i + 1);
         uint64_t *row = t->frozen[t->frozen_count++];
         memcpy(row, slot->row, sizeof(slot->row));
         trace_resolve(slot, row);
@@ -180,7 +196,7 @@ static void trace_input(FrameTrace *t, uint32_t kind, uint64_t when) {
 static TimingSlot *trace_frame(FrameTrace *t, uint64_t uploaded) {
     if (!t) return NULL;
     trace_freeze(t);
-    TimingSlot *slot = &t->slots[t->frames % TRACE_SLOTS];
+    TimingSlot *slot = trace_slot(t, t->frames + 1);
     // A CPU hitch can be frozen before Metal is done. Collect its late
     // timestamps before the ring wraps, even if nobody ever exports it.
     uint64_t old = slot->row[SEQ];
@@ -247,6 +263,11 @@ static int trace_stamp(unsigned j) {
         || j == TRANSACTION_READY_US || j == PRESENT_CALLBACK_US;
 }
 
+// Enough bytes for any capture: a comma or bracket and at most 20 digits for every number.
+static uint64_t trace_size(FrameTrace *t) {
+    return t ? 256u + t->capacity * (TRACE_FIELDS * 21u + 2u) : 0u;
+}
+
 // Zero means unavailable, including an occluded window or a pending present.
 // Frozen time is anchored to the hitch, independent of when it is saved.
 // The origin is the uptime at time 0. Writes nothing without a frame to show.
@@ -255,13 +276,13 @@ static uint32_t trace_dump(FrameTrace *t, uint8_t *buf, size_t cap, int frozen) 
     t->capturing = 1;
     trace_freeze(t);
     uint64_t end = trace_us();
-    uint64_t first = t->frames > TRACE_SLOTS ? t->frames - TRACE_SLOTS : 0;
+    uint64_t first = t->frames > t->capacity ? t->frames - t->capacity : 0;
     uint64_t count = t->frames - first;
     if (frozen) {
         count = t->frozen_count;
         for (uint64_t i = 0; i < count; ++i) {
             uint64_t *row = t->frozen[i];
-            TimingSlot *slot = &t->slots[(row[SEQ]-1) % TRACE_SLOTS];
+            TimingSlot *slot = trace_slot(t, row[SEQ]);
             if (slot->row[SEQ] == row[SEQ]) trace_resolve(slot, row);
         }
         if (count) {
@@ -272,12 +293,15 @@ static uint32_t trace_dump(FrameTrace *t, uint8_t *buf, size_t cap, int frozen) 
         }
     }
     uint64_t start = end > TRACE_WINDOW_US ? end - TRACE_WINDOW_US : 0;
-    int head = snprintf((char *)buf, cap, "{\"format\":\"hirsel.frame-trace.v5\",\"window\":%u,\"origin\":%llu,\"frames\":[",
-                        t->window, (unsigned long long)start);
+    if (t->run && t->frames) start = trace_start(trace_slot(t, first + 1)->row) - 1;
+    char run[64] = "";
+    if (t->run) snprintf(run, sizeof(run), "\"run\":%llu,\"alone\":%s,", (unsigned long long)t->run, t->alone ? "true" : "false");
+    int head = snprintf((char *)buf, cap, "{\"format\":\"hirsel.frame-trace.v5\",\"window\":%u,\"origin\":%llu,%s\"frames\":[",
+                        t->window, (unsigned long long)start, run);
     if (head <= 0 || (size_t)head >= cap) return 0;
     size_t first_row = (size_t)head, pos = first_row;
     for (uint64_t i = 0; i < count; ++i) {
-        TimingSlot *slot = &t->slots[(first+i) % TRACE_SLOTS];
+        TimingSlot *slot = trace_slot(t, first + i + 1);
         uint64_t *row = frozen ? t->frozen[i] : slot->row;
         if (row[POLL_US] <= start && !row[TRIGGER]) continue;
         if (!frozen) trace_resolve(slot, row);

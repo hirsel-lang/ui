@@ -666,7 +666,7 @@ void hdarg_trace_begin(void *gpu, const uint32_t *events, uint64_t words, uint64
     DarwinGpuState *st = gpu;
     if (!st || count > words / 8) return;
     if (!st->trace) {
-        st->trace = trace_new(st->uploaded_bytes);
+        st->trace = trace_new(st->uploaded_bytes, 0);
         if (!st->trace) return;
     }
     trace_begin(st->trace);

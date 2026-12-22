@@ -1,0 +1,151 @@
+// Runs the control grid in a window and prints the recording of every frame:
+//
+//   grid_linux plain|mixed pointing|changing|one_edit|everything [FRAMES] [alone]
+//
+// A lap over every control comes first and is not recorded. FRAMES counts frames that were drawn: a
+// turn that changes nothing on screen makes none. With `alone`, each frame waits
+// until the GPU is done with it, which times the GPU without other frames in the way. Without
+// it, frames follow each other as in any app. Read the output with `tools/studio/lab.mjs trace`.
+
+pub type Failed: key =
+    BadArguments
+    | HostFailed
+    // The compositor gave the window another size, or closed it, or a frame did not get there.
+    | Disturbed
+    | NotWritten
+
+// How long the last frames may take to be seen, in ms.
+const SETTLE_MS: u64 = 1000
+
+fn whole(v: f32) -> u32 noalloc {
+    let n: Result[u32, FloatError] = float.to_int(float.round(v))
+    result.unwrap_or(n, 1)
+}
+
+fn draw(
+    mut win: ui_host_linux.host.LinuxWindow,
+    mut rr: ui_core.root.RenderRoot[control_grid.grid.Msg],
+    g: control_grid.grid.Grid,
+) -> Result[bool, Failed] waits {
+    match ui_host_linux.host.present_root(mut win, mut rr, control_grid.grid.background(g)) {
+        Ok(drawn) => Ok(drawn),
+        Error(_) => Error(HostFailed),
+    }
+}
+
+fn play(
+    mut win: ui_host_linux.host.LinuxWindow,
+    clock: Clock,
+    mix: control_grid.grid.Mix,
+    run: control_grid.grid.Run,
+    frames: u64,
+    alone: bool,
+) -> Result[String, Failed] waits {
+    let width = control_grid.grid.WIDTH
+    let height = control_grid.grid.HEIGHT
+    let mut rr: ui_core.root.RenderRoot[
+        control_grid.grid.Msg,
+    ] = ui_core.root.root_new(width, height, ui_host_linux.host.scale_factor(win))
+    let mut g = control_grid.grid.grid_new(mix)
+    for n in 0 .. control_grid.grid.CELLS {
+        ui_host_linux.host.pump_into_root(mut win, mut rr, clock, 0)
+        control_grid.grid.point(mut rr, n)
+        control_grid.grid.step(mut rr, mut g, run, n)
+        let _ = draw(mut win, mut rr, g)?
+    }
+    if !ui_host_linux.host.trace_run(win, frames, alone) {
+        return Error(HostFailed)
+    }
+    let mut n = control_grid.grid.CELLS
+    let mut drawn: u64 = 0
+    while drawn < frames && !ui_host_linux.host.should_close(win) {
+        let events = ui_host_linux.host.poll_traced(mut win, 0)
+        ui_core.root.reset_stats(mut rr)
+        for i in 0 .. events {
+            ui_host_linux.host.dispatch(mut win, mut rr, i)
+        }
+        ui_host_linux.host.deliver(mut win, mut rr)
+        control_grid.grid.point(mut rr, n)
+        ui_host_linux.host.trace_dispatch(win)
+        control_grid.grid.step(mut rr, mut g, run, n)
+        ui_host_linux.host.trace_update(win)
+        ui_host_linux.host.trace_layout(win)
+        if draw(mut win, mut rr, g)? {
+            drawn += 1
+        }
+        n += 1
+    }
+    if !float.eq(rr.viewport.w, width)
+        || !float.eq(rr.viewport.h, height)
+        || ui_host_linux.host.should_close(win)
+        || !ui_host_linux.host.frame_shown(win) {
+        return Error(Disturbed)
+    }
+    let done = host.mono_ns(clock)
+    while host.mono_ns(clock) - done < SETTLE_MS * 1000000 {
+        let _ = ui_host_linux.host.poll_traced(mut win, 50)
+    }
+    Ok(ui_host_linux.host.trace_snapshot(win))
+}
+
+pub fn main(
+    argv: Args,
+    win_cap: Foreign[ui_host_linux.host.LinuxWin],
+    gpu_cap: Foreign[ui_host_linux.host.LinuxGpu],
+    clock: Clock,
+    out: Stdout,
+    shaders_dir: Dir,
+) -> Result[(), Failed] waits {
+    let mix: control_grid.grid.Mix = match args.get(argv, 0) {
+        Some("plain") => Plain,
+        Some("mixed") => Mixed,
+        _ => return Error(BadArguments),
+    }
+    let run: control_grid.grid.Run = match args.get(argv, 1) {
+        Some("pointing") => Pointing,
+        Some("changing") => Changing,
+        Some("one_edit") => OneEdit,
+        Some("everything") => Everything,
+        _ => return Error(BadArguments),
+    }
+    let mut frames = control_grid.grid.FRAMES
+    let mut alone = false
+    for i in 2 .. args.len(argv) {
+        let Some(word) = args.get(argv, i) else {
+            break
+        }
+        if word == "alone" {
+            alone = true
+        } else {
+            match std.int.parse_uint(word, 10u32) {
+                Ok(n) => {
+                    frames = n
+                },
+                Error(_) => return Error(BadArguments),
+            }
+        }
+    }
+    let mut vert_spv: Bytes = list.new()
+    let mut frag_spv: Bytes = list.new()
+    let _ = std.file.read(shaders_dir, mut vert_spv, "uber.vert.spv")
+    let _ = std.file.read(shaders_dir, mut frag_spv, "uber.frag.spv")
+    let opened = ui_host_linux.host.open_window(
+        win_cap,
+        gpu_cap,
+        "Control grid",
+        whole(control_grid.grid.WIDTH),
+        whole(control_grid.grid.HEIGHT),
+        vert_spv,
+        frag_spv,
+    )
+    let mut win = match opened {
+        Ok(take w) => take w,
+        Error(_) => return Error(HostFailed),
+    }
+    let played = play(mut win, clock, mix, run, frames, alone)
+    ui_host_linux.host.close_window(take win)
+    match stdout.write(out, played?) {
+        Ok(_) => Ok(()),
+        Error(_) => Error(NotWritten),
+    }
+}

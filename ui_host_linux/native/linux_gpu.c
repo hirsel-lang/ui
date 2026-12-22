@@ -204,6 +204,7 @@ typedef void   (*PFN_vkVoidFunction)(void);
 #define KIND_BACKDROP_BLUR 11u
 #define KIND_LAYER         8u
 #define KIND_LAYER_END     9u
+#define FLAG_OPAQUE 1u // of a record's word 30
 #define MAX_LAYER_DEPTH    4u
 
 typedef struct { uint32_t width; uint32_t height; } VkExtent2D;
@@ -1822,12 +1823,14 @@ static float bits_to_f32(uint32_t bits) {
     return v;
 }
 
+// `flags` holds the flags of every record of the batch.
 static void flush_uber_batch(
     LinuxGpuState *st,
     VkCommandBuffer cmd,
     VkDescriptorSet desc_set,
     uint32_t batch_start,
     uint32_t batch_count,
+    uint32_t flags,
     float viewport_w,
     float viewport_h,
     float scale_factor)
@@ -1835,9 +1838,11 @@ static void flush_uber_batch(
     if (batch_count == 0u) return;
     st->pfn_cmd_bind_ds(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, st->pipe_layout, 0u, 1u, &desc_set, 0u, NULL);
     PushGlobals pc = { viewport_w, viewport_h, scale_factor, 1.0f / 262144.0f, 1u };
-    st->pfn_cmd_bind_pipe(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, st->pipe_opaque);
-    st->pfn_cmd_push(cmd, st->pipe_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0u, (uint32_t)sizeof(pc), &pc);
-    st->pfn_cmd_draw(cmd, 4u, batch_count, 0u, batch_start);
+    if (flags & FLAG_OPAQUE) {
+        st->pfn_cmd_bind_pipe(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, st->pipe_opaque);
+        st->pfn_cmd_push(cmd, st->pipe_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0u, (uint32_t)sizeof(pc), &pc);
+        st->pfn_cmd_draw(cmd, 4u, batch_count, 0u, batch_start);
+    }
 
     pc.opaque_pass = 0u;
     st->pfn_cmd_bind_pipe(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, st->pipe_alpha);
@@ -1865,12 +1870,15 @@ static void record_scene_passes(
     uint32_t bg_rgba)
 {
     int has_special = 0;
+    uint32_t flags = 0u;
     for (uint32_t i = 0; i < inst_count; i++) {
-        uint32_t kind = instances_ptr[(uint64_t)i * 32u + 17u];
+        const uint32_t *w = instances_ptr + (uint64_t)i * 32u;
+        uint32_t kind = w[17];
         if (kind == KIND_BACKDROP_BLUR || kind == KIND_LAYER || kind == KIND_LAYER_END) {
             has_special = 1;
             break;
         }
+        flags |= w[30];
     }
     int can_multipass = has_special && (ensure_post_targets(st, extent.width, extent.height, color_fmt) == 0);
 
@@ -1918,7 +1926,9 @@ static void record_scene_passes(
     st->pfn_cmd_scissor(cmd, 0u, 1u, &sc);
 
     if (!can_multipass) {
-        flush_uber_batch(st, cmd, desc_set, 0u, inst_count, viewport_w, viewport_h, scale_factor);
+        // The scan stopped at the first special, and what follows it can be opaque.
+        if (has_special) flags |= FLAG_OPAQUE;
+        flush_uber_batch(st, cmd, desc_set, 0u, inst_count, flags, viewport_w, viewport_h, scale_factor);
         st->pfn_cmd_end_rendering(cmd);
         return;
     }
@@ -1933,14 +1943,17 @@ static void record_scene_passes(
     stack_opacity[0] = 1.0f;
 
     uint32_t batch_start = 0u;
+    flags = 0u;
     for (uint32_t i = 0; i < inst_count; i++) {
         const uint32_t *w = instances_ptr + (uint64_t)i * 32u;
         uint32_t kind = w[17];
         if (kind != KIND_BACKDROP_BLUR && kind != KIND_LAYER && kind != KIND_LAYER_END) {
+            flags |= w[30];
             continue;
         }
-        flush_uber_batch(st, cmd, desc_set, batch_start, i - batch_start, viewport_w, viewport_h, scale_factor);
+        flush_uber_batch(st, cmd, desc_set, batch_start, i - batch_start, flags, viewport_w, viewport_h, scale_factor);
         batch_start = i + 1u;
+        flags = 0u;
 
         if (kind == KIND_BACKDROP_BLUR) {
             VkImage cur_img = stack_img[stack_top];
@@ -2089,7 +2102,7 @@ static void record_scene_passes(
         }
     }
 
-    flush_uber_batch(st, cmd, desc_set, batch_start, inst_count - batch_start, viewport_w, viewport_h, scale_factor);
+    flush_uber_batch(st, cmd, desc_set, batch_start, inst_count - batch_start, flags, viewport_w, viewport_h, scale_factor);
     st->pfn_cmd_end_rendering(cmd);
 }
 
@@ -2338,7 +2351,7 @@ static void trace_finished(LinuxGpuState *st, FrameSlot *slot) {
         || st->pfn_query_results(st->device, slot->stamps, 0, 2, sizeof(ticks), ticks, sizeof(ticks[0]), VK_QUERY_RESULT_64_BIT) != VK_SUCCESS
         || st->pfn_calibrate(st->device, 2, infos, clocks, &deviation) != VK_SUCCESS) return;
     uint64_t mask = st->stamp_bits >= 64u ? ~0ull : (1ull << st->stamp_bits) - 1u;
-    TimingSlot *timing = &st->trace->slots[(seq - 1u) % TRACE_SLOTS];
+    TimingSlot *timing = trace_slot(st->trace, seq);
     for (uint32_t i = 0; i < 2u; i++) {
         double age_ns = (double)((clocks[0] - ticks[i]) & mask) * (double)st->stamp_ns;
         if (age_ns < (double)clocks[1])
@@ -2721,10 +2734,26 @@ int32_t hling_submit_frame(
     // A frame that got nowhere can be a hitch too.
     if (st->timing && !st->timing->row[COMMIT_US])
         trace_detect(st->trace, st->timing->row[SEQ], st->timing->start, trace_us());
+    if (shown == HLING_SHOWN && st->trace && st->trace->alone) {
+        FrameSlot *last = &st->slots[(st->frame_slot + MAX_FRAMES_IN_FLIGHT - 1u) % MAX_FRAMES_IN_FLIGHT];
+        VkResult r = st->pfn_wait_fences(st->device, 1u, &last->retired, VK_TRUE, ~0ULL);
+        if (r != VK_SUCCESS) return r;
+        trace_finished(st, last);
+    }
     return shown;
 }
 
 // ---- The frame recorder, which only a traced pump opens ----
+
+// Opens the recorder for a run, all of whose frames it keeps. 0 when it did.
+int32_t hling_trace_run(void *gpu, uint64_t frames, uint32_t alone) {
+    LinuxGpuState *st = (LinuxGpuState *)gpu;
+    if (!st || st->trace || !frames) return -1;
+    st->trace = trace_new(st->uploaded_bytes, frames);
+    if (!st->trace) return -2;
+    st->trace->alone = alone != 0u;
+    return 0;
+}
 
 // Takes what `hlinw_presented` gave, 5 words per frame.
 void hling_trace_shown(void *gpu, const uint64_t *shown, uint64_t words, uint64_t count) {
@@ -2733,7 +2762,7 @@ void hling_trace_shown(void *gpu, const uint64_t *shown, uint64_t words, uint64_
     for (; count; count--, shown += 5) {
         uint64_t seq = shown[0], display = shown[1];
         if (!seq) continue;
-        TimingSlot *timing = &st->trace->slots[(seq - 1u) % TRACE_SLOTS];
+        TimingSlot *timing = trace_slot(st->trace, seq);
         uint64_t start = timing->start;
         trace_publish(&timing->callback, seq, shown[2]);
         if (trace_publish(&timing->display, seq, display)) trace_detect(st->trace, seq, start, display);
@@ -2749,7 +2778,7 @@ void hling_trace_begin(void *gpu, const uint32_t *events, uint64_t words, uint64
     LinuxGpuState *st = (LinuxGpuState *)gpu;
     if (!st || count > words / 8u) return;
     if (!st->trace) {
-        st->trace = trace_new(st->uploaded_bytes);
+        st->trace = trace_new(st->uploaded_bytes, 0);
         if (!st->trace) return;
     }
     FrameTrace *t = st->trace;
@@ -2790,6 +2819,12 @@ void hling_trace_work(void *gpu, uint64_t views, uint64_t glyphs) {
 void hling_trace_detail(void *gpu, uint32_t kind) {
     LinuxGpuState *st = (LinuxGpuState *)gpu;
     if (st && st->trace) trace_detail(st->trace, kind, trace_us());
+}
+
+// How many bytes `hling_trace_read` may need.
+uint64_t hling_trace_size(void *gpu) {
+    LinuxGpuState *st = (LinuxGpuState *)gpu;
+    return st ? trace_size(st->trace) : 0u;
 }
 
 uint32_t hling_trace_read(void *gpu, uint8_t *out, uint64_t cap, uint32_t frozen) {

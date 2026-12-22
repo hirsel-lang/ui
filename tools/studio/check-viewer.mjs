@@ -29,7 +29,8 @@ try {
   execFileSync(process.execPath, [
     fileURLToPath(new URL('lab.mjs',import.meta.url)), 'report', '--run',json,'--output',html
   ]);
-  browser = await chromium.launch({channel:process.env.STUDIO_CHROME || 'chrome'});
+  const chrome = process.env.STUDIO_CHROME || 'chrome';
+  browser = await chromium.launch(chrome.includes('/') ? {executablePath:chrome} : {channel:chrome});
   const page = await browser.newPage({offline:true});
   page.setDefaultTimeout(5000);
   const errors = [];
@@ -126,6 +127,18 @@ try {
   await load(metal);
   assert.match(await el('#metal').innerText(),/Wake-ups since the last frame 3/);
   assert.match(await el('#dispatchDetail').innerText(),/\S/);
+  // A run is far longer than five seconds and rarely has any input to time.
+  const whole = Array.from({length:700}, (_,i) => {
+    const f = new Array(42).fill(0), at = 20_000*(i+1), painted = at+(i === 600 ? 8000 : 300);
+    [f[0],f[4],f[8],f[21],f[9],f[10],f[35]] = [i+1,at,painted,painted,painted+9000,painted+9100,3];
+    return f;
+  });
+  await load({...metal,run:700,alone:true,frames:whole});
+  await el('#timed').getByText('CPU per frame').waitFor();
+  assert.equal(await el('#bars button').count(),350);
+  assert.match(await el('#frameLabel').innerText(),/Frame 601 · CPU 8.10 ms/);
+  assert.equal(await el('#phases i').first().evaluate(e => e.style.marginLeft),'0%');
+  assert.match(await el('#timingNote').innerText(),/No frame has a presentation time/);
   assert.deepEqual(errors,[]);
   console.log('Offline Studio viewer passed');
 } finally {
