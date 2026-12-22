@@ -201,9 +201,9 @@ static uint32_t load(Player *p, uint32_t method, const uint8_t *data, uint64_t l
     id restriction = SEND1(id, objc_getClass("NSNumber"), "numberWithUnsignedInteger:", uint64_t, mask);
     id options = SEND2(id, objc_getClass("NSDictionary"), "dictionaryWithObject:forKey:",
                        id, restriction, id, ns("AVURLAssetReferenceRestrictionsKey"));
-    id asset = SEND2(id, objc_getClass("AVURLAsset"), "URLAssetWithURL:options:", id, url, id, options);
+    id asset = SEND2(id, FRAMEWORK_CLASS(AVURLAsset), "URLAssetWithURL:options:", id, url, id, options);
     id item = asset && SEND0(uint64_t, asset, "referenceRestrictions") == mask
-        ? SEND1(id, objc_getClass("AVPlayerItem"), "playerItemWithAsset:", id, asset) : NULL;
+        ? SEND1(id, FRAMEWORK_CLASS(AVPlayerItem), "playerItemWithAsset:", id, asset) : NULL;
     if (!item) {
         if (scoped) SEND0(void, url, "stopAccessingSecurityScopedResource");
         return 3;
@@ -283,7 +283,7 @@ static void video_call(void *user, uint64_t ticket, uint32_t method, const uint8
 static uint32_t install_video(uint32_t window_id, uint32_t channel, const uint8_t *options, uint64_t len) {
     if (len != 1 || *options > 4) return 0;
     BOOL texture = *options == 4;
-    Class cls = objc_getClass(texture ? "AVPlayerItemVideoOutput" : "AVPlayerView");
+    Class cls = texture ? FRAMEWORK_CLASS(AVPlayerItemVideoOutput) : FRAMEWORK_CLASS(AVPlayerView);
     if (!cls || !video_observer()) return 0;
     Player *p = calloc(1, sizeof(*p));
     if (!p) return 0;
@@ -298,7 +298,7 @@ static uint32_t install_video(uint32_t window_id, uint32_t channel, const uint8_
         SEND2(void, attrs, "setObject:forKey:", id, surface, id, kCVPixelBufferIOSurfacePropertiesKey);
         p->output = SEND1(id, SEND0(id, cls, "alloc"), "initWithPixelBufferAttributes:", id, attrs);
     } else p->view = SEND0(id, cls, "new");
-    p->player = SEND0(id, objc_getClass("AVPlayer"), "new");
+    p->player = SEND0(id, FRAMEWORK_CLASS(AVPlayer), "new");
     if (p->player && (p->view || p->output)) {
         SEND1(void, p->view, "setControlsStyle:", int64_t, *options);
         SEND1(void, p->view, "setPlayer:", id, p->player);

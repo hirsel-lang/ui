@@ -180,7 +180,7 @@ private actor ExchangeBook {
 
 @MainActor
 @objc(happle_ContactExchangeV1)
-final class ContactExchangeService: Service {
+public final class ContactExchangeService: Service {
     private let worker = ExchangeBook()
 
     override func perform(_ method: UInt32, data: Data, window: NSWindow) async throws -> Data {

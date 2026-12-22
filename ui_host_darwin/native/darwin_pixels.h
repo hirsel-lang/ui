@@ -17,7 +17,7 @@ static id shared_context(void) {
     static _Atomic(id) context;
     id current = atomic_load(&context);
     if (current) return current;
-    id fresh = SEND1(id, objc_getClass("CIContext"), "contextWithOptions:", id, NULL);
+    id fresh = SEND1(id, FRAMEWORK_CLASS(CIContext), "contextWithOptions:", id, NULL);
     if (!fresh) return NULL;
     SEND0(void, fresh, "retain");
     if (atomic_compare_exchange_strong(&context, &current, fresh)) return fresh;

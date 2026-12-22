@@ -72,7 +72,7 @@ private final class CarbonShortcuts: ShortcutRegistry {
 
 @MainActor
 @objc(happle_HotKeysV1)
-final class HotKeyService: Service {
+public final class HotKeyService: Service {
     var registry: any ShortcutRegistry = CarbonShortcuts.shared
     private var bindings: [UInt32: UInt32] = [:]
 

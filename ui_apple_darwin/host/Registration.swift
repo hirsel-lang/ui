@@ -82,7 +82,7 @@ private struct SystemRegistration: ApplicationRegistration {
 
 @MainActor
 @objc(happle_RegistrationV1)
-final class RegistrationService: Service {
+public final class RegistrationService: Service {
     private let provider: any ApplicationRegistration
     private var changing = false
 

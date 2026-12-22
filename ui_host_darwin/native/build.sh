@@ -13,7 +13,7 @@ mkdir -p "$OUT_DIR"
 . "$ROOT/native/setup-kit.sh"
 : "${stage:?}"
 
-parts=(win storage images restore controls video html maps viewer pdf external auth bundle preferences text gpu document folder foundation)
+parts=(win storage images restore controls video html maps viewer pdf print external auth bundle preferences text gpu document folder foundation)
 
 # Ensure archive paths exist for initial bootstrap before hirsel inspect --foreign-header.
 for part in "${parts[@]}"; do
@@ -27,6 +27,7 @@ for part in "${parts[@]}"; do
     if [ "$part" = folder ]; then prefix=fo; fi
     if [ "$part" = viewer ]; then prefix="vi"; fi
     if [ "$part" = pdf ]; then prefix="pd"; fi
+    if [ "$part" = print ]; then prefix="pr"; fi
     "$HIRSEL" inspect "$ROOT" --foreign-header "hirsel.ai/ui_host_darwin@0/${part}_native" > "$stage/hdar${prefix}_abi.h"
 done
 

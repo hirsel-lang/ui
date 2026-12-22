@@ -5,7 +5,7 @@ set -euo pipefail
 #
 # pyra starts other programs: the Hirsel compiler, cp, codesign, lsregister and open. A
 # Hirsel program may only start what an Exec grant names, and the grant binds each program
-# by its absolute path. So this script writes that grant ($PREFIX/share/pyra/exec.hdata)
+# by its absolute path. So this script writes that policy below $PREFIX/share/pyra
 # for this machine, builds pyra against it, and installs a launcher that approves it. Run
 # it again after the compiler moves.
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -45,38 +45,14 @@ LSREGISTER="$(real /System/Library/Frameworks/CoreServices.framework/Frameworks/
 
 PREFIX="$(real "$PREFIX")"
 SHARE="$PREFIX/share/pyra"
-POLICY="$SHARE/exec.hdata"
 NAMES="hirsel,cp,codesign,lsregister,open"
 mkdir -p "$SHARE" "$PREFIX/bin"
 STAGE="$(mktemp -d "$SHARE/.macos.XXXXXX")"
 trap 'rm -rf "$STAGE"' EXIT
 
-# Optional second Exec profile, using the same compiler executable with a
-# separate link recipe. Never change the system or user toolchain. Publish
-# only a completed profile, and reuse it across identical installs.
-HOST_BIN=""
-TOOLCHAIN="$(dirname "$HIRSEL_BIN")"
-RECIPE="$TOOLCHAIN/link/aarch64-apple-darwin.json"
-if [ -f "$RECIPE" ] && [ -f "$TOOLCHAIN/hirsel-core-toolchain.json" ]; then
-    HOST_ID="$(shasum -a 256 "$ROOT/tools/pyra/macos-host" "$HIRSEL_BIN" "$RECIPE" \
-                "$TOOLCHAIN/hirsel-core-toolchain.json" | shasum -a 256 | cut -c1-24)"
-    HOST_DIR="$SHARE/macos-$HOST_ID"
-    if [ ! -d "$HOST_DIR" ]; then
-        if HIRSEL="$HIRSEL_BIN" "$ROOT/tools/pyra/macos-host" --prepare "$STAGE/profile" >/dev/null; then
-            mv "$STAGE/profile" "$HOST_DIR"
-        else
-            echo "Native services unavailable with this toolchain. Installing standard pyra." >&2
-        fi
-    fi
-    if [ -x "$HOST_DIR/hirsel" ] && cmp -s "$HIRSEL_BIN" "$HOST_DIR/hirsel"; then
-        HOST_BIN="$HOST_DIR/hirsel"
-        NAMES="$NAMES,hirsel-macos"
-    fi
-fi
-
 # Swift services are trusted application host code and require Xcode.
 # Keep both the install and each consuming app opt-in. The Exec grant
-# binds the compiler, source directory and exact pre-signing digest.
+# binds the source directory and exact pre-signing digest.
 SWIFT_SIGN=""
 # Distribution builds enable the hardened runtime. Keep ordinary builds
 # unchanged and restrict both timestamp forms in the signing profile.
@@ -88,21 +64,15 @@ for timestamp in --timestamp --timestamp=none; do
 done
 install_swift_host() {
     local name="$1" script="$2" lib="libHirselAppleServices.dylib" digest
-    if [ -z "$HOST_BIN" ]; then
-        echo "Swift services require a packaged Apple Silicon Hirsel compiler." >&2
-        exit 1
-    fi
     echo "== Building the optional $name services host =="
     HIRSEL_APPLE_SERVICES="$APPLE_SERVICES" HIRSEL_PHOTO_LIBRARY="$WITH_PHOTOS" "$script" "$STAGE/$name"
     digest="$(sha "$STAGE/$name/$lib")"
-    installed_host="$SHARE/$name-$HOST_ID-$digest"
+    installed_host="$SHARE/$name-$digest"
     if [ ! -d "$installed_host" ]; then
-        HIRSEL="$HIRSEL_BIN" "$ROOT/tools/pyra/macos-host" --prepare-swift "$STAGE/$name/profile" "$digest" >/dev/null
         mv "$STAGE/$name" "$installed_host"
     fi
-    cmp -s "$HIRSEL_BIN" "$installed_host/profile/hirsel"
     test "$(sha "$installed_host/$lib")" = "$digest"
-    NAMES="$NAMES,hirsel-$name,copy-$name"
+    NAMES="$NAMES,copy-$name"
     local signing="Lit(\"--identifier\"), Lit(\"dev.hirsel.$name.$digest\"), Any"
     SWIFT_SIGN+=", [Lit(\"--force\"), Lit(\"--sign\"), Any, $signing]"
     for timestamp in --timestamp --timestamp=none; do
@@ -142,15 +112,10 @@ POLICY_EOF
 {
     echo "exec_v1.Policy(profiles: ["
     profile hirsel "$HIRSEL_BIN" hirsel '[[Lit("build"), Rest]]'
-    if [ -n "$HOST_BIN" ]; then
-        profile hirsel-macos "$HOST_BIN" hirsel '[[Lit("build"), Rest]]'
-    fi
     if "$WITH_SWIFT"; then
-        profile hirsel-swift "$SWIFT_DIR/profile/hirsel" hirsel '[[Lit("build"), Rest]]'
         profile copy-swift "$CP" cp '[[Lit("libHirselAppleServices.dylib"), Any]]' "$SWIFT_DIR"
     fi
     if "$WITH_GOOGLE"; then
-        profile hirsel-google "$GOOGLE_DIR/profile/hirsel" hirsel '[[Lit("build"), Rest]]'
         profile copy-google "$CP" cp '[[Lit("libHirselAppleServices.dylib"), Any]]' "$GOOGLE_DIR"
         profile copy-google-resources "$CP" cp '[[Lit("-R"), Lit("Resources/."), Any]]' "$GOOGLE_DIR"
     fi
@@ -159,21 +124,27 @@ POLICY_EOF
     profile lsregister "$LSREGISTER" lsregister '[[Lit("-f"), Any]]'
     profile open "$OPEN" open '[[Any]]'
     echo "])"
-} > "$POLICY"
+} > "$STAGE/exec.hdata"
+# The build reads the policy below $ROOT and pyra reads it below its own directory at each
+# start, so both hold it at one path. The digest keeps installs from one checkout apart.
+POLICY="target/pyra-exec-$(sha "$STAGE/exec.hdata").hdata"
+for base in "$ROOT" "$SHARE"; do
+    mkdir -p "$base/target"
+    copy="$(mktemp "$base/target/.pyra-exec.XXXXXX")"
+    cp "$STAGE/exec.hdata" "$copy"
+    mv -f "$copy" "$base/$POLICY"
+done
 
 echo "== Building pyra =="
 # `--dir .` is the directory pyra is started in: it reads the package and writes target/ there.
-# The compiler reads the package and the policy only below the directory it runs in.
-mkdir -p "$ROOT/target"
-BUILD_POLICY="$(mktemp "$ROOT/target/pyra-exec.XXXXXX")"
-trap 'rm -rf "$STAGE" "${BUILD_POLICY:?}"' EXIT
-cp "$POLICY" "$BUILD_POLICY"
+# It starts only when its launcher repeats this exact grant.
+GRANT="$POLICY $NAMES"
 (cd "$ROOT" && "$HIRSEL_BIN" build tools/pyra --release -o "$SHARE/pyra-bin" \
     --dir . --grant Stdout --grant Stderr --grant Tasks --grant Env=PWD \
-    --grant "Exec=target/${BUILD_POLICY##*/} $NAMES")
+    --grant "InstalledExec=$GRANT")
 
 /usr/bin/python3 -I -B -S "$ROOT/tools/pyra/project/install.py" "$ROOT" "$SHARE" "$HIRSEL_BIN" \
-    "$NAMES" "$APPLE_SERVICES" "$WITH_PHOTOS"
+    "$GRANT" "$APPLE_SERVICES" "$WITH_PHOTOS"
 
 echo "Installed $PREFIX/bin/pyra"
 case ":$PATH:" in

@@ -61,7 +61,7 @@ private actor CalendarWorker {
 
 @MainActor
 @objc(happle_CalendarV1)
-final class CalendarService: Service {
+public final class CalendarService: Service {
     private let worker = CalendarWorker()
 
     // A write-only grant never implies permission to query. An app with a

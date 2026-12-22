@@ -37,7 +37,7 @@ static void draw_page(id view, SEL op, id page, void *context) {
 static Class pdf_view_class(void) {
     static Class view;
     if (view) return view;
-    Class base = objc_getClass("PDFView");
+    Class base = FRAMEWORK_CLASS(PDFView);
     SEL draw = sel_registerName("drawPage:toContext:");
     if (!base) return NULL;
     pdf_draw = SEND1(IMP, base, "instanceMethodForSelector:", SEL, draw);
@@ -108,7 +108,7 @@ static id pdf_delegate(void) {
 
 static uint32_t set_pdf(Viewer *v, id data) {
     if (!data || !SEND0(uint64_t, data, "length")) return 1;
-    id doc = SEND1(id, SEND0(id, objc_getClass("PDFDocument"), "alloc"), "initWithData:", id, data);
+    id doc = SEND1(id, SEND0(id, FRAMEWORK_CLASS(PDFDocument), "alloc"), "initWithData:", id, data);
     uint32_t status = 1;
     if (doc && !SEND0(BOOL, doc, "isLocked") && SEND0(uint64_t, doc, "pageCount")) {
         SEND1(void, v->view, "setDocument:", id, doc);
@@ -250,7 +250,7 @@ static void dispose(void *user) {
 }
 
 static uint32_t install(uint32_t win, uint32_t channel, BOOL quick) {
-    Class cls = quick ? objc_getClass("QLPreviewView") : pdf_view_class();
+    Class cls = quick ? FRAMEWORK_CLASS(QLPreviewView) : pdf_view_class();
     if (!cls || (!quick && !pdf_delegate())) return 0;
     Viewer *v = calloc(1, sizeof(*v));
     if (!v) return 0;

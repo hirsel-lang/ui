@@ -60,7 +60,7 @@ static id redirect_callback(id url) {
     id path = SEND0(id, url, "path");
     if (!scheme || !SEND0(uint64_t, path, "length") || SEND0(id, url, "query") || SEND0(id, url, "fragment") ||
         SEND0(id, url, "user") || SEND0(id, url, "password") || SEND0(id, url, "port")) return NULL;
-    Class cls = objc_getClass("ASWebAuthenticationSessionCallback");
+    Class cls = FRAMEWORK_CLASS(ASWebAuthenticationSessionCallback);
     if (web_url(url, 0))
         return SEND2(id, cls, "callbackWithHTTPSHost:path:", id, SEND0(id, url, "host"), id, path);
     if (!SEND1(BOOL, scheme, "containsString:", id, ns("."))) return NULL;
@@ -99,7 +99,7 @@ static void login_bridge_on_authorize(void *user, uint64_t ticket, login_bridge_
         SEND1(void, SEND0(id, objc_getClass("NSOperationQueue"), "mainQueue"), "addOperationWithBlock:", id, (id)publish);
         objc_autoreleasePoolPop(pool);
     };
-    id session = SEND3(id, SEND0(id, objc_getClass("ASWebAuthenticationSession"), "alloc"),
+    id session = SEND3(id, SEND0(id, FRAMEWORK_CLASS(ASWebAuthenticationSession), "alloc"),
                        "initWithURL:callback:completionHandler:", id, address, id, callback, id, (id)done);
     active = login;
     login->ticket = ticket;
@@ -114,7 +114,7 @@ static void login_bridge_on_authorize(void *user, uint64_t ticket, login_bridge_
 
 static uint32_t install_login(uint32_t window_id, uint32_t channel, const uint8_t *options, uint64_t size) {
     (void)options;
-    if (size || !objc_getClass("ASWebAuthenticationSessionCallback") || !objc_getClass("ASWebAuthenticationSession")) return 0;
+    if (size) return 0;
     Login *login = calloc(1, sizeof(*login));
     if (!login) return 0;
     HirselPluginV1 plugin = {login, NULL, login_bridge_invoke, cancel_login, dispose_login};

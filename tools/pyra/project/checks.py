@@ -89,13 +89,12 @@ def check_project(inst, root, app, *, hardened=False, check_grants=True):
         errors.append("Swift service grants require [macos].swift_services = true")
     if "google" in features and not app["google_sign_in"]:
         errors.append("The Google grant requires [macos].google_sign_in = true")
-    if features.intersection((*SURFACES, "auth", "login")) and not app["native_services"]:
-        errors.append("Specialized view or authentication grants require [macos].native_services = true")
-    profile = ("hirsel-google" if app["google_sign_in"] else "hirsel-swift" if app["swift_services"]
-               else "hirsel-macos" if app["native_services"] else "hirsel")
-    if profile not in inst.config["profiles"]:
-        flag = {"hirsel-swift": " --with-swift-services", "hirsel-google": " --with-google-sign-in"}.get(profile, "")
-        errors.append(f"Missing {profile} profile. Use the packaged compiler and tools/pyra/install.sh{flag}")
+    if features.intersection((*SURFACES, "printing", "auth", "login")) and not app["native_services"]:
+        errors.append("Specialized view, printing or authentication grants require [macos].native_services = true")
+    host = "google" if app["google_sign_in"] else "swift" if app["swift_services"] else None
+    if host and f"copy-{host}" not in inst.config["profiles"]:
+        flag = {"swift": "--with-swift-services", "google": "--with-google-sign-in"}[host]
+        errors.append(f"Missing the {host} services host. Run tools/pyra/install.sh {flag}")
     missing = features.intersection(DEVICES).difference(inst.config["features"])
     if missing:
         errors.append("Install the requested services with tools/pyra/install.sh --with-apple-services=" +
@@ -166,7 +165,8 @@ def doctor(inst, root, signed_app=None):
     version = inst.compiler("--version", quiet=True).decode().splitlines()[0]
     print(f"{version} | macOS {platform.mac_ver()[0]} arm64 | SDK {sdk}")
     print("Verified installer pins and offline UI snapshot.")
-    print("Profiles " + ", ".join(k for k in inst.config["profiles"] if k.startswith("hirsel")))
+    hosts = [k.removeprefix("copy-") for k in inst.config["profiles"] if k in ("copy-swift", "copy-google")]
+    print("Services hosts " + (", ".join(hosts) or "none"))
     print("Apple service extensions " + (", ".join(inst.config["features"]) or "none"))
     if not (root / "pyra.toml").is_file() and root == Path.cwd() and signed_app is None:
         print("No pyra.toml here. Use pyra doctor DIR to check an app.")

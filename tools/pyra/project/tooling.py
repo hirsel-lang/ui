@@ -69,8 +69,8 @@ class Installation:
         return path
 
     def engine(self, *args, quiet=False):
-        grant = self.tool("policy") + " " + ",".join(self.config["profiles"])
-        return execute([self.tool("engine"), "--hirsel-exec=" + grant, *args], quiet=quiet)
+        self.tool("policy")
+        return execute([self.tool("engine"), "--hirsel-exec=" + self.config["grant"], *args], quiet=quiet)
 
     def compiler(self, *args, quiet=False, cwd=None):
         return execute([self.tool("compiler"), *args], quiet=quiet, cwd=cwd)

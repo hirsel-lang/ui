@@ -12,6 +12,7 @@ typedef struct {
     uint64_t (*register_plugin)(uint32_t, uint32_t, const HirselPluginV1 *);
     void (*reply)(uint64_t, uint32_t, const uint8_t *, uint64_t);
     id (*copy_folder)(uint32_t, uint32_t, uint32_t);
+    uint32_t (*hold_document)(uint32_t, uint32_t, id);
 } DarwinServicesV1;
 
 static inline const DarwinServicesV1 *window_services(void) {

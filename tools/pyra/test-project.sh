@@ -50,17 +50,17 @@ reject 'Signed resource' "$pyra" doctor --signed-app "target/bundle/macos/Local 
 cp "$stage/privacy" PrivacyInfo.xcprivacy
 if [ "${HIRSEL_TEST_NO_METAL:-0}" != 1 ]; then /usr/bin/python3 -I -S "$root/tools/pyra/tests/watch.py" "$pyra" "$PWD"; fi
 
-cp app/app.hirsel "$stage/user.hirsel"
+cp app/view.hirsel "$stage/user.hirsel"
 cp app/main.hirsel "$stage/entry.hirsel"
 sed -i '' 's/^plugins = .*/plugins = ["maps", "viewer"]/' pyra.toml
 reject 'pyra sync' "$pyra" doctor
 reject 'pyra sync' "$pyra" build --no-register
-echo 'broken syntax' >>app/app.hirsel
-reject 'not accepted:' "$pyra" sync
+echo 'broken syntax' >>app/view.hirsel
+reject 'LANG-5 expected' "$pyra" sync
 cmp app/main.hirsel "$stage/entry.hirsel"
-cp "$stage/user.hirsel" app/app.hirsel
+cp "$stage/user.hirsel" app/view.hirsel
 "$pyra" sync
-cmp app/app.hirsel "$stage/user.hirsel"
+cmp app/view.hirsel "$stage/user.hirsel"
 grep -q 'DarwinMaps' app/hirsel.hdata
 if grep -q 'DarwinLocation\|DarwinControls' app/hirsel.hdata; then exit 1; fi
 if grep -q 'NSLocation' pyra.toml; then exit 1; fi
@@ -104,7 +104,7 @@ grep -q '"com.apple.security.device.audio-input" = true' capture/pyra.toml
 grep -q '"com.apple.security.device.microphone" = true' capture/pyra.toml
 
 # The complete capability set must type-check. No service is invoked.
-all="documents,folders,bookmarks,preferences,storage,system,resources,images,maps,viewer,webview,video,auth,login"
+all="documents,folders,bookmarks,preferences,storage,system,resources,images,printing,maps,viewer,webview,video,auth,login"
 all+=",store,photos,keychain,google,camera,microphone,audio,screen,location,bluetooth,contacts,calendar,spotlight,icloud,hotkeys"
 "$pyra" create everything --features "$all"
 grep -q NSPrivacyAccessedAPICategoryUserDefaults everything/PrivacyInfo.xcprivacy
@@ -131,7 +131,7 @@ test ! -e target/distribution
 
 # A changed template or tool is refused. build uses the same pinned Exec
 # policy, including when a project command wraps it.
-echo ' ' >>"$PREFIX"/share/pyra/sdk-*/app.hirsel.in
+echo ' ' >>"$PREFIX"/share/pyra/sdk-*/view.hirsel.in
 reject 'snapshot changed' "$pyra" create changed
 test ! -e changed
 echo ' ' >>"$PREFIX/share/pyra/project.pyz"

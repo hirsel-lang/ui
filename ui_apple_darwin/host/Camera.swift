@@ -80,7 +80,7 @@ private final class StillCapture: NSObject, AVCapturePhotoCaptureDelegate, @unch
 
 @MainActor
 @objc(happle_CameraV1)
-final class CameraService: Service {
+public final class CameraService: Service {
     private let captured = CapturedData()
     private var active: StillCapture?
 

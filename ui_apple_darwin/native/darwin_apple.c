@@ -1,6 +1,6 @@
 // The C plugin adapter is a normal pinned foreign archive. The optional
-// Swift library is part of the signed application host. No loading by name
-// or lookup of arbitrary selectors. Each factory has a separate grant.
+// Swift library is part of the signed application host, linked by path and
+// class name. No loading by name or lookup of arbitrary selectors. Each factory has a separate grant.
 #include <stdlib.h>
 #include "happle_abi.h"
 #include "darwin_objc.h"
@@ -50,7 +50,7 @@ static uint32_t handle_url(void *user, void *url) {
 #endif
 
 static uint32_t install(uint32_t window, uint32_t channel, Class cls) {
-    if (!cls) return 0;
+    if (!SEND0(BOOL, cls, "isAvailable")) return 0;
     Service *s = calloc(1, sizeof(*s));
     if (!s) return 0;
     s->instance = SEND0(id, cls, "new");
@@ -75,46 +75,46 @@ static uint32_t install(uint32_t window, uint32_t channel, Class cls) {
 #define SERVICE(name, class_name) \
     static uint32_t name(uint32_t w, uint32_t ch, const uint8_t *options, uint64_t len) { \
         (void)options; \
-        return !len && install(w, ch, objc_getClass(class_name)); \
+        return !len && install(w, ch, FRAMEWORK_CLASS(class_name)); \
     } \
     uint32_t happle_##name##_register(void) { return hdarw_register_factory_v1(name); }
 
 #if defined(STORE)
-SERVICE(store, "happle_StoreV1")
+SERVICE(store, happle_StoreV1)
 #elif defined(KEYCHAIN)
-SERVICE(keychain, "happle_KeychainV1")
+SERVICE(keychain, happle_KeychainV1)
 #elif defined(GOOGLE)
-SERVICE(google, "happle_GoogleV1")
+SERVICE(google, happle_GoogleV1)
 #elif defined(PHOTOS)
-SERVICE(photos, "happle_PhotosV1")
+SERVICE(photos, happle_PhotosV1)
 #elif defined(CAMERA)
-SERVICE(camera, "happle_CameraV1")
+SERVICE(camera, happle_CameraV1)
 #elif defined(MICROPHONE)
-SERVICE(microphone, "happle_MicrophoneV1")
+SERVICE(microphone, happle_MicrophoneV1)
 #elif defined(AUDIO)
-SERVICE(audio, "happle_AudioV1")
+SERVICE(audio, happle_AudioV1)
 #elif defined(SCREEN)
-SERVICE(screen, "happle_ScreenCaptureV1")
+SERVICE(screen, happle_ScreenCaptureV1)
 #elif defined(LOCATION)
-SERVICE(location, "happle_LocationV1")
+SERVICE(location, happle_LocationV1)
 #elif defined(BLUETOOTH)
-SERVICE(bluetooth, "happle_BluetoothV1")
+SERVICE(bluetooth, happle_BluetoothV1)
 #elif defined(CONTACT_EXCHANGE)
-SERVICE(contact_exchange, "happle_ContactExchangeV1")
+SERVICE(contact_exchange, happle_ContactExchangeV1)
 #elif defined(CONTACTS)
-SERVICE(contacts, "happle_ContactsV1")
+SERVICE(contacts, happle_ContactsV1)
 #elif defined(REGISTRATION)
-SERVICE(registration, "happle_RegistrationV1")
+SERVICE(registration, happle_RegistrationV1)
 #elif defined(RESOLVER)
-SERVICE(resolver, "happle_ResolverV1")
+SERVICE(resolver, happle_ResolverV1)
 #elif defined(CALENDAR)
-SERVICE(calendar, "happle_CalendarV1")
+SERVICE(calendar, happle_CalendarV1)
 #elif defined(SPOTLIGHT)
-SERVICE(spotlight, "happle_SpotlightV1")
+SERVICE(spotlight, happle_SpotlightV1)
 #elif defined(ICLOUD)
-SERVICE(icloud, "happle_ICloudV1")
+SERVICE(icloud, happle_ICloudV1)
 #elif defined(HOTKEYS)
-SERVICE(hotkeys, "happle_HotKeysV1")
+SERVICE(hotkeys, happle_HotKeysV1)
 #else
 #error Missing service kind
 #endif

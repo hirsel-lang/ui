@@ -6,7 +6,7 @@ import AVFAudio
 // Larger clips can be uploaded incrementally without exceeding the ABI limit.
 @MainActor
 @objc(happle_AudioV1)
-final class AudioService: Service, @MainActor AVAudioPlayerDelegate {
+public final class AudioService: Service, @MainActor AVAudioPlayerDelegate {
     struct State: Codable {
         let playing: Bool
         let position_ms: UInt64
@@ -29,11 +29,11 @@ final class AudioService: Service, @MainActor AVAudioPlayerDelegate {
         clearUpload()
     }
 
-    func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+    public func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
         if player === self.player { emit(flag ? 1 : 2) }
     }
 
-    func audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer, error: Error?) {
+    public func audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer, error: Error?) {
         if player === self.player { emit(2) }
     }
 

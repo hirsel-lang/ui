@@ -12,6 +12,7 @@ xcrun clang -Wall -Werror -fblocks -I"$stage" ui_login_darwin/native/test-login.
     ui_login_darwin/native/aarch64-apple-darwin/libhirsel_darwin_login.a \
     ui_host_darwin/native/aarch64-apple-darwin/libhirsel_darwin_{win,gpu}.a \
     -framework AppKit -framework CoreVideo -framework Metal -framework AuthenticationServices \
+    -framework CoreImage -framework UniformTypeIdentifiers -framework UserNotifications \
     -o "$stage/login"
 "$stage/login"
 # Compile a real consumer too. The positive request targets a deliberately
@@ -59,6 +60,5 @@ pub fn main(
     Ok(())
 }
 HIRSEL
-(cd "$stage" && "$compiler" lock .)
-tools/pyra/macos-host build "$stage/client" -o "$stage/consumer"
+(cd "$stage" && "$compiler" lock . && "$compiler" build client -o consumer)
 if [ "${HIRSEL_TEST_NO_METAL:-0}" != 1 ]; then "$stage/consumer"; fi

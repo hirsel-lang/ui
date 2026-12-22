@@ -2,7 +2,6 @@
 // on the AppKit thread. Keep its document alive until AppKit completes,
 // including after the owning window closes. The delegate sees an id only.
 #pragma once
-#include "darwin_bitmap.h"
 
 static id printing, print_content;
 static const char *did_print = "hdarwPrintFinished:success:contextInfo:";
@@ -78,43 +77,47 @@ static BOOL print_sheet(DarwinWinState *st, uint32_t request, const uint8_t *tit
     return 1;
 }
 
-uint32_t hdarw_print_document(void *win, uint32_t request, uint32_t kind, const uint8_t *title,
-                              uint64_t title_len, const uint8_t *data, uint64_t len) {
-    if (!data || !len || len > PAYLOAD_LIMIT || (kind != 1 && kind != 2)) return 0;
-    if (kind == 1 && (len > HIRSEL_PLUGIN_MAX_BYTES || memchr(data, 0, len))) return 0;
-    if (kind == 2 && (len < 5 || memcmp(data, "%PDF-", 5))) return 0;
+uint32_t hdarw_print_text(void *win, uint32_t request, const uint8_t *title, uint64_t title_len,
+                          const uint8_t *text, uint64_t len) {
+    if (!text || !len || len > HIRSEL_PLUGIN_MAX_BYTES || memchr(text, 0, len)) return 0;
     void *pool = objc_autoreleasePoolPush();
-    id content = kind == 1 ? make_nsstring(data, len)
-        : SEND1(id, SEND0(id, objc_getClass("PDFDocument"), "alloc"), "initWithData:", id, data_of(data, len));
-    BOOL ok = print_sheet(win, request, title, title_len, content, kind == 2);
+    id content = make_nsstring(text, len);
+    BOOL ok = print_sheet(win, request, title, title_len, content, 0);
     SEND0(void, content, "release");
     objc_autoreleasePoolPop(pool);
     return ok;
 }
 
-uint32_t hdarw_print_image(void *win, uint32_t request, const uint8_t *title, uint64_t title_len,
-                           const uint32_t *pixels, uint64_t count, uint32_t base, uint32_t w, uint32_t h) {
-    if (!pixels || !w || !h || w > 4096 || h > 4096 || (uint64_t)base + w * h > count) return 0;
+// The print archive makes the PDFDocument on any thread, so only an app that prints one links
+// PDFKit. It waits here for hdarw_print_document, which runs on the AppKit thread.
+typedef struct {
+    id document;
+    uint32_t window_id, request;
+} HeldDocument;
+
+static _Atomic(HeldDocument *) held_document;
+
+static void drop_document(HeldDocument *held) {
+    if (!held) return;
+    SEND0(void, held->document, "release");
+    free(held);
+}
+
+static uint32_t hold_document(uint32_t window_id, uint32_t request, id document) {
+    HeldDocument *held = malloc(sizeof(*held));
+    if (!held) return 0;
+    *held = (HeldDocument){SEND0(id, document, "retain"), window_id, request};
+    drop_document(atomic_exchange(&held_document, held));
+    return 1;
+}
+
+uint32_t hdarw_print_document(void *win, uint32_t request, const uint8_t *title, uint64_t title_len) {
+    DarwinWinState *st = win;
+    HeldDocument *held = atomic_exchange(&held_document, NULL);
     void *pool = objc_autoreleasePoolPush();
-    id bitmap = new_bitmap(w, h);
-    uint8_t *data = SEND0(uint8_t *, bitmap, "bitmapData");
-    BOOL ok = 0;
-    if (data && SEND0(long, bitmap, "bytesPerRow") == w * 4) {
-        memcpy(data, pixels + base, w * h * 4);
-        CGSize size = {w, h};
-        id image = SEND1(id, SEND0(id, objc_getClass("NSImage"), "alloc"), "initWithSize:", CGSize, size);
-        SEND1(void, image, "addRepresentation:", id, bitmap);
-        id page = SEND1(id, SEND0(id, objc_getClass("PDFPage"), "alloc"), "initWithImage:", id, image);
-        id pdf = SEND0(id, objc_getClass("PDFDocument"), "new");
-        if (page && pdf) {
-            SEND2(void, pdf, "insertPage:atIndex:", id, page, uint64_t, 0);
-            ok = print_sheet(win, request, title, title_len, pdf, 1);
-        }
-        SEND0(void, pdf, "release");
-        SEND0(void, page, "release");
-        SEND0(void, image, "release");
-    }
-    SEND0(void, bitmap, "release");
+    BOOL ok = st && held && held->window_id == st->window_id && held->request == request &&
+              print_sheet(st, request, title, title_len, held->document, 1);
+    drop_document(held);
     objc_autoreleasePoolPop(pool);
     return ok;
 }

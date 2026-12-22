@@ -74,7 +74,10 @@ typealias Sink = (UInt32, NSData) -> Void
 // in a foreign loan. Terminal delivery is gated on a live, unique ticket.
 @MainActor
 @objc(happle_ServiceV1)
-class Service: NSObject {
+public class Service: NSObject {
+    // False for a service left out of this build. See Unavailable.swift.
+    @objc class var isAvailable: Bool { true }
+
     private var events: Sink?
     private var calls: [UInt64: Task<Void, Never>] = [:]
 

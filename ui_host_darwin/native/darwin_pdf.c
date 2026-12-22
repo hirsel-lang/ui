@@ -44,7 +44,7 @@ int64_t hdarpd_pdf_text(const uint8_t *src, uint64_t len, uint8_t *dst, uint64_t
         !dst || !cap || cap > 1048576) return -1;
     void *pool = objc_autoreleasePoolPush();
     id buffer = SEND2(id, objc_getClass("NSData"), "dataWithBytes:length:", const void *, src, uint64_t, len);
-    id doc = SEND1(id, SEND0(id, objc_getClass("PDFDocument"), "alloc"), "initWithData:", id, buffer);
+    id doc = SEND1(id, SEND0(id, FRAMEWORK_CLASS(PDFDocument), "alloc"), "initWithData:", id, buffer);
     int64_t n = page_text(doc, dst, cap);
     SEND0(void, doc, "release");
     objc_autoreleasePoolPop(pool);

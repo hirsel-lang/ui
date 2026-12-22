@@ -86,7 +86,7 @@ These are examples from the wider package ecosystem. They are outside the 11-fam
 | [app_links](https://pub.dev/packages/app_links), [desktop_drop](https://pub.dev/packages/desktop_drop), [share_plus](https://pub.dev/packages/share_plus) | App delegate open events, inbound and outbound drags, and native text sharing already existed. File paths in such events carry no document read grant. |
 | [flutter_local_notifications](https://pub.dev/packages/flutter_local_notifications) | Existing UserNotifications integration covers permission, delivery, clicks and removal in a bundle. See [the host protocol](../hosts/PROTOCOL.md) for precise support. |
 | [package_info_plus](https://pub.dev/packages/package_info_plus) | Added bundle name, identifier, version, build and OS version. |
-| [printing](https://pub.dev/packages/printing), [flutter_secure_storage](https://pub.dev/packages/flutter_secure_storage) | `print_text`, `print_pdf` and `print_image` present a native print panel with asynchronous completion. [Keychain](../ui_apple_darwin/keychain.hirsel) stores device-local secrets in the signed app’s private group. |
+| [printing](https://pub.dev/packages/printing), [flutter_secure_storage](https://pub.dev/packages/flutter_secure_storage) | `host.print_text`, `print.pdf` and `print.image` present a native print panel with asynchronous completion. [Keychain](../ui_apple_darwin/keychain.hirsel) stores device-local secrets in the signed app’s private group. |
 
 ### Specialized views and system services
 

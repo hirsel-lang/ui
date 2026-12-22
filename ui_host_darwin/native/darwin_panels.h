@@ -46,7 +46,7 @@ static id content_type(uint32_t format, id text) {
             (*p >= '0' && *p <= '9') || strchr(".+-_", *p)) continue;
         return NULL;
     }
-    Class uti = objc_getClass("UTType");
+    Class uti = FRAMEWORK_CLASS(UTType);
     if (format == 1 && !slash) return SEND1(id, uti, "typeWithIdentifier:", id, text);
     if (format == 2 && slash) return SEND1(id, uti, "typeWithMIMEType:", id, text);
     return NULL;
@@ -73,7 +73,7 @@ static id new_panel(WireIn *in, uint32_t kind) {
     for (uint32_t i = 0; i < count; ++i) {
         id ext = wire_text(in);
         if (!in->ok || !plain_component(ext) || MSG1(BOOL, ext, sel_registerName("hasPrefix:"), id, ns("."))) return NULL;
-        id type = MSG1(id, (id)objc_getClass("UTType"), sel_registerName("typeWithFilenameExtension:"), id, ext);
+        id type = MSG1(id, (id)FRAMEWORK_CLASS(UTType), sel_registerName("typeWithFilenameExtension:"), id, ext);
         if (!type) return NULL;
         MSG1(void, types, sel_registerName("addObject:"), id, type);
     }

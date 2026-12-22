@@ -16,7 +16,7 @@ typedef struct {
 static Auth *active;
 
 static Class auth_class(void) {
-    return foundation_class("LAContext");
+    return FRAMEWORK_CLASS(LAContext);
 }
 
 static uint32_t error_code(id error) {

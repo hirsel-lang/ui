@@ -17,7 +17,7 @@ void *hdari_decode(const uint8_t *src, uint64_t len, uint32_t max_edge, uint32_t
     if (!src || !len || len > (64u << 20) || !max_edge || max_edge > 4096 || !dims || words < 2) return NULL;
     void *pool = objc_autoreleasePoolPush();
     void *result = NULL;
-    Class cls = objc_getClass("CIImage");
+    Class cls = FRAMEWORK_CLASS(CIImage);
     id yes = SEND1(id, objc_getClass("NSNumber"), "numberWithBool:", BOOL, 1);
     id opts = SEND2(id, objc_getClass("NSDictionary"), "dictionaryWithObject:forKey:",
                     id, yes, id, ns("kCIImageApplyOrientationProperty"));
@@ -104,7 +104,7 @@ uint32_t hdari_qr(const uint8_t *src, uint64_t len, uint8_t *dst, uint64_t cap) 
     void *pool = objc_autoreleasePoolPush();
     void *bitmap = NULL;
     uint32_t *pixels = NULL, side = 0;
-    id filter = SEND1(id, objc_getClass("CIFilter"), "filterWithName:", id, ns("CIQRCodeGenerator"));
+    id filter = SEND1(id, FRAMEWORK_CLASS(CIFilter), "filterWithName:", id, ns("CIQRCodeGenerator"));
     if (!filter) goto done;
     SEND2(void, filter, "setValue:forKey:", id, data_of(src, len), id, ns("inputMessage"));
     SEND2(void, filter, "setValue:forKey:", id, ns("M"), id, ns("inputCorrectionLevel"));

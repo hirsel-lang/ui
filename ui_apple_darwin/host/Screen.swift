@@ -164,7 +164,7 @@ private final class ScreenSession: NSObject, SCContentSharingPickerObserver, SCR
 
 @MainActor
 @objc(happle_ScreenCaptureV1)
-final class ScreenService: Service {
+public final class ScreenService: Service {
     private let captured = CapturedData()
     private var current: ScreenSession?
 

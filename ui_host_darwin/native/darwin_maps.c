@@ -78,7 +78,7 @@ static id renderer(id self, SEL op, id view, id overlay) {
     const float *s = m->lines.strokes[i];
     id color = MSG4(id, objc_getClass("NSColor"), sel_registerName("colorWithSRGBRed:green:blue:alpha:"),
                     CGFloat, s[0] / s[3], CGFloat, s[1] / s[3], CGFloat, s[2] / s[3], CGFloat, s[3]);
-    id path = SEND1(id, SEND0(id, objc_getClass("MKPolylineRenderer"), "alloc"), "initWithPolyline:", id, overlay);
+    id path = SEND1(id, SEND0(id, FRAMEWORK_CLASS(MKPolylineRenderer), "alloc"), "initWithPolyline:", id, overlay);
     SEND1(void, path, "setStrokeColor:", id, color);
     SEND1(void, path, "setLineWidth:", CGFloat, s[4]);
     return SEND0(id, path, "autorelease");
@@ -118,7 +118,7 @@ static BOOL decode_lines(Map *m, WireIn *in, Lines *lines) {
         return 1;
     }
     uint32_t count = wire_u32(in);
-    if (!count || count > 64 || !objc_getClass("MKPolylineRenderer")) return 0;
+    if (!count || count > 64) return 0;
     lines->overlays = SEND0(id, objc_getClass("NSMutableArray"), "array");
     if (!lines->overlays) return 0;
     uint32_t remaining = 16384;
@@ -139,7 +139,7 @@ static BOOL decode_lines(Map *m, WireIn *in, Lines *lines) {
         for (uint32_t j = 0; j < n; ++j) {
             if (!valid_point(points[j])) { free(points); return 0; }
         }
-        id path = SEND2(id, objc_getClass("MKPolyline"), "polylineWithCoordinates:count:", Point *, points, uint64_t, n);
+        id path = SEND2(id, FRAMEWORK_CLASS(MKPolyline), "polylineWithCoordinates:count:", Point *, points, uint64_t, n);
         free(points);
         if (!path) return 0;
         SEND1(void, lines->overlays, "addObject:", id, path);
@@ -182,7 +182,7 @@ static BOOL update_map(Map *m, const uint8_t *data, uint64_t len, BOOL paths) {
         if (!title || !SEND0(uint64_t, title, "length") || !valid_point(point)) return 0;
         id subtitle = caption(&in);
         if (!subtitle) return 0;
-        id pin = SEND0(id, SEND0(id, objc_getClass("MKPointAnnotation"), "new"), "autorelease");
+        id pin = SEND0(id, SEND0(id, FRAMEWORK_CLASS(MKPointAnnotation), "new"), "autorelease");
         if (!pin) return 0;
         SEND1(void, pin, "setCoordinate:", Point, point);
         SEND1(void, pin, "setTitle:", id, title);
@@ -194,9 +194,9 @@ static BOOL update_map(Map *m, const uint8_t *data, uint64_t len, BOOL paths) {
     if (!in.ok || in.at != len) return 0;
     id config = NULL;
     if (!m->ready || style != m->style) {
-        const char *name = style == 0 ? "MKStandardMapConfiguration" :
-                           style == 1 ? "MKImageryMapConfiguration" : "MKHybridMapConfiguration";
-        config = SEND0(id, SEND0(id, objc_getClass(name), "new"), "autorelease");
+        Class cls = style == 0 ? FRAMEWORK_CLASS(MKStandardMapConfiguration) :
+                    style == 1 ? FRAMEWORK_CLASS(MKImageryMapConfiguration) : FRAMEWORK_CLASS(MKHybridMapConfiguration);
+        config = SEND0(id, SEND0(id, cls, "new"), "autorelease");
         if (!config) return 0;
     }
     // Keep each annotation object for the lifetime of its application
@@ -289,7 +289,7 @@ static void dispose(void *user) {
 
 static uint32_t install(uint32_t win, uint32_t ch, const uint8_t *options, uint64_t len) {
     (void)options;
-    Class cls = objc_getClass("MKMapView");
+    Class cls = FRAMEWORK_CLASS(MKMapView);
     if (len || !cls || !map_delegate()) return 0;
     Map *m = calloc(1, sizeof(*m));
     if (!m) return 0;

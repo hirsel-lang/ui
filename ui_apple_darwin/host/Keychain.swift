@@ -102,7 +102,7 @@ actor Vault {
 
 @MainActor
 @objc(happle_KeychainV1)
-final class KeychainService: Service {
+public final class KeychainService: Service {
     override func perform(_ method: UInt32, data: Data, window: NSWindow) async throws -> Data {
         try await Vault.shared.apply(method, data: data)
     }

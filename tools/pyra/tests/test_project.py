@@ -57,7 +57,7 @@ class Permissions(unittest.TestCase):
                        google_sign_in=True, entitlements={},
                        info=dict(CFBundleExecutable="example", CFBundleIdentifier="app.example",
                                  CFBundlePackageType="APPL", GIDClientID="123.apps.googleusercontent.com"))
-            inst = SimpleNamespace(config={"profiles": ["hirsel-google"], "features": []})
+            inst = SimpleNamespace(config={"profiles": ["copy-google"], "features": []})
             with self.assertRaisesRegex(ProjectError, "reversed Google"):
                 check_project(inst, Path(work), app, check_grants=False)
             app["info"]["CFBundleURLTypes"] = [{"CFBundleURLSchemes": "com.googleusercontent.apps.1234"}]

@@ -15,7 +15,7 @@ private struct Tokens: Encodable {
 
 @MainActor
 @objc(happle_GoogleV1)
-final class GoogleService: Service {
+public final class GoogleService: Service {
     private static var busy = false
     private var interactive = false
 

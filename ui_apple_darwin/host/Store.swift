@@ -122,7 +122,7 @@ private final class AppleStore: StoreBackend {
 
 @MainActor
 @objc(happle_StoreV1)
-final class StoreService: Service {
+public final class StoreService: Service {
     private let store: StoreBackend
     private var listener: Task<Void, Never>?
     private static var presenting = false

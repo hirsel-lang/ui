@@ -175,7 +175,7 @@ private final class PhotoPicker: NSObject, PHPickerViewControllerDelegate {
 
 @MainActor
 @objc(happle_PhotosV1)
-final class PhotoService: Service {
+public final class PhotoService: Service {
     private struct Info: Encodable {
         let revision: UInt32
         let local_identifier: String

@@ -4,7 +4,7 @@ import AVFoundation
 
 @MainActor
 @objc(happle_MicrophoneV1)
-final class MicrophoneService: Service {
+public final class MicrophoneService: Service {
     private let captured = CapturedData()
     private var recorder: AVAudioRecorder?
 

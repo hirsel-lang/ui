@@ -20,7 +20,7 @@ if [[ ! "$product" =~ ^[a-zA-Z0-9._-]+$ || ${#product} -gt 255 ]]; then
     exit 2
 fi
 "${PYRA:-pyra}" create "$project" --platform macos --identifier "$2" --features auth,photos,store,keychain,google
-sed "s/\"PRODUCT_ID\"/\"$product\"/" "$here/acceptance.hirsel" >"$project/app/app.hirsel"
+sed "s/\"PRODUCT_ID\"/\"$product\"/" "$here/acceptance.hirsel" >"$project/app/view.hirsel"
 cat >>"$project/pyra.toml" <<TOML
 url_schemes = ["$scheme"]
 # signing_identity = "Apple Development: ..."

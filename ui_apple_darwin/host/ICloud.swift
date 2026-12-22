@@ -4,7 +4,7 @@ import CloudKit
 
 @MainActor
 @objc(happle_ICloudV1)
-final class ICloudService: Service {
+public final class ICloudService: Service {
     private static let prefix = "hirsel.ui.v1."
     private static let recordType = "HirselItem"
     private static let payloadLimit = 512 << 10

@@ -62,7 +62,7 @@ private actor ContactReader {
 
 @MainActor
 @objc(happle_ContactsV1)
-final class ContactsService: Service {
+public final class ContactsService: Service {
     private let reader = ContactReader()
 
     nonisolated static func status() -> DeviceAccess {

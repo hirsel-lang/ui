@@ -15,10 +15,10 @@ pyra doctor
 pyra run --smoke
 ```
 
-This creates a starter and wires the services. Implement the recording UI in `app/app.hirsel`. Installing or registering the channels does not request microphone access. A linked service, a Hirsel grant, the app’s signed entitlements and the user’s permission are separate requirements.
+This creates a starter and wires the services. Implement the recording UI in `app/view.hirsel`. Installing or registering the channels does not request microphone access. A linked service, a Hirsel grant, the app’s signed entitlements and the user’s permission are separate requirements.
 
 * The [installer](../tools/pyra/install.sh) builds the selected extensions into the Swift host. `--with-device-services` includes all eleven for development. `--with-google-sign-in` builds the Google variant. Add `--with-swift-services` alongside it to build both variants. Each variant includes the base [Swift services](macos-apple-services.md).
-* `[macos].plugins` supplies the app’s feature list. Run `pyra sync` after editing it in a generated project. `pyra doctor` checks the installed profile, grants, declared usage strings and app settings. It cannot grant permissions or determine whether the user will allow a request.
+* `[macos].plugins` supplies the app’s feature list. Run `pyra sync` after editing it in a generated project. `pyra doctor` checks the installed services host, grants, declared usage strings and app settings. It cannot grant permissions or determine whether the user will allow a request.
 * In a hand-written package set `swift_services = true`, add `hirsel.ai/ui_apple_darwin` with `authority: [Foreign]`, and use the exact [manifest grants](../ui_apple_darwin/tests/test-services.sh) and [typed main parameters](../ui_apple_darwin/tests/consumer.hirsel). For example, `Foreign("hirsel.ai/ui_apple_darwin@0/microphone/DarwinMicrophone")` corresponds to `Foreign[apple.microphone.DarwinMicrophone]`. Install on a nonzero channel once per window.
 
 ## Request and reply pattern

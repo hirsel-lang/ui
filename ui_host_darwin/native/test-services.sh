@@ -17,8 +17,7 @@ cleanup() {
 trap cleanup EXIT
 contents="$stage/Fixture.app/Contents"
 mkdir -p "$contents/MacOS" "$contents/Resources/assets"
-hirsel_bin="$(tools/pyra/macos-host --prepare "$stage/host")"
-# This profile only exists for the two fixture builds below.
+hirsel_bin="${HIRSEL:-hirsel}"
 export HIRSEL_NO_RESIDENT=1
 "$hirsel_bin" build examples/native_darwin -o "$stage/native"
 for framework in WebKit AVKit LocalAuthentication; do

@@ -210,7 +210,7 @@ static id website_store(Browser *b) {
 static void clear_website_data(Browser *b, uint64_t ticket, uint8_t kind) {
     id store = website_store(b);
     id types = SEND0(id, objc_getClass("NSMutableSet"), "set");
-    id all = SEND0(id, objc_getClass("WKWebsiteDataStore"), "allWebsiteDataTypes");
+    id all = SEND0(id, FRAMEWORK_CLASS(WKWebsiteDataStore), "allWebsiteDataTypes");
     switch (kind) {
         case 1:
             SEND1(void, types, "addObject:", id, ns("WKWebsiteDataTypeDiskCache"));
@@ -342,12 +342,12 @@ static uint32_t install_html(uint32_t window_id, uint32_t channel, const uint8_t
     if (options[2] == 2 ? !valid_hostname(options + 3, size - 3) : size != 3) return 0;
     BOOL scripts = options[0];
     void *pool = objc_autoreleasePoolPush();
-    Class cls = objc_getClass("WKWebView");
+    Class cls = FRAMEWORK_CLASS(WKWebView);
     Browser *b = cls ? calloc(1, sizeof(*b)) : NULL;
     BOOL ok = 0;
     if (b) {
-        id config = SEND0(id, objc_getClass("WKWebViewConfiguration"), "new");
-        id store = SEND0(id, objc_getClass("WKWebsiteDataStore"),
+        id config = SEND0(id, FRAMEWORK_CLASS(WKWebViewConfiguration), "new");
+        id store = SEND0(id, FRAMEWORK_CLASS(WKWebsiteDataStore),
                          options[1] ? "defaultDataStore" : "nonPersistentDataStore");
         id prefs = SEND0(id, config, "defaultWebpagePreferences");
         if (store && prefs) {

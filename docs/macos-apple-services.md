@@ -9,7 +9,7 @@
 | Apple services plus authorized PhotoKit reads by local identifier | `./tools/pyra/install.sh --with-photo-library` | `swift_services = true` and a photo usage description |
 | Apple services plus the Google SDK | `./tools/pyra/install.sh --with-google-sign-in` | `google_sign_in = true` |
 
-Pass both `--with-swift-services` and `--with-google-sign-in` if different apps use the two hosts. The Google host alone fetches dependencies with Swift Package Manager. All profiles need the packaged Apple Silicon Hirsel compiler. Swift profiles also need Xcode with a Swift 6 macOS 26 SDK. Build with `pyra build path/to/app`. Run the signed `.app`, since the executable depends on its bundled library.
+Pass both `--with-swift-services` and `--with-google-sign-in` if different apps use the two hosts. The Google host alone fetches dependencies with Swift Package Manager. Every install needs the packaged Apple Silicon Hirsel compiler. The Swift hosts also need Xcode with a Swift 6 macOS 26 SDK. Build with `pyra build path/to/app`. Run the signed `.app`: an executable that uses these services names the library in its bundle, and macOS refuses to start it without one.
 
 Use `apple` as the dependency alias for `hirsel.ai/ui_apple_darwin` with `authority: [Foreign]`. The [fixture manifest](../ui_apple_darwin/tests/test-services.sh) and [Hirsel consumer](../ui_apple_darwin/tests/consumer.hirsel) show the wiring, including handling unavailable services.
 
@@ -36,7 +36,7 @@ The host reads the [temporary file representation](https://developer.apple.com/d
 
 ### Direct access by Photos identifier
 
-This optional path is for apps that already have a Photos local identifier and need to read the original again. Install with `--with-photo-library`, or combine it with `--with-google-sign-in` for a Google app. The option includes the direct PhotoKit code in all Swift hosts selected by that installer invocation. Use a separate `PREFIX` for apps that need different profiles. The ordinary Swift and Google builds omit direct library access.
+This optional path is for apps that already have a Photos local identifier and need to read the original again. Install with `--with-photo-library`, or combine it with `--with-google-sign-in` for a Google app. The option includes the direct PhotoKit code in all Swift hosts selected by that installer invocation. Use a separate `PREFIX` for apps that need different hosts. The ordinary Swift and Google builds omit direct library access.
 
 Add the app’s actual [`NSPhotoLibraryUsageDescription`](https://developer.apple.com/documentation/bundleresources/information-property-list/nsphotolibraryusagedescription) under `[macos.info]`. `check_access` and `request_access` return a one-byte status decoded by `photos.access(take result)`. Use `check_access` first. `NotLinked` and `MissingDescription` identify the two configuration failures. Only offer `request_access` on an explicit user action when the status is `NotDetermined`. Apple’s [library authorization API](https://developer.apple.com/documentation/photos/phphotolibrary/requestauthorization(for:handler:)) uses the read/write level for reads. The Hirsel service exposes no mutation or enumeration methods.
 

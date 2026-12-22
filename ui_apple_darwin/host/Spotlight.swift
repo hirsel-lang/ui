@@ -5,7 +5,7 @@ import UniformTypeIdentifiers
 
 @MainActor
 @objc(happle_SpotlightV1)
-final class SpotlightService: Service {
+public final class SpotlightService: Service {
     // Deletion by domain never touches items belonging to another app feature.
     static let domain = "hirsel.ui.v1"
     static let prefix = domain + "."

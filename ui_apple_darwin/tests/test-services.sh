@@ -27,7 +27,7 @@ FEATURE_TEST
 mode="--with-swift-services"
 if [ "$#" -eq 0 ]; then set -- "$mode"; fi
 swift_args=(-swift-version 6 -warnings-as-errors -parse-as-library)
-app_args=(--bundle)
+app_args=()
 for flag in "$@"; do
     case "$flag" in
         --with-swift-services) ;;
@@ -107,10 +107,14 @@ url_schemes = ["com.googleusercontent.apps.123-fixture"]
     echo 'GIDClientID = "123-fixture.apps.googleusercontent.com"' >>consumer/pyra.toml
 fi
 
-# Gracefully missing without the app host.
+# Outside the bundle the loader stops the program before it runs.
 "$HIRSEL" lock .
 "$HIRSEL" build consumer -o plain
-if [ "${HIRSEL_TEST_NO_METAL:-0}" != 1 ]; then ./plain; fi
+if ./plain >plain.log 2>&1; then
+    echo "The consumer started without its services library" >&2
+    exit 1
+fi
+grep -q 'Library not loaded: @executable_path/../Frameworks/libHirselAppleServices.dylib' plain.log
 app="target/bundle/macos/Swift Fixture.app"
 exe="$app/Contents/MacOS/consumer"
 lib="$app/Contents/Frameworks/libHirselAppleServices.dylib"
@@ -133,7 +137,7 @@ if [ "$mode" = --with-google-sign-in ]; then
 else
     test ! -e "$app/Contents/Resources/GoogleSignIn_GoogleSignIn.bundle"
 fi
-if [ "${HIRSEL_TEST_NO_METAL:-0}" != 1 ]; then "$exe" "${app_args[@]}"; fi
+if [ "${HIRSEL_TEST_NO_METAL:-0}" != 1 ]; then "$exe" ${app_args[@]+"${app_args[@]}"}; fi
 if [ "$mode" = --with-google-sign-in ]; then
     # Compile the actual manual test app against the installed SDK. Its
     # --smoke branch only renders a hidden window and routes synthetic replies.

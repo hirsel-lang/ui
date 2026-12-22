@@ -16,6 +16,7 @@ done
 lib="$root/native/aarch64-apple-darwin"
 xcrun clang -Wall -Werror -fobjc-arc -I"$stage" "$root/native/trace_test.m" \
     "$lib/libhirsel_darwin_win.a" "$lib/libhirsel_darwin_gpu.a" \
-    -framework AppKit -framework QuartzCore -framework Metal -framework CoreVideo -o "$stage/trace-test"
+    -framework AppKit -framework QuartzCore -framework Metal -framework CoreVideo \
+    -framework CoreImage -framework UniformTypeIdentifiers -framework UserNotifications -o "$stage/trace-test"
 if [ "${1:-}" = --build-only ]; then exit 0; fi
 "$stage/trace-test"

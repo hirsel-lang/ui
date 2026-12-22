@@ -103,7 +103,7 @@ static BOOL copy_bgra(void *frame, uint32_t w, uint32_t h, uint32_t *pixels) {
 // and color matrix. A single hand-coded conversion gives incorrect colors.
 static BOOL copy_yuv(void *frame, uint32_t w, uint32_t h, uint32_t *pixels) {
     void *pool = objc_autoreleasePoolPush();
-    id ci = SEND1(id, objc_getClass("CIImage"), "imageWithCVPixelBuffer:", void *, frame);
+    id ci = SEND1(id, FRAMEWORK_CLASS(CIImage), "imageWithCVPixelBuffer:", void *, frame);
     CGRect bounds = {{0, 0}, {w, h}};
     void *image = ci ? SEND2(void *, shared_context(), "createCGImage:fromRect:", id, ci, CGRect, bounds) : NULL;
     BOOL ok = image && CGImageGetWidth(image) == w && CGImageGetHeight(image) == h &&

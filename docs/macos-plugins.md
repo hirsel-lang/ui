@@ -4,11 +4,11 @@
 
 ## Build and run
 
-The checked-in archives target Apple Silicon and macOS 26 or later. The packages need Hirsel 0.6.0, and the example needs the macOS link recipe, which Hirsel 0.6.0 no longer has. It is waiting for a replacement ([which compiler to use](using-the-packages.md#which-compiler-to-use)). From this checkout run
+The checked-in archives target Apple Silicon and macOS 26 or later. The packages need Hirsel 0.6.0 ([which compiler to use](using-the-packages.md#which-compiler-to-use)). From this checkout run
 
 ```sh
 mkdir -p target
-./tools/pyra/macos-host build examples/native_darwin -o target/native_darwin
+hirsel build examples/native_darwin -o target/native_darwin
 ./target/native_darwin --smoke
 ./target/native_darwin
 ```
@@ -24,9 +24,9 @@ open "target/bundle/macos/Hirsel Preview.app"
 
 In Hirsel Preview, use ⌘O to open a photo, ⇧⌘O to open a movie, ⌘P to print a photo and ⌘1 through ⌘4 to switch tabs. The File and View menus reflect the available services and current selection.
 
-Generated projects select the profile through `[macos].plugins`. Hand-written apps can set `native_services = true` in [pyra.toml](../examples/native_darwin/pyra.toml). The [link profile](../tools/pyra/macos-host) links AVFoundation, AVKit, AuthenticationServices, CoreImage, LocalAuthentication, MapKit, PDFKit, QuickLookUI, UniformTypeIdentifiers, UserNotifications and WebKit into the application. Plain `hirsel build` still works for the basic desktop host. Features depending on optional frameworks need the corresponding classes in the process. Check `mac.host.native_services(win)` and each operation’s result. The probe checks classes independently of hardware, permissions and user settings.
+Each module of `ui_host_darwin` names the frameworks its archive calls in [hirsel.hdata](../ui_host_darwin/hirsel.hdata), and the compiler links the ones whose modules the program reaches. An app with no map does not load MapKit. `hirsel build` needs no other flags or link inputs. Check `mac.host.native_services(win)` and each operation’s result before using a service: hardware, permissions and user settings still decide what works.
 
-The profile copies the packaged compiler and relative link inputs into an isolated location, using copy-on-write where supported. It adds fixed Apple install names as required link operands with empty export lists. It keeps the installed compiler, runtime, native symbol allowlists, archive checks and grants intact. The direct driver removes its temporary profile after building. Pyra installs a private version alongside its pinned launcher. The driver knows one macOS link recipe, that of 0.5.2-pre (schema 5), and refuses any other layout, including that of 0.6.0. A toolchain that lets a package declare these frameworks and the services library could replace this step.
+Pyra asks for one more thing. An app that takes a specialized grant, such as maps, web content or printing, sets `native_services = true` in [pyra.toml](../examples/native_darwin/pyra.toml), and `pyra build` refuses the grant without it. Generated projects set it from `[macos].plugins`. Pyra installs a private copy of the compiler alongside its pinned launcher.
 
 Pyra assembles and signs the app in a staging directory. A missing resource, unreadable provisioning profile or signing failure during staging leaves the previous bundle in place. Use `--no-register` for tests to skip Launch Services registration.
 
@@ -46,6 +46,7 @@ Use `mac` as a dependency alias for `hirsel.ai/ui_host_darwin` with `authority: 
 | `document/DarwinFolders` | Claim an OpenFolder selection, list subfolders and read files beneath it |
 | `document/DarwinBookmarks` | Remember, list and forget bookmarks. Reopen files with `DarwinDocuments` and folders with `DarwinFolders`. |
 | [`images/DarwinImages`](../ui_host_darwin/images.hirsel) | Decode images into `ImageStore` and export PNG |
+| [`print/DarwinPrint`](../ui_host_darwin/print.hirsel) | Print PDFs and images |
 | [`maps/DarwinMaps`](../ui_host_darwin/maps.hirsel) | Interactive MapKit map with app-specified coordinates and pins |
 | [`viewer/DarwinViewer`](../ui_host_darwin/viewer.hirsel) | Embedded PDFKit and Quick Look views |
 | [`controls/DarwinControls`](../ui_host_darwin/controls.hirsel) | Optional low-level AppKit adapter, including secure form fields |
@@ -126,7 +127,7 @@ The window can hold 32 plugins and 32 outstanding calls, including replies await
 | Browse a folder | Use `OpenFolder`, then `document.selected_folder(folders, win, id, index)` in the same batch. `document.folder_entries(folder, "")` lists the root. Pass a relative subdirectory to list its children. `document.read_in_folder(folder, "photos/summer.jpg", limit)` reads one file, up to 64 MiB. |
 | Return to a document | With the user's agreement, call `document.remember(bookmarks, "last", doc)` on an Open handle. `document.reopen(bookmarks, docs, "last")` returns a scoped read-only handle in a later launch. Handle failure by offering Open again. `remembered` lists keys. `forget` removes the record. Existing handles remain valid until dropped. |
 | Decode and export | `images.register(images_cap, mut root.images, bytes, 2048)` fits the original inside a 2048-pixel square and applies orientation metadata. The decoder accepts up to 64 MiB and 100 megapixels. The requested edge is 1–4096. `images.png` encodes an image for a Save handle or clipboard. `host.register_symbol` rasterizes an available SF Symbol at 1–512 pixels with a tint. |
-| Print | `host.print_text`, `print_pdf` and `print_image` always show Apple's [print panel](https://developer.apple.com/documentation/appkit/nsprintoperation/runmodal(for:delegate:didrun:contextinfo:)). They share a window's single sheet slot with alerts and file panels. Handle `DialogFinished(id, PrintFinished(completed))`. False covers cancellation or failure. Text is limited to 1 MiB and unlocked printable PDF data to 64 MiB. |
+| Print | `host.print_text`, `print.pdf` and `print.image` always show Apple's [print panel](https://developer.apple.com/documentation/appkit/nsprintoperation/runmodal(for:delegate:didrun:contextinfo:)). They share a window's single sheet slot with alerts and file panels. Handle `DialogFinished(id, PrintFinished(completed))`. False covers cancellation or failure. Text is limited to 1 MiB and unlocked printable PDF data to 64 MiB. |
 
 A `Folder` keeps the directory descriptor open even after the panel’s window closes. A listing is in filesystem order and contains up to 65,536 `FolderEntry` values within 1 MiB of encoded data. Each has a `name` and a `kind` of `Subfolder` or `RegularFile(size)`. Follow subdirectories explicitly. Names are relative, at most 1,023 UTF-8 bytes including separators. No empty, `.` or `..` path components. The host excludes symbolic links, multiply linked files, other volumes and special files. Each read checks the actual file again. A new listing may differ if another process edits the folder.
 

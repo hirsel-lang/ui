@@ -80,7 +80,7 @@ private final class LocationRequest: NSObject, @preconcurrency CLLocationManager
 
 @MainActor
 @objc(happle_LocationV1)
-final class LocationService: Service {
+public final class LocationService: Service {
     private var active: LocationRequest?
 
     override func stopListening() { active?.cancel() }

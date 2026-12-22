@@ -28,7 +28,7 @@ def await_output(proc, path, pattern, count=1):
 
 
 def run(pyra, project):
-    source = project / "app/app.hirsel"
+    source = project / "app/view.hirsel"
     original = source.read_text()
     hidden = original.replace("opts.visible = !smoke", "opts.visible = false")
     assert hidden != original

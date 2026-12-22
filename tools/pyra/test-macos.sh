@@ -63,7 +63,7 @@ plutil -lint "$app/Contents/Info.plist" "$app/Contents/Resources/PrivacyInfo.xcp
 cmp examples/native_darwin/guide.html "$app/Contents/Resources/guide.html"
 test ! -e "$app/Contents/embedded.provisionprofile"
 otool -L "$exe" >full.txt
-for fw in WebKit AVKit AuthenticationServices PDFKit UserNotifications MapKit QuickLookUI; do
+for fw in WebKit AVKit PDFKit UserNotifications MapKit; do
     grep -q "/$fw.framework/" full.txt
 done
 if [ "${HIRSEL_TEST_NO_METAL:-0}" != 1 ]; then "$exe" --smoke; fi
@@ -79,8 +79,18 @@ codesign --verify --strict "$app"
 cmp examples/native_darwin/guide.html "$app/Contents/Resources/guide.html"
 test ! -e "target/bundle/macos/.Hirsel Preview.pyra"
 
-# Check the regular link profile and signed entitlements independently.
+# Granting a specialized view without opting in is refused before compiling.
 sed -i '' '/^native_services =/d' examples/native_darwin/pyra.toml
+if "$PREFIX/bin/pyra" build examples/native_darwin --no-register >no-opt-in.txt 2>&1; then
+    echo "Specialized view grants were accepted without native_services." >&2
+    exit 1
+fi
+grep -q 'native_services = true' no-opt-in.txt
+codesign --verify --strict "$app"
+
+sed -i '' '/^\[macos\]$/a\
+native_services = true
+' examples/native_darwin/pyra.toml
 cat >>examples/native_darwin/pyra.toml <<'TOML'
 
 [macos.entitlements]
@@ -99,11 +109,6 @@ assert plistlib.loads(Path("signed.plist").read_bytes()) == {
 }
 assert "com.apple.security.app-sandbox" not in plistlib.loads(Path(sys.argv[1]).read_bytes())
 PY
-otool -L "$exe" >plain.txt
-if grep -q '/WebKit.framework/' plain.txt; then
-    echo "The primary compiler picked up the optional link profile." >&2
-    exit 1
-fi
 
 # Test profile placement with opaque bytes. Never sign, register or run
 # this fixture. A missing input must leave the preceding bundle intact.
@@ -132,6 +137,8 @@ for example in desktop_darwin atlas_darwin; do
         for symbol in hdarm_register hdarvi_pdf hdarvi_quick_look; do
             grep -q " _$symbol$" app.symbols
         done
+        otool -L "$bundle/Contents/MacOS/$example" >atlas-libraries.txt
+        grep -q '/QuickLookUI.framework/' atlas-libraries.txt
     else
         otool -L "$bundle/Contents/MacOS/$example" >notes-libraries.txt
         if grep -Eq '/(MapKit|PDFKit|QuickLookUI|WebKit|AVKit)\.framework/' notes-libraries.txt; then

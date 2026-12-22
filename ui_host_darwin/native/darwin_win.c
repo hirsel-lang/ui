@@ -519,11 +519,13 @@ static BOOL view_is_flipped(id self, SEL _cmd) {
 
 extern Class object_getClass(id object);
 
+static uint32_t hold_document(uint32_t window_id, uint32_t request, id document);
+
 static const DarwinServicesV1 *host_services(id self, SEL cmd) {
     (void)self; (void)cmd;
     static const DarwinServicesV1 table = {
         hdarw_copy_selected_url, hdarw_register_factory_v1, hdarw_register_plugin_v1, hdarw_plugin_reply,
-        copy_folder_url,
+        copy_folder_url, hold_document,
     };
     return &table;
 }
@@ -2611,7 +2613,7 @@ static id g_notify_delegate = NULL;
 static int g_notify_checked = 0;
 static BOOL g_notify_bundled = 0;
 
-// A bundled app with a bundle identifier, and the UserNotifications classes loaded.
+// A bundled app with a bundle identifier.
 static BOOL notify_bundled(void) {
     if (g_notify_checked) return g_notify_bundled;
     g_notify_checked = 1;
@@ -2619,15 +2621,12 @@ static BOOL notify_bundled(void) {
     id ident = bundle ? MSG0(id, bundle, sel_registerName("bundleIdentifier")) : NULL;
     id path = bundle ? MSG0(id, bundle, sel_registerName("bundlePath")) : NULL;
     if (!ident || !path) return 0;
-    if (!MSG1(BOOL, path, sel_registerName("hasSuffix:"), id, auto_nsstring((const uint8_t *)".app", 4u))) return 0;
-    g_notify_bundled = objc_getClass("UNUserNotificationCenter") != NULL
-        && objc_getClass("UNMutableNotificationContent") != NULL
-        && objc_getClass("UNNotificationRequest") != NULL;
+    g_notify_bundled = MSG1(BOOL, path, sel_registerName("hasSuffix:"), id, auto_nsstring((const uint8_t *)".app", 4u));
     return g_notify_bundled;
 }
 
 static id notify_center(void) {
-    return MSG0(id, (id)objc_getClass("UNUserNotificationCenter"), sel_registerName("currentNotificationCenter"));
+    return MSG0(id, (id)FRAMEWORK_CLASS(UNUserNotificationCenter), sel_registerName("currentNotificationCenter"));
 }
 
 // Wakes the pump out of its wait for an event (thread-safe).
@@ -2669,8 +2668,8 @@ static id notify_category(WireIn *w) {
     if (!w->ok || count == 0u) return NULL;
     id made[NOTIFY_ACTIONS_MAX];
     uint32_t n_made = 0u;
-    Class action_cls = objc_getClass("UNNotificationAction");
-    Class reply_cls = objc_getClass("UNTextInputNotificationAction");
+    Class action_cls = FRAMEWORK_CLASS(UNNotificationAction);
+    Class reply_cls = FRAMEWORK_CLASS(UNTextInputNotificationAction);
     for (uint32_t i = 0; i < count && w->ok; i++) {
         uint32_t reply = wire_u32(w);
         id ident = wire_text(w);
@@ -2708,7 +2707,7 @@ static id notify_category(WireIn *w) {
     Class array_cls = objc_getClass("NSArray");
     id actions = MSG2(id, (id)array_cls, sel_registerName("arrayWithObjects:count:"), id *, made, uint64_t, (uint64_t)n_made);
     id none = MSG0(id, (id)array_cls, sel_registerName("array"));
-    id category = MSG4(id, (id)objc_getClass("UNNotificationCategory"),
+    id category = MSG4(id, (id)FRAMEWORK_CLASS(UNNotificationCategory),
                        sel_registerName("categoryWithIdentifier:actions:intentIdentifiers:options:"),
                        id, name_str, id, actions, id, none, uint64_t, 0ull);
     if (!category) return NULL;
@@ -2747,7 +2746,7 @@ static void notify_add(const uint8_t *bytes, uint64_t len, uint32_t owner) {
     id category = notify_category(&w);
     if (!w.ok) return;
 
-    id content = MSG0(id, (id)objc_getClass("UNMutableNotificationContent"), sel_registerName("new"));
+    id content = MSG0(id, (id)FRAMEWORK_CLASS(UNMutableNotificationContent), sel_registerName("new"));
     if (!content) return;
     MSG1(void, content, sel_registerName("setTitle:"), id, title);
     MSG1(void, content, sel_registerName("setBody:"), id, body);
@@ -2757,11 +2756,11 @@ static void notify_add(const uint8_t *bytes, uint64_t len, uint32_t owner) {
     if (notify_owner_key) MSG2(void, info, sel_registerName("setObject:forKey:"), id, target, id, notify_owner_key);
     MSG1(void, content, sel_registerName("setUserInfo:"), id, info);
     if (sound) {
-        id snd = MSG0(id, (id)objc_getClass("UNNotificationSound"), sel_registerName("defaultSound"));
+        id snd = MSG0(id, (id)FRAMEWORK_CLASS(UNNotificationSound), sel_registerName("defaultSound"));
         if (snd) MSG1(void, content, sel_registerName("setSound:"), id, snd);
     }
     if (category) MSG1(void, content, sel_registerName("setCategoryIdentifier:"), id, category);
-    id request = MSG3(id, (id)objc_getClass("UNNotificationRequest"),
+    id request = MSG3(id, (id)FRAMEWORK_CLASS(UNNotificationRequest),
                       sel_registerName("requestWithIdentifier:content:trigger:"),
                       id, ident, id, content, id, NULL);
     if (request) {
@@ -2804,7 +2803,7 @@ static id notify_click_data(id response) {
     static const char own[] = "com.apple.UNNotification";
     if (action_utf8 && strncmp(action_utf8, own, sizeof(own) - 1u) == 0) action_utf8 = NULL;
     id typed = NULL;
-    Class text_cls = objc_getClass("UNTextInputNotificationResponse");
+    Class text_cls = FRAMEWORK_CLASS(UNTextInputNotificationResponse);
     if (action_utf8 && text_cls && MSG1(BOOL, response, is_kind, Class, text_cls)) {
         typed = MSG0(id, response, sel_registerName("userText"));
     }

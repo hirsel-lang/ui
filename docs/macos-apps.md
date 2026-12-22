@@ -11,7 +11,7 @@ Hirsel owns the UI tree, layout, drawing, animation, focus and interaction. Writ
 
 ## Create a project
 
-Use a native Apple Silicon terminal, macOS 26 or newer, a packaged Hirsel compiler, and Xcode or the Command Line Tools. The packages need Hirsel 0.6.0, which no longer has the macOS link recipe these steps use: they last worked with 0.5.2-pre and are waiting for its replacement ([which compiler to use](using-the-packages.md#which-compiler-to-use)). The Swift profiles require a Swift 6 compiler with the macOS 26 SDK or newer. From this checkout run
+Use a native Apple Silicon terminal, macOS 26 or newer, a packaged Hirsel compiler, and Xcode or the Command Line Tools. The packages need Hirsel 0.6.0 ([which compiler to use](using-the-packages.md#which-compiler-to-use)). The Swift services require a Swift 6 compiler with the macOS 26 SDK or newer. From this checkout run
 
 ```sh
 ./tools/pyra/install.sh
@@ -24,7 +24,7 @@ pyra run
 
 The starter displays a Hirsel counter and an interactive MapKit map. Omit `--features maps` for just the counter. You can also run the checked-in apps with `pyra run examples/atlas_darwin`, `pyra run examples/desktop_darwin` or `pyra run examples/native_darwin` from the repository root.
 
-* Edit [`app/app.hirsel`](../tools/pyra/templates/app.hirsel.in). Its `run` function receives typed services and arguments. Put platform-independent state and view code in an authority-free package when sharing UI across hosts.
+* Edit [`app/view.hirsel`](../tools/pyra/templates/view.hirsel.in). Its `run` function receives typed services and arguments. Put platform-independent state and view code in an authority-free package when sharing UI across hosts. Current compilers reserve the file name `app.hirsel` for deployable Apps. In an older project, rename `app/app.hirsel` to `app/view.hirsel` before `pyra sync`.
 * `pyra.toml` configures the app, its bundle identifier, plugins, resources, entitlements and signing identity. `pyra describe` prints the resolved configuration. Review `PrivacyInfo.xcprivacy` against [Apple’s list of API reasons](https://developer.apple.com/documentation/bundleresources/app-privacy-configuration/nsprivacyaccessedapitypes/nsprivacyaccessedapitype) and your actual data practices.
 * A starter includes the framework under `vendor/`, `hirsel.lock` and `.pyra-generated.json`. Keep them with the project. Reinstalling Pyra updates the tools and future starters. Existing projects keep their own copies.
 * The Hirsel executable handles configuration parsing, compiler invocation, bundle staging and signing. The [project companion](../tools/pyra/project) runs with the isolated system Python standard library. The installer pins its archive, tool inputs and offline SDK. Reinstall after changing the compiler, system tools or host features. `PREFIX` changes the installation directory.
@@ -46,17 +46,17 @@ For sandboxed apps, `pyra create --sandbox` includes common entitlements for the
 
 | Plugin names | What the generated bindings provide |
 | --- | --- |
-| `documents`, `folders`, `bookmarks`, `preferences`, `storage`, `system`, `resources`, `images` | Typed capabilities on `services`. Pass the individual grant to the operation. |
+| `documents`, `folders`, `bookmarks`, `preferences`, `storage`, `system`, `resources`, `images`, `printing` | Typed capabilities on `services`. Pass the individual grant to the operation. |
 | `maps`, `viewer`, `webview`, `video` | `plugins.open` registers providers on a window. A declaration in the tree creates the actual view. |
 | `auth`, `login` | LocalAuthentication or a browser authentication session. `login` also needs random bytes for the protocol. |
 | `store`, `photos`, `keychain`, `google` | Separate channels and grants for [signed app services](macos-apple-services.md). |
 | `camera`, `microphone`, `audio`, `screen`, `location`, `bluetooth`, `contacts`, `calendar`, `spotlight`, `icloud`, `hotkeys` | Optional [device and account integrations](macos-device-services.md) in the selected Swift host. |
 
-The only default grants are `DarwinWin`, `DarwinGpu` and `DarwinText`. A plugin selection determines the build profile. A service such as `auth` uses a generated channel constant (`plugins.AUTH`) and app-chosen request IDs. Match replies on the originating window and channel. Use the same channel for the service’s follow-up calls. Google Sign-In has a single callback scheme owner. Keep its channel on one window and use `mac.app.open` for additional windows that do not need that registration.
+The only default grants are `DarwinWin`, `DarwinGpu` and `DarwinText`. The plugin selection determines the grants and whether the app carries the Swift services library. A service such as `auth` uses a generated channel constant (`plugins.AUTH`) and app-chosen request IDs. Match replies on the originating window and channel. Use the same channel for the service’s follow-up calls. Google Sign-In has a single callback scheme owner. Keep its channel on one window and use `mac.app.open` for additional windows that do not need that registration.
 
 ## Embed a map
 
-This view builder needs only `ui_core` and `ui_widgets`. With `maps` selected, add `office` to `app/app.hirsel`. In the starter’s `if plugins.HAS_MAPS` block replace the existing map construction with `list.push(mut children, office(size.w - 48.0))`. The starter’s `map_key()` identifies the view in the window and in the smoke check. The pin ID `1` identifies an annotation in that map.
+This view builder needs only `ui_core` and `ui_widgets`. With `maps` selected, add `office` to `app/view.hirsel`. In the starter’s `if plugins.HAS_MAPS` block replace the existing map construction with `list.push(mut children, office(size.w - 48.0))`. The starter’s `map_key()` identifies the view in the window and in the smoke check. The pin ID `1` identifies an annotation in that map.
 
 ```hirsel
 fn office[Msg](width: f32) -> ui_core.vnode.Element[Msg] {
@@ -91,7 +91,7 @@ For a file, present an Open panel on the same window. In the `DialogFinished(id,
 Use a stable nonzero key unique across the window. The [host](../ui_host_darwin/surfaces.hirsel) attaches the provider at presentation, updates its frame, rectangular clip and opacity, and releases it when removed or replaced. It skips unchanged content and coalesces updates while a model change is pending. Redraw when the event loop returns a dirty flag. A repeated identical model preserves interactive state. Use an explicit command to reset it.
 
 * `mac.host.surface_mounted(win, key)` tests attachment. `mac.host.focus_surface(win, key)` requests native focus. Interactive maps and document views can join Tab traversal. The player and browser manage their own internal focus.
-* `SigDesktop(SurfaceReply(key, method, result))` reports model and command results. Method zero with `PlatformUnsupported` means the view could not mount. Check for invalid keys, a missing grant, missing profile or exhausted plugin capacity. Provide a Hirsel fallback on unsupported hosts.
+* `SigDesktop(SurfaceReply(key, method, result))` reports model and command results. Method zero with `PlatformUnsupported` means the view could not mount. Check for invalid keys, a missing grant, missing services library or exhausted plugin capacity. Provide a Hirsel fallback on unsupported hosts.
 * A command returning false was refused and has no subsequent reply. Use the typed command and event helpers for the current provider. Avoid passing credentials, arbitrary paths or pointers in surface models.
 * OS views are rectangular overlays above Metal. They can be hidden by modal layers. They do not appear in pure Hirsel screenshots or support arbitrary rotations, masks and interleaving with painted content. For composited video, use [plugin frames](macos-plugins.md#movie-playback-and-plugin-frames).
 

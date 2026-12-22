@@ -24,11 +24,12 @@ case "${1:-}" in
     *) echo "usage: $0 [--sanitize]" >&2; exit 2 ;;
 esac
 archives=()
-for part in win gpu document folder auth video controls restore preferences images html maps viewer pdf external; do
+for part in win gpu document folder auth video controls restore preferences images html maps viewer pdf print external; do
     prefix="${part:0:1}"
     if [ "$part" = folder ]; then prefix=fo; fi
     if [ "$part" = viewer ]; then prefix="vi"; fi
     if [ "$part" = pdf ]; then prefix="pd"; fi
+    if [ "$part" = print ]; then prefix="pr"; fi
     "${HIRSEL:-hirsel}" inspect "$root" --foreign-header "hirsel.ai/ui_host_darwin@0/${part}_native" > "$stage/hdar${prefix}_abi.h"
     if [ "${1:-}" = --sanitize ]; then
         xcrun clang "${flags[@]}" -std=c11 -fblocks -Wno-unterminated-string-initialization \
@@ -43,7 +44,7 @@ xcrun clang "${flags[@]}" -fobjc-arc "$root/native/desktop_test.m" \
     -framework AppKit -framework QuartzCore -framework Metal -framework UserNotifications \
     -framework LocalAuthentication -framework AVKit -framework AVFoundation -framework PDFKit \
     -framework MapKit -framework QuickLookUI -framework ImageIO -framework CoreImage \
-    -framework WebKit -o "$stage/test-desktop"
+    -framework WebKit -framework UniformTypeIdentifiers -o "$stage/test-desktop"
 mkdir "$stage/plain"
 "$stage/test-desktop" "$stage/plain"
 

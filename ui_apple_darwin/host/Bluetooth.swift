@@ -132,7 +132,7 @@ private final class BluetoothRequest: NSObject, @preconcurrency CBCentralManager
 
 @MainActor
 @objc(happle_BluetoothV1)
-final class BluetoothService: Service {
+public final class BluetoothService: Service {
     private var active: BluetoothRequest?
     private var peers: [UInt32: UUID] = [:]
     private var advertised: CBUUID?

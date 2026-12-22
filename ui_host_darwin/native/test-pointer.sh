@@ -21,6 +21,8 @@ cat > "$contents/Info.plist" <<'PLIST'
 PLIST
 xcrun clang -Wall -Werror -I"$stage" "$root/native/pointer_test.m" \
     "$root/native/aarch64-apple-darwin"/libhirsel_darwin_{win,gpu}.a \
-    -framework AppKit -framework QuartzCore -framework Metal -framework CoreVideo -o "$contents/MacOS/test-pointer"
+    -framework AppKit -framework QuartzCore -framework Metal -framework CoreVideo \
+    -framework CoreImage -framework UniformTypeIdentifiers -framework UserNotifications \
+    -o "$contents/MacOS/test-pointer"
 if [ "${1:-}" = --build-only ]; then exit 0; fi
 "$contents/MacOS/test-pointer"

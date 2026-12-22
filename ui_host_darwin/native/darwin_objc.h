@@ -51,6 +51,13 @@ static inline BOOL instance_of(id obj, const char *name) {
     return SEND1(BOOL, obj, "isKindOfClass:", Class, objc_getClass(name));
 }
 
+// Import a class from a framework or bundle library, which the archive's
+// manifest row must name. The message also realizes the class for use as a superclass.
+#define FRAMEWORK_CLASS(name) __extension__({ \
+    extern char framework_class_##name[] __asm__("_OBJC_CLASS_$_" #name); \
+    SEND0(Class, framework_class_##name, "class"); \
+})
+
 // Use Foundation's class resolver for Foundation-only archives. Linking
 // this symbol also loads Foundation when no AppKit archive is present.
 extern Class NSClassFromString(id name);

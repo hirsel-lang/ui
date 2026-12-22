@@ -144,7 +144,7 @@ private final class SystemResolver: ServiceResolver {
 
 @MainActor
 @objc(happle_ResolverV1)
-final class ResolverService: Service {
+public final class ResolverService: Service {
     private let provider: any ServiceResolver
     override init() { provider = SystemResolver(); super.init() }
     init(provider: any ServiceResolver) { self.provider = provider; super.init() }

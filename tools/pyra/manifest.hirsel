@@ -11,7 +11,7 @@
 //     [macos]
 //     minimum_system_version = "11.0"
 //     plugins = ["maps", "viewer"]            # pyra create / sync
-//     native_services = true                   # link the full macOS host
+//     native_services = true                   # allow the specialized macOS grants
 //     swift_services = true                    # include the signed Swift host, implies native_services
 //     google_sign_in = true                    # separate build with the Google SDK and Swift services
 //     category = "public.app-category.developer-tools"
@@ -208,6 +208,20 @@ pub fn package_dir(text: String) -> Result[String, String] {
     Ok(take package)
 }
 
+// Grants that link a specialized Apple framework into the app.
+const NATIVE_GRANTS: Inline[
+    String,
+    7,
+] = [
+    "ui_host_darwin@0/maps/DarwinMaps",
+    "ui_host_darwin@0/viewer/DarwinViewer",
+    "ui_host_darwin@0/webview/DarwinWebView",
+    "ui_host_darwin@0/video/DarwinVideo",
+    "ui_host_darwin@0/print/DarwinPrint",
+    "ui_host_darwin@0/auth/DarwinAuthentication",
+    "ui_login_darwin@0/login/DarwinWebAuthentication",
+]
+
 // `text` is pyra.toml, `dir_name` the package directory's name and `hdata` its hirsel.hdata.
 pub fn parse(text: String, dir_name: String, hdata: String) -> Result[App, String] {
     let doc = match toml.parse(string.as_bytes(text), toml.limits()) {
@@ -259,7 +273,7 @@ pub fn parse(text: String, dir_name: String, hdata: String) -> Result[App, Strin
             }
         }
         match name {
-            "maps" | "webview" | "video" | "viewer" | "auth" | "login" => {
+            "maps" | "webview" | "video" | "viewer" | "printing" | "auth" | "login" => {
                 needs_host = true
             },
             "preferences"
@@ -296,6 +310,18 @@ pub fn parse(text: String, dir_name: String, hdata: String) -> Result[App, Strin
     let swift_services = feature(doc, macos, "swift_services")? || needs_swift
     let google_sign_in = feature(doc, macos, "google_sign_in")? || needs_google
     let full_host = native_services || swift_services || google_sign_in
+    if !full_host {
+        for grant in NATIVE_GRANTS {
+            if std.string.contains(hdata, "Foreign(\"hirsel.ai/\(grant)\")") {
+                return Error("pyra.toml: the \(grant) grant needs [macos].native_services = true")
+            }
+        }
+    }
+    if !swift_services
+        && !google_sign_in
+        && std.string.contains(hdata, "Foreign(\"hirsel.ai/ui_apple_darwin@0/") {
+        return Error("pyra.toml: ui_apple_darwin grants need [macos].swift_services = true")
+    }
     let min_system = text_or(
         doc,
         macos,

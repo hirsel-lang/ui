@@ -12,7 +12,7 @@ cd "$work"
 mkdir -p Sources/GoogleHost
 cp "$here/Package.swift" "$here/Package.resolved" .
 cp "$here/Google.swift" "$here/../"*.swift Sources/GoogleHost/
-options=(-c release --product HirselAppleServices --force-resolved-versions)
+options=(-c release --product HirselAppleServices --force-resolved-versions -Xswiftc -DHIRSEL_GOOGLE)
 # shellcheck source=ui_apple_darwin/host/features.sh
 . "$here/../features.sh"
 apple_features "${HIRSEL_APPLE_SERVICES:-}"

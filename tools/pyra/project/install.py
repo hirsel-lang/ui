@@ -21,7 +21,7 @@ TOOLS = {
 }
 
 
-def setup(root: Path, share: Path, compiler: Path, names: str, features: str, photos: str):
+def setup(root: Path, share: Path, compiler: Path, grant: str, features: str, photos: str):
     """Invoked by the installer, never by a project."""
     root, share, compiler = root.resolve(), share.resolve(), compiler.resolve()
     sources = root / "tools/pyra"
@@ -37,7 +37,7 @@ def setup(root: Path, share: Path, compiler: Path, names: str, features: str, ph
                 dest = sdk / src.relative_to(root)
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(src, dest)
-        shutil.copyfile(sources / "templates/app.hirsel.in", sdk / "app.hirsel.in")
+        shutil.copyfile(sources / "templates/view.hirsel.in", sdk / "view.hirsel.in")
         shutil.copyfile(root / "examples/atlas_darwin/PrivacyInfo.xcprivacy", sdk / "PrivacyInfo.xcprivacy")
         shutil.copyfile(root / "examples/desktop_darwin/PrivacyInfo.xcprivacy", sdk / "Preferences.xcprivacy")
         hashes = file_hashes(sdk)
@@ -47,10 +47,12 @@ def setup(root: Path, share: Path, compiler: Path, names: str, features: str, ph
             sdk.rename(installed)
         if installed.is_symlink() or file_hashes(installed) != hashes:
             raise ProjectError(f"Framework snapshot changed at {installed}")
-    tools = {**TOOLS, "compiler": str(compiler), "engine": str(share / "pyra-bin"), "policy": str(share / "exec.hdata")}
+    policy, names = grant.rsplit(" ", 1)
+    tools = {**TOOLS, "compiler": str(compiler), "engine": str(share / "pyra-bin"), "policy": str(share / policy)}
     pins = {k: [v, digest(Path(v))] for k, v in tools.items()}
     config = {
-        "pins": pins, "profiles": names.split(","), "sdk": installed.name, "hashes": hashes,
+        "pins": pins, "grant": grant, "profiles": names.split(","),
+        "sdk": installed.name, "hashes": hashes,
         "features": list(DEVICES) if features == "all" else [s for s in features.split(",") if s],
         "photos": photos == "true",
     }
@@ -103,14 +105,14 @@ if "$project"; then
     check /usr/bin/python3 {pins['python3'][1]}
     exec /usr/bin/python3 -I -S {quote(str(script))} "$@"
 fi
-exec {quote(str(share / 'pyra-bin'))} {quote('--hirsel-exec=' + str(share / 'exec.hdata') + ' ' + names)} "$@"
+exec {quote(str(share / 'pyra-bin'))} {quote('--hirsel-exec=' + grant)} "$@"
 """
     atomic(share.parent.parent / "bin/pyra", launcher.encode(), 0o755)
 
 
 if __name__ == "__main__":
     try:
-        root, share, compiler, names, features, photos = sys.argv[1:]
-        setup(Path(root), Path(share), Path(compiler), names, features, photos)
+        root, share, compiler, grant, features, photos = sys.argv[1:]
+        setup(Path(root), Path(share), Path(compiler), grant, features, photos)
     except (OSError, ValueError, ProjectError) as exc:
         sys.exit(f"pyra install: {exc}")
