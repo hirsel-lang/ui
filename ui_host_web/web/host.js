@@ -300,11 +300,15 @@ export async function mountHirselApp({
   }, { passive: false });
 
   let composing = false;
+  // The key held down types its character itself; the text field hears of it too.
+  let keyTypes = false;
   if (imeInput) {
+    const utf8 = new TextEncoder();
     imeInput.addEventListener('compositionstart', () => { composing = true; });
     imeInput.addEventListener('compositionupdate', (e) => {
       const txt = e.data || '';
-      pushEvent({ tag: 'EvImePreedit', values: [txt, txt.length, txt.length] }, e.timeStamp);
+      const end = utf8.encode(txt).length;
+      pushEvent({ tag: 'EvImePreedit', values: [txt, end, end] }, e.timeStamp);
     });
     imeInput.addEventListener('compositionend', (e) => {
       composing = false;
@@ -313,6 +317,15 @@ export async function mountHirselApp({
       if (txt.length > 0) {
         pushEvent({ tag: 'EvImeCommit', value: txt }, e.timeStamp);
       }
+    });
+    // Text no key typed: from the emoji picker, dictation or a handwriting panel.
+    imeInput.addEventListener('input', (e) => {
+      if (composing || e.isComposing) return;
+      if (e.inputType === 'insertText' && e.data && !keyTypes) {
+        pushEvent({ tag: 'EvImeCommit', value: e.data }, e.timeStamp);
+      }
+      keyTypes = false;
+      imeInput.value = '';
     });
   }
 
@@ -341,10 +354,12 @@ export async function mountHirselApp({
     ) {
       e.preventDefault();
     }
+    keyTypes = !e.defaultPrevented;
     pushEvent({ tag: 'EvKeyDown', values: [mapped.cp, mapped.kc, mapped.mods] }, e.timeStamp);
   });
 
   window.addEventListener('keyup', (e) => {
+    keyTypes = false;
     const mapped = mapKey(e);
     if (!mapped) return;
     pushEvent({ tag: 'EvKeyUp', values: [mapped.kc, mapped.mods] });
