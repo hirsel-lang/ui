@@ -243,11 +243,6 @@ fn render_headless(
 
 // ---- the window ---------------------------------------------------------------
 
-fn seconds(clock: Clock) -> f64 {
-    let ns: f64 = float.from_int(host.mono_ns(clock))
-    ns / 1000000000.0
-}
-
 fn run_chat(
     mut win: ui_host_linux.host.LinuxWindow,
     clock: Clock,
@@ -270,21 +265,18 @@ fn run_chat(
 
     while !ui_host_linux.host.should_close(win) {
         let wait = ui_core.app.wait_ms(sess, animating, dirty)
-        let input = ui_host_linux.host.pump_into_root(mut win, mut sess.root, wait)
-        let now = seconds(clock)
+        ui_host_linux.host.pump_into_root(mut win, mut sess.root, clock, wait)
+        let now = sess.root.now
 
-        let mut changed = dirty
-        dirty = false
+        let mut changed = dirty || sess.root.view_due
         let sigs = ui_core.root.drain_signals(mut sess.root)
         for take s in take sigs {
-            changed = true
             match chat_app.chat.on_signal(mut st, mut sess.root, take s, now) {
-                None => {},
+                None => {
+                    changed = true
+                },
                 Some(SigKeyAction(aid)) => {
                     let _ = ui_core.app.handle_builtin_key_action(mut sess, aid)
-                },
-                Some(SigRequestAnimFrame) => {
-                    dirty = true
                 },
                 Some(other) => {
                     ui_host_linux.host.handle_host_signal(mut win, mut sess.root, other)
@@ -312,18 +304,11 @@ fn run_chat(
         if changed {
             again = chat_app.run.chat_frame(mut sess, mut st, fonts.mono, now)
         }
-        if input || changed {
-            ui_host_linux.host.present_root(mut win, mut sess.root, bg())?
+        if ui_host_linux.host.present_root(mut win, mut sess.root, bg())? {
             let _ = ui_core.app.record_presented_frame(mut sess, host.mono_ns(clock))
         }
-        // Input the root took by itself (a wheel turn) shows up here and asks for a frame.
-        if !changed {
-            again = chat_app.chat.sync(mut st, mut sess.root, now)
-        }
-        animating = again || dirty || sess.meter.visible
-        if animating {
-            dirty = true
-        }
+        animating = again || sess.meter.visible
+        dirty = animating
     }
     Ok(())
 }
@@ -350,21 +335,18 @@ fn run_infinite(
 
     while !ui_host_linux.host.should_close(win) {
         let wait = ui_core.app.wait_ms(sess, animating, dirty)
-        let input = ui_host_linux.host.pump_into_root(mut win, mut sess.root, wait)
-        let now = seconds(clock)
+        ui_host_linux.host.pump_into_root(mut win, mut sess.root, clock, wait)
+        let now = sess.root.now
 
-        let mut changed = dirty
-        dirty = false
+        let mut changed = dirty || sess.root.view_due
         let sigs = ui_core.root.drain_signals(mut sess.root)
         for take s in take sigs {
-            changed = true
             match chat_app.run.infinite_signal(mut st, take s, now) {
-                None => {},
+                None => {
+                    changed = true
+                },
                 Some(SigKeyAction(aid)) => {
                     let _ = ui_core.app.handle_builtin_key_action(mut sess, aid)
-                },
-                Some(SigRequestAnimFrame) => {
-                    dirty = true
                 },
                 Some(other) => {
                     ui_host_linux.host.handle_host_signal(mut win, mut sess.root, other)
@@ -389,17 +371,11 @@ fn run_infinite(
         if changed {
             again = chat_app.run.infinite_frame(mut sess, mut st, fonts.mono, now)
         }
-        if input || changed {
-            ui_host_linux.host.present_root(mut win, mut sess.root, bg())?
+        if ui_host_linux.host.present_root(mut win, mut sess.root, bg())? {
             let _ = ui_core.app.record_presented_frame(mut sess, host.mono_ns(clock))
         }
-        if !changed {
-            again = chat_app.infinite.sync(mut st, mut sess.root, now)
-        }
-        animating = again || dirty || sess.meter.visible
-        if animating {
-            dirty = true
-        }
+        animating = again || sess.meter.visible
+        dirty = animating
     }
     Ok(())
 }

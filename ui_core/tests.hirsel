@@ -433,15 +433,18 @@ fn a11y_tree_syncs_roles_focus_and_clears_dirty() -> Result[(), ()] {
 fn render_root_spring_animation_schedules_and_settles() -> Result[(), ()] {
     let mut rr: root.RenderRoot[TestMsg] = root.root_new(200.0f32, 100.0f32, 1.0f32)
     let k = vnode.key_str("thumb_x")
-    let _ = root.tick_animations(mut rr, 5.0)
+    root.tick(mut rr, 5.0)
     let v0 = root.animate_spring(mut rr, k, 0.0f32, 16.0f32, 280.0f32, 28.0f32)
     assert(float.lt(float.abs(v0 - 0.0), 0.01f32))
     let mut frames: u64 = 0
     let mut now = 5.016f64
-    while root.tick_animations(mut rr, now) && frames < 120 {
+    while root.in_motion(rr) && frames < 120 {
         frames += 1
+        root.tick(mut rr, now)
         now += 0.016
     }
+    // Even the step that brings it to rest is one the view has to show.
+    assert(rr.view_due)
     let v_end = root.animate_spring(mut rr, k, 0.0f32, 16.0f32, 280.0f32, 28.0f32)
     assert(frames > 5 && frames < 120)
     assert(float.eq(v_end, 16.0f32))
@@ -5253,7 +5256,7 @@ fn thrown(app: bool, row_h: f32, times: List[f64]) -> List[f32] {
     let mut rr: root.RenderRoot[TestMsg] = root.root_new(200.0f32, 200.0f32, 1.0f32)
     root.set_view(mut rr, fling_page(app, row_h))
     root.redraw(mut rr)
-    let _ = root.tick_animations(mut rr, 2.0)
+    root.tick(mut rr, 2.0)
     root.handle_pointer_event(mut rr, PointerFling(x: 50.0, y: 50.0, vx: 0.0, vy: -1000.0))
     // The pointer goes elsewhere; the throw keeps what it began on.
     root.handle_pointer_event(mut rr, PointerMove(x: 50.0, y: 180.0))
@@ -5262,7 +5265,8 @@ fn thrown(app: bool, row_h: f32, times: List[f64]) -> List[f32] {
     let mut out: List[f32] = list.new()
     for t in times {
         // A throw moves what is there: it is no reason to build a view.
-        assert(!root.tick_animations(mut rr, 2.0 + t))
+        root.tick(mut rr, 2.0 + t)
+        assert(!rr.view_due)
         for sig in root.drain_signals(mut rr) {
             match sig {
                 SigWheel(turn) => {
@@ -5337,15 +5341,14 @@ fn a_press_or_a_wheel_turn_stops_what_was_thrown() -> Result[(), ()] {
         root.redraw(mut rr)
         let port: u64 = int.widen(root.node_of_key(rr, vnode.key_str("port")))
         root.handle_pointer_event(mut rr, PointerFling(x: 50.0, y: 50.0, vx: 0.0, vy: -1000.0))
-        let _ = root.tick_animations(mut rr, 0.1)
+        root.tick(mut rr, 0.1)
         let here = rr.tree.scrolls[port].offset_y
         assert(float.gt(here, 50.0f32))
         root.handle_pointer_event(mut rr, stop)
-        let _ = root.drain_signals(mut rr)
-        let _ = root.tick_animations(mut rr, 0.2)
+        root.tick(mut rr, 0.2)
         assert(float.eq(rr.tree.scrolls[port].offset_y, here))
         // Nor does it keep asking for frames.
-        assert(list.len(root.drain_signals(mut rr)) == 0)
+        assert(!root.in_motion(rr))
     }
     Ok(())
 }

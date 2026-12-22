@@ -381,7 +381,7 @@ pub fn main(
     let shown = workbench_app.app.render(mut sess.root.tree.regions, st, fonts, live, anim0)
     ui_core.app.set_view(mut sess, fonts.mono, take shown)
     let bg = ui_core.geom.hex(0x0D0F16)
-    ui_host_linux.host.present_root(mut win, mut sess.root, bg)?
+    let _ = ui_host_linux.host.present_root(mut win, mut sess.root, bg)?
     workbench_app.app.snapshot(sess.root, st, mut live)
 
     let mut dirty = true
@@ -390,14 +390,10 @@ pub fn main(
 
     while !ui_host_linux.host.should_close(win) {
         let wait = ui_core.app.wait_ms(sess, animating, dirty)
-        let input = ui_host_linux.host.pump_into_root(mut win, mut sess.root, wait)
-        let now_ns = host.mono_ns(clock)
-        let now_ns_f: f64 = float.from_int(now_ns)
-        let now = now_ns_f / 1000000000.0
-        workbench_app.app.set_clock(mut st, now)
-        let mut changed = workbench_app.app.tick(mut st) || dirty
+        ui_host_linux.host.pump_into_root(mut win, mut sess.root, clock, wait)
+        workbench_app.app.set_clock(mut st, sess.root.now)
+        let mut changed = workbench_app.app.tick(mut st) || dirty || sess.root.view_due
         dirty = false
-        let springs_moved = ui_core.root.tick_animations(mut sess.root, now)
         let sigs = ui_core.root.drain_signals(mut sess.root)
         for take s in take sigs {
             match workbench_app.app.on_signal(mut sess.root, mut st, live, take s) {
@@ -430,19 +426,18 @@ pub fn main(
             changed = true
         }
 
-        if changed || springs_moved {
+        if changed {
             let anim = workbench_app.app.animate(mut sess.root, st)
             let v = workbench_app.app.render(mut sess.root.tree.regions, st, fonts, live, anim)
             ui_core.app.set_view(mut sess, fonts.mono, take v)
         }
-        if input || changed || springs_moved {
-            ui_core.root.reset_stats(mut sess.root)
-            let bg_now = if st.light {
-                ui_core.geom.hex(0xEFF1F5)
-            } else {
-                bg
-            }
-            ui_host_linux.host.present_root(mut win, mut sess.root, bg_now)?
+        ui_core.root.reset_stats(mut sess.root)
+        let bg_now = if st.light {
+            ui_core.geom.hex(0xEFF1F5)
+        } else {
+            bg
+        }
+        if ui_host_linux.host.present_root(mut win, mut sess.root, bg_now)? {
             workbench_app.app.snapshot(sess.root, st, mut live)
             let frame_ns = host.mono_ns(clock)
             let since_us = if frame_ns > last_frame_ns {
@@ -460,13 +455,9 @@ pub fn main(
             }
         }
 
-        let mut springs_active = false
         let pending = ui_core.root.drain_signals(mut sess.root)
         for take s in take pending {
             match take s {
-                SigRequestAnimFrame => {
-                    springs_active = true
-                },
                 SigAction(m) => {
                     workbench_app.app.apply_msg(mut st, m);
                     dirty = true
@@ -477,16 +468,9 @@ pub fn main(
             }
         }
         apply_window_request(mut win, workbench_app.app.take_window_request(mut st))
-        let want = springs_active
-            || sess.meter.visible
-            || workbench_app.app.wants_frames(st)
-            || st.page == workbench_app.nav.PAGE_METRICS
-        if want != animating {
-            animating = want
-        }
-        if animating {
-            dirty = dirty || sess.meter.visible || st.page == workbench_app.nav.PAGE_METRICS
-        }
+        let live_page = sess.meter.visible || st.page == workbench_app.nav.PAGE_METRICS
+        animating = live_page || workbench_app.app.wants_frames(st)
+        dirty = dirty || live_page
     }
 
     ui_host_linux.host.close_window(take win)

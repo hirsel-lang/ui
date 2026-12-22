@@ -17,7 +17,7 @@ fn web_protocol_packs_instances_and_suppresses_clean_deltas() -> Result[(), ()] 
     ui_core.root.set_view(mut rr, take v)
 
     let bg = ui_core.geom.hex(0x0D0F16)
-    let f1 = protocol.build_frame(mut host, mut rr, bg, true, false)
+    let f1 = protocol.build_frame(mut host, mut rr, bg, false)
     assert(f1.rendered)
     assert(f1.instance_count > 0)
     let ic64: u64 = int.widen(f1.instance_count)
@@ -30,7 +30,7 @@ fn web_protocol_packs_instances_and_suppresses_clean_deltas() -> Result[(), ()] 
     assert(f1.a11y_nodes_le[ui_core.a11y.A11Y_NODE_WORDS * 4 + 4] == 2)
 
     // Second frame with no a11y/outline/image changes suppresses redundant delta uploads.
-    let f2 = protocol.build_frame(mut host, mut rr, bg, true, false)
+    let f2 = protocol.build_frame(mut host, mut rr, bg, false)
     assert(!f2.outlines_dirty)
     assert(!f2.images_dirty)
     assert(!f2.a11y_dirty)
@@ -57,10 +57,12 @@ fn web_protocol_packs_instances_and_suppresses_clean_deltas() -> Result[(), ()] 
     let mut p1: List[u32] = [0xFF112233u32, 0xFF445566u32]
     list.push(mut rr.images.pixels, p1[0])
     list.push(mut rr.images.pixels, p1[1])
-    let f3 = protocol.build_frame(mut host, mut rr, bg, true, false)
+    rr.needs_redraw = true
+    let f3 = protocol.build_frame(mut host, mut rr, bg, false)
     assert(f3.images_dirty && f3.images_offset_words == 0 && list.len(f3.images_le) == 8)
     list.push(mut rr.images.pixels, 0xFF778899u32)
-    let f4 = protocol.build_frame(mut host, mut rr, bg, true, false)
+    rr.needs_redraw = true
+    let f4 = protocol.build_frame(mut host, mut rr, bg, false)
     assert(f4.images_dirty && f4.images_offset_words == 2 && list.len(f4.images_le) == 4)
     Ok(())
 }
@@ -86,7 +88,7 @@ fn web_protocol_hands_notification_requests_over_once_and_takes_clicks_in() -> R
     for take s in ui_core.root.drain_signals(mut rr) {
         protocol.handle_host_signal(mut host, take s)
     }
-    let f1 = protocol.build_frame(mut host, mut rr, bg, false, false)
+    let f1 = protocol.build_frame(mut host, mut rr, bg, false)
     assert(list.len(f1.notify_posts) == 1)
     let p = f1.notify_posts[0]
     assert(p.id == "n-1" && p.title == "Response ready" && p.body == "Fix the build" && p.sound)
@@ -101,14 +103,14 @@ fn web_protocol_hands_notification_requests_over_once_and_takes_clicks_in() -> R
     assert(f1.window_activate)
 
     // Each is handed over once.
-    let f2 = protocol.build_frame(mut host, mut rr, bg, false, false)
+    let f2 = protocol.build_frame(mut host, mut rr, bg, false)
     assert(list.len(f2.notify_posts) == 0 && list.len(f2.notify_removes) == 0)
     assert(f2.notify_permission == protocol.PERMISSION_NONE && !f2.window_activate)
     ui_core.root.notify_permission(mut rr, false)
     for take s in ui_core.root.drain_signals(mut rr) {
         protocol.handle_host_signal(mut host, take s)
     }
-    let f3 = protocol.build_frame(mut host, mut rr, bg, false, false)
+    let f3 = protocol.build_frame(mut host, mut rr, bg, false)
     assert(f3.notify_permission == protocol.PERMISSION_REPORT)
 
     // A click and the permission come back as the root's signals.
@@ -151,6 +153,9 @@ fn word_at(b: Bytes, i: u64) -> u32 noalloc {
 
 // What the page does with a frame's instances: it has only ever been sent the changes.
 fn page_applies(mut page: List[u32], f: protocol.WebFrame) {
+    if !f.rendered {
+        return
+    }
     let count: u64 = int.widen(f.instance_count)
     while list.len(page) > count * 32 {
         let _ = list.pop(mut page)
@@ -199,10 +204,11 @@ fn the_page_has_the_whole_scene_from_changes_alone() -> Result[(), ()] {
             )
         }
         ui_core.root.set_view(mut rr, ui_core.vnode.col([W(800.0f32), H(600.0f32)], take kids))
-        page_applies(mut page, protocol.build_frame(mut host, mut rr, bg, true, false))
+        page_applies(mut page, protocol.build_frame(mut host, mut rr, bg, false))
         assert(page == rr.scene.words)
         if step % 50 == 49 {
-            let again = protocol.build_frame(mut host, mut rr, bg, true, false)
+            rr.needs_redraw = true
+            let again = protocol.build_frame(mut host, mut rr, bg, false)
             assert(list.len(again.instances_le) == 0 && list.len(again.instance_runs_le) == 0)
         }
     }
@@ -214,7 +220,7 @@ fn the_page_has_the_whole_scene_from_changes_alone() -> Result[(), ()] {
         list.push(mut kids, ui_core.vnode.col([W(20.0f32), H(2.0f32), Bg(ui_core.geom.hex(c))], []))
     }
     ui_core.root.set_view(mut rr, ui_core.vnode.col([W(800.0f32), H(600.0f32)], take kids))
-    let one = protocol.build_frame(mut host, mut rr, bg, true, false)
+    let one = protocol.build_frame(mut host, mut rr, bg, false)
     assert(one.instance_count > 20 && list.len(one.instances_le) == 128)
     Ok(())
 }

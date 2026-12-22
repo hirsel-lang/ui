@@ -45,7 +45,6 @@ fn route(
     mut sess: ui_core.app.AppSession[workbench.app.WorkbenchMsg],
     mut st: workbench.app.WorkbenchState,
     live: workbench.app.Live,
-    mut springs_active: bool,
 ) -> bool waits {
     let mut changed = false
     while list.len(sess.root.signals) > 0 {
@@ -56,9 +55,6 @@ fn route(
                     if c {
                         changed = true
                     }
-                },
-                RoutedHost(SigRequestAnimFrame) => {
-                    springs_active = true
                 },
                 RoutedHost(SigKeyAction(aid)) | RoutedHost(SigDesktop(MenuAction(aid))) => {
                     if aid == workbench.app.ACTION_RUN_SUITE {
@@ -142,6 +138,8 @@ pub fn main(
         let wait = ui_core.app.wait_ms(sess, animating, dirty)
         let n = ui_host_darwin.host.poll_traced(mut win, wait)
         ui_core.root.reset_stats(mut sess.root)
+        let now_ns: f64 = float.from_int(host.mono_ns(clock))
+        ui_core.root.tick(mut sess.root, now_ns / 1000000000.0)
         let mut input = false
         let mut capture = false
         let mut hitch = false
@@ -160,13 +158,9 @@ pub fn main(
             }
         }
         ui_host_darwin.host.trace_dispatch(win)
-        let now_ns = host.mono_ns(clock)
-        let now_ns_f: f64 = float.from_int(now_ns)
-        let now = now_ns_f / 1000000000.0
-        workbench.app.set_clock(mut st, now)
-        let mut changed = workbench.app.tick(mut st) || dirty
+        workbench.app.set_clock(mut st, sess.root.now)
+        let mut changed = workbench.app.tick(mut st) || dirty || sess.root.view_due
         dirty = false
-        let springs_moved = ui_core.root.tick_animations(mut sess.root, now)
         if capture || hitch {
             let rows = if hitch {
                 ui_host_darwin.host.hitch_snapshot(win)
@@ -180,8 +174,7 @@ pub fn main(
             }
             changed = true
         }
-        let mut springs_active = false
-        if route(mut win, mut sess, mut st, live, mut springs_active) {
+        if route(mut win, mut sess, mut st, live) {
             changed = true
         }
         if workbench.app.set_chrome(mut st, ui_host_darwin.host.chrome(win)) {
@@ -194,17 +187,17 @@ pub fn main(
         if workbench.app.sync_from_root(mut sess.root, mut st, live) {
             changed = true
         }
-        if route(mut win, mut sess, mut st, live, mut springs_active) {
+        if route(mut win, mut sess, mut st, live) {
             changed = true
         }
 
         ui_host_darwin.host.trace_update(win)
-        if changed || springs_moved {
+        if changed {
             let anim = workbench.app.animate(mut sess.root, st)
             let v = workbench.app.render(mut sess.root.tree.regions, st, fonts, live, anim)
             ui_core.app.set_view(mut sess, fonts.mono, take v)
         }
-        if input || changed || springs_moved {
+        if input || changed || ui_core.root.wants_frame(sess.root) {
             ui_host_darwin.host.trace_layout(win)
             let bg_now = if st.light {
                 ui_core.geom.hex(0xEFF1F5)
@@ -233,11 +226,11 @@ pub fn main(
 
         // Keep ticking while a spring is still converging, the dialog is counting, the sess.meter is
         // on screen, or the metrics tab is showing its live graph.
-        if route(mut win, mut sess, mut st, live, mut springs_active) {
+        if route(mut win, mut sess, mut st, live) {
             dirty = true
         }
         apply_window_request(mut win, workbench.app.take_window_request(mut st))
-        let want = springs_active
+        let want = ui_core.root.in_motion(sess.root)
             || sess.meter.visible
             || workbench.app.wants_frames(st)
             || st.page == workbench.nav.PAGE_METRICS

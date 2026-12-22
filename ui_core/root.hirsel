@@ -26,8 +26,6 @@ pub type RenderRootSignal[Msg] =
     // distance content would move (positive `dy` shows what is above); `mods` the MOD_* bits
     // held (`set_held_mods`). A pinch arrives as a wheel with MOD_CTRL, as browsers report it.
     | SigWheel(WheelTurn)
-    | SigRequestRedraw
-    | SigRequestAnimFrame
     | SigSetCursor(u32)
     | SigSetTitle(String)
     | SigStartIme
@@ -316,7 +314,11 @@ pub type RenderRoot[Msg] {
     mac_keys: bool,
     verify_cache_purity: bool,
     panic_on_saturation: bool,
+    // Set where the picture went out of date by more than a node's paint; `wants_frame` is
+    // what a host asks.
     needs_redraw: bool,
+    // A spring moved since the view was built, so the app builds it again.
+    view_due: bool,
     stats: PassStats,
 }
 
@@ -436,6 +438,7 @@ pub fn root_new[Msg](width: f32, height: f32, scale_factor: f32) -> RenderRoot[M
         verify_cache_purity: true,
         panic_on_saturation: true,
         needs_redraw: true,
+        view_due: false,
         stats: PassStats(
             layout_nodes: 0,
             compose_nodes: 0,
@@ -447,7 +450,7 @@ pub fn root_new[Msg](width: f32, height: f32, scale_factor: f32) -> RenderRoot[M
 }
 
 // Where the spring under `key` is at the root's time, on its way to `target`; the first call
-// sets it off from `initial`. Asks for another frame while it moves.
+// sets it off from `initial`.
 pub fn animate_spring[Msg](
     mut rr: RenderRoot[Msg],
     key: u64,
@@ -474,38 +477,34 @@ pub fn animate_spring[Msg](
     if rr.reduce_motion {
         motion.land(mut rr.springs[at].at)
     }
-    if motion.moving(rr.springs[at].at, now) {
-        list.push(mut rr.signals, SigRequestAnimFrame)
-    }
     motion.value(rr.springs[at].at, now)
 }
 
 // The next frame shows at `now`, in seconds. Call it before handing the root what has
-// happened by then. True when a spring moved since the last time, and the view must be built
-// again; asks for another frame while one still does.
-pub fn tick_animations[Msg](mut rr: RenderRoot[Msg], now: f64) -> bool {
-    let mut moved = false
-    let mut moving = false
-    let was = rr.now
-    rr.now = now
+// happened by then.
+pub fn tick[Msg](mut rr: RenderRoot[Msg], now: f64) {
+    let was = replace(mut rr.now, now)
     for track in rr.springs {
         if motion.moving(track.at, was) {
-            moved = true
-        }
-        if motion.moving(track.at, now) {
-            moving = true
+            rr.view_due = true
+            break
         }
     }
-    if carry_fling(mut rr) {
-        moving = true
+    carry_fling(mut rr)
+}
+
+// Whether something is still on its way at the root's time, and the next frame will differ
+// with nothing else happening.
+pub fn in_motion[Msg](rr: RenderRoot[Msg]) -> bool noalloc {
+    if let Some(_) = rr.fling {
+        return true
     }
-    if moving {
-        list.push(mut rr.signals, SigRequestAnimFrame)
+    for track in rr.springs {
+        if motion.moving(track.at, rr.now) {
+            return true
+        }
     }
-    if moved {
-        rr.needs_redraw = true
-    }
-    moved
+    false
 }
 
 // Whether the person asked for less movement (`desktop.Settings.reduce_motion`). What is on
@@ -518,6 +517,15 @@ pub fn set_reduce_motion[Msg](mut rr: RenderRoot[Msg], on: bool) {
         motion.land(mut rr.springs[i].at)
     }
     rr.needs_redraw = true
+}
+
+// Whether the picture is out of date. A host that is told no leaves the last frame up.
+pub fn wants_frame[Msg](rr: RenderRoot[Msg]) -> bool noalloc {
+    if rr.needs_redraw || rr.tree.root == arena.NONE_NODE {
+        return rr.needs_redraw
+    }
+    let at: u64 = int.widen(rr.tree.root)
+    std.bitset.get(rr.tree.needs_paint, at) || std.bitset.get(rr.tree.dirty_paint, at)
 }
 
 // Brings the accessibility tree up to date with the view. False when it already was.
@@ -633,6 +641,7 @@ fn follow_sessions[Msg](mut rr: RenderRoot[Msg], held: u32, generation: u32) -> 
 }
 
 pub fn set_view[Msg](mut rr: RenderRoot[Msg], take v: vnode.Element[Msg]) {
+    rr.view_due = false
     let held = rr.captured_node
     let generation = if held == arena.NONE_NODE {
         0u32
@@ -1593,6 +1602,7 @@ pub fn run_rewrite_passes[Msg](mut rr: RenderRoot[Msg]) {
             rr.stats.compose_nodes += top_cnt
             // Hit-test between prepaint/compose and paint (GPUI pattern: zero 1-frame hover lag!).
             run_hit_test(mut rr)
+            rr.needs_redraw = true
         }
 
         round += 1
@@ -1606,11 +1616,6 @@ pub fn run_rewrite_passes[Msg](mut rr: RenderRoot[Msg]) {
         fail("RenderRoot rewrite passes did not converge within REWRITE_PASSES_MAX")
     }
 
-    if std.bitset.get(rr.tree.needs_paint, root_idx)
-        || std.bitset.get(rr.tree.dirty_paint, root_idx) {
-        rr.needs_redraw = true
-        list.push(mut rr.signals, SigRequestRedraw)
-    }
 }
 
 // ============================================================================
@@ -3095,9 +3100,7 @@ fn start_fling[Msg](mut rr: RenderRoot[Msg], x: f32, y: f32, vx: f32, vy: f32) {
         up: throw_new(rr, up, vy),
     )
     rr.fling = Some(f)
-    if carry_fling(mut rr) {
-        list.push(mut rr.signals, SigRequestAnimFrame)
-    }
+    carry_fling(mut rr)
 }
 
 // The node the throw began on is still there.
@@ -3115,11 +3118,11 @@ fn throw_step(mut t: Throw, now: f64) -> f32 noalloc {
 }
 
 // Carries what was thrown on to the root's time. True while there is more to come.
-fn carry_fling[Msg](mut rr: RenderRoot[Msg]) -> bool {
+fn carry_fling[Msg](mut rr: RenderRoot[Msg]) {
     let mut f = match replace(mut rr.fling, None) {
         Some(f) => f,
         None => {
-            return false
+            return
         },
     }
     let now = rr.now
@@ -3158,9 +3161,7 @@ fn carry_fling[Msg](mut rr: RenderRoot[Msg]) -> bool {
     }
     if side || up {
         rr.fling = Some(f)
-        return true
     }
-    false
 }
 
 // Hands a wheel turn the app got as `SigWheel` and has no use for back to the view: it

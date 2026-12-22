@@ -87,22 +87,20 @@ fn run_chat(
         let wait = ui_core.app.wait_ms(sess, animating, dirty)
         let (input, take first) = ui_host_darwin.host.pump_app(mut win, mut sess.root, wait)
         let now = seconds(clock)
+        ui_core.root.tick(mut sess.root, now)
 
-        let mut changed = dirty
-        dirty = false
+        let mut changed = dirty || sess.root.view_due
         // A custom composer can ask for paste while handling a key.
         // Settle its reply in this turn, before waiting for more input.
         let mut sigs = take first
         while list.len(sigs) > 0 {
             for take s in replace(mut sigs, list.new()) {
-                changed = true
                 match chat_app.chat.on_signal(mut st, mut sess.root, take s, now) {
-                    None => {},
+                    None => {
+                        changed = true
+                    },
                     Some(SigKeyAction(aid)) => {
                         let _ = ui_core.app.handle_builtin_key_action(mut sess, aid)
-                    },
-                    Some(SigRequestAnimFrame) => {
-                        dirty = true
                     },
                     // The chat may return an extra copy or paste request of its own.
                     Some(other) => {
@@ -133,18 +131,12 @@ fn run_chat(
         if changed {
             again = chat_app.run.chat_frame(mut sess, mut st, fonts.mono, now)
         }
-        if input || changed {
+        if input || changed || ui_core.root.wants_frame(sess.root) {
             ui_host_darwin.host.present_root_with_emoji(mut win, text_cap, mut sess.root, bg())?
             let _ = ui_core.app.record_presented_frame(mut sess, host.mono_ns(clock))
         }
-        // Input the root took by itself (a wheel turn) shows up here and asks for a frame.
-        if !changed {
-            again = chat_app.chat.sync(mut st, mut sess.root, now)
-        }
-        set_animating(win, mut animating, again || dirty || sess.meter.visible)
-        if animating {
-            dirty = true
-        }
+        dirty = again || sess.meter.visible
+        set_animating(win, mut animating, dirty || ui_core.root.in_motion(sess.root))
     }
     Ok(())
 }
@@ -174,18 +166,16 @@ fn run_infinite(
         let wait = ui_core.app.wait_ms(sess, animating, dirty)
         let (input, take sigs) = ui_host_darwin.host.pump_app(mut win, mut sess.root, wait)
         let now = seconds(clock)
+        ui_core.root.tick(mut sess.root, now)
 
-        let mut changed = dirty
-        dirty = false
+        let mut changed = dirty || sess.root.view_due
         for take s in take sigs {
-            changed = true
             match chat_app.run.infinite_signal(mut st, take s, now) {
-                None => {},
+                None => {
+                    changed = true
+                },
                 Some(SigKeyAction(aid)) => {
                     let _ = ui_core.app.handle_builtin_key_action(mut sess, aid)
-                },
-                Some(SigRequestAnimFrame) => {
-                    dirty = true
                 },
                 Some(_) => {},
             }
@@ -208,17 +198,12 @@ fn run_infinite(
         if changed {
             again = chat_app.run.infinite_frame(mut sess, mut st, fonts.mono, now)
         }
-        if input || changed {
+        if input || changed || ui_core.root.wants_frame(sess.root) {
             ui_host_darwin.host.present_root_with_emoji(mut win, text_cap, mut sess.root, bg())?
             let _ = ui_core.app.record_presented_frame(mut sess, host.mono_ns(clock))
         }
-        if !changed {
-            again = chat_app.infinite.sync(mut st, mut sess.root, now)
-        }
-        set_animating(win, mut animating, again || dirty || sess.meter.visible)
-        if animating {
-            dirty = true
-        }
+        dirty = again || sess.meter.visible
+        set_animating(win, mut animating, dirty || ui_core.root.in_motion(sess.root))
     }
     Ok(())
 }

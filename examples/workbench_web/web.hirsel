@@ -83,19 +83,14 @@ pub fn step(
     take events: List[ui_host_web.protocol.WebEvent],
     now_ms: f64,
 ) -> ui_host_web.protocol.WebFrame {
-    let mut input = false
-    for take ev in take events {
-        if ui_host_web.protocol.dispatch_event(mut app.host, mut app.sess.root, take ev) {
-            input = true
-        }
-    }
-    let _ = input
-
     let now = now_ms / 1000.0
+    ui_core.root.tick(mut app.sess.root, now)
+    for take ev in take events {
+        let _ = ui_host_web.protocol.dispatch_event(mut app.host, mut app.sess.root, take ev)
+    }
     workbench.app.set_clock(mut app.st, now)
-    let mut changed = workbench.app.tick(mut app.st) || app.dirty
+    let mut changed = workbench.app.tick(mut app.st) || app.dirty || app.sess.root.view_due
     app.dirty = false
-    let springs_moved = ui_core.root.tick_animations(mut app.sess.root, now)
 
     let sigs = ui_core.root.drain_signals(mut app.sess.root)
     for take s in take sigs {
@@ -126,7 +121,7 @@ pub fn step(
         changed = true
     }
 
-    if changed || springs_moved {
+    if changed {
         let anim = workbench.app.animate(mut app.sess.root, app.st)
         let v = workbench.app.render(
             mut app.sess.root.tree.regions,
@@ -138,24 +133,15 @@ pub fn step(
         ui_core.app.set_view(mut app.sess, app.fonts.mono, take v)
     }
 
-    let rendered = app.sess.root.needs_redraw || changed || springs_moved
     let bg = if app.st.light {
         ui_core.geom.hex(0xEFF1F5)
     } else {
         ui_core.geom.hex(0x0D0F16)
     }
 
-    if rendered {
-        ui_core.root.reset_stats(mut app.sess.root)
-    }
-    let mut frame = ui_host_web.protocol.build_frame(
-        mut app.host,
-        mut app.sess.root,
-        bg,
-        rendered,
-        false,
-    )
-    if rendered {
+    ui_core.root.reset_stats(mut app.sess.root)
+    let mut frame = ui_host_web.protocol.build_frame(mut app.host, mut app.sess.root, bg, false)
+    if frame.rendered {
         workbench.app.snapshot(app.sess.root, app.st, mut app.live)
         let since_ms = if float.gt(app.last_frame_ms, 0.0) && float.gt(now_ms, app.last_frame_ms) {
             now_ms - app.last_frame_ms
@@ -182,13 +168,9 @@ pub fn step(
         }
     }
 
-    let mut springs_active = false
     let pending = ui_core.root.drain_signals(mut app.sess.root)
     for take s in take pending {
         match take s {
-            SigRequestAnimFrame => {
-                springs_active = true
-            },
             SigAction(m) => {
                 workbench.app.apply_msg(mut app.st, m)
                 app.dirty = true
@@ -199,15 +181,13 @@ pub fn step(
         }
     }
 
-    let want = springs_active
-        || app.sess.meter.visible
+    let live_page = app.sess.meter.visible || app.st.page == workbench.nav.PAGE_METRICS
+    app
+        .animating = live_page
         || workbench.app.wants_frames(app.st)
-        || app.st.page == workbench.nav.PAGE_METRICS
-    app.animating = want
-    if want {
-        app.dirty = app.dirty || app.sess.meter.visible || app.st.page == workbench.nav.PAGE_METRICS
-    }
-    frame.wants_frames = want || app.dirty
+        || ui_core.root.in_motion(app.sess.root)
+    app.dirty = app.dirty || live_page
+    frame.wants_frames = app.animating || app.dirty
     frame.cursor = app.host.cursor
     frame.title = clone(app.host.title)
     frame.ime_active = app.host.ime_active

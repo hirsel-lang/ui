@@ -129,11 +129,14 @@ fn route_chat(mut app: WebChat, now: f64) -> bool {
     let mut any = false
     let sigs = ui_core.root.drain_signals(mut app.chat_sess.root)
     for take s in take sigs {
-        any = true
         match chat_app.chat.on_signal(mut app.chat, mut app.chat_sess.root, take s, now) {
-            None => {},
+            None => {
+                any = true
+            },
             Some(SigKeyAction(aid)) => {
-                let _ = ui_core.app.handle_builtin_key_action(mut app.chat_sess, aid)
+                if ui_core.app.handle_builtin_key_action(mut app.chat_sess, aid) {
+                    any = true
+                }
             },
             // Title, cursor, IME and clipboard are the page's to carry out.
             Some(other) => {
@@ -148,11 +151,14 @@ fn route_infinite(mut app: WebChat, now: f64) -> bool {
     let mut any = false
     let sigs = ui_core.root.drain_signals(mut app.inf_sess.root)
     for take s in take sigs {
-        any = true
         match chat_app.run.infinite_signal(mut app.inf, take s, now) {
-            None => {},
+            None => {
+                any = true
+            },
             Some(SigKeyAction(aid)) => {
-                let _ = ui_core.app.handle_builtin_key_action(mut app.inf_sess, aid)
+                if ui_core.app.handle_builtin_key_action(mut app.inf_sess, aid) {
+                    any = true
+                }
             },
             Some(other) => {
                 ui_host_web.protocol.handle_host_signal(mut app.host, take other)
@@ -183,11 +189,12 @@ fn step_chat(
     take events: List[ui_host_web.protocol.WebEvent],
     now_ms: f64,
 ) -> ui_host_web.protocol.WebFrame {
+    let now = now_ms / 1000.0
+    ui_core.root.tick(mut app.chat_sess.root, now)
     for take ev in take events {
         let _ = ui_host_web.protocol.dispatch_event(mut app.host, mut app.chat_sess.root, take ev)
     }
-    let now = now_ms / 1000.0
-    let mut changed = app.dirty
+    let mut changed = app.dirty || app.chat_sess.root.view_due
     app.dirty = false
     if route_chat(mut app, now) {
         changed = true
@@ -208,29 +215,20 @@ fn step_chat(
     if changed {
         again = chat_app.run.chat_frame(mut app.chat_sess, mut app.chat, app.fonts.mono, now)
     }
-    let rendered = changed || app.chat_sess.root.needs_redraw
     let mut frame = ui_host_web.protocol.build_frame(
         mut app.host,
         mut app.chat_sess.root,
         bg(),
-        rendered,
         false,
     )
-    if rendered {
+    if frame.rendered {
         let _ = ui_core.app.record_presented_frame(mut app.chat_sess, nanos(now_ms))
-    }
-    // Input the root took by itself (a wheel turn) shows up here and asks for a frame, as
-    // does anything drawing the frame raised.
-    if !changed {
-        again = chat_app.chat.sync(mut app.chat, mut app.chat_sess.root, now)
     }
     if route_chat(mut app, now) {
         again = true
     }
-    if again || app.chat_sess.meter.visible {
-        app.dirty = true
-    }
-    finish(app.host, mut frame, app.dirty)
+    app.dirty = again || app.chat_sess.meter.visible
+    finish(app.host, mut frame, app.dirty || ui_core.root.in_motion(app.chat_sess.root))
     frame
 }
 
@@ -239,11 +237,12 @@ fn step_infinite(
     take events: List[ui_host_web.protocol.WebEvent],
     now_ms: f64,
 ) -> ui_host_web.protocol.WebFrame {
+    let now = now_ms / 1000.0
+    ui_core.root.tick(mut app.inf_sess.root, now)
     for take ev in take events {
         let _ = ui_host_web.protocol.dispatch_event(mut app.host, mut app.inf_sess.root, take ev)
     }
-    let now = now_ms / 1000.0
-    let mut changed = app.dirty
+    let mut changed = app.dirty || app.inf_sess.root.view_due
     app.dirty = false
     if route_infinite(mut app, now) {
         changed = true
@@ -264,27 +263,20 @@ fn step_infinite(
     if changed {
         again = chat_app.run.infinite_frame(mut app.inf_sess, mut app.inf, app.fonts.mono, now)
     }
-    let rendered = changed || app.inf_sess.root.needs_redraw
     let mut frame = ui_host_web.protocol.build_frame(
         mut app.host,
         mut app.inf_sess.root,
         bg(),
-        rendered,
         false,
     )
-    if rendered {
+    if frame.rendered {
         let _ = ui_core.app.record_presented_frame(mut app.inf_sess, nanos(now_ms))
-    }
-    if !changed {
-        again = chat_app.infinite.sync(mut app.inf, mut app.inf_sess.root, now)
     }
     if route_infinite(mut app, now) {
         again = true
     }
-    if again || app.inf_sess.meter.visible {
-        app.dirty = true
-    }
-    finish(app.host, mut frame, app.dirty)
+    app.dirty = again || app.inf_sess.meter.visible
+    finish(app.host, mut frame, app.dirty || ui_core.root.in_motion(app.inf_sess.root))
     frame
 }
 
@@ -313,13 +305,13 @@ fn the_chat_window_steps_and_draws() -> Result[(), ()] {
     Ok(())
 }
 
-// Frames are asked for while the view settles, then the machine goes quiet until there is input.
+// Once the view has settled nothing is drawn or asked for until there is input.
 @test
 fn the_infinite_history_steps_until_it_is_at_rest() -> Result[(), ()] {
     let mut app = open(920.0, 760.0, 1.0)
     assert(choose(mut app, 1, 1000) == 1000)
     let first = step(mut app, list.new(), 16.0)
-    assert(first.rendered && first.wants_frames && first.instance_count > 40)
+    assert(first.rendered && first.instance_count > 40)
     assert(first.title == "Hirsel Chat: infinite history")
     let mut now: f64 = 5000.0
     let mut last = step(mut app, list.new(), now)
