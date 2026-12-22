@@ -27,13 +27,13 @@ fn usage() -> List[String] {
 
 const FILE_LIMIT: u64 = 67108864
 
-type Options {
+pub type Options {
     // Words that are not `key=value`, after the command.
     words: List[String],
     pairs: List[(String, String)],
 }
 
-fn options(argv: Args) -> Options {
+pub fn options(argv: Args) -> Options {
     let mut o = Options(words: list.new(), pairs: list.new())
     for i in 1 .. args.len(argv) {
         if let Some(word) = args.get(argv, i) {
@@ -76,7 +76,7 @@ fn number(o: Options, key: String, otherwise: u64) -> Result[u64, Failed] {
     }
 }
 
-fn say(out: Stdout, text: String) -> Result[(), Failed] waits {
+pub fn say(out: Stdout, text: String) -> Result[(), Failed] waits {
     match stdout.write(out, text) {
         Ok(_) => Ok(()),
         Error(_) => Error(NotWritten),
@@ -140,6 +140,27 @@ fn measured(
     files: page.Files,
     take origin: record.Origin,
 ) -> record.Record {
+    recorded(
+        s,
+        seed,
+        files,
+        take origin,
+        stage.take_samples(clk, s, files),
+        (stage.BOUNDARY, stage.NO_RENDERER, 0),
+        list.new(),
+    )
+}
+
+// `end` is where the clock stopped, the renderer, and the frames held back.
+pub fn recorded(
+    s: stage.Spec,
+    seed: u64,
+    files: page.Files,
+    take origin: record.Origin,
+    take taken: stage.Taken,
+    take end: (String, String, u64),
+    take also: List[String],
+) -> record.Record {
     let Taken(
         frame: take frame,
         ns: take ns,
@@ -147,31 +168,29 @@ fn measured(
         held_first,
         held_last,
         picture: take picture,
-        faults: take faults,
-    ) = stage.take_samples(clk, s, files)
+        faults: take seen,
+    ) = take taken
+    let mut faults = take seen
+    for take f in take also {
+        list.push(mut faults, take f)
+    }
+    let (take boundary, take renderer, held_back) = take end
     record.Record(
         schema: record.SCHEMA,
         workload: string.from(s.name),
         version: stage.VERSION,
         seed: seed,
-        boundary: stage.BOUNDARY,
-        renderer: stage.NO_RENDERER,
+        boundary: take boundary,
+        renderer: take renderer,
         clock: stage.CLOCK,
-        inputs: record.Inputs(
-            width: s.width,
-            height: s.height,
-            scale: s.scale,
-            fonts: [font_name(files.regular), font_name(files.strong)],
-            warmup: s.warmup,
-            samples: s.samples,
-            ops: s.ops,
-        ),
+        inputs: stage.inputs(s, [font_name(files.regular), font_name(files.strong)]),
         origin: take origin,
         frame: take frame,
         ns: take ns,
         work: work,
         held_first: held_first,
         held_last: held_last,
+        held_back: held_back,
         picture: take picture,
         faults: take faults,
         unavailable: record.unseen(),
@@ -246,7 +265,17 @@ fn run_check(clk: Clock, out: Stdout, o: Options) -> Result[(), Failed] waits {
     }
 }
 
-fn run_measure(clk: Clock, out: Stdout, d: Dir, o: Options) -> Result[(), Failed] waits {
+// What `run` was asked for.
+pub type Ask {
+    specs: List[stage.Spec],
+    files: page.Files,
+    seed: u64,
+    rounds: u64,
+    to: Option[String],
+    origin: record.Origin,
+}
+
+pub fn asked(d: Dir, o: Options, all: fn(u64) -> List[stage.Spec]) -> Result[Ask, Failed] waits {
     let keys: List[
         String,
     ] = ["to", "samples", "rounds", "seed", "font", "strong", "rev", "toolchain", "profile", "host"]
@@ -254,51 +283,64 @@ fn run_measure(clk: Clock, out: Stdout, d: Dir, o: Options) -> Result[(), Failed
         return Error(BadArguments)
     }
     let seed = number(o, "seed", 1)?
-    let specs = stage.all(seed)
-    let at = chosen(specs, o.words[0])
-    let to = value(o, "to")
+    let every = all(seed)
+    let mut specs: List[stage.Spec] = list.new()
+    for i in chosen(every, o.words[0]) {
+        let mut s = clone(every[i])
+        s.samples = number(o, "samples", s.samples)?
+        list.push(mut specs, take s)
+    }
     let rounds = number(o, "rounds", 1)?
-    if list.is_empty(at) || rounds == 0 {
+    if list.is_empty(specs) || rounds == 0 {
         return Error(BadArguments)
     }
-    let files = page.Files(
-        regular: match value(o, "font") {
-            Some(name) => bytes_of(d, name)?,
-            None => list.new(),
-        },
-        strong: match value(o, "strong") {
-            Some(name) => bytes_of(d, name)?,
-            None => list.new(),
-        },
-    )
-    let mut bad: u64 = 0
-    for _ in 0 .. rounds {
-        for i in at {
-            let mut s = clone(specs[i])
-            s.samples = number(o, "samples", s.samples)?
-            let origin = record.Origin(
-                revision: value(o, "rev"),
-                toolchain: value(o, "toolchain"),
-                profile: value(o, "profile"),
-                host: value(o, "host"),
-            )
-            let r = measured(clk, s, seed, files, take origin)
-            say(out, record.brief(r))?
-            if !list.is_empty(r.faults) {
-                bad += 1
-            }
-            let line = record.line(r)
-            match to {
-                Some(name) => append(d, name, line)?,
-                None => say(out, "\(line)\n")?,
-            }
-        }
+    Ok(Ask(
+        specs: take specs,
+        files: page.Files(
+            regular: match value(o, "font") {
+                Some(name) => bytes_of(d, name)?,
+                None => list.new(),
+            },
+            strong: match value(o, "strong") {
+                Some(name) => bytes_of(d, name)?,
+                None => list.new(),
+            },
+        ),
+        seed: seed,
+        rounds: rounds,
+        to: value(o, "to"),
+        origin: record.Origin(
+            revision: value(o, "rev"),
+            toolchain: value(o, "toolchain"),
+            profile: value(o, "profile"),
+            host: value(o, "host"),
+        ),
+    ))
+}
+
+// Tells what a run was, and adds it to the file that was asked for.
+pub fn keep(out: Stdout, d: Dir, ask: Ask, r: record.Record) -> Result[(), Failed] waits {
+    say(out, record.brief(r))?
+    let line = record.line(r)
+    match ask.to {
+        Some(name) => append(d, name, line)?,
+        None => say(out, "\(line)\n")?,
     }
-    if bad == 0 {
+    if list.is_empty(r.faults) {
         Ok(())
     } else {
         Error(Wrong)
     }
+}
+
+fn run_measure(clk: Clock, out: Stdout, d: Dir, o: Options) -> Result[(), Failed] waits {
+    let ask = asked(d, o, stage.all)?
+    for _ in 0 .. ask.rounds {
+        for s in ask.specs {
+            keep(out, d, ask, measured(clk, s, ask.seed, ask.files, clone(ask.origin)))?
+        }
+    }
+    Ok(())
 }
 
 fn records_in(out: Stdout, d: Dir, name: String) -> Result[List[record.Record], Failed] waits {

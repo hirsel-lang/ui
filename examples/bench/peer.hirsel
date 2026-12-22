@@ -1,6 +1,6 @@
 // What another toolkit's own benchmark measured, and when it may stand beside ours.
 
-pub const SCHEMA: String = "hirsel.ui.peer/1"
+pub const SCHEMA: String = "hirsel.ui.peer/2"
 
 // One run of the peer's binary: the file it wrote, by its hash, and what the file says.
 pub type Round: key + codec {
@@ -62,6 +62,8 @@ type Case {
 
 const RUNE: String = "1d6ebfb311180ac2d591df58555df4571419e1d6"
 
+const GPUI: String = "2bb35aa7117c7b0ff138026fa4c451ed7e654ab6"
+
 fn case_of(workload: String) -> Option[Case] {
     let same: List[
         (String, String),
@@ -84,7 +86,32 @@ fn case_of(workload: String) -> Option[Case] {
             ))
         }
     }
+    for rows in [30u64, 300u64, 3000u64] {
+        // Its `refresh` builds, lays out and paints everything again, as our `repaint` does.
+        for (ours, theirs) in [("repaint", "refresh"), ("hover", "hover"), ("scroll", "scroll")] {
+            if "gpui.submitted.\(ours)-\(rows)" == workload {
+                return Some(Case(
+                    workload: string.from(workload),
+                    peer: "gpui",
+                    benchmark: "\(theirs)-\(rows)",
+                    revision: GPUI,
+                    boundary: stage.SUBMITTED,
+                ))
+            }
+        }
+    }
     None
+}
+
+// Criterion picks its warm-up and the size of its first sample by the clock, so a peer's are 0
+// and ours are left out.
+fn asked(i: record.Inputs) -> record.Inputs {
+    let mut out = clone(i)
+    if out.growing {
+        out.warmup = 0
+        out.ops = 0
+    }
+    out
 }
 
 // Rounds each side needs before a ratio.
@@ -159,10 +186,14 @@ fn criterion_median(p: Peer, text: String) -> Result[u64, String] {
     if n != p.inputs.samples || list.len(file.times) != n {
         return Error("\(n) samples and \(list.len(file.times)) times")
     }
+    if !p.inputs.growing || !float.gt(file.iters[0], 0.0) {
+        return Error("its samples are not said to grow")
+    }
     let mut each: List[u64] = list.new()
     for i in 0 .. n {
-        if !float.gt(file.iters[i], 0.0) {
-            return Error("a sample of nothing")
+        let due: f64 = float.from_int(i + 1)
+        if !float.eq(file.iters[i], file.iters[0] * due) {
+            return Error("its samples do not grow by one step")
         }
         list.push(mut each, whole(file.times[i] / file.iters[i])?)
     }
@@ -288,7 +319,7 @@ pub fn apart(ours: List[record.Record], p: Peer) -> List[String] {
     if r.version != stage.VERSION {
         list.push(mut why, "ours is of version \(r.version) of the workload")
     }
-    if r.inputs != p.inputs {
+    if asked(r.inputs) != p.inputs {
         list.push(mut why, "other inputs: size, scale, fonts, warmup, samples or operations")
     }
     if r.boundary != p.boundary {
@@ -327,7 +358,7 @@ pub fn pair(ours: List[record.Record], p: Peer) -> (String, bool) {
     }
     let mut mine: List[u64] = list.new()
     for i in compare.rounds_of(ours, p.workload) {
-        list.push(mut mine, median(ours[i].ns) / ours[i].inputs.ops)
+        list.push(mut mine, median(record.each(ours[i])))
     }
     let a = median(mine)
     let b = median(theirs)

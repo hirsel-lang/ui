@@ -1,0 +1,170 @@
+// The table of GPUI's benchmark, timed until its frame is with the GPU. A program of its own, so
+// that `bench` needs no Vulkan.
+
+type Page {
+    table: bench.dashboard.Page,
+    gpu: ui_host_linux.host.Offscreen,
+    // The frames `gpu` has been given.
+    sent: u64,
+}
+
+fn paper() -> ui_core.geom.Color noalloc {
+    ui_core.geom.hex(0)
+}
+
+fn send(mut p: Page) -> Result[(), ui_host_linux.host.HostError] waits {
+    if p.table.rr.frames != p.sent {
+        ui_host_linux.host.submit(mut p.gpu, p.table.rr, paper())?
+        p.sent = p.table.rr.frames
+    }
+    Ok(())
+}
+
+type Run {
+    timed: bench.stage.Timed,
+    held_back: u64,
+    renderer: String,
+    faults: List[String],
+}
+
+// The clock stands still between steps, while the GPU finishes a frame the next can write over.
+fn timed(
+    clk: Clock,
+    s: bench.stage.Spec,
+    take p: Page,
+) -> Result[Run, ui_host_linux.host.HostError] waits {
+    let mut p = take p
+    let mut ns: List[u64] = list.with_capacity(s.samples)
+    let mut held_back: u64 = 0
+    send(mut p)?
+    let samples = bench.stage.plan(s)
+    for i in 0 .. list.len(samples) {
+        let (from, ops) = samples[i]
+        let mut spent: u64 = 0
+        for op in 0 .. ops {
+            if ui_host_linux.host.make_room(mut p.gpu)? && i >= s.warmup {
+                held_back += 1
+            }
+            let t = host.mono_ns(clk)
+            bench.dashboard.step(mut p.table, from + op)
+            send(mut p)?
+            spent += host.mono_ns(clk) - t
+        }
+        if i >= s.warmup {
+            list.push(mut ns, spent)
+        }
+    }
+    let faults = unlike_cpu(mut p)?
+    let (frames, words) = bench.page.shown_by(p.table.rr)
+    Ok(Run(
+        timed: bench.stage.Timed(ns: take ns, shown: (frames, take words)),
+        held_back: held_back,
+        renderer: ui_host_linux.host.renderer(p.gpu),
+        faults: take faults,
+    ))
+}
+
+// What the last frame the GPU was given shows, against the same drawn by the CPU.
+fn unlike_cpu(mut p: Page) -> Result[List[String], ui_host_linux.host.HostError] waits {
+    let theirs = ui_host_linux.host.read_back(mut p.gpu)?
+    let cpu = ui_test.raster.render_scene_with_images(
+        p.table.rr.scene,
+        p.table.rr.fonts.outlines,
+        p.table.rr.images,
+        WIDTH,
+        HEIGHT,
+        p.table.rr.scale_factor,
+        paper(),
+    )
+    let drawn = ui_test.raster.FrameBuffer(
+        width: WIDTH,
+        height: HEIGHT,
+        pixels: take theirs,
+        owners: list.new(),
+    )
+    let diff = ui_test.raster.diff_framebuffers(cpu, drawn, 14)
+    if diff.mismatched_pixels > 0 {
+        return Ok([
+            "\(diff.mismatched_pixels) pixels are not as the CPU draws them, by \(diff.max_channel_delta) at most",
+        ])
+    }
+    Ok(list.new())
+}
+
+const WIDTH: u32 = 2560
+
+const HEIGHT: u32 = 1600
+
+fn measured(
+    clk: Clock,
+    gpu_cap: Foreign[ui_host_linux.host.LinuxGpu],
+    s: bench.stage.Spec,
+    ask: bench.cli.Ask,
+) -> Result[bench.record.Record, ui_host_linux.host.HostError] waits {
+    let (act, rows) = match s.kind {
+        Table(act, rows) => (act, rows),
+        _ => fail("not a table"),
+    }
+    let gpu = ui_host_linux.host.open_offscreen(gpu_cap, WIDTH, HEIGHT, list.new(), list.new())?
+    let table = bench.dashboard.open(act, rows, ask.files)
+    let Run(
+        timed: take t,
+        held_back,
+        renderer: take renderer,
+        faults: take faults,
+    ) = timed(clk, s, Page(table: take table, gpu: take gpu, sent: 0))?
+    Ok(bench.cli.recorded(
+        s,
+        ask.seed,
+        ask.files,
+        clone(ask.origin),
+        bench.stage.verified_table(s, ask.files, take t),
+        (string.from(bench.stage.SUBMITTED), take renderer, held_back),
+        take faults,
+    ))
+}
+
+fn usage() -> String {
+    "bench_gpu list\nbench_gpu run WORKLOAD [key=value]...\n    the keys are those of `bench run`\n"
+}
+
+pub fn main(
+    clk: Clock,
+    out: Stdout,
+    out_dir: Dir,
+    gpu_cap: Foreign[ui_host_linux.host.LinuxGpu],
+    argv: Args,
+) -> Result[(), bench.cli.Failed] waits {
+    match args.get(argv, 0) {
+        Some("list") => {
+            for s in bench.stage.submitted() {
+                bench.cli.say(out, "\(s.name)\n")?
+            }
+            return Ok(())
+        },
+        Some("run") => {},
+        _ => {
+            bench.cli.say(out, usage())?
+            return Error(BadArguments)
+        },
+    }
+    let ask = bench.cli.asked(
+        out_dir,
+        bench.cli.options(argv),
+        fn(_: u64) -> List[bench.stage.Spec] {
+            bench.stage.submitted()
+        },
+    )?
+    for _ in 0 .. ask.rounds {
+        for s in ask.specs {
+            match measured(clk, gpu_cap, s, ask) {
+                Ok(r) => bench.cli.keep(out, out_dir, ask, r)?,
+                Error(_) => {
+                    bench.cli.say(out, "\(s.name): no Vulkan 1.3 device drew it\n")?
+                    return Error(Refused)
+                },
+            }
+        }
+    }
+    Ok(())
+}

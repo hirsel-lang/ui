@@ -1038,7 +1038,6 @@ typedef struct {
     Spirv frag_spv;
     uint32_t losses;
     uint64_t uploaded_bytes;
-    uint64_t waited_frames; // that no window shows, and that had to wait for an earlier one
     FrameTrace *trace;
     TimingSlot *timing; // of the frame being submitted
     // The compositor's last word on the screen's pace, and when it came.
@@ -2657,7 +2656,6 @@ static VkResult draw_frame(
     FrameSlot *slot = &st->slots[st->frame_slot];
     VkResult r = windowed ? VK_SUCCESS : ensure_still(st);
     if (r != VK_SUCCESS) return r;
-    if (!windowed && st->pfn_fence_status(st->device, slot->retired) == VK_NOT_READY) st->waited_frames++;
     r = st->pfn_wait_fences(st->device, 1, &slot->retired, VK_TRUE, ~0ULL);
     if (r == VK_SUCCESS) trace_finished(st, slot);
     if (r == VK_SUCCESS) r = write_instances(st, slot, instances_ptr, instances_len);
@@ -2965,10 +2963,14 @@ int32_t hling_read_frame(void *gpu, uint8_t *out_rgba_ptr, uint64_t out_rgba_len
     return 0;
 }
 
-// How many frames without a window found both copies of the scene still in use by the GPU.
-uint64_t hling_waited_frames(void *gpu) {
+// Waits until the next frame can be written without waiting. 1 when it was not so already.
+int32_t hling_make_room(void *gpu) {
     LinuxGpuState *st = (LinuxGpuState *)gpu;
-    return st ? st->waited_frames : 0u;
+    if (!st || !st->device) return -1;
+    VkFence retired = st->slots[st->frame_slot].retired;
+    if (st->pfn_fence_status(st->device, retired) == VK_SUCCESS) return 0;
+    VkResult r = st->pfn_wait_fences(st->device, 1, &retired, VK_TRUE, ~0ULL);
+    return r == VK_SUCCESS ? 1 : r;
 }
 
 // Writes the names of the device and its driver, and says how long they are.

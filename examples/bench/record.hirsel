@@ -1,6 +1,6 @@
 // What one run of a workload was and did, as a line of JSON.
 
-pub const SCHEMA: String = "hirsel.ui.bench/1"
+pub const SCHEMA: String = "hirsel.ui.bench/2"
 
 // Two runs are of the same work when all of this is the same.
 pub type Inputs: key + codec {
@@ -9,9 +9,40 @@ pub type Inputs: key + codec {
     scale: u64,
     // SHA-256 of the regular and the strong font file; "built-in" for the face in the package.
     fonts: List[String],
+    // Samples that are thrown away first, each of `ops` operations, and those that are kept.
     warmup: u64,
     samples: u64,
     ops: u64,
+    // The first sample kept has `ops` operations, the second twice as many, and so on.
+    growing: bool,
+}
+
+// Operations of the kept sample `at`.
+pub fn ops_in(i: Inputs, at: u64) -> u64 noalloc {
+    if i.growing {
+        i.ops * (at + 1)
+    } else {
+        i.ops
+    }
+}
+
+// Operations before the kept sample `at`.
+pub fn ops_before(i: Inputs, at: u64) -> u64 noalloc {
+    i.warmup * i.ops
+        + if i.growing {
+            i.ops * at * (at + 1) / 2
+        } else {
+            i.ops * at
+        }
+}
+
+// Nanoseconds of one operation in each sample.
+pub fn each(r: Record) -> List[u64] {
+    let mut out: List[u64] = list.with_capacity(list.len(r.ns))
+    for at in 0 .. list.len(r.ns) {
+        list.push(mut out, r.ns[at] / ops_in(r.inputs, at))
+    }
+    out
 }
 
 // Where a run came from, as whoever ran it said. What was not said is null.
@@ -38,6 +69,8 @@ pub type Record: codec {
     work: page.Work,
     held_first: page.Held,
     held_last: page.Held,
+    // Frames before which the clock stood still until the GPU was done with an earlier one.
+    held_back: u64,
     picture: String,
     faults: List[String],
     // What a run without a window cannot see.
@@ -114,7 +147,7 @@ pub fn unsound(r: Record) -> Option[String] {
         return Some("\(list.len(r.frame)) samples and \(list.len(r.ns)) times for \(i.samples)")
     }
     for at in 0 .. i.samples {
-        let due = (i.warmup + at) * i.ops
+        let due = ops_before(i, at)
         if r.frame[at] != due {
             return Some("sample \(at) began at step \(r.frame[at]) for \(due)")
         }
@@ -138,7 +171,7 @@ pub fn percentile(r: Record, p: u64) -> Option[u64] {
     if list.len(r.ns) < needed {
         return None
     }
-    Some(ui_test.cost.percentile(ui_test.cost.in_order(r.ns), p) / r.inputs.ops)
+    Some(ui_test.cost.percentile(ui_test.cost.in_order(each(r)), p))
 }
 
 fn us(v: Option[u64]) -> String {
@@ -148,10 +181,10 @@ fn us(v: Option[u64]) -> String {
     }
 }
 
-fn over(r: Record, budget: u64) -> u64 noalloc {
+fn over(r: Record, budget: u64) -> u64 {
     let mut n: u64 = 0
-    for ns in r.ns {
-        if ns / r.inputs.ops > budget {
+    for ns in each(r) {
+        if ns > budget {
             n += 1
         }
     }
@@ -159,9 +192,9 @@ fn over(r: Record, budget: u64) -> u64 noalloc {
 }
 
 pub fn brief(r: Record) -> String {
-    let ops = r.inputs.samples * r.inputs.ops
+    let ops = ops_before(r.inputs, r.inputs.samples) - ops_before(r.inputs, 0)
     let w = r.work
-    let mut out = "\(r.workload): p50 \(us(percentile(r, 50))) p95 \(us(percentile(r, 95))) p99 \(us(percentile(r, 99))) worst \(us(Some(ui_test.cost.percentile(ui_test.cost.in_order(r.ns), 100) / r.inputs.ops))) us; over 8.3 ms \(over(r, 8333333)), over 16.7 ms \(over(r, 16666667)) of \(r.inputs.samples)\n"
+    let mut out = "\(r.workload): p50 \(us(percentile(r, 50))) p95 \(us(percentile(r, 95))) p99 \(us(percentile(r, 99))) worst \(us(Some(ui_test.cost.percentile(ui_test.cost.in_order(each(r)), 100)))) us; over 8.3 ms \(over(r, 8333333)), over 16.7 ms \(over(r, 16666667)) of \(r.inputs.samples)\n"
     string.push(
         mut out, "    a frame: \(w.views / ops) views, \(w.layout_nodes / ops) laid out, \(w.compose_nodes / ops) composed, \(w.painted_nodes / ops) painted, \(w.shaped_glyphs / ops) glyphs, \(w.sent_records / ops) of \(w.scene_records / ops) records changed; \(w.frames) drawn\n",
     )
