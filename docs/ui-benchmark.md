@@ -89,6 +89,23 @@ renderer and host, and no known difference. Otherwise it says what is missing. T
 Two draw lists or two GPU frames are not the same work only because the picture is. Compare `gpu_ns` with
 GPUI's own GPU time separately, and do not add it to the step.
 
+## The general suite
+
+Measured with `hirsel build --release -o out/bench examples/bench && ./out/bench` on Linux x86_64 with the direct compiler, on a host shared with other builds:
+
+| Workload | Result |
+| --- | --- |
+| 1,200-node grid incremental update (grid kept) | 0.01 ms/frame (8 ms initial build) |
+| 10,000-row `virtual_list` (120-frame scroll sweep) | 0.23 ms/frame, 48 peak live arena nodes |
+| `RichText` shaping + wrapping (1,040 glyphs) | 0.20 ms |
+| Scene of 2,000 instances | 0.56 ms new, 0.25 ms filled again |
+| 50 concurrent springs x 240 frames at 120 Hz | 0.53 ms total (2.2 us/frame) |
+| 100,000 rows of differing height | 7 ms to make, 5 us for 100 in and out at the top, under 1 us for one row or a new width |
+| Semantics of 1,200 buttons | 0.7 ms to build, 0.01 ms after a scroll, 0.04 ms after one changed |
+| 576 cells of real controls, median frame: the pointer moves, one value changes, every control changes | 0.05, 0.6 and 4.0 ms with six kinds of control; 0.08, 0.3 and 12.8 ms with twelve others |
+
+[Record a whole run](interaction-lab.md#record-a-whole-run) shows the last workload in a window.
+
 ## Models and proofs
 
 Two parts whose mistakes a test rarely hits are also checked by a proof and a model:

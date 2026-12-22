@@ -4,7 +4,7 @@
 
 ## Build and run
 
-The checked-in archives target Apple Silicon and macOS 26 or later. The packages need Hirsel 0.6.0, and the example needs a packaged toolchain with the macOS link recipe, which no 0.6.0 compiler carries yet ([which compiler to use](../README.md#commands)). From this checkout run
+The checked-in archives target Apple Silicon and macOS 26 or later. The packages need Hirsel 0.6.0, and the example needs a packaged toolchain with the macOS link recipe, which no 0.6.0 compiler carries yet ([which compiler to use](using-the-packages.md#which-compiler-to-use)). From this checkout run
 
 ```sh
 mkdir -p target
