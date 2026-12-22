@@ -83,6 +83,12 @@ pub const EV_ACCESSIBILITY_EDIT: u32 = 35
 
 pub const EV_NATIVE_TAB: u32 = 36
 
+// Made here, not by the window: the last frame was not shown.
+pub const EV_REDRAW: u32 = 255
+
+// The longest wait before a frame that was not shown is drawn again.
+const RETRY_MS: u32 = 16
+
 pub const EVENT_WORDS: u64 = 8
 
 pub const RING_CAP_EVENTS: u64 = 128
@@ -104,8 +110,10 @@ pub opaque resource type DarwinWindow {
     native_views: List[(u32, u64)],
     providers: surfaces.Registry,
     native_tab_key: u64,
-    uploaded_outline_gen: u64,
-    uploaded_image_words: u64,
+    // Image pixels the GPU already has were changed.
+    images_replaced: bool,
+    // The last frame was not shown.
+    unshown: bool,
     window_id: u32,
     uploaded_a11y_update: u64,
     ime_context: Option[(u32, u32, u64, u64, u64)],
@@ -266,8 +274,8 @@ pub fn open_window_with_options(
         native_views: list.new(),
         providers: surfaces.registry(),
         native_tab_key: 0,
-        uploaded_outline_gen: 0,
-        uploaded_image_words: 0,
+        images_replaced: false,
+        unshown: false,
         window_id: int.narrow(meta[3]),
         uploaded_a11y_update: 0,
         ime_context: None,
@@ -1508,14 +1516,41 @@ pub fn pump_into_root[Msg: plain](
 // Process indices in order, exactly once, before polling again. This split
 // lets an app settle focus changes inside a poll without a second GPU submit.
 pub fn poll(mut w: DarwinWindow, timeout_ms: u32) -> u64 waits {
-    int.widen(win_native.poll_events(w.win_cap, w.win, timeout_ms, mut w.ring_buf))
+    let wait = if w.unshown && timeout_ms > RETRY_MS {
+        RETRY_MS
+    } else {
+        timeout_ms
+    }
+    let n = win_native.poll_events(w.win_cap, w.win, wait, mut w.ring_buf)
+    with_redraw(mut w, int.widen(n))
 }
 
 // One poll serves all native windows. After polling the first, drain each
 // other window once without entering AppKit again. This also lets a live
 // resize draw before its native transaction resumes.
 pub fn drain_events(mut w: DarwinWindow) -> u64 waits {
-    int.widen(win_native.drain_events(w.win_cap, w.win, mut w.ring_buf))
+    let n = win_native.drain_events(w.win_cap, w.win, mut w.ring_buf)
+    with_redraw(mut w, int.widen(n))
+}
+
+// Whether the last frame was shown. One that was not is drawn again: the next poll delivers an
+// event that asks for a frame.
+pub fn frame_shown(w: DarwinWindow) -> bool noalloc {
+    !w.unshown
+}
+
+fn with_redraw(mut w: DarwinWindow, n: u64) -> u64 {
+    if gpu_native.take_lost(w.gpu_cap, w.gpu) != 0 {
+        w.unshown = true
+    }
+    if !w.unshown || n >= RING_CAP_EVENTS {
+        return n
+    }
+    for i in 0 .. EVENT_WORDS {
+        w.ring_buf[n * EVENT_WORDS + i] = 0
+    }
+    w.ring_buf[n * EVENT_WORDS] = EV_REDRAW
+    n + 1
 }
 
 pub fn drain_into_root[Msg: plain](
@@ -1717,6 +1752,8 @@ pub fn dispatch[Msg: plain](
             let _ = gpu_native.resize(w.gpu_cap, w.gpu, w.width, w.height, w.scale_factor)
             needs_redraw = true
         }
+    } else if kind == EV_REDRAW {
+        needs_redraw = true
     } else if kind == EV_FRAME_TICK {
         // A tick only paces the loop. The app redraws when its state or an animation moved.
     } else if kind == EV_IME_PREEDIT || kind == EV_IME_COMMIT {
@@ -2006,10 +2043,9 @@ pub fn present_root[Msg](
     submit_root(mut w, mut rr, bg)
 }
 
-// The normal atlas is append-only. Call after replacing its contents
-// in place or swapping the store, even for an image with the same size.
+// New images are found by themselves. Call after changing pixels in place or swapping the store.
 pub fn invalidate_images(mut w: DarwinWindow) {
-    w.uploaded_image_words = 18446744073709551615
+    w.images_replaced = true
 }
 
 fn submit_root[Msg](
@@ -2033,24 +2069,24 @@ fn submit_root[Msg](
     }
     sync_native_views(mut w, rr)
     let _ = sync_a11y_tree(mut w, mut rr)
-    let gen = rr.fonts.outlines.generation
-    if gen != w.uploaded_outline_gen {
-        let rc = gpu_native.upload_outlines(w.gpu_cap, w.gpu, rr.fonts.outlines.texels, gen)
-        if rc != 0 {
-            return Error(FrameSubmitFailed(rc))
-        }
-        w.uploaded_outline_gen = gen
+    let outlines = gpu_native.upload_outlines(w.gpu_cap, w.gpu, rr.fonts.outlines.texels)
+    if outlines != 0 {
+        return Error(FrameSubmitFailed(outlines))
     }
-
-    // Appends change the length. In-place updates explicitly invalidate it.
-    let img_words = list.len(rr.images.pixels)
-    if img_words != w.uploaded_image_words {
-        let rc = gpu_native.upload_images(w.gpu_cap, w.gpu, rr.images.pixels)
-        if rc != 0 {
-            return Error(FrameSubmitFailed(rc))
-        }
-        w.uploaded_image_words = img_words
+    let images = gpu_native.upload_images(
+        w.gpu_cap,
+        w.gpu,
+        rr.images.pixels,
+        if w.images_replaced {
+            1u32
+        } else {
+            0u32
+        },
+    )
+    if images != 0 {
+        return Error(FrameSubmitFailed(images))
     }
+    w.images_replaced = false
 
     list.clear(mut w.sublayer_buf)
     let mut layer_idx: u32 = 0
@@ -2078,9 +2114,10 @@ fn submit_root[Msg](
         w.scale_factor,
         bg_rgba,
     )
-    if rc != 0 {
+    if rc < 0 {
         return Error(FrameSubmitFailed(rc))
     }
+    w.unshown = rc != 0
     Ok(())
 }
 
@@ -2140,17 +2177,12 @@ pub fn render_offscreen_rgba[Msg](
         None => return Error(GpuInitFailed),
     }
     ui_core.root.redraw(mut rr)
-    let outlines = gpu_native.upload_outlines(
-        gpu_cap,
-        gpu,
-        rr.fonts.outlines.texels,
-        rr.fonts.outlines.generation,
-    )
+    let outlines = gpu_native.upload_outlines(gpu_cap, gpu, rr.fonts.outlines.texels)
     if outlines != 0 {
         gpu_native.destroy(gpu_cap, take gpu)
         return Error(FrameSubmitFailed(outlines))
     }
-    let images = gpu_native.upload_images(gpu_cap, gpu, rr.images.pixels)
+    let images = gpu_native.upload_images(gpu_cap, gpu, rr.images.pixels, 0)
     if images != 0 {
         gpu_native.destroy(gpu_cap, take gpu)
         return Error(FrameSubmitFailed(images))

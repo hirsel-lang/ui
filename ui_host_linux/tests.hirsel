@@ -850,3 +850,96 @@ fn a_client_that_only_listens_holds_what_it_would_be_told_anew() -> Result[(), (
     }
     Ok(())
 }
+
+fn setting(space: String, key: String, sig: String) -> Bytes {
+    let mut out: Bytes = list.new()
+    dbus.put_str(mut out, space)
+    dbus.put_str(mut out, key)
+    dbus.put_sig(mut out, sig)
+    out
+}
+
+fn look_signal(body: Bytes) -> Bytes {
+    message(
+        dbus.KIND_SIGNAL,
+        10,
+        0,
+        "/org/freedesktop/portal/desktop",
+        "org.freedesktop.portal.Settings",
+        "SettingChanged",
+        SERVICE,
+        "ssv",
+        body,
+    )
+}
+
+// A setting of a type nobody here reads must not hide the ones after it.
+@test
+fn desktop_settings_are_read_at_first_and_followed_later() -> Result[(), ()] {
+    let mut s = settings.start()
+    let hello = string.as_bytes("OK 1234\r\n")
+    settings.feed(mut s, hello, list.len(hello))
+    assert(settings.phase(s) == Reading)
+    let mut body: Bytes = list.new()
+    let spaces = dbus.begin_array(mut body, 8)
+    dbus.align(mut body, 8)
+    dbus.put_str(mut body, "org.freedesktop.appearance")
+    let keys = dbus.begin_array(mut body, 8)
+    dbus.align(mut body, 8)
+    dbus.put_str(mut body, "accent-color")
+    dbus.put_sig(mut body, "(ddd)")
+    dbus.align(mut body, 8)
+    dbus.put_f64(mut body, 0.25)
+    dbus.put_f64(mut body, 0.5)
+    dbus.put_f64(mut body, 0.75)
+    dbus.align(mut body, 8)
+    dbus.put_str(mut body, "future")
+    dbus.put_sig(mut body, "as")
+    let names = dbus.begin_array(mut body, 4)
+    dbus.put_str(mut body, "x")
+    dbus.end_array(mut body, names)
+    dbus.align(mut body, 8)
+    dbus.put_str(mut body, "color-scheme")
+    dbus.put_sig(mut body, "u")
+    dbus.put_u32(mut body, 1)
+    dbus.end_array(mut body, keys)
+    dbus.align(mut body, 8)
+    dbus.put_str(mut body, "org.gnome.desktop.interface")
+    let more = dbus.begin_array(mut body, 8)
+    dbus.align(mut body, 8)
+    dbus.put_str(mut body, "enable-animations")
+    dbus.put_sig(mut body, "b")
+    dbus.put_bool(mut body, false)
+    dbus.end_array(mut body, more)
+    dbus.end_array(mut body, spaces)
+    let answer = message(dbus.KIND_RETURN, 9, 3, "", "", "", "", "a{sa{sv}}", body)
+    // The first half of the message alone changes nothing.
+    let half = list.len(answer) / 2
+    settings.feed(mut s, answer, half)
+    assert(!settings.take_changed(mut s))
+    let mut rest: Bytes = list.new()
+    for i in half .. list.len(answer) {
+        list.push(mut rest, answer[i])
+    }
+    settings.feed(mut s, rest, list.len(rest))
+    assert(settings.phase(s) == Ready)
+    assert(settings.take_changed(mut s))
+    assert(settings.look(s).dark)
+    assert(settings.reduce_motion(s))
+    let Some(accent) = settings.look(s).accent else {
+        return Error(())
+    }
+    assert(float.eq(accent.r, 0.25) && float.eq(accent.g, 0.5) && float.eq(accent.b, 0.75))
+
+    let mut on = setting("org.gnome.desktop.interface", "enable-animations", "b")
+    dbus.put_bool(mut on, true)
+    let mut heard = look_signal(on)
+    let mut contrast = setting("org.freedesktop.appearance", "contrast", "u")
+    dbus.put_u32(mut contrast, 1)
+    list.append(mut heard, look_signal(contrast))
+    settings.feed(mut s, heard, list.len(heard))
+    assert(!settings.reduce_motion(s))
+    assert(settings.look(s).increase_contrast)
+    assert(settings.look(s).dark)
+    Ok(())
+}

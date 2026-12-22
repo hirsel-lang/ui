@@ -18,6 +18,7 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "../../native/instance_runs.h"
 #include "hling_abi.h"
 #include "post_spv_embedded.h"
 
@@ -906,8 +907,6 @@ typedef void (*PFN_vkCmdCopyImageToBuffer)(VkCommandBuffer, VkImage, uint32_t, V
 
 #define MAX_FRAMES_IN_FLIGHT 2u
 #define MAX_SWAPCHAIN_IMAGES 16u
-#define INSTANCE_WORDS 32u
-#define INSTANCE_BYTES 128u
 #define ACQUIRE_TIMEOUT_NS 100000000ull
 // Surfaces or devices lost without a frame shown in between before giving up.
 #define MAX_LOSSES 3u
@@ -1162,23 +1161,8 @@ static VkResult write_instances(LinuxGpuState *st, FrameSlot *slot, const uint32
         bind_buffer(st, slot, 0, &slot->instances);
     }
     // The mapping may be write-combined, so the comparison reads the shadow.
-    uint32_t *mapped = (uint32_t *)slot->instances.mapped;
-    uint64_t at = 0;
-    while (at < len) {
-        if (at < slot->held && memcmp(words + at, slot->shadow + at, INSTANCE_BYTES) == 0) {
-            at += INSTANCE_WORDS;
-            continue;
-        }
-        uint64_t from = at;
-        do {
-            at += INSTANCE_WORDS;
-        } while (at < len
-            && !(at < slot->held && memcmp(words + at, slot->shadow + at, INSTANCE_BYTES) == 0));
-        size_t run = (size_t)(at - from) * sizeof(uint32_t);
-        memcpy(slot->shadow + from, words + from, run);
-        memcpy(mapped + from, words + from, run);
-        st->uploaded_bytes += run;
-    }
+    st->uploaded_bytes += write_changed_instances(
+        (uint32_t *)slot->instances.mapped, slot->shadow, slot->held, words, len);
     if (len > slot->held) slot->held = len;
     return VK_SUCCESS;
 }

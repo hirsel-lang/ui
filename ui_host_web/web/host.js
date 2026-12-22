@@ -5,6 +5,7 @@
 
 import { createWebGpuRenderer } from './renderer_webgpu.js';
 import { createWebGl2Renderer } from './renderer_webgl2.js';
+import { createPresenter } from './presenter.js';
 import { syncA11yDom } from './a11y_dom.js';
 import { createNotifier } from './notify.js';
 
@@ -89,19 +90,14 @@ export async function mountHirselApp({
   const params = new URLSearchParams(window.location.search);
   const forceGl = params.get('renderer') === 'webgl2';
 
-  let renderer = null;
-  if (!forceGl) {
-    try {
-      renderer = await createWebGpuRenderer(canvas, shaderBaseUrl);
-    } catch (err) {
-      console.warn('WebGPU unavailable, falling back to WebGL2:', err);
-    }
-  }
-  if (!renderer) {
-    renderer = createWebGl2Renderer(canvas);
-  }
+  const presenter = await createPresenter({
+    canvas,
+    webGpu: forceGl ? null : () => createWebGpuRenderer(canvas, shaderBaseUrl),
+    webGl2: () => createWebGl2Renderer(canvas),
+    size: () => [canvas.width, canvas.height],
+  });
 
-  onStatus(`Loading WASM (${renderer.backend})...`);
+  onStatus(`Loading WASM (${presenter.backend})...`);
   const binding = await sdkModule.load(await fetch(wasmUrl));
 
   function readSize() {
@@ -115,7 +111,7 @@ export async function mountHirselApp({
       canvas.width = physW;
       canvas.height = physH;
     }
-    return { cssW, cssH, dpr, physW, physH };
+    return { cssW, cssH, dpr };
   }
 
   let dims = readSize();
@@ -142,7 +138,6 @@ export async function mountHirselApp({
   const queue = [];
   let rafId = 0;
   let wantsFrames = true;
-  let lastInstCount = 0;
   let lastStepMs = 0;
 
   function schedule() {
@@ -195,16 +190,7 @@ export async function mountHirselApp({
     lastStepMs = performance.now() - t0;
     afterStep(machine);
 
-    if (frame.outlines_dirty && frame.outlines_le.byteLength > 0) {
-      renderer.uploadOutlines(frame.outlines_le, frame.outlines_offset_words);
-    }
-    if (frame.images_dirty && frame.images_le.byteLength > 0) {
-      renderer.uploadImages(frame.images_le, frame.images_offset_words);
-    }
-    if (frame.rendered) {
-      renderer.render(frame, dims.physW, dims.physH);
-      lastInstCount = frame.instance_count;
-    }
+    presenter.present(frame);
     if (frame.a11y_dirty) {
       syncA11yDom(a11yRoot, frame, (node) => {
         pushEvent({ tag: 'EvAccessible', values: [node.id, node.incarnation, ...node.revision, 0] });
@@ -233,7 +219,7 @@ export async function mountHirselApp({
 
     wantsFrames = frame.wants_frames;
     const heldMb = (Number(machine.held) / (1024 * 1024)).toFixed(1);
-    onStatus(`${renderer.backend} | ${lastInstCount} quads | ${lastStepMs.toFixed(1)} ms | ${heldMb} MB WASM`);
+    onStatus(`${presenter.backend} | ${presenter.scene.count} quads | ${lastStepMs.toFixed(1)} ms | ${heldMb} MB WASM`);
 
     if (wantsFrames || queue.length > 0) {
       schedule();
@@ -354,5 +340,5 @@ export async function mountHirselApp({
   });
 
   schedule();
-  return { renderer, machine, schedule };
+  return { presenter, machine, schedule };
 }

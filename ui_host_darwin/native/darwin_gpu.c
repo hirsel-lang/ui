@@ -15,6 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "../../native/instance_runs.h"
 #include "frame_trace.h"
 #include "hdarg_abi.h"
 #include "uber_metal_src.h"
@@ -39,6 +40,9 @@ extern void objc_autoreleasePoolPop(void *pool);
 extern id MTLCreateSystemDefaultDevice(void);
 extern void *dispatch_data_create(const void *buffer, size_t size, void *queue, void *destructor);
 extern void dispatch_release(void *object);
+extern void *dispatch_semaphore_create(intptr_t value);
+extern intptr_t dispatch_semaphore_wait(void *semaphore, uint64_t timeout);
+extern intptr_t dispatch_semaphore_signal(void *semaphore);
 
 #define MSG0(ret, obj, sel) ((ret (*)(id, SEL))(void *)objc_msgSend)((obj), (sel))
 #define MSG1(ret, obj, sel, t1, a1) ((ret (*)(id, SEL, t1))(void *)objc_msgSend)((obj), (sel), (a1))
@@ -92,6 +96,38 @@ typedef struct {
     float depth_scale;
 } Globals;
 
+// The results of hdarg_submit_frame. A frame that is not shown is presented again by the host.
+enum { SHOWN = 0, NOT_SHOWN = 1, FAILED = -1 };
+
+#define FRAMES_IN_FLIGHT 3u
+#define MAX_FAILED_FRAMES 8u
+
+// One copy of the instance stream per frame the GPU may still be reading. A command buffer's
+// completion handler can outlive the window, so it holds this and never the DarwinGpuState.
+typedef struct {
+    id buf;
+    uint32_t *words;
+    uint64_t capacity; // in words, as is held
+    uint64_t held;
+    atomic_uint busy;
+} FrameCopy;
+
+typedef struct {
+    atomic_uint refs;
+    atomic_uint failed; // command buffers in a row that ended in an error
+    atomic_uint lost;   // one ended in an error since the host last asked
+    void *idle;         // counts the copies no frame is using
+    FrameCopy copies[FRAMES_IN_FLIGHT];
+} FrameCopies;
+
+// Outlines or image pixels. Words the GPU may be reading are never written again: a store grows
+// by writing behind them, and moves to a new buffer when it is full or its contents are replaced.
+typedef struct {
+    id buf;
+    uint64_t capacity; // in words, as is held
+    uint64_t held;
+} WordStore;
+
 #define FRAME_SLOTS 8u // fs_frames in shaders/uber.metal
 typedef struct DirectFrame DirectFrame;
 
@@ -122,14 +158,14 @@ typedef struct DarwinGpuState {
     uint32_t post_count;
     uint64_t post_w;
     uint64_t post_h;
-    id outline_buf;
-    uint64_t outline_gen;
-    id image_buf;
+    FrameCopies *frames_out;
+    WordStore outlines;
+    WordStore images;
+    uint64_t uploaded_bytes;
     // Allocation in points. The view and hit tests keep their exact size.
     uint32_t width;
     uint32_t height;
     float scale;
-    uint64_t frames_submitted;
     FrameTrace *trace;
 } DarwinGpuState;
 
@@ -445,13 +481,119 @@ static id depth_texture_for(DarwinGpuState *st, id color_tex) {
     return st->depth_tex;
 }
 
+static id new_words(id device, uint64_t count) {
+    if (count > MSG0(uint64_t, device, SEL_("maxBufferLength")) / sizeof(uint32_t)) return NULL;
+    // MTLResourceStorageModeShared = 0. The contents start as zeros.
+    return MSG2(id, device, SEL_("newBufferWithLength:options:"),
+                size_t, (size_t)(count * sizeof(uint32_t)), uint64_t, 0ull);
+}
+
+static uint64_t grown(uint64_t capacity, uint64_t count) {
+    uint64_t twice = capacity * 2u;
+    return count > twice ? count : twice;
+}
+
+// An empty store still has a buffer, because fs_main always binds both.
+static BOOL set_words(DarwinGpuState *st, WordStore *store, const uint32_t *words, uint64_t count, BOOL replaced) {
+    uint64_t from = replaced || count < store->held ? 0u : store->held;
+    if (!store->buf || count > store->capacity || (from == 0u && store->held)) {
+        uint64_t capacity = !store->buf ? (count > 4096u ? count : 4096u)
+            : count > store->capacity ? grown(store->capacity, count) : store->capacity;
+        id next = new_words(st->device, capacity);
+        if (!next && capacity > count && count) next = new_words(st->device, capacity = count);
+        if (!next) return 0;
+        // A frame in flight keeps its own reference to the buffer it reads.
+        release(&store->buf);
+        store->buf = next;
+        store->capacity = capacity;
+        from = 0u;
+    }
+    if (count > from) {
+        size_t run = (size_t)(count - from) * sizeof(uint32_t);
+        memcpy(MSG0(uint32_t *, store->buf, SEL_("contents")) + from, words + from, run);
+        st->uploaded_bytes += run;
+    }
+    store->held = count;
+    return 1;
+}
+
+static void release_copies(FrameCopies *all) {
+    if (!all || atomic_fetch_sub(&all->refs, 1) != 1) return;
+    for (uint32_t i = 0; i < FRAMES_IN_FLIGHT; ++i) release(&all->copies[i].buf);
+    if (all->idle) dispatch_release(all->idle);
+    free(all);
+}
+
+static FrameCopies *make_copies(void) {
+    FrameCopies *all = calloc(1, sizeof(FrameCopies));
+    if (!all) return NULL;
+    atomic_init(&all->refs, 1);
+    all->idle = dispatch_semaphore_create(FRAMES_IN_FLIGHT);
+    if (!all->idle) {
+        free(all);
+        return NULL;
+    }
+    return all;
+}
+
+static void put_back(FrameCopies *all, FrameCopy *copy) {
+    atomic_store(&copy->busy, 0);
+    dispatch_semaphore_signal(all->idle);
+}
+
+// A copy of the stream no other frame is reading, with only the instances that changed since it
+// was last used written to it. Waits for the GPU while all of them are in use.
+static FrameCopy *take_copy(DarwinGpuState *st, const uint32_t *words, uint64_t count) {
+    FrameCopies *all = st->frames_out;
+    dispatch_semaphore_wait(all->idle, ~0ull);
+    uint32_t i = 0;
+    while (atomic_exchange(&all->copies[i].busy, 1)) i = (i + 1u) % FRAMES_IN_FLIGHT;
+    FrameCopy *copy = &all->copies[i];
+    if (!copy->buf || count > copy->capacity) {
+        uint64_t capacity = grown(copy->capacity, count > 256u * INSTANCE_WORDS ? count : 256u * INSTANCE_WORDS);
+        id next = new_words(st->device, capacity);
+        if (!next) {
+            put_back(all, copy);
+            return NULL;
+        }
+        release(&copy->buf);
+        copy->buf = next;
+        copy->words = MSG0(uint32_t *, next, SEL_("contents"));
+        copy->capacity = capacity;
+        copy->held = 0;
+    }
+    st->uploaded_bytes += write_changed_instances(copy->words, copy->words, copy->held, words, count);
+    if (count > copy->held) copy->held = count;
+    return copy;
+}
+
+// Gives the copy back once the GPU is done with it. A frame the GPU gave up on wakes the pump,
+// so the host asks hdarg_take_lost and draws it again.
+static void return_copy_when_done(FrameCopies *all, FrameCopy *copy, id cmd) {
+    atomic_fetch_add(&all->refs, 1);
+    void (^completed)(id) = ^(id buffer) {
+        // MTLCommandBufferStatusError = 5
+        if (MSG0(uint64_t, buffer, SEL_("status")) == 5ull) {
+            atomic_fetch_add(&all->failed, 1);
+            atomic_store(&all->lost, 1);
+            hdarg_wake_pump((uint64_t)(uintptr_t)MSG0(id, (id)objc_getClass("NSApplication"), SEL_("sharedApplication")));
+        } else {
+            atomic_store(&all->failed, 0);
+        }
+        put_back(all, copy);
+        release_copies(all);
+    };
+    MSG1(void, cmd, SEL_("addCompletedHandler:"), id, (id)completed);
+}
+
 static void destroy_state(DarwinGpuState *st) {
     trace_release(st->trace);
     for (uint32_t i = 0; i < FRAME_SLOTS; ++i) release_frame(st->frames[i]);
     if (st->frame_cache) CFRelease(st->frame_cache);
     release(&st->pipe_frames);
-    release(&st->image_buf);
-    release(&st->outline_buf);
+    release_copies(st->frames_out);
+    release(&st->images.buf);
+    release(&st->outlines.buf);
     release(&st->depth_tex);
     release_post_targets(st);
     release(&st->post_sampler);
@@ -501,7 +643,9 @@ void *hdarg_create(
         set_drawable_size(st);
     }
     build_pipelines(st, metallib_ptr, metallib_len);
-    if (!st->queue || !st->pipe_opaque) {
+    st->frames_out = make_copies();
+    if (!st->queue || !st->pipe_opaque || !st->frames_out || !set_words(st, &st->outlines, NULL, 0, 0) ||
+        !set_words(st, &st->images, NULL, 0, 0)) {
         // The reason is already on stderr; the host reports GpuInitFailed.
         destroy_state(st);
         st = NULL;
@@ -606,46 +750,36 @@ int32_t hdarg_resize(void *gpu, uint32_t width, uint32_t height, float scale_fac
     return 0;
 }
 
-// A frame still in flight keeps its own reference to the previous buffer.
-// Only commit the replacement after a successful allocation. In particular,
-// an atlas update must never silently replace a real image with a placeholder.
-static int32_t replace_words(id device, id *slot, const uint32_t *words, uint64_t count) {
-    if (!device || !slot || (count && !words)) return -1;
-    id replacement = NULL;
-    if (count) {
-        uint64_t limit = MSG0(uint64_t, device, SEL_("maxBufferLength"));
-        if (count > limit / sizeof(uint32_t)) return -2;
-        // MTLResourceStorageModeShared = 0
-        replacement = MSG3(id, device, SEL_("newBufferWithBytes:length:options:"),
-                           const void *, words, size_t, (size_t)(count * sizeof(uint32_t)), uint64_t, 0ull);
-        if (!replacement) return -2;
-    }
-    release(slot);
-    *slot = replacement;
-    return 0;
-}
-
-int32_t hdarg_upload_outlines(void *gpu, const uint32_t *texels_ptr, uint64_t texels_len, uint64_t generation) {
+int32_t hdarg_upload_outlines(void *gpu, const uint32_t *texels, uint64_t count) {
     void *pool = objc_autoreleasePoolPush();
     DarwinGpuState *st = (DarwinGpuState *)gpu;
-    int32_t rc = st ? replace_words(st->device, &st->outline_buf, texels_ptr, texels_len) : -1;
-    if (!rc) st->outline_gen = generation;
+    BOOL sent = st && set_words(st, &st->outlines, texels, count, 0);
     objc_autoreleasePoolPop(pool);
-    return rc;
+    return sent ? 0 : FAILED;
 }
 
 // Packed premultiplied RGBA8 words of ui_core.image.ImageStore, sampled by KIND_IMAGE instances.
-int32_t hdarg_upload_images(void *gpu, const uint32_t *pixels_ptr, uint64_t pixels_len) {
+int32_t hdarg_upload_images(void *gpu, const uint32_t *pixels, uint64_t count, uint32_t replaced) {
     void *pool = objc_autoreleasePoolPush();
     DarwinGpuState *st = (DarwinGpuState *)gpu;
-    int32_t rc = st ? replace_words(st->device, &st->image_buf, pixels_ptr, pixels_len) : -1;
+    BOOL sent = st && set_words(st, &st->images, pixels, count, replaced != 0u);
     objc_autoreleasePoolPop(pool);
-    return rc;
+    return sent ? 0 : FAILED;
+}
+
+uint64_t hdarg_uploaded_bytes(void *gpu) {
+    DarwinGpuState *st = (DarwinGpuState *)gpu;
+    return st ? st->uploaded_bytes : 0u;
+}
+
+uint32_t hdarg_take_lost(void *gpu) {
+    DarwinGpuState *st = (DarwinGpuState *)gpu;
+    return st ? atomic_exchange(&st->frames_out->lost, 0) : 0u;
 }
 
 // Encodes one whole frame of the instance stream into `color_tex`.
 static void encode_frame(
-    DarwinGpuState *st, id cmd, id color_tex, id depth_tex,
+    DarwinGpuState *st, id cmd, id color_tex, id depth_tex, id instances,
     const uint32_t *instances_ptr, uint64_t instances_len,
     float viewport_w, float viewport_h, float scale_factor,
     uint32_t bg_rgba)
@@ -656,23 +790,11 @@ static void encode_frame(
         (double)((bg_rgba >> 8) & 0xffu) / 255.0,
         (double)(bg_rgba & 0xffu) / 255.0,
     };
-    uint64_t inst_count = instances_len / 32u;
+    uint64_t inst_count = instances_len / INSTANCE_WORDS;
 
-    FrameBuffers bufs = {.outlines = st->outline_buf, .images = st->image_buf};
-    id placeholder = NULL;
+    FrameBuffers bufs = {.outlines = st->outlines.buf, .images = st->images.buf, .instances = instances};
     if (inst_count > 0u) {
         bufs.has_frames = capture_frames(st, cmd, &bufs.frames);
-        // MTLResourceStorageModeShared = 0. The command buffer retains the buffers until it completes.
-        bufs.instances = MSG3(id, st->device, SEL_("newBufferWithBytes:length:options:"),
-                              const void *, instances_ptr, size_t, (size_t)(inst_count * 128u), uint64_t, 0ull);
-        if (!bufs.outlines || !bufs.images) {
-            // fs_main always binds buffers 2 and 3, even for a scene without glyphs or images.
-            static const uint32_t zero[4] = { 0u, 0u, 0u, 0u };
-            placeholder = MSG3(id, st->device, SEL_("newBufferWithBytes:length:options:"),
-                               const void *, zero, size_t, sizeof(zero), uint64_t, 0ull);
-            if (!bufs.outlines) bufs.outlines = placeholder;
-            if (!bufs.images) bufs.images = placeholder;
-        }
     }
     Globals g = { viewport_w, viewport_h, scale_factor, 1.0f / 262144.0f };
 
@@ -764,8 +886,6 @@ static void encode_frame(
         top -= 1u;
         if (!stack_fresh[top + 1u]) encode_post(st, cmd, stack_tex[top], layer, 1, &pp);
     }
-    if (bufs.instances) MSG0(void, bufs.instances, SEL_("release"));
-    if (placeholder) MSG0(void, placeholder, SEL_("release"));
 }
 
 int32_t hdarg_submit_frame(
@@ -776,9 +896,9 @@ int32_t hdarg_submit_frame(
 {
     void *pool = objc_autoreleasePoolPush();
     DarwinGpuState *st = (DarwinGpuState *)gpu;
-    if (!st || !st->queue || !st->layer || !st->pipe_opaque) {
+    if (!st || !st->layer || atomic_load(&st->frames_out->failed) >= MAX_FAILED_FRAMES) {
         objc_autoreleasePoolPop(pool);
-        return -1;
+        return FAILED;
     }
 
     // The window opens before its backing scale is known here, so follow what the frame says.
@@ -787,6 +907,12 @@ int32_t hdarg_submit_frame(
     BOOL transaction = MSG0(BOOL, st->layer, SEL_("presentsWithTransaction"));
     if (scale_factor > 0.0f) fit_drawable(st, vw, vh, scale_factor, transaction);
 
+    // Written before the drawable is taken, which is then held for as short as possible.
+    FrameCopy *copy = take_copy(st, instances_ptr, instances_len / INSTANCE_WORDS * INSTANCE_WORDS);
+    if (!copy) {
+        objc_autoreleasePoolPop(pool);
+        return FAILED;
+    }
     FrameTrace *history = st->trace;
     TimingSlot *slot = trace_frame(history);
     uint64_t start = slot && !history->capturing ? trace_start(slot->row) : 0;
@@ -797,10 +923,11 @@ int32_t hdarg_submit_frame(
     if (slot) slot->row[DRAWABLE_US] = trace_us();
     id cmd = drawable ? MSG0(id, st->queue, SEL_("commandBuffer")) : NULL;
     if (!cmd) {
+        put_back(st->frames_out, copy);
         // Preserve a slow acquisition, without manufacturing a submit.
         if (slot) trace_detect(history, slot->row[SEQ], start, trace_us());
         objc_autoreleasePoolPop(pool);
-        return 0;
+        return NOT_SHOWN;
     }
     if (slot) {
         // A callback can outlive the window. It holds the trace, never the
@@ -839,6 +966,7 @@ int32_t hdarg_submit_frame(
         MSG1(void, cmd, SEL_("addCompletedHandler:"), id, (id)completed);
         MSG1(void, drawable, SEL_("addPresentedHandler:"), id, (id)presented);
     }
+    return_copy_when_done(st->frames_out, copy, cmd);
     id color_tex = MSG0(id, drawable, SEL_("texture"));
     id depth_tex = depth_texture_for(st, color_tex);
 
@@ -848,7 +976,8 @@ int32_t hdarg_submit_frame(
         viewport_w = (float)st->width;
         viewport_h = (float)st->height;
     }
-    encode_frame(st, cmd, color_tex, depth_tex, instances_ptr, instances_len, viewport_w, viewport_h, scale_factor, bg_rgba);
+    encode_frame(st, cmd, color_tex, depth_tex, copy->buf, instances_ptr, instances_len,
+                 viewport_w, viewport_h, scale_factor, bg_rgba);
 
     if (slot) {
         BOOL sync = MSG0(BOOL, st->layer, SEL_("displaySyncEnabled"));
@@ -870,7 +999,6 @@ int32_t hdarg_submit_frame(
         MSG0(void, cmd, SEL_("commit"));
     }
 
-    st->frames_submitted += 1u;
     objc_autoreleasePoolPop(pool);
     return 0;
 }
@@ -900,10 +1028,12 @@ int32_t hdarg_render_offscreen(
     MSG1(void, desc, SEL_("setStorageMode:"), uint64_t, 0ull);
     id color_tex = MSG1(id, st->device, SEL_("newTextureWithDescriptor:"), id, desc);
     id cmd = color_tex ? MSG0(id, st->queue, SEL_("commandBuffer")) : NULL;
-    if (cmd) {
+    FrameCopy *copy = cmd ? take_copy(st, instances_ptr, instances_len / INSTANCE_WORDS * INSTANCE_WORDS) : NULL;
+    if (copy) {
+        return_copy_when_done(st->frames_out, copy, cmd);
         id depth_tex = depth_texture_for(st, color_tex);
         float scale = scale_factor > 0.0f ? scale_factor : 1.0f;
-        encode_frame(st, cmd, color_tex, depth_tex, instances_ptr, instances_len,
+        encode_frame(st, cmd, color_tex, depth_tex, copy->buf, instances_ptr, instances_len,
                      (float)width / scale, (float)height / scale, scale, bg_rgba);
         MSG0(void, cmd, SEL_("commit"));
         MSG0(void, cmd, SEL_("waitUntilCompleted"));

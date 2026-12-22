@@ -463,6 +463,8 @@ static BOOL push_record(DarwinWinState *st, uint32_t kind, uint32_t a0, uint32_t
     dst[5] = 0;
     dst[6] = (uint32_t)st->event_us;
     dst[7] = (uint32_t)(st->event_us >> 32);
+    // Only an NSEvent ends the pump's wait, and this may have come from anything else.
+    if (g_waiting) notify_wake();
     return 1;
 }
 
@@ -592,12 +594,6 @@ static void view_on_display_link(id self, SEL _cmd, id link) {
     push_event(st, EV_FRAME_TICK, 0, 0, 0, 0);
     // A tick inside sendEvent means AppKit is in a nested tracking loop (live resize, drag,
     // menu): let the app lay out and draw this frame, then come back here.
-    if (g_on_fiber && g_dispatching == 0 && g_waiting) {
-        // The pump is idle in its event wait, which only an NSEvent or its timeout would end:
-        // hand the tick to the app now, so frames follow the display and not that timeout.
-        notify_wake();
-        return;
-    }
     if (g_on_fiber && g_dispatching > 0) {
         // A resize step already drew a frame for this display interval.
         BOOL drawn = st->sync_present && st->resized_since_tick;
@@ -2180,8 +2176,6 @@ static BOOL a11y_activate(id self, uint32_t action, BOOL perform) {
             const uint32_t *target = st->a11y_targets[k];
             if (!push_event(st, EV_ACCESSIBILITY_ACTION, st->a11y_ids[k], target[0], target[1], target[2])) return 0;
             st->ring[ring_slot(st, st->ring_count - 1) * EV_WORDS + 5] = command;
-            // An idle pump is asleep in its event wait; hand it the action now.
-            if (g_waiting) notify_wake();
             return 1;
         }
     }

@@ -140,3 +140,81 @@ fn web_protocol_hands_notification_requests_over_once_and_takes_clicks_in() -> R
     assert(clicks == 1 && denied == 1)
     Ok(())
 }
+
+fn word_at(b: Bytes, i: u64) -> u32 noalloc {
+    let b0: u32 = int.widen(b[i * 4])
+    let b1: u32 = int.widen(b[i * 4 + 1])
+    let b2: u32 = int.widen(b[i * 4 + 2])
+    let b3: u32 = int.widen(b[i * 4 + 3])
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+// What the page does with a frame's instances: it has only ever been sent the changes.
+fn page_applies(mut page: List[u32], f: protocol.WebFrame) {
+    let count: u64 = int.widen(f.instance_count)
+    while list.len(page) > count * 32 {
+        let _ = list.pop(mut page)
+    }
+    let mut from: u64 = 0
+    for r in 0 .. list.len(f.instance_runs_le) / 8 {
+        let first: u64 = int.widen(word_at(f.instance_runs_le, r * 2))
+        let n: u64 = int.widen(word_at(f.instance_runs_le, r * 2 + 1))
+        for i in 0 .. n * 32 {
+            let w = word_at(f.instances_le, from)
+            from += 1
+            if first * 32 + i < list.len(page) {
+                page[first * 32 + i] = w
+            } else {
+                list.push(mut page, w)
+            }
+        }
+    }
+    assert(from * 4 == list.len(f.instances_le))
+}
+
+@test
+fn the_page_has_the_whole_scene_from_changes_alone() -> Result[(), ()] {
+    let mut host = protocol.host_new(800.0, 600.0, 1.0, "Test")
+    let mut rr: ui_core.root.RenderRoot[u32] = ui_core.root.root_new(800.0f32, 600.0f32, 1.0f32)
+    let bg = ui_core.geom.hex(0x0D0F16)
+    let mut page: List[u32] = list.new()
+    let mut seed: u32 = 7
+    let mut colors: List[u32] = list.new()
+    for step in 0u32 .. 200 {
+        seed = (seed * 1103 + 12289) % 65521
+        let len = list.len(colors)
+        let at: u64 = int.widen(seed % 64)
+        if seed % 5 == 0 && len > 0 {
+            let _ = list.remove(mut colors, at % len)
+        } else if seed % 5 == 1 && len > 0 {
+            colors[at % len] = seed * 200
+        } else if seed % 5 != 4 {
+            list.insert(mut colors, at % (len + 1), seed * 200)
+        }
+        let mut kids: List[ui_core.vnode.Element[u32]] = list.new()
+        for c in colors {
+            list.push(
+                mut kids,
+                ui_core.vnode.col([W(20.0f32), H(2.0f32), Bg(ui_core.geom.hex(c))], []),
+            )
+        }
+        ui_core.root.set_view(mut rr, ui_core.vnode.col([W(800.0f32), H(600.0f32)], take kids))
+        page_applies(mut page, protocol.build_frame(mut host, mut rr, bg, true, false))
+        assert(page == rr.scene.words)
+        if step % 50 == 49 {
+            let again = protocol.build_frame(mut host, mut rr, bg, true, false)
+            assert(list.len(again.instances_le) == 0 && list.len(again.instance_runs_le) == 0)
+        }
+    }
+
+    // One colour among many costs one record.
+    let mut kids: List[ui_core.vnode.Element[u32]] = list.new()
+    colors[list.len(colors) / 2] = 0x123456
+    for c in colors {
+        list.push(mut kids, ui_core.vnode.col([W(20.0f32), H(2.0f32), Bg(ui_core.geom.hex(c))], []))
+    }
+    ui_core.root.set_view(mut rr, ui_core.vnode.col([W(800.0f32), H(600.0f32)], take kids))
+    let one = protocol.build_frame(mut host, mut rr, bg, true, false)
+    assert(one.instance_count > 20 && list.len(one.instances_le) == 128)
+    Ok(())
+}

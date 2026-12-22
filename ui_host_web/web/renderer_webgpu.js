@@ -22,17 +22,7 @@ export async function createWebGpuRenderer(canvas, shaderBaseUrl) {
     throw new Error('No WebGPU adapter found');
   }
   const device = await adapter.requestDevice();
-  const context = canvas.getContext('webgpu');
-  if (!context) {
-    throw new Error('Failed to create webgpu canvas context');
-  }
   const format = navigator.gpu.getPreferredCanvasFormat();
-  context.configure({
-    device,
-    format,
-    alphaMode: 'opaque',
-    usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_DST,
-  });
 
   const [uberCode, postCode] = await Promise.all([
     fetch(`${shaderBaseUrl}/uber.wgsl`).then((r) => {
@@ -44,6 +34,18 @@ export async function createWebGpuRenderer(canvas, shaderBaseUrl) {
       return r.text();
     }),
   ]);
+
+  // Last of what can fail: a canvas that has given out a WebGPU context gives out no WebGL2 one.
+  const context = canvas.getContext('webgpu');
+  if (!context) {
+    throw new Error('Failed to create webgpu canvas context');
+  }
+  context.configure({
+    device,
+    format,
+    alphaMode: 'opaque',
+    usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_DST,
+  });
 
   const uberMod = device.createShaderModule({ label: 'hirsel-uber', code: uberCode });
   const postMod = device.createShaderModule({ label: 'hirsel-post', code: postCode });
@@ -121,11 +123,11 @@ export async function createWebGpuRenderer(canvas, shaderBaseUrl) {
     usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
   });
 
-  let instBuf = device.createBuffer({ size: 256, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
-  let outlineBuf = device.createBuffer({ size: 64, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC });
-  let imageBuf = device.createBuffer({ size: 64, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC });
-  let outlineMirror = new Uint8Array(0);
-  let imageMirror = new Uint8Array(0);
+  const createStorage = (size) =>
+    device.createBuffer({ size, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+  let instBuf = createStorage(256);
+  let outlineBuf = createStorage(64);
+  let imageBuf = createStorage(64);
   let bgOpaque = null;
   let bgBlend = null;
 
@@ -181,15 +183,27 @@ export async function createWebGpuRenderer(canvas, shaderBaseUrl) {
     }
   }
 
-  function ensureStorageBuf(cur, byteLength) {
-    const need = align16(byteLength);
-    if (cur.size >= need) return { buf: cur, resized: false };
+  // Writes what changed in a region of the scene, or all of it into a larger buffer.
+  function sync(cur, region) {
+    const changes = region.take();
+    const need = align16(region.length * 4);
+    if (cur.size >= need) {
+      for (const [start, end] of changes) {
+        device.queue.writeBuffer(cur, start * 4, region.words, start, end - start);
+      }
+      return cur;
+    }
     cur.destroy();
-    const grown = align16(Math.max(need, cur.size * 2));
-    return {
-      buf: device.createBuffer({ size: grown, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST }),
-      resized: true,
-    };
+    const grown = createStorage(align16(Math.max(need, cur.size * 2)));
+    device.queue.writeBuffer(grown, 0, region.words, 0, region.length);
+    return grown;
+  }
+
+  function syncScene(scene) {
+    const next = [sync(instBuf, scene.instances), sync(outlineBuf, scene.outlines), sync(imageBuf, scene.images)];
+    if (next[0] === instBuf && next[1] === outlineBuf && next[2] === imageBuf) return;
+    [instBuf, outlineBuf, imageBuf] = next;
+    rebuildUberBindGroups();
   }
 
   const globalsScratch = new ArrayBuffer(32);
@@ -199,62 +213,15 @@ export async function createWebGpuRenderer(canvas, shaderBaseUrl) {
   const postF32 = new Float32Array(postScratch);
   const postU32 = new Uint32Array(postScratch);
 
-  function patchShadow(shadow, byteOff, bytes) {
-    const end = byteOff + bytes.byteLength;
-    if (end <= shadow.byteLength) {
-      shadow.set(bytes, byteOff);
-      return shadow;
-    }
-    const next = new Uint8Array(Math.max(end, shadow.byteLength * 2));
-    if (shadow.byteLength > 0) next.set(shadow, 0);
-    next.set(bytes, byteOff);
-    return next;
-  }
-
   return {
     backend: 'WebGPU',
+    lost: device.lost,
 
-    uploadOutlines(bytes, offsetWords = 0) {
-      if (!bytes || bytes.byteLength === 0) return;
-      const byteOff = (offsetWords >>> 0) * 4;
-      outlineMirror = patchShadow(outlineMirror, byteOff, bytes);
-      const totalNeed = byteOff + bytes.byteLength;
-      const res = ensureStorageBuf(outlineBuf, totalNeed);
-      outlineBuf = res.buf;
-      if (res.resized) {
-        device.queue.writeBuffer(outlineBuf, 0, outlineMirror.buffer, 0, totalNeed);
-        rebuildUberBindGroups();
-      } else {
-        device.queue.writeBuffer(outlineBuf, byteOff, bytes.buffer, bytes.byteOffset, bytes.byteLength);
-      }
-    },
-
-    uploadImages(bytes, offsetWords = 0) {
-      if (!bytes || bytes.byteLength === 0) return;
-      const byteOff = (offsetWords >>> 0) * 4;
-      imageMirror = patchShadow(imageMirror, byteOff, bytes);
-      const totalNeed = byteOff + bytes.byteLength;
-      const res = ensureStorageBuf(imageBuf, totalNeed);
-      imageBuf = res.buf;
-      if (res.resized) {
-        device.queue.writeBuffer(imageBuf, 0, imageMirror.buffer, 0, totalNeed);
-        rebuildUberBindGroups();
-      } else {
-        device.queue.writeBuffer(imageBuf, byteOff, bytes.buffer, bytes.byteOffset, bytes.byteLength);
-      }
-    },
-
-    render(frame, physW, physH) {
+    render(scene, physW, physH) {
       ensureTargets(physW, physH);
-
-      const instBytes = frame.instances_le;
-      const count = frame.instance_count >>> 0;
-      if (count > 0 && instBytes.byteLength > 0) {
-        const res = ensureStorageBuf(instBuf, instBytes.byteLength);
-        instBuf = res.buf;
-        device.queue.writeBuffer(instBuf, 0, instBytes.buffer, instBytes.byteOffset, instBytes.byteLength);
-        if (res.resized) rebuildUberBindGroups();
-      }
+      syncScene(scene);
+      const frame = scene.view;
+      const count = scene.count;
 
       const depthScale = 0.9 / Math.max(count + 2, 16);
       globalsF32[0] = frame.width;
@@ -266,12 +233,8 @@ export async function createWebGpuRenderer(canvas, shaderBaseUrl) {
       globalsU32[4] = 0;
       device.queue.writeBuffer(globalsBlendBuf, 0, globalsScratch);
 
-      const words = count > 0
-        ? new Uint32Array(instBytes.buffer, instBytes.byteOffset, instBytes.byteLength >> 2)
-        : null;
-      const fwords = count > 0
-        ? new Float32Array(instBytes.buffer, instBytes.byteOffset, instBytes.byteLength >> 2)
-        : null;
+      const words = scene.instances.words;
+      const fwords = new Float32Array(words.buffer);
 
       const encoder = device.createCommandEncoder();
       const targetStack = [{ tex: mainTex, clear: true, opacity: 1.0 }];
@@ -309,7 +272,7 @@ export async function createWebGpuRenderer(canvas, shaderBaseUrl) {
         active.clear = false;
 
         const clearColor = isMain
-          ? { r: frame.bg_r, g: frame.bg_g, b: frame.bg_b, a: 1.0 }
+          ? { r: frame.bg[0], g: frame.bg[1], b: frame.bg[2], a: 1.0 }
           : { r: 0, g: 0, b: 0, a: 0 };
 
         const pass = encoder.beginRenderPass({

@@ -52,6 +52,8 @@ const WAKE_NOTIFY: u32 = 0
 
 const WAKE_ACCESS: u32 = 1
 
+const WAKE_LOOK: u32 = 2
+
 // How much is read from the session bus at a time.
 const BUS_CHUNK: u64 = 8192
 
@@ -78,6 +80,7 @@ pub opaque resource type LinuxWindow {
     io_buf: Bytes,
     // The last frame did not reach the compositor.
     unshown: bool,
+    focused: bool,
     chrome: ui_core.window.WindowChrome,
     should_close: bool,
     // The session bus socket and the notification client that talks over it; the socket is
@@ -86,9 +89,12 @@ pub opaque resource type LinuxWindow {
     note: notify.Session,
     bus_buf: Bytes,
     access: Access,
+    look_bus: foreign.Ptr[LinuxBusHandle],
+    look: settings.Session,
 } drop(w) {
     gpu_native.destroy(w.gpu_cap, take w.gpu)
     win_native.bus_close(w.win_cap, take w.bus)
+    win_native.bus_close(w.win_cap, take w.look_bus)
     win_native.close(w.win_cap, take w.win)
 }
 
@@ -164,6 +170,18 @@ pub fn open_window(
         win_native.close(win_cap, take win)
         return Error(WindowOpenFailed)
     }
+    let Some(look_bus) = win_native.bus_open(win_cap) else {
+        gpu_native.destroy(gpu_cap, take gpu)
+        win_native.bus_close(win_cap, take bus)
+        win_native.close(win_cap, take win)
+        return Error(WindowOpenFailed)
+    }
+    let mut look = settings.start()
+    if win_native.bus_connect(win_cap, look_bus, string.as_bytes(bus_path(sandboxed))) == 1 {
+        win_native.set_wake_source(win_cap, win, WAKE_LOOK, win_native.bus_fd(win_cap, look_bus))
+    } else {
+        settings.fail(mut look)
+    }
     win_native.set_wake_source(win_cap, win, WAKE_ACCESS, access_fd(access))
     let mut bus_buf: Bytes = list.with_capacity(BUS_CHUNK)
     list.fill(mut bus_buf, BUS_CHUNK, 0u8)
@@ -189,18 +207,49 @@ pub fn open_window(
         sublayer_buf: take sublayer_buf,
         io_buf: take io_buf,
         unshown: false,
+        focused: true,
         chrome: ui_core.window.chrome_default(),
         should_close: false,
         bus: take bus,
         note: notify.new(title, "", sandboxed),
         bus_buf: take bus_buf,
         access: take access,
+        look_bus: take look_bus,
+        look: take look,
     ) {
         Ok(take w) => Ok(take w),
         Error(
-            (_, (wc, gc, take wh, take gh, _, _, _, _, _, _, _, _, _, _, _, _, take bh, _, _, _)),
+            (
+                _,
+                (
+                    wc,
+                    gc,
+                    take wh,
+                    take gh,
+                    _,
+                    _,
+                    _,
+                    _,
+                    _,
+                    _,
+                    _,
+                    _,
+                    _,
+                    _,
+                    _,
+                    _,
+                    _,
+                    take bh,
+                    _,
+                    _,
+                    _,
+                    take lh,
+                    _,
+                ),
+            ),
         ) => {
             gpu_native.destroy(gc, take gh)
+            win_native.bus_close(wc, take lh)
             win_native.bus_close(wc, take bh)
             win_native.close(wc, take wh)
             Error(WindowOpenFailed)
@@ -586,6 +635,67 @@ fn notify_deliver[Msg](mut w: LinuxWindow, mut rr: ui_core.root.RenderRoot[Msg])
     any
 }
 
+// Hears what the person set for the whole desktop, once at first and then on every change.
+fn look_deliver[Msg](mut w: LinuxWindow, mut rr: ui_core.root.RenderRoot[Msg]) -> bool waits {
+    if settings.phase(w.look) == Dead {
+        return false
+    }
+    look_flush(mut w)
+    while settings.phase(w.look) != Dead {
+        let got = win_native.bus_recv(w.win_cap, w.look_bus, mut w.bus_buf)
+        if got < 0 {
+            settings.fail(mut w.look)
+        } else if got == 0 {
+            break
+        } else {
+            settings.feed(mut w.look, w.bus_buf, int.widen(int.unsigned_abs(got)))
+        }
+    }
+    if settings.phase(w.look) == Dead {
+        win_native.set_wake_source(w.win_cap, w.win, WAKE_LOOK, -1)
+    }
+    if !settings.take_changed(mut w.look) {
+        return false
+    }
+    ui_core.root.set_reduce_motion(mut rr, settings.reduce_motion(w.look))
+    ui_core.root.handle_desktop_event(mut rr, SettingsChanged)
+    true
+}
+
+fn look_flush(mut w: LinuxWindow) waits {
+    let pending = settings.pending_out(w.look)
+    if list.len(pending) == 0 {
+        return
+    }
+    let wrote = win_native.bus_send(w.win_cap, w.look_bus, pending)
+    if wrote < 0 {
+        settings.fail(mut w.look)
+    } else {
+        settings.sent(mut w.look, int.widen(int.unsigned_abs(wrote)))
+    }
+}
+
+// What the desktop says now. Query again on SigDesktop(SettingsChanged): the first answer of the
+// portal comes that way too. The root follows `reduce_motion` by itself.
+pub fn system_settings(w: LinuxWindow) -> ui_core.desktop.Settings {
+    let look = settings.look(w.look)
+    ui_core.desktop.Settings(
+        dark: look.dark,
+        accent: match look.accent {
+            Some(c) => c,
+            None => ui_core.geom.hex(0x3584E4),
+        },
+        increase_contrast: look.increase_contrast,
+        reduce_motion: settings.reduce_motion(w.look),
+        reduce_transparency: false,
+        differentiate_without_color: false,
+        voice_over: atspi.phase(w.access.session) == Ready,
+        app_active: w.focused,
+        app_hidden: false,
+        locale: string.new(),
+    )
+}
+
 // Applies platform signals (clipboard, IME, cursor, title, window drag) emitted by `RenderRoot`.
 pub fn handle_host_signal[Msg](
     mut w: LinuxWindow,
@@ -773,7 +883,8 @@ pub fn pump_into_root[Msg: plain](
             ui_core.root.handle_ime_event(mut rr, ImeCommit(text: take committed))
             needs_redraw = true
         } else if kind == EV_FOCUS {
-            ui_core.root.handle_window_focus(mut rr, a0 != 0)
+            w.focused = a0 != 0
+            ui_core.root.handle_window_focus(mut rr, w.focused)
             needs_redraw = true
         } else if kind == EV_WINDOW_STATE {
             w
@@ -790,6 +901,9 @@ pub fn pump_into_root[Msg: plain](
     }
     // The buses are read on every pass: EV_WAKE_SOURCE only ends the wait for them.
     if notify_deliver(mut w, mut rr) {
+        needs_redraw = true
+    }
+    if look_deliver(mut w, mut rr) {
         needs_redraw = true
     }
     let was = access_fd(w.access)

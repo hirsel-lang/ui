@@ -55,7 +55,10 @@ pub type WebFrame: codec {
     bg_r: f32,
     bg_g: f32,
     bg_b: f32,
+    // The instances that differ from the last frame: `(first, count)` pairs, and their records one
+    // run after another.
     instance_count: u32,
+    instance_runs_le: Bytes,
     instances_le: Bytes,
     outlines_dirty: bool,
     outlines_offset_words: u32,
@@ -90,6 +93,7 @@ pub type WebHostState {
     width: f32,
     height: f32,
     scale: f32,
+    sent_instances: List[u32],
     uploaded_outline_gen: u64,
     uploaded_outline_words: u64,
     uploaded_image_words: u64,
@@ -129,6 +133,7 @@ pub fn host_new(width: f32, height: f32, scale: f32, take title: String) -> WebH
         width: w,
         height: h,
         scale: sc,
+        sent_instances: list.new(),
         uploaded_outline_gen: 0u64,
         uploaded_outline_words: 0u64,
         uploaded_image_words: 0u64,
@@ -359,6 +364,54 @@ pub fn handle_host_signal[Msg](
     }
 }
 
+// The runs of records in `words` that differ from `sent`, which becomes a copy of `words`.
+fn pack_changed_instances(
+    mut sent: List[u32],
+    words: List[u32],
+    mut runs: Bytes,
+    mut records: Bytes,
+) {
+    let size = ui_core.scene.INSTANCE_WORDS
+    let n = list.len(words)
+    while list.len(sent) > n {
+        let _ = list.pop(mut sent)
+    }
+    let mut first: u64 = 0
+    let mut at: u64 = 0
+    while at < n {
+        let known = at < list.len(sent)
+        let mut same = known
+        for i in at .. at + size {
+            if !known {
+                list.push(mut sent, words[i])
+            } else if sent[i] != words[i] {
+                sent[i] = words[i]
+                same = false
+            }
+        }
+        if same {
+            put_run(mut runs, first, at)
+            first = at + size
+        } else {
+            for i in at .. at + size {
+                list.put_word_le(mut records, words[i])
+            }
+        }
+        at += size
+    }
+    put_run(mut runs, first, n)
+}
+
+fn put_run(mut runs: Bytes, start: u64, end: u64) {
+    if end > start {
+        let size = ui_core.scene.INSTANCE_WORDS
+        let first: u32 = int.narrow(start / size)
+        let count: u32 = int.narrow((end - start) / size)
+        list.put_word_le(mut runs, first)
+        list.put_word_le(mut runs, count)
+    }
+}
+
 pub fn build_frame[Msg](
     mut host: WebHostState,
     mut rr: ui_core.root.RenderRoot[Msg],
@@ -366,6 +419,7 @@ pub fn build_frame[Msg](
     rendered: bool,
     wants_frames: bool,
 ) -> WebFrame {
+    let mut instance_runs_le: Bytes = list.new()
     let mut instances_le: Bytes = list.new()
     let mut instance_count: u32 = 0
     let mut outlines_dirty = false
@@ -385,7 +439,12 @@ pub fn build_frame[Msg](
         let _ = ui_core.root.sync_a11y(mut rr)
 
         instance_count = ui_core.scene.scene_instance_count(rr.scene)
-        instances_le = pack_u32_le(rr.scene.words)
+        pack_changed_instances(
+            mut host.sent_instances,
+            rr.scene.words,
+            mut instance_runs_le,
+            mut instances_le,
+        )
 
         let gen = rr.fonts.outlines.generation
         let out_words = list.len(rr.fonts.outlines.texels)
@@ -445,6 +504,7 @@ pub fn build_frame[Msg](
         bg_g: bg.g,
         bg_b: bg.b,
         instance_count: instance_count,
+        instance_runs_le: take instance_runs_le,
         instances_le: take instances_le,
         outlines_dirty: outlines_dirty,
         outlines_offset_words: outlines_offset_words,

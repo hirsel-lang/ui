@@ -424,7 +424,7 @@ enum {
 #define CLIP_MAX 65536u
 #define IME_BUF_MAX 4096u
 
-#define EXTRA_FDS 2u
+#define EXTRA_FDS 3u
 
 typedef struct {
     uint32_t layer_id;

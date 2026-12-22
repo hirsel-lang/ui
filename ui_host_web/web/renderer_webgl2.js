@@ -648,25 +648,36 @@ function createDataTex(gl, unit) {
   return tex;
 }
 
-function uploadRgba32ui(gl, tex, unit, bytes) {
-  const words = new Uint32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength >> 2);
-  const texels = Math.max(1, Math.ceil(words.length / 4));
-  const h = Math.max(1, Math.ceil(texels / TEX_W));
-  const padded = new Uint32Array(TEX_W * h * 4);
-  padded.set(words);
-  gl.activeTexture(gl.TEXTURE0 + unit);
-  gl.bindTexture(gl.TEXTURE_2D, tex);
-  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32UI, TEX_W, h, 0, gl.RGBA_INTEGER, gl.UNSIGNED_INT, padded);
-}
-
-function uploadR32ui(gl, tex, unit, bytes) {
-  const words = new Uint32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength >> 2);
-  const h = Math.max(1, Math.ceil(Math.max(1, words.length) / TEX_W));
-  const padded = new Uint32Array(TEX_W * h);
-  padded.set(words);
-  gl.activeTexture(gl.TEXTURE0 + unit);
-  gl.bindTexture(gl.TEXTURE_2D, tex);
-  gl.texImage2D(gl.TEXTURE_2D, 0, gl.R32UI, TEX_W, h, 0, gl.RED_INTEGER, gl.UNSIGNED_INT, padded);
+// A texture holding a region of the scene, `texelWords` words to a texel.
+function createDataStore(gl, unit, texelWords) {
+  const tex = createDataTex(gl, unit);
+  const [internal, format] = texelWords === 4 ? [gl.RGBA32UI, gl.RGBA_INTEGER] : [gl.R32UI, gl.RED_INTEGER];
+  const rowWords = TEX_W * texelWords;
+  let rows = 0;
+  return {
+    // Uploads the rows that changed, or all of them into a taller texture.
+    sync(region) {
+      const changes = region.take();
+      gl.activeTexture(gl.TEXTURE0 + unit);
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      const have = region.words.length / rowWords;
+      if (rows < have) {
+        rows = have;
+        gl.texImage2D(gl.TEXTURE_2D, 0, internal, TEX_W, rows, 0, format, gl.UNSIGNED_INT, region.words);
+        return;
+      }
+      let sent = 0;
+      for (const [start, end] of changes) {
+        const first = Math.max(sent, Math.floor(start / rowWords));
+        const past = Math.ceil(end / rowWords);
+        if (past <= first) continue;
+        gl.texSubImage2D(
+          gl.TEXTURE_2D, 0, 0, first, TEX_W, past - first, format, gl.UNSIGNED_INT, region.words, first * rowWords,
+        );
+        sent = past;
+      }
+    },
+  };
 }
 
 function link(gl, vsSrc, fsSrc) {
@@ -691,12 +702,9 @@ export function createWebGl2Renderer(canvas) {
   const vao = gl.createVertexArray();
   gl.bindVertexArray(vao);
 
-  const instTex = createDataTex(gl, 0);
-  const outlineTex = createDataTex(gl, 1);
-  const imageTex = createDataTex(gl, 2);
-  uploadRgba32ui(gl, instTex, 0, new Uint8Array(16));
-  uploadRgba32ui(gl, outlineTex, 1, new Uint8Array(16));
-  uploadR32ui(gl, imageTex, 2, new Uint8Array(4));
+  const instances = createDataStore(gl, 0, 4);
+  const outlines = createDataStore(gl, 1, 4);
+  const images = createDataStore(gl, 2, 1);
 
   const uViewport = gl.getUniformLocation(prog, 'u_viewport');
   const uDepthScale = gl.getUniformLocation(prog, 'u_depth_scale');
@@ -775,52 +783,24 @@ export function createWebGl2Renderer(canvas) {
     for (let i = 0; i < MAX_LAYERS; i++) layerTargets.push(createTarget());
   }
 
-  let outlineWords = new Uint32Array(0);
-  let imageWords = new Uint32Array(0);
-
-  function patchWords(cur, offsetWords, bytes) {
-    const incoming = new Uint32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength >> 2);
-    const end = (offsetWords >>> 0) + incoming.length;
-    if (end <= cur.length) {
-      cur.set(incoming, offsetWords >>> 0);
-      return cur;
-    }
-    const next = new Uint32Array(Math.max(end, cur.length * 2));
-    if (cur.length > 0) next.set(cur, 0);
-    next.set(incoming, offsetWords >>> 0);
-    return next;
-  }
-
   return {
     backend: 'WebGL2',
 
-    uploadOutlines(bytes, offsetWords = 0) {
-      if (!bytes || bytes.byteLength === 0) return;
-      outlineWords = patchWords(outlineWords, offsetWords, bytes);
-      const view = new Uint8Array(outlineWords.buffer, 0, ((offsetWords >>> 0) + (bytes.byteLength >> 2)) * 4);
-      uploadRgba32ui(gl, outlineTex, 1, view);
-    },
-
-    uploadImages(bytes, offsetWords = 0) {
-      if (!bytes || bytes.byteLength === 0) return;
-      imageWords = patchWords(imageWords, offsetWords, bytes);
-      const view = new Uint8Array(imageWords.buffer, 0, ((offsetWords >>> 0) + (bytes.byteLength >> 2)) * 4);
-      uploadR32ui(gl, imageTex, 2, view);
-    },
-
-    render(frame, physW, physH) {
+    render(scene, physW, physH) {
+      const frame = scene.view;
       ensureTargets(physW, physH);
+      instances.sync(scene.instances);
+      outlines.sync(scene.outlines);
+      images.sync(scene.images);
       gl.viewport(0, 0, texW, texH);
       gl.bindFramebuffer(gl.FRAMEBUFFER, mainTarget.fbo);
-      gl.clearColor(frame.bg_r, frame.bg_g, frame.bg_b, 1.0);
+      gl.clearColor(frame.bg[0], frame.bg[1], frame.bg[2], 1.0);
       gl.clear(gl.COLOR_BUFFER_BIT);
 
-      const count = frame.instance_count >>> 0;
+      const count = scene.count;
       if (count > 0) {
-        uploadRgba32ui(gl, instTex, 0, frame.instances_le);
-        const bytes = frame.instances_le;
-        const words = new Uint32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength >> 2);
-        const fwords = new Float32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength >> 2);
+        const words = scene.instances.words;
+        const fwords = new Float32Array(words.buffer);
         const depthScale = 0.9 / Math.max(count + 2, 16);
 
         // The target being drawn into is the top of the stack; a layer begins cleared.

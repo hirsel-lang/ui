@@ -1,0 +1,216 @@
+// The desktop's appearance on Linux: what the XDG Settings portal says about colour scheme,
+// contrast, accent and movement, and what it says later when the person changes one.
+//
+// Like `notify.Session`, a `Session` is the whole client as a state machine over bytes, and
+// `host` owns the socket. With no portal everything keeps its default.
+
+const PORTAL_NAME: String = "org.freedesktop.portal.Desktop"
+
+const PORTAL_PATH: String = "/org/freedesktop/portal/desktop"
+
+const IFACE: String = "org.freedesktop.portal.Settings"
+
+const APPEARANCE: String = "org.freedesktop.appearance"
+
+// GNOME had a switch for animations before the portal had a key for reduced motion.
+const GNOME: String = "org.gnome.desktop.interface"
+
+const HELLO: u32 = 1
+
+const READ_ALL: u32 = 3
+
+pub type Phase: key = Authenticating | Reading | Ready | Dead
+
+pub type Look {
+    dark: bool,
+    increase_contrast: bool,
+    accent: Option[ui_core.geom.Color],
+    reduced_motion: bool,
+    animations: bool,
+}
+
+pub type Session {
+    phase: Phase,
+    out: Bytes,
+    inbuf: Bytes,
+    look: Look,
+    changed: bool,
+}
+
+// The socket is connected: authenticate, say hello, listen for changes, then read what is set.
+pub fn start() -> Session {
+    let mut out = dbus.auth_request()
+    list.append(
+        mut out,
+        dbus.call(HELLO, dbus.BUS_NAME, dbus.BUS_PATH, dbus.BUS_NAME, "Hello", "", list.new()),
+    )
+    let mut rule: Bytes = list.new()
+    dbus.put_str(
+        mut rule,
+        "type='signal',sender='org.freedesktop.portal.Desktop',interface='org.freedesktop.portal.Settings',member='SettingChanged',path='/org/freedesktop/portal/desktop'",
+    )
+    list.append(
+        mut out,
+        dbus.call(2, dbus.BUS_NAME, dbus.BUS_PATH, dbus.BUS_NAME, "AddMatch", "s", rule),
+    )
+    let mut spaces: Bytes = list.new()
+    let names = dbus.begin_array(mut spaces, 4)
+    dbus.put_str(mut spaces, APPEARANCE)
+    dbus.put_str(mut spaces, GNOME)
+    dbus.end_array(mut spaces, names)
+    list.append(
+        mut out,
+        dbus.call(READ_ALL, PORTAL_NAME, PORTAL_PATH, IFACE, "ReadAll", "as", spaces),
+    )
+    Session(
+        phase: Authenticating,
+        out: take out,
+        inbuf: list.new(),
+        look: Look(
+            dark: false,
+            increase_contrast: false,
+            accent: None,
+            reduced_motion: false,
+            animations: true,
+        ),
+        changed: false,
+    )
+}
+
+pub fn phase(s: Session) -> Phase noalloc {
+    s.phase
+}
+
+pub fn look(s: Session) -> Look noalloc {
+    s.look
+}
+
+pub fn reduce_motion(s: Session) -> bool noalloc {
+    s.look.reduced_motion || !s.look.animations
+}
+
+// Whether anything was heard since the last call.
+pub fn take_changed(mut s: Session) -> bool noalloc {
+    replace(mut s.changed, false)
+}
+
+// There is no bus, or the connection ended. What was heard stays.
+pub fn fail(mut s: Session) {
+    s.phase = Dead
+    s.out = list.new()
+    s.inbuf = list.new()
+}
+
+pub fn pending_out(s: Session) -> Bytes {
+    let mut dup: Bytes = list.with_capacity(list.len(s.out))
+    for c in s.out {
+        list.push(mut dup, c)
+    }
+    dup
+}
+
+pub fn sent(mut s: Session, n: u64) {
+    dbus.drop_front(mut s.out, n)
+}
+
+// Reads the variant at the reader as the value of a setting, or passes over it.
+fn hear(mut s: Session, space: String, key: String, buf: Bytes, mut r: dbus.Reader) {
+    let sig = dbus.get_sig(buf, mut r)
+    if space == APPEARANCE && sig == "u" {
+        let v = dbus.get_u32(buf, mut r)
+        if key == "color-scheme" {
+            s.look.dark = v == 1
+        } else if key == "contrast" {
+            s.look.increase_contrast = v == 1
+        } else if key == "reduced-motion" {
+            s.look.reduced_motion = v == 1
+        }
+    } else if space == APPEARANCE && key == "accent-color" && sig == "(ddd)" {
+        dbus.align_reader(buf, mut r, 8)
+        let red = dbus.get_f64(buf, mut r)
+        let green = dbus.get_f64(buf, mut r)
+        let blue = dbus.get_f64(buf, mut r)
+        // Values outside 0 to 1 mean that no accent is set.
+        s.look.accent = if unit(red) && unit(green) && unit(blue) {
+            Some(ui_core.geom.Color(
+                r: float.narrow(red),
+                g: float.narrow(green),
+                b: float.narrow(blue),
+                a: 1.0,
+            ))
+        } else {
+            None
+        }
+    } else if space == GNOME && key == "enable-animations" && sig == "b" {
+        s.look.animations = dbus.get_u32(buf, mut r) != 0
+    } else {
+        dbus.skip(buf, mut r, sig)
+    }
+    s.changed = true
+}
+
+fn unit(v: f64) -> bool noalloc {
+    float.ge(v, 0.0) && float.le(v, 1.0)
+}
+
+// The answer to `ReadAll`: an `a{sa{sv}}`.
+fn hear_all(mut s: Session, buf: Bytes) {
+    let mut r = dbus.reader()
+    let spaces_end = dbus.enter_dict(buf, mut r)
+    while r.ok && r.at < spaces_end {
+        dbus.align_reader(buf, mut r, 8)
+        let space = dbus.get_str(buf, mut r)
+        let keys_end = dbus.enter_dict(buf, mut r)
+        while r.ok && r.at < keys_end {
+            dbus.align_reader(buf, mut r, 8)
+            let key = dbus.get_str(buf, mut r)
+            hear(mut s, space, key, buf, mut r)
+        }
+    }
+}
+
+// Takes `n` bytes the bus sent and acts on every whole line and message among them.
+pub fn feed(mut s: Session, data: Bytes, n: u64) {
+    for i in 0 .. n {
+        list.push(mut s.inbuf, data[i])
+    }
+    if s.phase == Authenticating {
+        match dbus.auth_step(mut s.inbuf) {
+            AuthWait => return,
+            AuthRejected => {
+                fail(mut s)
+                return
+            },
+            AuthOk => {
+                s.phase = Reading
+            },
+        }
+    }
+    while s.phase != Dead {
+        let mut bad = false
+        let got = dbus.take_message(mut s.inbuf, mut bad)
+        if bad {
+            fail(mut s)
+            return
+        }
+        let Some(m) = got else {
+            return
+        }
+        if m.kind == dbus.KIND_ERROR && (m.reply_serial == HELLO || m.reply_serial == READ_ALL) {
+            fail(mut s)
+        } else if m.kind == dbus.KIND_RETURN && m.reply_serial == READ_ALL {
+            s.phase = Ready
+            if m.sig == "a{sa{sv}}" {
+                hear_all(mut s, m.body)
+            }
+        } else if m.kind == dbus.KIND_SIGNAL
+            && m.iface == IFACE
+            && m.member == "SettingChanged"
+            && m.sig == "ssv" {
+            let mut r = dbus.reader()
+            let space = dbus.get_str(m.body, mut r)
+            let key = dbus.get_str(m.body, mut r)
+            hear(mut s, space, key, m.body, mut r)
+        }
+    }
+}
