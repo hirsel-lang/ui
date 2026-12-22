@@ -59,7 +59,17 @@ fi
 
 macos_check "Locked dependencies" "$HIRSEL" fetch . --locked
 macos_check "Darwin archives" tools/ci/verify-darwin.sh
-macos_check "Workspace tests" "$HIRSEL" test --workspace . --frozen -j 2
+# A package without an archive for this system stops a --workspace run before its first test.
+workspace_tests() {
+    local member
+    for member in $(grep -oE '"[a-z_]+(/[a-z_]+)*"' hirsel.hdata | tr -d '"'); do
+        if grep -q ui_host_linux "$member/hirsel.hdata"; then continue; fi
+        if ! grep -rq '^@test' "$member" --include='*.hirsel'; then continue; fi
+        "$HIRSEL" test "$member" --all --frozen -j 2 --grant Fs --grant Tasks --grant Clock --grant Random \
+            --grant 'Net=Listen 127.0.0.1/32 0-65535;Connect 127.0.0.1/32 1-65535' || return
+    done
+}
+macos_check "Workspace tests" workspace_tests
 macos_check "Native services" ui_host_darwin/native/test-services.sh
 macos_check "Fonts and emoji" ui_host_darwin/native/test-text.sh
 macos_check "Pointer build" ui_host_darwin/native/test-pointer.sh --build-only

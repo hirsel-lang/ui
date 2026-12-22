@@ -29,9 +29,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y clang llvm lld zstd libwayland-dev libxkbcommon-dev libvulkan-dev mesa-vulkan-drivers vulkan-validationlayers vulkan-tools fonts-liberation fonts-noto-mono
 
-      - uses: hirsel-lang/.github/.github/actions/setup-hirsel-direct@92df2e6c97a36c79b483ebb8fa65a60a5d415e88
+      - uses: hirsel-lang/.github/.github/actions/setup-hirsel-direct@6d83b7a7dbb9be21b854dff34d4b590eaa65dfba
       - id: store
-        uses: hirsel-lang/.github/.github/actions/hirsel-package-store@92df2e6c97a36c79b483ebb8fa65a60a5d415e88
+        uses: hirsel-lang/.github/.github/actions/hirsel-package-store@6d83b7a7dbb9be21b854dff34d4b590eaa65dfba
       - name: Select the installed Hirsel executable
         env:
           PACKAGE_STORE: ${{ steps.store.outputs.path }}
@@ -62,10 +62,20 @@ jobs:
           ./ui_host_linux/native/build.sh
           hirsel check ui_host_linux --frozen --package-store "$PACKAGE_STORE"
 
-      - name: Run workspace tests (fresh + cached reuse check)
+      # A package without an archive for this system stops a --workspace run before its first test.
+      - name: Run the tests of every package that builds on Linux (fresh + cached reuse check)
         run: |
-          hirsel test --workspace . --all --frozen --package-store "$PACKAGE_STORE" --grant Fs --grant Tasks
-          hirsel test --workspace . --all --frozen --package-store "$PACKAGE_STORE" --grant Fs --grant Tasks
+          members=$(grep -oE '"[a-z_]+(/[a-z_]+)*"' hirsel.hdata | tr -d '"')
+          for run in fresh cached; do
+            echo "== $run"
+            for member in $members; do
+              if grep -qE 'ui_(host|login|apple)_darwin' "$member/hirsel.hdata"; then continue; fi
+              if ! grep -rq '^@test' "$member" --include='*.hirsel'; then continue; fi
+              hirsel test "$member" --all --frozen --package-store "$PACKAGE_STORE" \
+                --grant Fs --grant Tasks --grant Clock --grant Random \
+                --grant 'Net=Listen 127.0.0.1/32 0-65535;Connect 127.0.0.1/32 1-65535'
+            done
+          done
 
       - name: Check the frame recorder, Vulkan frame lifetime and loss recovery under validation
         run: |
@@ -127,9 +137,9 @@ jobs:
     permissions:
       contents: read
     env:
-      # v0.5.2-pre publishes Linux binaries. Build the matching macOS
-      # compiler, standalone runtime and Darwin kit from the release commit.
-      HIRSEL_COMMIT: 6649bdd77d222d09036284ebf148b7aa8a4bd7ba
+      # The compiler seed CI uses on Linux, built for Apple Silicon.
+      HIRSEL_SEED: bootstrap-680eae57
+      HIRSEL_SEED_SHA256: b70d2e3fff16e9e34e195b4de69dda7c8218b9510ac1d591574c84e72fd8f021
     steps:
       - name: Check out Hirsel UI
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -139,37 +149,14 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: "3.13"
-      - name: Restore the pinned compiler
-        id: compiler
-        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
-        with:
-          path: ${{ runner.temp }}/hirsel
-          key: macos-26-arm64-hirsel-v1-${{ env.HIRSEL_COMMIT }}
-      - name: Check out the compiler source
-        if: steps.compiler.outputs.cache-hit != 'true'
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          repository: hirsel-lang/hirsel
-          ref: ${{ env.HIRSEL_COMMIT }}
-          path: compiler
-          persist-credentials: false
-      - name: Build the packaged Apple Silicon compiler
-        if: steps.compiler.outputs.cache-hit != 'true'
-        working-directory: compiler
-        env:
-          CARGO_BUILD_JOBS: "2"
+      - name: Install the pinned compiler
         run: |
-          test "$(git rev-parse HEAD)" = "$HIRSEL_COMMIT"
-          rustup toolchain install --no-self-update
-          tools/install-cargo-toolchain.sh --prefix "$RUNNER_TEMP/hirsel"
-      # The compiler builds independently of the UI checkout. Keep a successful
-      # build even if a subsequent UI check fails.
-      - name: Save the pinned compiler
-        if: steps.compiler.outputs.cache-hit != 'true'
-        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
-        with:
-          path: ${{ runner.temp }}/hirsel
-          key: ${{ steps.compiler.outputs.cache-primary-key }}
+          archive=hirsel-seed-aarch64-apple-darwin.tar.gz
+          curl --proto '=https' --tlsv1.2 --retry 2 -fsSL \
+            "https://github.com/hirsel-lang/hirsel/releases/download/$HIRSEL_SEED/$archive" -o "$RUNNER_TEMP/$archive"
+          printf '%s  %s\n' "$HIRSEL_SEED_SHA256" "$RUNNER_TEMP/$archive" | shasum -a 256 --check --strict
+          mkdir "$RUNNER_TEMP/hirsel"
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP/hirsel"
       - name: Verify the macOS host, bundles and reference scenes
         working-directory: ui
         run: |

@@ -59,7 +59,7 @@ HDATA
 cp ui_apple_darwin/tests/consumer.hirsel consumer/main.hirsel
 cat >consumer/hirsel.hdata <<'HDATA'
 pkg_v1.Package(
-    name: "local/apple_test", version: "0.1.0", min_hirsel: "0.5.2", charge: WorkspaceCharge,
+    name: "local/apple_test", version: "0.1.0", min_hirsel: "0.6.0", charge: WorkspaceCharge,
     sources: [("main.hirsel", "main")],
     dependencies: [
         ("ui_core", Path(package: "local/ui_core", major: 0, path: "../ui_core", authority: [])),

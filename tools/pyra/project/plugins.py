@@ -89,7 +89,7 @@ def bindings(slug: str, title: str, plugins: list) -> dict:
     package = f'''pkg_v1.Package(
     name: "local/{slug}",
     version: "0.1.0",
-    min_hirsel: "0.5.2",
+    min_hirsel: "0.6.0",
     charge: WorkspaceCharge,
     sources: [
         ("main.hirsel", "main"),

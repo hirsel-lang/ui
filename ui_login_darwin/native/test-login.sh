@@ -26,7 +26,7 @@ pkg_v1.Workspace(
 HDATA
 cat >"$stage/client/hirsel.hdata" <<'HDATA'
 pkg_v1.Package(
-    name: "local/login_test", version: "0.1.0", min_hirsel: "0.5.2", charge: WorkspaceCharge,
+    name: "local/login_test", version: "0.1.0", min_hirsel: "0.6.0", charge: WorkspaceCharge,
     sources: [("main.hirsel", "main")],
     dependencies: [
         ("mac", Path(package: "local/ui_host_darwin", major: 0, path: "../ui_host_darwin", authority: [Foreign])),

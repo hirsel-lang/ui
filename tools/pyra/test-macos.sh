@@ -19,7 +19,7 @@ mkdir controls
 cp ui_host_darwin/native/control_test.hirsel controls/main.hirsel
 cat >controls/hirsel.hdata <<'HDATA'
 pkg_v1.Package(
-    name: "local/test_controls", version: "0.1.0", min_hirsel: "0.5.2", charge: WorkspaceCharge,
+    name: "local/test_controls", version: "0.1.0", min_hirsel: "0.6.0", charge: WorkspaceCharge,
     sources: [("main.hirsel", "main")],
     dependencies: [
         ("std", Toolchain(package: "std", major: 1, authority: [])),

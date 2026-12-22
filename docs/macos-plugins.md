@@ -4,7 +4,7 @@
 
 ## Build and run
 
-The checked-in archives target Apple Silicon, macOS 26 or later and Hirsel 0.5.2-pre. For the full example, use the packaged Hirsel toolchain. From this checkout run
+The checked-in archives target Apple Silicon and macOS 26 or later. The packages need Hirsel 0.6.0, and the example needs a packaged toolchain with the macOS link recipe, which no 0.6.0 compiler carries yet ([which compiler to use](../README.md#commands)). From this checkout run
 
 ```sh
 mkdir -p target
@@ -26,7 +26,7 @@ In Hirsel Preview, use ⌘O to open a photo, ⇧⌘O to open a movie, ⌘P to pr
 
 Generated projects select the profile through `[macos].plugins`. Hand-written apps can set `native_services = true` in [pyra.toml](../examples/native_darwin/pyra.toml). The [link profile](../tools/pyra/macos-host) links AVFoundation, AVKit, AuthenticationServices, CoreImage, LocalAuthentication, MapKit, PDFKit, QuickLookUI, UniformTypeIdentifiers, UserNotifications and WebKit into the application. Plain `hirsel build` still works for the basic desktop host. Features depending on optional frameworks need the corresponding classes in the process. Check `mac.host.native_services(win)` and each operation’s result. The probe checks classes independently of hardware, permissions and user settings.
 
-The profile copies the packaged compiler and relative link inputs into an isolated location, using copy-on-write where supported. It adds fixed Apple install names as required link operands with empty export lists. It keeps the installed compiler, runtime, native symbol allowlists, archive checks and grants intact. The direct driver removes its temporary profile after building. Pyra installs a private version alongside its pinned launcher. The driver checks the 0.5.2-pre macOS link recipe (schema 5) and refuses an unknown layout. A future toolchain with first-class framework dependencies could replace this step.
+The profile copies the packaged compiler and relative link inputs into an isolated location, using copy-on-write where supported. It adds fixed Apple install names as required link operands with empty export lists. It keeps the installed compiler, runtime, native symbol allowlists, archive checks and grants intact. The direct driver removes its temporary profile after building. Pyra installs a private version alongside its pinned launcher. The driver knows one macOS link recipe, that of 0.5.2-pre (schema 5), and refuses any other layout. A future toolchain with first-class framework dependencies could replace this step.
 
 Pyra assembles and signs the app in a staging directory. A missing resource, unreadable provisioning profile or signing failure during staging leaves the previous bundle in place. Use `--no-register` for tests to skip Launch Services registration.
 

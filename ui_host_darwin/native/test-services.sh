@@ -67,7 +67,7 @@ pkg_v1.Workspace(
 HDATA
 cat >"$stage/probe/hirsel.hdata" <<'HDATA'
 pkg_v1.Package(
-    name: "local/probe", version: "0.1.0", min_hirsel: "0.5.2", charge: WorkspaceCharge,
+    name: "local/probe", version: "0.1.0", min_hirsel: "0.6.0", charge: WorkspaceCharge,
     sources: [("main.hirsel", "main"), ("fixture.hirsel", "fixture")],
     foreign: Some([
         ("fixture", Native(symbols: "probe_", thread: Some(Any), archives: [

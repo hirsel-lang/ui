@@ -10,7 +10,7 @@ Every platform shares the same pure-Hirsel UI engine (`authority: []`), flat 128
 
 ## Packages
 
-- **`ui_text`** (pure Hirsel, `authority: []`): TrueType/SFNT parser (`head`, `hhea`, `maxp`, `hmtx`, `cmap` 4/12, `loca`, `glyf` simple + compound, `kern` format 0, OpenType `GPOS` pair kerning, and `GSUB` `liga` ligatures), font fallback chains, Windfoil 8-band quadratic Bezier outline store (`Rgba32Uint` texels), built-in resolution-independent vector icons, single-paragraph `layout_rich_text` styled spans with underline runs, word wrapping, `TextEdit` buffer (word jumps, undo, clipboard), and IME composition state machine.
+- **`ui_text`** (pure Hirsel, `authority: []`): TrueType/SFNT parser (`head`, `hhea`, `maxp`, `hmtx`, `cmap` 4/12, `loca`, `glyf` simple + compound), OpenType shaping (`GSUB`, `GPOS`, `GDEF` and `kern`, with Arabic joining, mark placement and Indic reordering), bidirectional text, font fallback chains, Windfoil 8-band quadratic Bezier outline store (`Rgba32Uint` texels), built-in resolution-independent vector icons, single-paragraph `layout_rich_text` styled spans with underline runs, word wrapping, `TextEdit` buffer (word jumps, undo, clipboard), and IME composition state machine.
 - **`ui_core`** (pure Hirsel, `authority: []`): Xilem-style pure `Element[Msg]` value trees (`BoxNode`, `TextNode`, `RichTextNode`, `TextInputNode`, `ImageNode`, `IconNode`, `ScrollNode`, `OverlayNode`, `FocusableNode`, and regions kept by `ui_core.reuse` while their exact input is the same), SoA `RetainedTree` arena (`OWN-9` split fields + `std.bitset.BitSet` dirty masks), 2-phase cooperative layout (Flexbox, `FlexWrap`, equal-column `GridCols`, 4-slot `MeasureCache` with cache-purity verification, physical-pixel snapping), `ImageStore` with RFC 1950/1951 PNG decoding via `std.flate`, an accessibility tree (`ui_core.a11y`: 41 roles with checked, selected, expanded, pressed, range, level and position state, set by views with the `Sem*` style ops and `vnode.named`, mirrored as NSAccessibility elements on macOS and as an ARIA DOM tree on the web, and served over AT-SPI on Linux), deterministic `SpringState` animation loop, `ui_core.fps` frame-rate meter overlay (`Ctrl+F` / `Cmd+F`), two-tier `Hitbox` hit-testing, automatic `CursorStyle` (`SigSetCursor`) resolution, pointer-capture `Draggable` (`SigPointerDrag` / `SigPointerDragEnd`) gestures, focus-path `Keymap` bubbling, opaque interior/edge splitting, 3-fragment paint caching, frosted-glass `KIND_BACKDROP_BLUR`, and offscreen `KIND_LAYER`/`KIND_LAYER_END` group opacity.
 - **`ui_widgets`** (pure Hirsel, `authority: []`): Dark and light `Theme` design tokens; O(visible) `virtual_list` (10,000+ rows in constant arena size); a UTF-8 multi-line `TextArea` with selection, clipboard, undo and word movement; `list_nav` keyboard movement and type-ahead; a `toast` stack with enter and exit motion; auto-hiding `scrollbar`; `split` panes (drag, keys, collapse, double-click reset); `reorder` and `sortable` lists moved by pointer or keyboard; a `tree` with filtering and range selection; a `menu` with nested submenus (dropdown or at a point), `select` and `combobox`; `tooltip` with delays, `popover` and hover card; `tabs`, radio group and segmented control (`choice`); `number_field`, `date_picker`, `time_field` and `color_picker`; a variable-height virtual list (`vrows`) with section headers that hold at the top, a `table` with resizable, sortable columns and a command palette (`palette_cmd`); a three-colour theme `palette`, a `diff` view and image `zoom`; and the controls `slider`, `checkbox`, `toggle_switch`, `modal_dialog`, `icon_button`, `progress_bar`, `badge` and dividers. Ported from Rune: Markdown drawn natively (`md_view`, with streaming, find and selection across blocks), `text_input` fields and the rich-text area on the `ui_edit` engine, line and bar charts (`chart`), progress `indicators`, `card`s, `rolling` text, and the app shell (`shell_page` with its `shell_sidebar`, `shell_toolbar`, `shell_titlebar` and resizable `shell_pane`s).
 - **System notifications** (`ui_core.notify`, ported from Rune's `rune-notify`): an app posts a notification with a title, body, buttons and info pairs through the render root, and gets the click back as a signal with an activation token that brings its window forward. Linux speaks D-Bus itself (`org.freedesktop.Notifications`, or the portal in a Flatpak sandbox), macOS uses `UNUserNotificationCenter`, the web the browser's `Notification`. See `hosts/PROTOCOL.md`.
@@ -92,16 +92,18 @@ Measured with `hirsel build --release -o out/bench examples/bench && ./out/bench
 
 ## Commands
 
-Use [Hirsel 0.5.2-pre](https://github.com/hirsel-lang/hirsel/releases/tag/v0.5.2-pre)
-for this workspace. Linux CI verifies the release archive against the SHA-256
-in `.github/workflows/ci.yml`. Update the tag and checksum together.
-For a side-by-side installation, put its directory first on `PATH` and
-export `HIRSEL="$(command -v hirsel)"` for the native and web build scripts.
+Every package here needs Hirsel 0.6.0, whose toolchain is written in Hirsel and which has no release yet. Hirsel 0.5.2-pre refuses them. Until 0.6.0 is out, use the compiler seed CI pins, [bootstrap-680eae57](https://github.com/hirsel-lang/hirsel/releases/tag/bootstrap-680eae57). Unpack it, put its directory first on `PATH` and export `HIRSEL="$(command -v hirsel)"` for the build scripts. What was seen to work with it, on 2026-12-22:
 
-Run all deterministic workspace tests (100% cached on repeat runs):
+| Target | State |
+| --- | --- |
+| Linux x86-64 | Checks, tests, the native archives and release builds work. Programs that open a window or use the GPU build but crash at start, because this seed does not link the system libraries they declare. Compiler commit `a34a392ba6` does. Do not take a compiler between `181907e1` and `1436916213`: it stops with `Bounds` on any program with a native module. |
+| Web | No 0.6.0 compiler builds for `wasm32` yet, so the `build.sh` scripts of the web examples stop there and leave the last `dist/` in place. |
+| macOS | Not tried. There is a seed for Apple Silicon, but [Pyra](docs/macos-apps.md) still expects the 0.5.2 link recipe, which the seed does not have. |
+
+Run a package's deterministic tests (cached on repeat runs). A `--workspace` run stops at the first package without an archive for your system, so CI goes through the packages one at a time:
 
 ```bash
-hirsel test --workspace . --all
+hirsel test ui_core --all
 ```
 
 Compile SPIR-V shaders (requires `naga-cli` or `glslc`):
@@ -172,7 +174,7 @@ hirsel build --release examples/card_field_darwin -o target/card_field_darwin
 `examples/card_field_app` is an endless canvas of control cards (a switch, a vertical slider and its value in three digits on each), with a macOS entry point (`examples/card_field_darwin`, above) and a browser one (`examples/card_field_web`). Scroll to zoom from about ten cards to hundreds of thousands, drag to pan, click to start a wave of colour. The cards are a single `ui_core.scene.CardField` instance (`KIND_CARD_FIELD`): the shader works out every card's state from its cell and the time for each pixel, so a frame costs the same at every zoom. The Metal, WebGPU and WebGL2 renderers draw this kind; the Vulkan shaders and the `ui_test` CPU reference skip it.
 
 ```bash
-./examples/card_field_web/build.sh          # needs a toolchain with the wasm32 compute kit
+./examples/card_field_web/build.sh          # needs a compiler that builds for wasm32
 (cd examples/card_field_web/dist && serve 8788)  # add ?renderer=webgl2 for the fallback
 ```
 
