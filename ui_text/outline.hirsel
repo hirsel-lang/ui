@@ -146,13 +146,42 @@ pub type GlyphRecord {
 pub type OutlineStore {
     texels: List[u32],
     glyphs: Map[u64, GlyphRecord],
+    // Some of `glyphs`, each where `near_slot` says, so that most of a text is found without
+    // hashing.
+    near: List[(u64, GlyphRecord)],
     generation: u64,
 }
+
+const NEAR_SLOTS: u64 = 512
+
+// No glyph has this key: glyph ids are below it.
+const NO_GLYPH: u64 = 0xFFFFFFFFFFFFFFFF
 
 pub fn store_new() -> OutlineStore {
     let texels: List[u32] = list.new()
     let glyphs: Map[u64, GlyphRecord] = map.new()
-    OutlineStore(texels: take texels, glyphs: take glyphs, generation: 0)
+    let none = GlyphRecord(
+        band_texel_base: 0,
+        band_count: 0,
+        x_min: 0.0,
+        y_min: 0.0,
+        x_max: 0.0,
+        y_max: 0.0,
+        advance_em: 0.0,
+    )
+    let mut near: List[(u64, GlyphRecord)] = list.new()
+    list.fill(mut near, NEAR_SLOTS, (NO_GLYPH, none))
+    OutlineStore(texels: take texels, glyphs: take glyphs, near: take near, generation: 0)
+}
+
+fn near_slot(k: u64) -> u64 noalloc {
+    (k ^ (k >> 21) ^ (k >> 32) * 97) % NEAR_SLOTS
+}
+
+fn store_keep(mut store: OutlineStore, k: u64, rec: GlyphRecord) {
+    let _ = map.insert(mut store.glyphs, k, rec)
+    store.near[near_slot(k)] = (k, rec)
+    store.generation += 1
 }
 
 pub fn glyph_key(font_id: u32, glyph_id: u32) -> u64 noalloc {
@@ -167,6 +196,10 @@ pub fn store_lookup(
     glyph_id: u32,
 ) -> Option[GlyphRecord] noalloc {
     let k = glyph_key(font_id, glyph_id)
+    let (key, rec) = store.near[near_slot(k)]
+    if key == k {
+        return Some(rec)
+    }
     match map.get(store.glyphs, k) {
         Some(v) => Some(v),
         None => None,
@@ -293,8 +326,7 @@ pub fn store_insert_glyph(
             y_max: 0.0,
             advance_em: advance_em,
         )
-        let _ = map.insert(mut store.glyphs, k, empty)
-        store.generation += 1
+        store_keep(mut store, k, empty)
         return empty
     }
 
@@ -371,8 +403,7 @@ pub fn store_insert_glyph(
         y_max: y_max,
         advance_em: advance_em,
     )
-    let _ = map.insert(mut store.glyphs, k, rec)
-    store.generation += 1
+    store_keep(mut store, k, rec)
     rec
 }
 

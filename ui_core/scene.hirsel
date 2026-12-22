@@ -334,8 +334,7 @@ pub fn scene_push_raw(
     aux2: u32,
     aux3: u32,
 ) {
-    let kept = !geom.rect_is_empty(geom.rect_intersect(r, sc.frame.clip.rect))
-        && !geom.rect_is_empty(geom.rect_intersect(r, sc.frame.space.keep))
+    let kept = geom.rects_meet(r, sc.frame.clip.rect) && geom.rects_meet(r, sc.frame.space.keep)
     if !kept && kind != KIND_LAYER && kind != KIND_LAYER_END {
         return
     }
@@ -1004,6 +1003,35 @@ fn instance_clip_radii(src: geom.Rect, flags: u32, outer: geom.Clip) -> u32 noal
     clip_radii_pack(geom.clip_intersect(own, outer).radii)
 }
 
+// Says whether the record at `base` of `words`, moved by (`dx`, `dy`), shows in `near`, which is
+// empty unless `any`. Layers always do.
+fn shows_moved(
+    words: List[u32],
+    base: u64,
+    dx: f32,
+    dy: f32,
+    near: geom.Rect,
+    any: bool,
+) -> bool noalloc {
+    let kind = words[base + 17]
+    if kind == KIND_LAYER || kind == KIND_LAYER_END {
+        return true
+    }
+    let x = float.from_bits32(words[base]) + dx
+    let y = float.from_bits32(words[base + 1]) + dy
+    let x1 = x + float.from_bits32(words[base + 2])
+    let y1 = y + float.from_bits32(words[base + 3])
+    !(
+        !any
+            || float.le(x1, x)
+            || float.le(y1, y)
+            || float.le(x1, near.x)
+            || float.le(y1, near.y)
+            || float.ge(x, near.x + near.w)
+            || float.ge(y, near.y + near.h)
+    )
+}
+
 // Re-appends a cached fragment slice, which names no space, with an (dx, dy) translation for
 // zero-repaint compose.
 pub fn scene_append_translated(
@@ -1014,90 +1042,90 @@ pub fn scene_append_translated(
     dx: f32,
     dy: f32,
 ) {
-    let start_u64: u64 = int.widen(start_inst)
-    let count_u64: u64 = int.widen(count)
+    let start: u64 = int.widen(start_inst)
+    let n: u64 = int.widen(count)
+    let stop = (start + n) * INSTANCE_WORDS
     let shifted = float.to_bits32(dx) != 0 || float.to_bits32(dy) != 0
     let space = dst.frame.space
     let cclip = dst.frame.clip.rect
     let ccx1 = cclip.x + cclip.w
     let ccy1 = cclip.y + cclip.h
     let near = geom.rect_intersect(cclip, space.keep)
-    let near_x1 = near.x + near.w
-    let near_y1 = near.y + near.h
-    let shows = !geom.rect_is_empty(near)
+    let any = !geom.rect_is_empty(near)
 
-    for i in 0 .. count_u64 {
-        let base = (start_u64 + i) * INSTANCE_WORDS
-        let kind = src_words[base + 17]
-        if kind == KIND_BACKDROP_BLUR && space.id != 0 {
+    let mut base = start * INSTANCE_WORDS
+    while base < stop {
+        if src_words[base + 17] == KIND_BACKDROP_BLUR && space.id != 0 {
             dst.bound += 1
             let window = as_window(dst.frame)
             let held = scene_swap_frame(mut dst, window)
             scene_append_translated(
                 mut dst,
                 src_words,
-                start_inst + int.narrow(i),
+                int.narrow(base / INSTANCE_WORDS),
                 1,
                 dx + space.dx,
                 dy + space.dy,
             )
             let _ = scene_swap_frame(mut dst, held)
+            base += INSTANCE_WORDS
             continue
         }
-        let rx = float.from_bits32(src_words[base]) + dx
-        let ry = float.from_bits32(src_words[base + 1]) + dy
-        if kind != KIND_LAYER && kind != KIND_LAYER_END {
-            let rx1 = rx + float.from_bits32(src_words[base + 2])
-            let ry1 = ry + float.from_bits32(src_words[base + 3])
-            if !shows
-                || float.le(rx1, rx)
-                || float.le(ry1, ry)
-                || float.le(rx1, near.x)
-                || float.le(ry1, near.y)
-                || float.ge(rx, near_x1)
-                || float.ge(ry, near_y1) {
-                continue
+        // All that show in a row are copied at once.
+        let first = base
+        while base < stop
+            && (src_words[base + 17] != KIND_BACKDROP_BLUR || space.id == 0)
+            && shows_moved(src_words, base, dx, dy, near, any) {
+            base += INSTANCE_WORDS
+        }
+        if base == first {
+            base += INSTANCE_WORDS
+            continue
+        }
+        let mut at = list.len(dst.words)
+        list.append(mut dst.words, list.slice(src_words, first, base))
+        let end = list.len(dst.words)
+        while at < end {
+            if shifted {
+                shift_word(mut dst.words, at, dx)
+                shift_word(mut dst.words, at + 1, dy)
+                // Shadow shape bounds and segment endpoints are in window coordinates.
+                let kind = dst.words[at + 17]
+                if kind == KIND_SHADOW || kind == KIND_INSET_SHADOW || kind == KIND_SEGMENT {
+                    shift_word(mut dst.words, at + 20, dx)
+                    shift_word(mut dst.words, at + 21, dy)
+                    shift_word(mut dst.words, at + 22, dx)
+                    shift_word(mut dst.words, at + 23, dy)
+                }
             }
-        }
-        let at = list.len(dst.words)
-        list.append(mut dst.words, list.slice(src_words, base, base + INSTANCE_WORDS))
-        if shifted {
-            dst.words[at] = float.to_bits32(rx)
-            dst.words[at + 1] = float.to_bits32(ry)
-            // Shadow shape bounds and segment endpoints are in window coordinates.
-            if kind == KIND_SHADOW || kind == KIND_INSET_SHADOW || kind == KIND_SEGMENT {
-                shift_word(mut dst.words, at + 20, dx)
-                shift_word(mut dst.words, at + 21, dy)
-                shift_word(mut dst.words, at + 22, dx)
-                shift_word(mut dst.words, at + 23, dy)
+            dst.words[at + 19] = space.id
+            let ocx0 = float.from_bits32(dst.words[at + 24]) + dx
+            let ocy0 = float.from_bits32(dst.words[at + 25]) + dy
+            let ocx1 = float.from_bits32(dst.words[at + 26]) + dx
+            let ocy1 = float.from_bits32(dst.words[at + 27]) + dy
+            let inside_clip = float.ge(ocx0, cclip.x)
+                && float.ge(ocy0, cclip.y)
+                && float.le(ocx1, ccx1)
+                && float.le(ocy1, ccy1)
+            let mut flags = dst.words[at + 30]
+            if shifted
+                || !inside_clip
+                || dst.current_clip_radii != 0
+                || !geom.corners_square(space.clip.radii) {
+                let src_clip = geom.rect(ocx0, ocy0, ocx1 - ocx0, ocy1 - ocy0)
+                let merged = geom.rect_intersect(src_clip, cclip)
+                let radii = instance_clip_radii(src_clip, flags, dst.frame.clip)
+                flags = flags_under_clip(flags, radii, space)
+                dst.words[at + 24] = float.to_bits32(merged.x)
+                dst.words[at + 25] = float.to_bits32(merged.y)
+                dst.words[at + 26] = float.to_bits32(merged.x + merged.w)
+                dst.words[at + 27] = float.to_bits32(merged.y + merged.h)
+                dst.words[at + 30] = flags
             }
-        }
-        dst.words[at + 19] = space.id
-        let ocx0 = float.from_bits32(src_words[base + 24]) + dx
-        let ocy0 = float.from_bits32(src_words[base + 25]) + dy
-        let ocx1 = float.from_bits32(src_words[base + 26]) + dx
-        let ocy1 = float.from_bits32(src_words[base + 27]) + dy
-        let inside_clip = float.ge(ocx0, cclip.x)
-            && float.ge(ocy0, cclip.y)
-            && float.le(ocx1, ccx1)
-            && float.le(ocy1, ccy1)
-        let mut flags = src_words[base + 30]
-        if shifted
-            || !inside_clip
-            || dst.current_clip_radii != 0
-            || !geom.corners_square(space.clip.radii) {
-            let src_clip = geom.rect(ocx0, ocy0, ocx1 - ocx0, ocy1 - ocy0)
-            let merged = geom.rect_intersect(src_clip, cclip)
-            let radii = instance_clip_radii(src_clip, flags, dst.frame.clip)
-            flags = flags_under_clip(flags, radii, space)
-            dst.words[at + 24] = float.to_bits32(merged.x)
-            dst.words[at + 25] = float.to_bits32(merged.y)
-            dst.words[at + 26] = float.to_bits32(merged.x + merged.w)
-            dst.words[at + 27] = float.to_bits32(merged.y + merged.h)
-            dst.words[at + 30] = flags
-        }
-        if (flags & FLAG_OPAQUE) != 0 {
-            dst.opaque_count += 1
+            if (flags & FLAG_OPAQUE) != 0 {
+                dst.opaque_count += 1
+            }
+            at += INSTANCE_WORDS
         }
     }
 }
