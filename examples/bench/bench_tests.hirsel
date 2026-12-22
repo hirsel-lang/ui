@@ -1,0 +1,466 @@
+fn holds(so: bool, what: String) {
+    if !so {
+        fail("not so: \(what)")
+    }
+}
+
+fn text(n: u64, digit: String) -> String {
+    let mut out = string.new()
+    for _ in 0 .. n {
+        string.push(mut out, digit)
+    }
+    out
+}
+
+fn origin() -> record.Origin {
+    record.Origin(
+        revision: Some(string.from("abc1234")),
+        toolchain: Some(string.from("kit")),
+        profile: Some(string.from("release")),
+        host: Some(string.from("one machine")),
+    )
+}
+
+// A record as a whole run of `workload` writes it, each operation taking one of `each`.
+fn ran(
+    workload: String,
+    i: record.Inputs,
+    end: (String, String),
+    each: List[u64],
+) -> record.Record {
+    let mut frame: List[u64] = list.new()
+    let mut ns: List[u64] = list.new()
+    let mut step = i.warmup * i.ops
+    for at in 0 .. i.samples {
+        let ops = if i.growing {
+            i.ops * (at + 1)
+        } else {
+            i.ops
+        }
+        list.push(mut frame, step)
+        list.push(mut ns, each[at] * ops)
+        step += ops
+    }
+    let held = page.Held(slots: 1, live_nodes: 1, paint_words: 1)
+    let mut work = page.no_work()
+    work.frames = 10
+    work.shaped_glyphs = 1000
+    record.Record(
+        schema: record.SCHEMA,
+        workload: string.from(workload),
+        version: stage.VERSION,
+        seed: 1,
+        boundary: string.from(end.0),
+        renderer: string.from(end.1),
+        clock: stage.CLOCK,
+        inputs: clone(i),
+        origin: origin(),
+        frame: take frame,
+        ns: take ns,
+        work: work,
+        held_first: held,
+        held_last: held,
+        held_back: 0,
+        picture: "pixels",
+        faults: list.new(),
+        unavailable: record.unseen(),
+    )
+}
+
+fn typing_inputs() -> record.Inputs {
+    record.Inputs(
+        width: 820,
+        height: 900,
+        scale: 2,
+        fonts: [text(64, "a"), text(64, "b")],
+        warmup: 5,
+        samples: 3,
+        ops: 2,
+        growing: false,
+    )
+}
+
+fn typing_rounds() -> List[record.Record] {
+    let mut out: List[record.Record] = list.new()
+    let rounds: List[
+        List[u64],
+    ] = [[300u64, 100u64, 200u64], [310u64, 90u64, 220u64], [210u64, 100u64, 500u64]]
+    for each in rounds {
+        list.push(
+            mut out,
+            ran("rune.editor_typing", typing_inputs(), (stage.BOUNDARY, stage.NO_RENDERER), each),
+        )
+    }
+    out
+}
+
+const RUNE: String = "1d6ebfb311180ac2d591df58555df4571419e1d6"
+
+const GPUI: String = "2bb35aa7117c7b0ff138026fa4c451ed7e654ab6"
+
+fn typing_peer() -> peer.Peer {
+    peer.Peer(
+        schema: peer.SCHEMA,
+        peer: "rune",
+        license: "MIT",
+        source: "examples/perf-bench/src/editor.rs",
+        revision: RUNE,
+        benchmark: "editor_typing",
+        binary_sha256: text(64, "c"),
+        workload: "rune.editor_typing",
+        host: "one machine",
+        renderer: stage.NO_RENDERER,
+        boundary: stage.BOUNDARY,
+        clock: stage.CLOCK,
+        inputs: typing_inputs(),
+        differences: list.new(),
+        rounds: list.new(),
+    )
+}
+
+fn rune_file(name: String, rev: String, profile: String, ops: u64, median: String) -> String {
+    "{\"schema\":\"rune.bench.v1\",\"gitRev\":\"\(rev)\",\"binaryRev\":\"\(rev)\",\"binaryProfile\":\"\(profile)\",\"results\":[{\"name\":\"\(name)\",\"runs\":3,\"opsPerRun\":\(ops),\"medianNs\":\(median)}]}"
+}
+
+fn import_text(mut p: peer.Peer, name: String, raw: String) -> Result[(), String] {
+    peer.import(mut p, name, string.as_bytes(raw))
+}
+
+fn typing_measured() -> peer.Peer {
+    let mut p = typing_peer()
+    for ns in ["400.4", "390.0", "1000.0"] {
+        let raw = rune_file("editor_typing", "1d6ebfb31118", "perf", 2, ns)
+        assert(import_text(mut p, "rune.json", raw) == Ok(()))
+    }
+    p
+}
+
+fn row_inputs() -> record.Inputs {
+    record.Inputs(
+        width: 1280,
+        height: 800,
+        scale: 2,
+        fonts: [text(64, "a"), text(64, "b")],
+        warmup: 23,
+        samples: 4,
+        ops: 11,
+        growing: true,
+    )
+}
+
+fn row_rounds() -> List[record.Record] {
+    let mut out: List[record.Record] = list.new()
+    let rounds: List[
+        List[u64],
+    ] = [[10u64, 20u64, 30u64, 40u64], [11u64, 20u64, 30u64, 41u64], [12u64, 20u64, 30u64, 42u64]]
+    for each in rounds {
+        list.push(
+            mut out,
+            ran("gpui.submitted.repaint-300", row_inputs(), (stage.SUBMITTED, "one driver"), each),
+        )
+    }
+    out
+}
+
+fn row_peer() -> peer.Peer {
+    let mut p = typing_peer()
+    p.peer = "gpui"
+    p.revision = GPUI
+    p.benchmark = "refresh-300"
+    p.workload = "gpui.submitted.repaint-300"
+    p.renderer = "one driver"
+    p.boundary = stage.SUBMITTED
+    p.inputs = row_inputs()
+    p.inputs.warmup = 0
+    p.inputs.ops = 0
+    p
+}
+
+const ROW_FILE: String = "raw/frame/refresh-300/base/sample.json"
+
+// 7, 14, 21 and 28 steps, whose means are `first`, 40, 60 and 90 ns: the middle is 50.
+fn row_file(first: u64) -> String {
+    "{\"sampling_mode\":\"Linear\",\"iters\":[7.0,14.0,21.0,28.0],\"times\":[\(first * 7).0,560.0,1260.0,2520.0]}"
+}
+
+fn row_measured() -> peer.Peer {
+    let mut p = row_peer()
+    for first in [10u64, 11u64, 12u64] {
+        assert(import_text(mut p, ROW_FILE, row_file(first)) == Ok(()))
+    }
+    p
+}
+
+// Rounds of 200, 220 and 210 ns against 400, 390 and 1000; and of 25 against 50.
+@test
+fn like_runs_make_a_ratio_of_the_medians_of_their_rounds() {
+    let (typed, whole) = peer.pair(typing_rounds(), typing_measured())
+    holds(whole, typed)
+    holds(string.contains(typed, "0.52 of the time"), typed)
+    let (drawn, also) = peer.pair(row_rounds(), row_measured())
+    holds(also, drawn)
+    holds(string.contains(drawn, "0.50 of the time"), drawn)
+}
+
+type Sides {
+    ours: List[record.Record],
+    theirs: peer.Peer,
+}
+
+// Each is the only thing wrong, and one a person could overlook under a ratio.
+@test
+fn one_difference_leaves_no_ratio() {
+    let spoilt: List[(String, fn(mut Sides))] = [
+        (
+            "another case of the peer",
+            fn(mut s: Sides) {
+                s.theirs.benchmark = "resize_10k_virt"
+            },
+        ),
+        (
+            "another revision",
+            fn(mut s: Sides) {
+                s.theirs.revision = GPUI
+            },
+        ),
+        (
+            "another peer",
+            fn(mut s: Sides) {
+                s.theirs.peer = "gpui"
+            },
+        ),
+        (
+            "a workload that follows no peer",
+            fn(mut s: Sides) {
+                s.theirs.workload = "editor.compose"
+                for i in 0 .. list.len(s.ours) {
+                    s.ours[i].workload = "editor.compose"
+                }
+            },
+        ),
+        (
+            "no binary",
+            fn(mut s: Sides) {
+                s.theirs.binary_sha256 = "perf-bench"
+            },
+        ),
+        (
+            "a known difference",
+            fn(mut s: Sides) {
+                list.push(mut s.theirs.differences, "it waits for the GPU")
+            },
+        ),
+        (
+            "another renderer there",
+            fn(mut s: Sides) {
+                s.theirs.renderer = "llvmpipe"
+            },
+        ),
+        (
+            "another renderer here",
+            fn(mut s: Sides) {
+                for i in 0 .. list.len(s.ours) {
+                    s.ours[i].renderer = "llvmpipe"
+                }
+            },
+        ),
+        (
+            "another boundary on both sides",
+            fn(mut s: Sides) {
+                s.theirs.boundary = "shown"
+                for i in 0 .. list.len(s.ours) {
+                    s.ours[i].boundary = "shown"
+                }
+            },
+        ),
+        (
+            "another clock",
+            fn(mut s: Sides) {
+                s.theirs.clock = "the fastest sample"
+            },
+        ),
+        (
+            "another host",
+            fn(mut s: Sides) {
+                s.theirs.host = "two machines"
+            },
+        ),
+        (
+            "another strong face",
+            fn(mut s: Sides) {
+                s.theirs.inputs.fonts[1] = text(64, "a")
+            },
+        ),
+        (
+            "another scale",
+            fn(mut s: Sides) {
+                s.theirs.inputs.scale = 1
+            },
+        ),
+        (
+            "another warm-up",
+            fn(mut s: Sides) {
+                s.theirs.inputs.warmup = 3
+            },
+        ),
+        (
+            "operations not counted alike",
+            fn(mut s: Sides) {
+                s.theirs.inputs.ops = 1
+            },
+        ),
+        (
+            "a round too few there",
+            fn(mut s: Sides) {
+                let _ = list.pop(mut s.theirs.rounds)
+            },
+        ),
+        (
+            "a round too few here",
+            fn(mut s: Sides) {
+                let _ = list.pop(mut s.ours)
+            },
+        ),
+        (
+            "a round twice there",
+            fn(mut s: Sides) {
+                s.theirs.rounds[2] = clone(s.theirs.rounds[0])
+            },
+        ),
+        (
+            "a round twice here",
+            fn(mut s: Sides) {
+                s.ours[2] = clone(s.ours[0])
+            },
+        ),
+        (
+            "a round of another build",
+            fn(mut s: Sides) {
+                s.ours[1].origin.revision = Some(string.from("def5678"))
+            },
+        ),
+        (
+            "a round that did other work",
+            fn(mut s: Sides) {
+                s.ours[1].work.shaped_glyphs = 999
+            },
+        ),
+        (
+            "a sample lost",
+            fn(mut s: Sides) {
+                let _ = list.pop(mut s.ours[1].ns)
+            },
+        ),
+        (
+            "a wrong page",
+            fn(mut s: Sides) {
+                list.push(mut s.ours[2].faults, "the text is not the one typed")
+            },
+        ),
+        (
+            "a build that is not for release",
+            fn(mut s: Sides) {
+                for i in 0 .. list.len(s.ours) {
+                    s.ours[i].origin.profile = Some(string.from("dev"))
+                }
+            },
+        ),
+        (
+            "a build nobody named",
+            fn(mut s: Sides) {
+                for i in 0 .. list.len(s.ours) {
+                    s.ours[i].origin.revision = None
+                }
+            },
+        ),
+    ]
+    for (what, spoil) in spoilt {
+        let mut s = Sides(ours: typing_rounds(), theirs: typing_measured())
+        spoil(mut s)
+        let (said, whole) = peer.pair(s.ours, s.theirs)
+        holds(!whole && !string.contains(said, "of the time"), what)
+    }
+}
+
+@test
+fn a_peers_file_counts_only_as_what_it_was_asked_to_be() {
+    let good = rune_file("editor_typing", "1d6ebfb31118", "perf", 2, "400.0")
+    let mut p = typing_peer()
+    let not_these: List[
+        String,
+    ] = [
+        rune_file("static_repaint", "1d6ebfb31118", "perf", 2, "400.0"),
+        rune_file("editor_typing", "2bb35aa7117c", "perf", 2, "400.0"),
+        rune_file("editor_typing", "1d6ebfb31118", "dev", 2, "400.0"),
+        rune_file("editor_typing", "1d6ebfb31118", "perf", 1, "400.0"),
+        rune_file("editor_typing", "1d6ebfb31118", "perf", 2, "0.0"),
+        string.from(string.slice(good, 0, string.byte_len(good) - 1)),
+    ]
+    for raw in not_these {
+        holds(result.is_err(import_text(mut p, "rune.json", raw)), raw)
+    }
+    assert(import_text(mut p, "rune.json", good) == Ok(()))
+    assert(result.is_err(import_text(mut p, "copy.json", good)))
+
+    let mut q = row_peer()
+    let other = "raw/frame/hover-300/base/sample.json"
+    assert(result.is_err(import_text(mut q, other, row_file(10))))
+    let not_those: List[
+        String,
+    ] = [
+        "{\"iters\":[7.0,14.0,21.0],\"times\":[70.0,560.0,1260.0]}",
+        "{\"iters\":[7.0,14.0,21.0,28.0],\"times\":[70.0,560.0,1260.0]}",
+        "{\"iters\":[7.0,7.0,7.0,7.0],\"times\":[70.0,560.0,1260.0,2520.0]}",
+    ]
+    for raw in not_those {
+        holds(result.is_err(import_text(mut q, ROW_FILE, raw)), raw)
+    }
+}
+
+fn lines(of: List[record.Record]) -> String {
+    let mut out = string.new()
+    for r in of {
+        string.push(mut out, "\(record.line(r))\n")
+    }
+    out
+}
+
+@test
+fn a_file_cut_short_or_with_a_step_missing_is_not_read() {
+    let whole = lines(typing_rounds())
+    assert(result.is_ok(record.read(whole)))
+    let n = string.byte_len(whole)
+    for cut in [1u64, 2u64, n / 3, n / 2, n - 1] {
+        holds(result.is_err(record.read(string.slice(whole, 0, n - cut))), "cut by \(cut)")
+    }
+    let mut again = typing_rounds()
+    again[0].frame[1] = again[0].frame[0]
+    assert(result.is_err(record.read(lines(again))))
+    let mut lost = typing_rounds()
+    let _ = list.pop(mut lost[1].frame)
+    let _ = list.pop(mut lost[1].ns)
+    assert(result.is_err(record.read(lines(lost))))
+}
+
+// One glyph more than the baseline is more work, one fewer is not, and other pixels are neither.
+@test
+fn more_work_is_worse_and_another_picture_is_refused() {
+    let base = typing_rounds()
+    let same = compare.compare(base, typing_rounds(), list.new(), 0)
+    holds(same.worse == 0 && same.refused == 0, same.lines[0])
+    for (glyphs, worse) in [(1001u64, 1u64), (999u64, 0u64)] {
+        let mut now = typing_rounds()
+        for i in 0 .. list.len(now) {
+            now[i].work.shaped_glyphs = glyphs
+        }
+        let v = compare.compare(base, now, list.new(), 0)
+        holds(v.worse == worse && v.refused == 0, v.lines[0])
+    }
+    let mut other = typing_rounds()
+    for i in 0 .. list.len(other) {
+        other[i].picture = "other pixels"
+        other[i].work.shaped_glyphs = 1
+    }
+    let v = compare.compare(base, other, list.new(), 0)
+    holds(v.worse == 0 && v.refused == 1, v.lines[0])
+}
