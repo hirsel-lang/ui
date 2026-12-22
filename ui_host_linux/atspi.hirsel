@@ -1,0 +1,1516 @@
+// The Linux accessibility bridge: the window's accessibility tree as AT-SPI objects.
+//
+// The session bus says whether assistive technology runs and where its own bus is. Until it
+// does the bridge only waits for that to change. On the accessibility bus it registers the
+// app, answers what is asked about each node of the tree the last sync published and signals
+// what later syncs change.
+//
+// An object path names a node and its incarnation, so an object never comes to stand for a
+// later occupant of the slot. What a client asks for runs as `root.activate` and its
+// siblings, and its reply says whether it happened. Like `notify`, this is a state machine
+// over bytes: `host` owns the socket.
+
+const LAUNCHER_NAME: String = "org.a11y.Bus"
+
+const LAUNCHER_PATH: String = "/org/a11y/bus"
+
+const STATUS_IFACE: String = "org.a11y.Status"
+
+const PROPS_IFACE: String = "org.freedesktop.DBus.Properties"
+
+const REGISTRY_NAME: String = "org.a11y.atspi.Registry"
+
+const ROOT_PATH: String = "/org/a11y/atspi/accessible/root"
+
+const NODE_PREFIX: String = "/org/a11y/atspi/accessible/"
+
+const NULL_PATH: String = "/org/a11y/atspi/null"
+
+const IFACE_ACCESSIBLE: String = "org.a11y.atspi.Accessible"
+
+const IFACE_APPLICATION: String = "org.a11y.atspi.Application"
+
+const IFACE_COMPONENT: String = "org.a11y.atspi.Component"
+
+const IFACE_ACTION: String = "org.a11y.atspi.Action"
+
+const IFACE_VALUE: String = "org.a11y.atspi.Value"
+
+const IFACE_TEXT: String = "org.a11y.atspi.Text"
+
+const IFACE_EDITABLE: String = "org.a11y.atspi.EditableText"
+
+const EVENT_OBJECT: String = "org.a11y.atspi.Event.Object"
+
+const EVENT_WINDOW: String = "org.a11y.atspi.Event.Window"
+
+const ERROR_OBJECT: String = "org.freedesktop.DBus.Error.UnknownObject"
+
+const ERROR_METHOD: String = "org.freedesktop.DBus.Error.UnknownMethod"
+
+const ERROR_PROPERTY: String = "org.freedesktop.DBus.Error.UnknownProperty"
+
+const ERROR_ARGS: String = "org.freedesktop.DBus.Error.InvalidArgs"
+
+// AtspiRole and AtspiStateType numbers (at-spi2-core, atspi-constants.h).
+const ROLE_APPLICATION: u32 = 75
+
+const STATE_ACTIVE: u32 = 1
+
+const STATE_CHECKED: u32 = 4
+
+const STATE_COLLAPSED: u32 = 5
+
+const STATE_DEFUNCT: u32 = 6
+
+const STATE_EDITABLE: u32 = 7
+
+const STATE_ENABLED: u32 = 8
+
+const STATE_EXPANDABLE: u32 = 9
+
+const STATE_EXPANDED: u32 = 10
+
+const STATE_FOCUSABLE: u32 = 11
+
+const STATE_FOCUSED: u32 = 12
+
+const STATE_HORIZONTAL: u32 = 14
+
+const STATE_MODAL: u32 = 16
+
+const STATE_MULTI_LINE: u32 = 17
+
+const STATE_PRESSED: u32 = 20
+
+const STATE_SELECTABLE: u32 = 22
+
+const STATE_SELECTED: u32 = 23
+
+const STATE_SENSITIVE: u32 = 24
+
+const STATE_SHOWING: u32 = 25
+
+const STATE_SINGLE_LINE: u32 = 26
+
+const STATE_VERTICAL: u32 = 29
+
+const STATE_VISIBLE: u32 = 30
+
+const STATE_INDETERMINATE: u32 = 32
+
+const STATE_CHECKABLE: u32 = 41
+
+const STATE_HAS_POPUP: u32 = 42
+
+const STATE_READ_ONLY: u32 = 43
+
+pub type Phase: key =
+    Idle
+    // On the session bus: watching whether assistive technology runs.
+    | Watching
+    // Has the address of the accessibility bus; `host` is to connect there and `join`.
+    | Found
+    | Joining
+    | Ready
+    // No bus, or the connection ended.
+    | Dead
+
+// What the last sync told clients about a node.
+type Told {
+    states: u64,
+    label: String,
+    value: String,
+    now: f32,
+    caret: u32,
+    children: List[u32],
+}
+
+pub type Session {
+    phase: Phase,
+    authenticated: bool,
+    app_name: String,
+    out: Bytes,
+    inbuf: Bytes,
+    serial: u32,
+    // Serials of the calls whose answers matter; 0 when none is out.
+    ask_status: u32,
+    ask_address: u32,
+    ask_hello: u32,
+    ask_embed: u32,
+    address: String,
+    // This app's name on the accessibility bus, and the desktop object above it.
+    name: String,
+    desktop_name: String,
+    desktop_path: String,
+    // The number the registry gave this app.
+    app_id: u32,
+    told: Map[u64, Told],
+    told_update: u64,
+}
+
+pub fn new(app_name: String) -> Session {
+    Session(
+        phase: Idle,
+        authenticated: false,
+        app_name: string.from(app_name),
+        out: list.new(),
+        inbuf: list.new(),
+        serial: 0,
+        ask_status: 0,
+        ask_address: 0,
+        ask_hello: 0,
+        ask_embed: 0,
+        address: string.new(),
+        name: string.new(),
+        desktop_name: string.new(),
+        desktop_path: string.from(NULL_PATH),
+        app_id: 0,
+        told: map.new(),
+        told_update: 0,
+    )
+}
+
+pub fn phase(s: Session) -> Phase noalloc {
+    s.phase
+}
+
+pub fn fail(mut s: Session) {
+    s.phase = Dead
+    s.out = list.new()
+    s.inbuf = list.new()
+    s.told = map.new()
+}
+
+pub fn address(s: Session) -> String {
+    string.from(s.address)
+}
+
+pub fn pending_out(s: Session) -> Bytes {
+    let mut dup: Bytes = list.with_capacity(list.len(s.out))
+    list.append(mut dup, s.out)
+    dup
+}
+
+pub fn sent(mut s: Session, n: u64) {
+    dbus.drop_front(mut s.out, std.order.min(n, list.len(s.out)))
+}
+
+fn call(
+    mut s: Session,
+    dest: String,
+    path: String,
+    iface: String,
+    member: String,
+    sig: String,
+    body: Bytes,
+) -> u32 {
+    s.serial += 1
+    list.append(mut s.out, dbus.call(s.serial, dest, path, iface, member, sig, body))
+    s.serial
+}
+
+fn hello(mut s: Session) {
+    s.authenticated = false
+    s.inbuf = list.new()
+    s.out = dbus.auth_request()
+    s.ask_hello = call(mut s, dbus.BUS_NAME, dbus.BUS_PATH, dbus.BUS_NAME, "Hello", "", list.new())
+}
+
+// The session bus is connected: ask whether assistive technology runs, and hear when it starts.
+pub fn start(mut s: Session) {
+    if s.phase != Idle {
+        return
+    }
+    s.phase = Watching
+    hello(mut s)
+    let mut rule: Bytes = list.new()
+    dbus.put_str(
+        mut rule,
+        "type='signal',sender='org.a11y.Bus',path='/org/a11y/bus',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged'",
+    )
+    let _ = call(mut s, dbus.BUS_NAME, dbus.BUS_PATH, dbus.BUS_NAME, "AddMatch", "s", rule)
+    let mut body: Bytes = list.new()
+    dbus.put_str(mut body, STATUS_IFACE)
+    s.ask_status = call(mut s, LAUNCHER_NAME, LAUNCHER_PATH, PROPS_IFACE, "GetAll", "s", body)
+}
+
+// The accessibility bus is connected.
+pub fn join(mut s: Session) {
+    if s.phase != Found {
+        return
+    }
+    s.phase = Joining
+    hello(mut s)
+}
+
+// The socket path in a D-Bus address list, an abstract one with '@' in front. Empty for none.
+pub fn socket_of(address: String) -> String {
+    let mut rest = string.from(address)
+    while string.byte_len(rest) > 0 {
+        let (one, more) = match string.split_once(rest, ";") {
+            Some((a, b)) => (string.from(a), string.from(b)),
+            None => (string.from(rest), string.new()),
+        }
+        if let Some(options) = string.strip_prefix(one, "unix:") {
+            let mut left = string.from(options)
+            while string.byte_len(left) > 0 {
+                let (option, after) = match string.split_once(left, ",") {
+                    Some((a, b)) => (string.from(a), string.from(b)),
+                    None => (string.from(left), string.new()),
+                }
+                if let Some(path) = string.strip_prefix(option, "path=") {
+                    return string.from(path)
+                }
+                if let Some(path) = string.strip_prefix(option, "abstract=") {
+                    return "@\(path)"
+                }
+                left = take after
+            }
+        }
+        rest = take more
+    }
+    string.new()
+}
+
+fn on_running(mut s: Session, running: bool) {
+    if running && s.phase == Watching && s.ask_address == 0 {
+        s
+            .ask_address = call(
+            mut s,
+            LAUNCHER_NAME,
+            LAUNCHER_PATH,
+            LAUNCHER_NAME,
+            "GetAddress",
+            "",
+            list.new(),
+        )
+    }
+}
+
+fn on_answer(mut s: Session, m: dbus.Message) {
+    let ok = m.kind == dbus.KIND_RETURN
+    let mut r = dbus.reader()
+    if m.reply_serial == s.ask_status {
+        s.ask_status = 0
+        if ok {
+            on_running(
+                mut s,
+                dbus.dict_any_true(m.body, mut r, ["IsEnabled", "ScreenReaderEnabled"]),
+            )
+        }
+    } else if m.reply_serial == s.ask_address {
+        let path = if ok {
+            socket_of(dbus.get_str(m.body, mut r))
+        } else {
+            string.new()
+        }
+        if string.byte_len(path) == 0 {
+            fail(mut s)
+        } else {
+            s.address = take path
+            s.phase = Found
+        }
+    } else if m.reply_serial == s.ask_hello {
+        s.ask_hello = 0
+        if !ok {
+            fail(mut s)
+        } else if s.phase == Joining {
+            s.name = dbus.get_str(m.body, mut r)
+            let mut body: Bytes = list.new()
+            put_object(mut body, s.name, ROOT_PATH)
+            s
+                .ask_embed = call(
+                mut s,
+                REGISTRY_NAME,
+                ROOT_PATH,
+                "org.a11y.atspi.Socket",
+                "Embed",
+                "(so)",
+                body,
+            )
+        }
+    } else if m.reply_serial == s.ask_embed {
+        s.ask_embed = 0
+        if ok {
+            s.desktop_name = dbus.get_str(m.body, mut r)
+            s.desktop_path = dbus.get_str(m.body, mut r)
+            s.phase = Ready
+        } else {
+            fail(mut s)
+        }
+    }
+}
+
+// Takes `n` bytes the bus sent. Questions wait in the result, for `serve`.
+pub fn feed(mut s: Session, data: Bytes, n: u64) -> List[dbus.Message] {
+    let mut asked: List[dbus.Message] = list.new()
+    if s.phase == Idle || s.phase == Dead || s.phase == Found {
+        return asked
+    }
+    for i in 0 .. std.order.min(n, list.len(data)) {
+        list.push(mut s.inbuf, data[i])
+    }
+    if !s.authenticated {
+        match dbus.auth_step(mut s.inbuf) {
+            AuthWait => return asked,
+            AuthRejected => {
+                fail(mut s)
+                return asked
+            },
+            AuthOk => {
+                s.authenticated = true
+            },
+        }
+    }
+    while s.phase != Dead && s.phase != Found {
+        let mut bad = false
+        let got = dbus.take_message(mut s.inbuf, mut bad)
+        if bad {
+            fail(mut s)
+            return asked
+        }
+        let Some(take m) = got else {
+            break
+        }
+        if m.kind == dbus.KIND_CALL {
+            list.push(mut asked, take m)
+        } else if m.kind == dbus.KIND_SIGNAL {
+            if m.member == "PropertiesChanged" && m.path == LAUNCHER_PATH {
+                let mut r = dbus.reader()
+                let about = dbus.get_str(m.body, mut r)
+                let on = dbus.dict_any_true(m.body, mut r, ["IsEnabled", "ScreenReaderEnabled"])
+                on_running(mut s, on && about == STATUS_IFACE)
+            }
+        } else {
+            on_answer(mut s, m)
+        }
+    }
+    asked
+}
+
+// ---- objects ------------------------------------------------------------------------------
+
+type Object: key = App | Listed(u64) | Unknown
+
+fn node_path(n: ui_core.a11y.A11yNode) -> String {
+    "\(NODE_PREFIX)\(n.node_id)_\(n.incarnation)"
+}
+
+fn id_of(n: ui_core.a11y.A11yNode) -> u64 noalloc {
+    let hi: u64 = int.widen(n.incarnation)
+    let lo: u64 = int.widen(n.node_id)
+    (hi << 32u64) | lo
+}
+
+fn index_of(tree: ui_core.a11y.A11yTree, node: u32) -> Option[u64] noalloc {
+    for i in 0u64 .. list.len(tree.nodes) {
+        if tree.nodes[i].node_id == node {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn object_at(tree: ui_core.a11y.A11yTree, path: String) -> Object {
+    if path == ROOT_PATH {
+        return App
+    }
+    for i in 0u64 .. list.len(tree.nodes) {
+        if node_path(tree.nodes[i]) == path {
+            return Listed(i)
+        }
+    }
+    Unknown
+}
+
+fn put_object(mut body: Bytes, name: String, path: String) {
+    dbus.align(mut body, 8)
+    dbus.put_str(mut body, name)
+    dbus.put_str(mut body, path)
+}
+
+fn put_node(mut body: Bytes, s: Session, tree: ui_core.a11y.A11yTree, at: Option[u64]) {
+    match at {
+        Some(i) => put_object(mut body, s.name, node_path(tree.nodes[i])),
+        None => put_object(mut body, "", NULL_PATH),
+    }
+}
+
+fn parent_of(tree: ui_core.a11y.A11yTree, node: u32) -> Option[(u64, u64)] noalloc {
+    for i in 0u64 .. list.len(tree.nodes) {
+        for c in 0u64 .. list.len(tree.nodes[i].children) {
+            if tree.nodes[i].children[c] == node {
+                return Some((i, c))
+            }
+        }
+    }
+    None
+}
+
+fn role_of(role: ui_core.a11y.A11yRole) -> (u32, String) {
+    match role {
+        RoleWindow => (23, "frame"),
+        RoleGroup => (99, "grouping"),
+        RoleButton => (43, "button"),
+        RoleLabel => (29, "label"),
+        RoleTextInput => (79, "entry"),
+        RoleScrollView => (49, "scroll pane"),
+        RoleImage => (27, "image"),
+        RoleDialog => (16, "dialog"),
+        RoleCheckbox => (7, "check box"),
+        RoleSwitch => (62, "toggle button"),
+        RoleRadio => (44, "radio button"),
+        RoleRadioGroup => (99, "grouping"),
+        RoleSlider => (51, "slider"),
+        RoleSpinButton => (52, "spin button"),
+        RoleProgressBar => (42, "progress bar"),
+        RoleComboBox => (11, "combo box"),
+        RoleListBox => (98, "list box"),
+        RoleOption => (32, "list item"),
+        RoleMenu => (33, "menu"),
+        RoleMenuBar => (34, "menu bar"),
+        RoleMenuItem => (35, "menu item"),
+        RoleMenuItemCheckbox => (8, "check menu item"),
+        RoleMenuItemRadio => (45, "radio menu item"),
+        RoleTabList => (38, "page tab list"),
+        RoleTab => (37, "page tab"),
+        RoleTabPanel => (39, "panel"),
+        RoleTree => (65, "tree"),
+        RoleTreeItem => (91, "tree item"),
+        RoleTable => (55, "table"),
+        RoleRow => (90, "table row"),
+        RoleCell => (56, "table cell"),
+        RoleColumnHeader => (57, "table column header"),
+        RoleList => (31, "list"),
+        RoleListItem => (32, "list item"),
+        RoleToolbar => (63, "tool bar"),
+        RoleSeparator => (50, "separator"),
+        RoleTooltip => (64, "tool tip"),
+        RoleAlert => (2, "alert"),
+        RoleStatus => (54, "status bar"),
+        RoleHeading => (83, "heading"),
+        RoleLink => (88, "link"),
+    }
+}
+
+fn states_of(n: ui_core.a11y.A11yNode) -> u64 noalloc {
+    let flags = ui_core.a11y.node_flags(n)
+    let text = n.role == RoleTextInput
+    let read_only = flags & ui_core.a11y.A11Y_FLAG_READ_ONLY != 0
+    let expandable = flags & ui_core.a11y.A11Y_FLAG_EXPANDABLE != 0
+    let expanded = flags & ui_core.a11y.A11Y_FLAG_EXPANDED != 0
+    let ranged = flags & ui_core.a11y.A11Y_FLAG_RANGE != 0
+    let mut states: u64 = 0
+    let rules = [
+        (STATE_VISIBLE, true),
+        (STATE_SHOWING, true),
+        (STATE_ACTIVE, n.role == RoleWindow),
+        (STATE_ENABLED, !n.disabled),
+        (STATE_SENSITIVE, !n.disabled),
+        (STATE_FOCUSABLE, (n.clickable || text) && !n.disabled),
+        (STATE_FOCUSED, n.focused),
+        (STATE_CHECKABLE, flags & ui_core.a11y.A11Y_FLAG_CHECKABLE != 0),
+        (STATE_CHECKED, flags & ui_core.a11y.A11Y_FLAG_CHECKED != 0),
+        (STATE_INDETERMINATE, flags & ui_core.a11y.A11Y_FLAG_MIXED != 0),
+        (STATE_SELECTABLE, flags & ui_core.a11y.A11Y_FLAG_SELECTABLE != 0),
+        (STATE_SELECTED, flags & ui_core.a11y.A11Y_FLAG_SELECTED != 0),
+        (STATE_EXPANDABLE, expandable),
+        (STATE_EXPANDED, expanded),
+        (STATE_COLLAPSED, expandable && !expanded),
+        (STATE_PRESSED, flags & ui_core.a11y.A11Y_FLAG_PRESSED != 0),
+        (STATE_HAS_POPUP, flags & ui_core.a11y.A11Y_FLAG_POPUP != 0),
+        (STATE_MODAL, flags & ui_core.a11y.A11Y_FLAG_MODAL != 0),
+        (STATE_READ_ONLY, read_only),
+        (STATE_EDITABLE, text && !read_only && !n.disabled),
+        (STATE_MULTI_LINE, text && n.multiline),
+        (STATE_SINGLE_LINE, text && !n.multiline),
+        (STATE_VERTICAL, ranged && n.sem.vertical),
+        (STATE_HORIZONTAL, ranged && !n.sem.vertical),
+    ]
+    for (state, on) in rules {
+        if on {
+            states |= 1u64 << int.widen(state)
+        }
+    }
+    states
+}
+
+type Act: key = Press | Increment | Decrement
+
+fn actions_of(n: ui_core.a11y.A11yNode) -> List[Act] {
+    let flags = ui_core.a11y.node_flags(n)
+    let mut out: List[Act] = list.new()
+    if n.clickable {
+        list.push(mut out, Press)
+    }
+    if flags & ui_core.a11y.A11Y_FLAG_INCREMENT != 0 {
+        list.push(mut out, Increment)
+    }
+    if flags & ui_core.a11y.A11Y_FLAG_DECREMENT != 0 {
+        list.push(mut out, Decrement)
+    }
+    out
+}
+
+fn act_name(a: Act) -> String {
+    match a {
+        Press => "click",
+        Increment => "increment",
+        Decrement => "decrement",
+    }
+}
+
+fn interfaces_of(tree: ui_core.a11y.A11yTree, at: Object) -> List[String] {
+    let mut out: List[String] = [IFACE_ACCESSIBLE]
+    match at {
+        App => list.push(mut out, IFACE_APPLICATION),
+        Listed(i) => {
+            let n = view tree.nodes[i]
+            list.push(mut out, IFACE_COMPONENT)
+            if list.len(actions_of(n)) > 0 {
+                list.push(mut out, IFACE_ACTION)
+            }
+            if n.sem.has_range {
+                list.push(mut out, IFACE_VALUE)
+            }
+            if n.role == RoleTextInput {
+                list.push(mut out, IFACE_TEXT)
+                if !n.sem.read_only {
+                    list.push(mut out, IFACE_EDITABLE)
+                }
+            }
+        },
+        Unknown => {},
+    }
+    out
+}
+
+// ---- text ---------------------------------------------------------------------------------
+//
+// AT-SPI counts characters (Unicode scalars); the tree counts bytes.
+
+fn chars_before(text: String, byte: u64) -> u32 {
+    int
+        .narrow(string
+        .scalar_count(string.slice(text, 0, std.order.min(byte, string.byte_len(text)))))
+}
+
+// The byte where character `n` starts, a count below zero or past the end meaning the end.
+fn byte_of(text: String, n: u32) -> u64 noalloc {
+    let mut at: u64 = 0
+    let mut left = n
+    while left > 0 {
+        match string.next_scalar(text, at) {
+            Some((_, next)) => {
+                at = next
+            },
+            None => return at,
+        }
+        left -= 1
+    }
+    at
+}
+
+const BY_CHAR: u32 = 0
+
+const BY_WORD: u32 = 1
+
+fn is_space(b: u8) -> bool noalloc {
+    b == b' ' || b == b'\t' || b == b'\n'
+}
+
+// The character, word (with the space after it) or line around `at`.
+fn unit_around(text: String, at: u64, by: u32) -> (u64, u64) noalloc {
+    let raw = string.as_bytes(text)
+    let n = list.len(raw)
+    if at >= n {
+        return (n, n)
+    }
+    if by == BY_CHAR {
+        return match string.next_scalar(text, at) {
+            Some((_, next)) => (at, next),
+            None => (n, n),
+        }
+    }
+    let mut start = at
+    let mut end = at
+    if by == BY_WORD {
+        while start > 0 && is_space(raw[start]) {
+            start -= 1
+        }
+        while start > 0 && !is_space(raw[start - 1]) {
+            start -= 1
+        }
+        while end < n && !is_space(raw[end]) {
+            end += 1
+        }
+        while end < n && is_space(raw[end]) {
+            end += 1
+        }
+    } else {
+        while start > 0 && raw[start - 1] != b'\n' {
+            start -= 1
+        }
+        while end < n && raw[end] != b'\n' {
+            end += 1
+        }
+        if end < n {
+            end += 1
+        }
+    }
+    (start, end)
+}
+
+// ---- answering ----------------------------------------------------------------------------
+
+fn pixels(v: f32) -> i32 noalloc {
+    let r: Result[i32, FloatError] = float.to_int(float.round(v))
+    match r {
+        Ok(n) => n,
+        Error(_) => 0,
+    }
+}
+
+// Writes the property as a variant; false when the object has none by that name.
+fn put_property(
+    mut out: Bytes,
+    s: Session,
+    tree: ui_core.a11y.A11yTree,
+    at: Object,
+    iface: String,
+    name: String,
+) -> bool {
+    let mut has = false
+    for i in interfaces_of(tree, at) {
+        if i == iface {
+            has = true
+        }
+    }
+    if !has {
+        return false
+    }
+    if iface == IFACE_ACCESSIBLE {
+        if name == "Name" || name == "Description" || name == "Locale" || name == "AccessibleId" {
+            dbus.put_sig(mut out, "s")
+            let text = match at {
+                App => string.from(s.app_name),
+                Listed(
+                    i,
+                ) => if tree.nodes[i].role == RoleWindow
+                    && string.byte_len(tree.nodes[i].label) == 0 {
+                    string.from(s.app_name)
+                } else {
+                    string.from(tree.nodes[i].label)
+                },
+                Unknown => string.new(),
+            }
+            dbus.put_str(
+                mut out,
+                if name == "Name" {
+                    text
+                } else {
+                    string.new()
+                },
+            )
+            return true
+        }
+        if name == "Parent" {
+            dbus.put_sig(mut out, "(so)")
+            match at {
+                Listed(i) => match parent_of(tree, tree.nodes[i].node_id) {
+                    Some((p, _)) => put_node(mut out, s, tree, Some(p)),
+                    None => put_object(mut out, s.name, ROOT_PATH),
+                },
+                _ => put_object(mut out, s.desktop_name, s.desktop_path),
+            }
+            return true
+        }
+        if name == "ChildCount" {
+            dbus.put_sig(mut out, "i")
+            dbus.put_u32(mut out, int.narrow(list.len(children_of(tree, at))))
+            return true
+        }
+        return false
+    }
+    if iface == IFACE_APPLICATION {
+        if name == "ToolkitName" || name == "Version" || name == "AtspiVersion" {
+            dbus.put_sig(mut out, "s")
+            dbus.put_str(
+                mut out,
+                if name == "ToolkitName" {
+                    "Hirsel UI"
+                } else if name == "AtspiVersion" {
+                    "2.1"
+                } else {
+                    ""
+                },
+            )
+            return true
+        }
+        if name == "Id" {
+            dbus.put_sig(mut out, "i")
+            dbus.put_u32(mut out, s.app_id)
+            return true
+        }
+        return false
+    }
+    let Listed(i) = at else {
+        return false
+    }
+    let n = view tree.nodes[i]
+    if iface == IFACE_ACTION && name == "NActions" {
+        dbus.put_sig(mut out, "i")
+        dbus.put_u32(mut out, int.narrow(list.len(actions_of(n))))
+        return true
+    }
+    if iface == IFACE_VALUE {
+        let v = if name == "CurrentValue" {
+            n.sem.val_now
+        } else if name == "MinimumValue" {
+            n.sem.val_min
+        } else if name == "MaximumValue" {
+            n.sem.val_max
+        } else if name == "MinimumIncrement" {
+            0.0f32
+        } else {
+            return false
+        }
+        dbus.put_sig(mut out, "d")
+        dbus.put_f64(mut out, float.widen(v))
+        return true
+    }
+    if iface == IFACE_TEXT && (name == "CharacterCount" || name == "CaretOffset") {
+        dbus.put_sig(mut out, "i")
+        dbus.put_u32(
+            mut out,
+            if name == "CaretOffset" {
+                chars_before(n.value, n.sel_focus)
+            } else {
+                int.narrow(string.scalar_count(n.value))
+            },
+        )
+        return true
+    }
+    false
+}
+
+fn property_names() -> List[String] {
+    [
+        "Name",
+        "Description",
+        "Parent",
+        "ChildCount",
+        "Locale",
+        "AccessibleId",
+        "ToolkitName",
+        "Version",
+        "AtspiVersion",
+        "Id",
+        "NActions",
+        "CurrentValue",
+        "MinimumValue",
+        "MaximumValue",
+        "MinimumIncrement",
+        "CharacterCount",
+        "CaretOffset",
+    ]
+}
+
+fn children_of(tree: ui_core.a11y.A11yTree, at: Object) -> List[u32] {
+    match at {
+        App => if list.len(tree.nodes) > 0 {
+            [tree.root_id]
+        } else {
+            []
+        },
+        Listed(i) => clone(tree.nodes[i].children),
+        Unknown => [],
+    }
+}
+
+type Answer = Gives(String, Bytes) | Refuses(String)
+
+fn gives_u32(sig: String, v: u32) -> Answer {
+    let mut b: Bytes = list.new()
+    dbus.put_u32(mut b, v)
+    Gives(string.from(sig), take b)
+}
+
+fn gives_bool(v: bool) -> Answer {
+    let mut b: Bytes = list.new()
+    dbus.put_bool(mut b, v)
+    Gives("b", take b)
+}
+
+fn gives_str(v: String) -> Answer {
+    let mut b: Bytes = list.new()
+    dbus.put_str(mut b, v)
+    Gives("s", take b)
+}
+
+fn answer_props(
+    mut s: Session,
+    tree: ui_core.a11y.A11yTree,
+    at: Object,
+    m: dbus.Message,
+) -> Answer {
+    let mut r = dbus.reader()
+    let iface = dbus.get_str(m.body, mut r)
+    let mut out: Bytes = list.new()
+    if m.member == "Get" {
+        let name = dbus.get_str(m.body, mut r)
+        if !r.ok {
+            return Refuses(ERROR_ARGS)
+        }
+        if put_property(mut out, s, tree, at, iface, name) {
+            return Gives("v", take out)
+        }
+        return Refuses(ERROR_PROPERTY)
+    }
+    if m.member == "GetAll" {
+        let all = dbus.begin_array(mut out, 8)
+        for name in property_names() {
+            // A variant aligns by where it stands, so each is tried in place.
+            let before = list.len(out)
+            dbus.align(mut out, 8)
+            dbus.put_str(mut out, name)
+            if !put_property(mut out, s, tree, at, iface, name) {
+                list.truncate(mut out, before)
+            }
+        }
+        dbus.end_array(mut out, all)
+        return Gives("a{sv}", take out)
+    }
+    if m.member == "Set" && at == App && iface == IFACE_APPLICATION {
+        let name = dbus.get_str(m.body, mut r)
+        let sig = dbus.get_sig(m.body, mut r)
+        let id = dbus.get_u32(m.body, mut r)
+        if !r.ok || name != "Id" || sig != "i" {
+            return Refuses(ERROR_ARGS)
+        }
+        s.app_id = id
+        return Gives("", take out)
+    }
+    Refuses(ERROR_METHOD)
+}
+
+fn answer_accessible(
+    s: Session,
+    tree: ui_core.a11y.A11yTree,
+    at: Object,
+    m: dbus.Message,
+) -> Answer {
+    let mut r = dbus.reader()
+    let mut out: Bytes = list.new()
+    let what = string.from(m.member)
+    if what == "GetChildAtIndex" {
+        let i: u64 = int.widen(dbus.get_u32(m.body, mut r))
+        let kids = children_of(tree, at)
+        put_node(
+            mut out,
+            s,
+            tree,
+            if r.ok && i < list.len(kids) {
+                index_of(tree, kids[i])
+            } else {
+                None
+            },
+        )
+        return Gives("(so)", take out)
+    }
+    if what == "GetChildren" {
+        let all = dbus.begin_array(mut out, 8)
+        for kid in children_of(tree, at) {
+            put_node(mut out, s, tree, index_of(tree, kid))
+        }
+        dbus.end_array(mut out, all)
+        return Gives("a(so)", take out)
+    }
+    if what == "GetIndexInParent" {
+        return gives_u32(
+            "i",
+            match at {
+                Listed(i) => match parent_of(tree, tree.nodes[i].node_id) {
+                    Some((_, c)) => int.narrow(c),
+                    None => 0,
+                },
+                _ => 0,
+            },
+        )
+    }
+    let (role, role_name) = match at {
+        Listed(i) => role_of(tree.nodes[i].role),
+        _ => (ROLE_APPLICATION, "application"),
+    }
+    if what == "GetRole" {
+        return gives_u32("u", role)
+    }
+    if what == "GetRoleName" || what == "GetLocalizedRoleName" {
+        return gives_str(role_name)
+    }
+    if what == "GetState" {
+        let states = match at {
+            Listed(i) => states_of(tree.nodes[i]),
+            _ => 0u64,
+        }
+        let all = dbus.begin_array(mut out, 4)
+        dbus.put_u32(mut out, int.narrow(states & 0xffffffff))
+        dbus.put_u32(mut out, int.narrow(states >> 32u64))
+        dbus.end_array(mut out, all)
+        return Gives("au", take out)
+    }
+    if what == "GetRelationSet" {
+        let none = dbus.begin_array(mut out, 8)
+        dbus.end_array(mut out, none)
+        return Gives("a(ua(so))", take out)
+    }
+    if what == "GetAttributes" {
+        let all = dbus.begin_array(mut out, 8)
+        if let Listed(i) = at {
+            let sem = tree.nodes[i].sem
+            for (key, v) in [("level", sem.level), ("posinset", sem.pos), ("setsize", sem.count)] {
+                if v != 0 {
+                    dbus.align(mut out, 8)
+                    dbus.put_str(mut out, key)
+                    dbus.put_str(mut out, "\(v)")
+                }
+            }
+        }
+        dbus.end_array(mut out, all)
+        return Gives("a{ss}", take out)
+    }
+    if what == "GetApplication" {
+        put_object(mut out, s.name, ROOT_PATH)
+        return Gives("(so)", take out)
+    }
+    if what == "GetInterfaces" {
+        let all = dbus.begin_array(mut out, 4)
+        for i in interfaces_of(tree, at) {
+            dbus.put_str(mut out, i)
+        }
+        dbus.end_array(mut out, all)
+        return Gives("as", take out)
+    }
+    Refuses(ERROR_METHOD)
+}
+
+fn did(r: ui_core.root.ActionResult) -> bool noalloc {
+    r == ActionSent || r == ActionFocused
+}
+
+fn answer_component[Msg: plain](
+    s: Session,
+    mut rr: ui_core.root.RenderRoot[Msg],
+    i: u64,
+    m: dbus.Message,
+) -> Answer {
+    let mut r = dbus.reader()
+    let mut out: Bytes = list.new()
+    let b = rr.a11y.nodes[i].bounds
+    let what = string.from(m.member)
+    // A Wayland window does not know its place on the screen: every kind of coordinate is
+    // from the window's corner.
+    if what == "GetExtents" {
+        dbus.align(mut out, 8)
+        for v in [b.x, b.y, b.w, b.h] {
+            dbus.put_i32(mut out, pixels(v))
+        }
+        return Gives("(iiii)", take out)
+    }
+    if what == "GetPosition" {
+        dbus.put_i32(mut out, pixels(b.x))
+        dbus.put_i32(mut out, pixels(b.y))
+        return Gives("ii", take out)
+    }
+    if what == "GetSize" {
+        dbus.put_i32(mut out, pixels(b.w))
+        dbus.put_i32(mut out, pixels(b.h))
+        return Gives("ii", take out)
+    }
+    if what == "Contains" || what == "GetAccessibleAtPoint" {
+        let x: f32 = float.from_int(dbus.get_i32(m.body, mut r))
+        let y: f32 = float.from_int(dbus.get_i32(m.body, mut r))
+        let p = ui_core.geom.Point(x: x, y: y)
+        if what == "Contains" {
+            return gives_bool(r.ok && ui_core.geom.rect_contains(b, p))
+        }
+        let mut found: Option[u64] = None
+        // Pre-order: the last one that holds the point is the innermost and topmost.
+        for k in 0u64 .. list.len(rr.a11y.nodes) {
+            if r.ok && ui_core.geom.rect_contains(rr.a11y.nodes[k].bounds, p) {
+                found = Some(k)
+            }
+        }
+        put_node(mut out, s, rr.a11y, found)
+        return Gives("(so)", take out)
+    }
+    if what == "GetLayer" {
+        return gives_u32("u", 3)
+    }
+    if what == "GetAlpha" {
+        dbus.put_f64(mut out, 1.0)
+        return Gives("d", take out)
+    }
+    if what == "GrabFocus" {
+        let target = ui_core.a11y.target(rr.a11y.nodes[i])
+        return gives_bool(did(ui_core.root.focus_accessible(mut rr, target)))
+    }
+    Refuses(ERROR_METHOD)
+}
+
+fn answer_action[Msg: plain](
+    mut rr: ui_core.root.RenderRoot[Msg],
+    i: u64,
+    m: dbus.Message,
+) -> Answer {
+    let mut out: Bytes = list.new()
+    let acts = actions_of(rr.a11y.nodes[i])
+    if m.member == "GetActions" {
+        let all = dbus.begin_array(mut out, 8)
+        for a in acts {
+            dbus.align(mut out, 8)
+            dbus.put_str(mut out, act_name(a))
+            dbus.put_str(mut out, "")
+            dbus.put_str(mut out, "")
+        }
+        dbus.end_array(mut out, all)
+        return Gives("a(sss)", take out)
+    }
+    let mut r = dbus.reader()
+    let k: u64 = int.widen(dbus.get_u32(m.body, mut r))
+    if !r.ok || k >= list.len(acts) {
+        return Refuses(ERROR_ARGS)
+    }
+    if m.member == "GetName" || m.member == "GetLocalizedName" {
+        return gives_str(act_name(acts[k]))
+    }
+    if m.member == "GetDescription" || m.member == "GetKeyBinding" {
+        return gives_str("")
+    }
+    if m.member == "DoAction" {
+        let what = match acts[k] {
+            Press => ui_core.root.ACCESSIBLE_PRESS,
+            Increment => ui_core.root.ACCESSIBLE_INCREMENT,
+            Decrement => ui_core.root.ACCESSIBLE_DECREMENT,
+        }
+        let target = ui_core.a11y.target(rr.a11y.nodes[i])
+        return gives_bool(did(ui_core.root.handle_accessible_action(mut rr, target, what)))
+    }
+    Refuses(ERROR_METHOD)
+}
+
+fn put_piece(mut out: Bytes, text: String, from: u64, to: u64) {
+    dbus.put_str(mut out, string.slice(text, from, to))
+    dbus.put_u32(mut out, chars_before(text, from))
+    dbus.put_u32(mut out, chars_before(text, to))
+}
+
+fn answer_text[Msg: plain](
+    mut rr: ui_core.root.RenderRoot[Msg],
+    i: u64,
+    m: dbus.Message,
+) -> Answer {
+    let mut r = dbus.reader()
+    let mut out: Bytes = list.new()
+    let text = string.from(rr.a11y.nodes[i].value)
+    let node = rr.a11y.nodes[i].node_id
+    let lo = std.order.min(rr.a11y.nodes[i].sel_anchor, rr.a11y.nodes[i].sel_focus)
+    let hi = rr.a11y.nodes[i].sel_anchor + rr.a11y.nodes[i].sel_focus - lo
+    let what = string.from(m.member)
+    if what == "GetText" {
+        let from = byte_of(text, dbus.get_u32(m.body, mut r))
+        let to = byte_of(text, dbus.get_u32(m.body, mut r))
+        if !r.ok || from > to {
+            return Refuses(ERROR_ARGS)
+        }
+        return gives_str(string.slice(text, from, to))
+    }
+    if what == "GetStringAtOffset" {
+        let at = byte_of(text, dbus.get_u32(m.body, mut r))
+        let by = dbus.get_u32(m.body, mut r)
+        let (from, to) = unit_around(text, at, by)
+        put_piece(mut out, text, from, to)
+        return Gives("sii", take out)
+    }
+    if what == "GetCharacterAtOffset" {
+        let at = byte_of(text, dbus.get_u32(m.body, mut r))
+        return gives_u32(
+            "i",
+            match string.next_scalar(text, at) {
+                Some((c, _)) => char.to_u32(c),
+                None => 0,
+            },
+        )
+    }
+    if what == "GetNSelections" {
+        return gives_u32(
+            "i",
+            if lo < hi {
+                1
+            } else {
+                0
+            },
+        )
+    }
+    if what == "GetSelection" {
+        dbus.put_u32(mut out, chars_before(text, lo))
+        dbus.put_u32(mut out, chars_before(text, hi))
+        return Gives("ii", take out)
+    }
+    if what == "SetCaretOffset" {
+        let at = byte_of(text, dbus.get_u32(m.body, mut r))
+        return gives_bool(
+            r.ok && ui_core.root.edit_accessible(mut rr, node, SelectBytes(start: at, end: at)),
+        )
+    }
+    if what == "SetSelection" || what == "AddSelection" {
+        if what == "SetSelection" {
+            let _ = dbus.get_u32(m.body, mut r)
+        }
+        let from = byte_of(text, dbus.get_u32(m.body, mut r))
+        let to = byte_of(text, dbus.get_u32(m.body, mut r))
+        return gives_bool(
+            r.ok && ui_core.root.edit_accessible(mut rr, node, SelectBytes(start: from, end: to)),
+        )
+    }
+    if what == "RemoveSelection" {
+        return gives_bool(ui_core.root.edit_accessible(
+            mut rr,
+            node,
+            SelectBytes(start: hi, end: hi),
+        ))
+    }
+    Refuses(ERROR_METHOD)
+}
+
+fn answer_editable[Msg: plain](
+    mut rr: ui_core.root.RenderRoot[Msg],
+    i: u64,
+    m: dbus.Message,
+) -> Answer {
+    let mut r = dbus.reader()
+    let text = string.from(rr.a11y.nodes[i].value)
+    let node = rr.a11y.nodes[i].node_id
+    if m.member == "SetTextContents" {
+        let next = dbus.get_str(m.body, mut r)
+        return gives_bool(
+            r.ok && ui_core.root.edit_accessible(mut rr, node, ReplaceValue(take next)),
+        )
+    }
+    let (from, to, put) = if m.member == "InsertText" {
+        let at = byte_of(text, dbus.get_u32(m.body, mut r))
+        (at, at, dbus.get_str(m.body, mut r))
+    } else if m.member == "DeleteText" {
+        let from = byte_of(text, dbus.get_u32(m.body, mut r))
+        (from, byte_of(text, dbus.get_u32(m.body, mut r)), string.new())
+    } else {
+        return Refuses(ERROR_METHOD)
+    }
+    gives_bool(
+        r.ok
+            && ui_core.root.edit_accessible(mut rr, node, SelectBytes(start: from, end: to))
+            && ui_core.root.sync_a11y(mut rr)
+            && ui_core.root.edit_accessible(mut rr, node, ReplaceSelection(take put)),
+    )
+}
+
+// Answers one question about the tree of the last sync, doing what it asks.
+pub fn serve[Msg: plain](mut s: Session, mut rr: ui_core.root.RenderRoot[Msg], m: dbus.Message) {
+    let at = object_at(rr.a11y, m.path)
+    let given = if m.iface == "org.freedesktop.DBus.Peer" && m.member == "Ping" {
+        Gives("", list.new())
+    } else if at == Unknown {
+        Refuses(ERROR_OBJECT)
+    } else if m.iface == PROPS_IFACE {
+        answer_props(mut s, rr.a11y, at, m)
+    } else if m.iface == IFACE_ACCESSIBLE {
+        answer_accessible(s, rr.a11y, at, m)
+    } else if let Listed(i) = at {
+        if m.iface == IFACE_COMPONENT {
+            answer_component(s, mut rr, i, m)
+        } else if m.iface == IFACE_ACTION {
+            answer_action(mut rr, i, m)
+        } else if m.iface == IFACE_TEXT && rr.a11y.nodes[i].role == RoleTextInput {
+            answer_text(mut rr, i, m)
+        } else if m.iface == IFACE_EDITABLE && rr.a11y.nodes[i].role == RoleTextInput {
+            answer_editable(mut rr, i, m)
+        } else {
+            Refuses(ERROR_METHOD)
+        }
+    } else {
+        Refuses(ERROR_METHOD)
+    }
+    s.serial += 1
+    let wire = match given {
+        Gives(sig, body) => {
+            // Whatever acts answers a boolean, and the next question may already
+            // rest on it.
+            if sig == "b" {
+                let _ = ui_core.root.sync_a11y(mut rr)
+            }
+            dbus.answer(s.serial, m, sig, body)
+        },
+        Refuses(error) => dbus.refuse(s.serial, m, error),
+    }
+    list.append(mut s.out, wire)
+}
+
+// ---- telling ------------------------------------------------------------------------------
+
+fn tell(
+    mut s: Session,
+    path: String,
+    iface: String,
+    member: String,
+    detail: String,
+    a: u32,
+    b: u32,
+    variant: Bytes,
+) {
+    let mut body: Bytes = list.new()
+    dbus.put_str(mut body, detail)
+    dbus.put_u32(mut body, a)
+    dbus.put_u32(mut body, b)
+    list.append(mut body, variant)
+    let none = dbus.begin_array(mut body, 8)
+    dbus.end_array(mut body, none)
+    s.serial += 1
+    list.append(mut s.out, dbus.signal(s.serial, path, iface, member, "siiva{sv}", body))
+}
+
+// A variant for `tell`, whose three first fields end at a multiple of four: the string or
+// object is aligned as it will stand there.
+fn variant_after(detail: String, sig: String) -> (Bytes, u64) {
+    let mut head: Bytes = list.new()
+    dbus.put_str(mut head, detail)
+    dbus.put_u32(mut head, 0)
+    dbus.put_u32(mut head, 0)
+    let from = list.len(head)
+    dbus.put_sig(mut head, sig)
+    (take head, from)
+}
+
+fn tail_of(head: Bytes, from: u64) -> Bytes {
+    let mut out: Bytes = list.new()
+    for i in from .. list.len(head) {
+        list.push(mut out, head[i])
+    }
+    out
+}
+
+fn tell_text(
+    mut s: Session,
+    path: String,
+    member: String,
+    detail: String,
+    a: u32,
+    b: u32,
+    text: String,
+) {
+    let (take head, from) = variant_after(detail, "s")
+    let mut v = take head
+    dbus.put_str(mut v, text)
+    tell(mut s, path, EVENT_OBJECT, member, detail, a, b, tail_of(v, from))
+}
+
+fn tell_number(
+    mut s: Session,
+    path: String,
+    iface: String,
+    member: String,
+    detail: String,
+    a: u32,
+    b: u32,
+) {
+    let (take head, from) = variant_after(detail, "i")
+    let mut v = take head
+    dbus.put_u32(mut v, 0)
+    tell(mut s, path, iface, member, detail, a, b, tail_of(v, from))
+}
+
+fn tell_child(mut s: Session, path: String, detail: String, at: u64, child: String) {
+    let (take head, from) = variant_after(detail, "(so)")
+    let mut v = take head
+    put_object(mut v, s.name, child)
+    tell(mut s, path, EVENT_OBJECT, "ChildrenChanged", detail, int.narrow(at), 0, tail_of(v, from))
+}
+
+fn told_states() -> List[(u32, String)] {
+    [
+        (STATE_CHECKED, "checked"),
+        (STATE_ENABLED, "enabled"),
+        (STATE_SENSITIVE, "sensitive"),
+        (STATE_EXPANDED, "expanded"),
+        (STATE_FOCUSED, "focused"),
+        (STATE_PRESSED, "pressed"),
+        (STATE_SELECTED, "selected"),
+        (STATE_READ_ONLY, "read-only"),
+        (STATE_INDETERMINATE, "indeterminate"),
+    ]
+}
+
+fn child_path(tree: ui_core.a11y.A11yTree, old: Map[u32, u32], node: u32) -> String {
+    match map.get(old, node) {
+        Some(inc) => "\(NODE_PREFIX)\(node)_\(inc)",
+        None => match index_of(tree, node) {
+            Some(i) => node_path(tree.nodes[i]),
+            None => NULL_PATH,
+        },
+    }
+}
+
+// Where two lists stop agreeing from the front, and how much agrees at the back.
+fn changed_middle(a: List[u32], b: List[u32]) -> (u64, u64) noalloc {
+    let short = std.order.min(list.len(a), list.len(b))
+    let mut front: u64 = 0
+    while front < short && a[front] == b[front] {
+        front += 1
+    }
+    let mut back: u64 = 0
+    while back < short - front && a[list.len(a) - 1 - back] == b[list.len(b) - 1 - back] {
+        back += 1
+    }
+    (front, back)
+}
+
+fn tell_value(mut s: Session, path: String, old: String, new: String) {
+    let a = string.as_bytes(old)
+    let b = string.as_bytes(new)
+    let short = std.order.min(list.len(a), list.len(b))
+    let mut front: u64 = 0
+    while front < short && a[front] == b[front] {
+        front += 1
+    }
+    while !std.string.is_boundary(old, front) || !std.string.is_boundary(new, front) {
+        front -= 1
+    }
+    let mut back: u64 = 0
+    while back < short - front && a[list.len(a) - 1 - back] == b[list.len(b) - 1 - back] {
+        back += 1
+    }
+    while !std.string.is_boundary(old, list.len(a) - back)
+        || !std.string.is_boundary(new, list.len(b) - back) {
+        back -= 1
+    }
+    let at = chars_before(old, front)
+    let gone = string.from(string.slice(old, front, list.len(a) - back))
+    let came = string.from(string.slice(new, front, list.len(b) - back))
+    for (kind, piece) in [("delete", gone), ("insert", came)] {
+        if string.byte_len(piece) > 0 {
+            tell_text(
+                mut s,
+                path,
+                "TextChanged",
+                kind,
+                at,
+                int.narrow(string.scalar_count(piece)),
+                piece,
+            )
+        }
+    }
+}
+
+// Signals what the last sync changed. The first tree a client sees is told by its focus alone.
+pub fn publish(mut s: Session, tree: ui_core.a11y.A11yTree) {
+    if s.phase != Ready || s.told_update == tree.update_count {
+        return
+    }
+    let first = s.told_update == 0
+    s.told_update = tree.update_count
+    let old = replace(mut s.told, map.new())
+    let mut incarnations: Map[u32, u32] = map.new()
+    for (id, _) in old {
+        map.insert(mut incarnations, int.narrow(id & 0xffffffff), int.narrow(id >> 32u64))
+    }
+    let mut next: Map[u64, Told] = map.new()
+    if first && list.len(tree.nodes) > 0 {
+        tell_number(mut s, node_path(tree.nodes[0]), EVENT_WINDOW, "Activate", "", 0, 0)
+    }
+    for n in tree.nodes {
+        let id = id_of(n)
+        let path = node_path(n)
+        let states = states_of(n)
+        let caret = chars_before(n.value, n.sel_focus)
+        match map.get(old, id) {
+            Some(was) => {
+                if was.label != n.label {
+                    tell_text(mut s, path, "PropertyChange", "accessible-name", 0, 0, n.label)
+                }
+                if n.role == RoleTextInput {
+                    if was.value != n.value {
+                        tell_value(mut s, path, was.value, n.value)
+                    }
+                    if was.caret != caret {
+                        tell_number(mut s, path, EVENT_OBJECT, "TextCaretMoved", "", caret, 0)
+                    }
+                }
+                if n.sem.has_range && !float.eq(was.now, n.sem.val_now) {
+                    tell_number(
+                        mut s,
+                        path,
+                        EVENT_OBJECT,
+                        "PropertyChange",
+                        "accessible-value",
+                        0,
+                        0,
+                    )
+                }
+                for (state, name) in told_states() {
+                    let bit = 1u64 << int.widen(state)
+                    if (was.states ^ states) & bit != 0 {
+                        tell_number(
+                            mut s,
+                            path,
+                            EVENT_OBJECT,
+                            "StateChanged",
+                            name,
+                            if states & bit != 0 {
+                                1
+                            } else {
+                                0
+                            },
+                            0,
+                        )
+                    }
+                }
+                let (front, back) = changed_middle(was.children, n.children)
+                for c in front .. list.len(was.children) - back {
+                    let child = child_path(tree, incarnations, was.children[c])
+                    tell_child(mut s, path, "remove", c, child)
+                }
+                for c in front .. list.len(n.children) - back {
+                    if let Some(k) = index_of(tree, n.children[c]) {
+                        tell_child(mut s, path, "add", c, node_path(tree.nodes[k]))
+                    }
+                }
+            },
+            None => {
+                if n.focused {
+                    tell_number(mut s, path, EVENT_OBJECT, "StateChanged", "focused", 1, 0)
+                }
+            },
+        }
+        map.insert(
+            mut next,
+            id,
+            Told(
+                states: states,
+                label: string.from(n.label),
+                value: string.from(n.value),
+                now: n.sem.val_now,
+                caret: caret,
+                children: clone(n.children),
+            ),
+        )
+    }
+    for (id, _) in old {
+        if option.is_none(map.get(next, id)) {
+            let node: u32 = int.narrow(id & 0xffffffff)
+            let incarnation: u32 = int.narrow(id >> 32u64)
+            let path = "\(NODE_PREFIX)\(node)_\(incarnation)"
+            tell_number(mut s, path, EVENT_OBJECT, "StateChanged", "defunct", 1, 0)
+        }
+    }
+    s.told = take next
+}

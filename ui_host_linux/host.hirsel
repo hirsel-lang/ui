@@ -48,6 +48,10 @@ pub const EV_WAKE_SOURCE: u32 = 16
 
 pub const EVENT_WORDS: u64 = 8
 
+const WAKE_NOTIFY: u32 = 0
+
+const WAKE_ACCESS: u32 = 1
+
 // How much is read from the session bus at a time.
 const BUS_CHUNK: u64 = 8192
 
@@ -78,6 +82,7 @@ pub opaque resource type LinuxWindow {
     bus: foreign.Ptr[LinuxBusHandle],
     note: notify.Session,
     bus_buf: Bytes,
+    access: Access,
 } drop(w) {
     gpu_native.destroy(w.gpu_cap, take w.gpu)
     win_native.bus_close(w.win_cap, take w.bus)
@@ -150,6 +155,13 @@ pub fn open_window(
         },
     }
     let sandboxed = win_native.in_flatpak(win_cap) != 0
+    let Some(take access) = access_open(win_cap, title, bus_path(sandboxed)) else {
+        gpu_native.destroy(gpu_cap, take gpu)
+        win_native.bus_close(win_cap, take bus)
+        win_native.close(win_cap, take win)
+        return Error(WindowOpenFailed)
+    }
+    win_native.set_wake_source(win_cap, win, WAKE_ACCESS, access_fd(access))
     let mut bus_buf: Bytes = list.with_capacity(BUS_CHUNK)
     list.fill(mut bus_buf, BUS_CHUNK, 0u8)
 
@@ -180,10 +192,14 @@ pub fn open_window(
         bus: take bus,
         note: notify.new(title, "", sandboxed),
         bus_buf: take bus_buf,
+        access: take access,
     ) {
         Ok(take w) => Ok(take w),
         Error(
-            (_, (wc, gc, take wh, take gh, _, _, _, _, _, _, _, _, _, _, _, _, _, take bh, _, _)),
+            (
+                _,
+                (wc, gc, take wh, take gh, _, _, _, _, _, _, _, _, _, _, _, _, _, take bh, _, _, _),
+            ),
         ) => {
             gpu_native.destroy(gc, take gh)
             win_native.bus_close(wc, take bh)
@@ -303,6 +319,120 @@ fn bus_path(sandboxed: bool) -> String {
     } else {
         string.new()
     }
+}
+
+// The accessibility bridge and the socket it talks over. A window has one; a program without a
+// window can open its own.
+pub opaque resource type Access {
+    cap: Foreign[LinuxWin],
+    bus: foreign.Ptr[LinuxBusHandle],
+    session: atspi.Session,
+    buf: Bytes,
+} drop(a) {
+    win_native.bus_close(a.cap, take a.bus)
+}
+
+// `session_bus` is the session bus socket's path, empty for the user's own.
+pub fn access_open(
+    cap: Foreign[LinuxWin],
+    app_name: String,
+    session_bus: String,
+) -> Option[Access] waits {
+    let Some(bus) = win_native.bus_open(cap) else {
+        return None
+    }
+    let mut session = atspi.new(app_name)
+    if win_native.bus_connect(cap, bus, string.as_bytes(session_bus)) == 1 {
+        atspi.start(mut session)
+    } else {
+        atspi.fail(mut session)
+    }
+    let mut buf: Bytes = list.with_capacity(BUS_CHUNK)
+    list.fill(mut buf, BUS_CHUNK, 0u8)
+    match Access(cap: cap, bus: take bus, session: take session, buf: take buf) {
+        Ok(take a) => Some(take a),
+        Error((_, (c, take b, _, _))) => {
+            win_native.bus_close(c, take b)
+            None
+        },
+    }
+}
+
+fn access_fd(a: Access) -> i32 waits {
+    if atspi.phase(a.session) == Dead {
+        -1
+    } else {
+        win_native.bus_fd(a.cap, a.bus)
+    }
+}
+
+fn access_flush(mut a: Access) waits {
+    while true {
+        let pending = atspi.pending_out(a.session)
+        if list.len(pending) == 0 {
+            return
+        }
+        let wrote = win_native.bus_send(a.cap, a.bus, pending)
+        if wrote < 0 {
+            atspi.fail(mut a.session)
+        } else {
+            atspi.sent(mut a.session, int.widen(int.unsigned_abs(wrote)))
+        }
+        if wrote <= 0 {
+            return
+        }
+    }
+}
+
+// Answers what assistive technology asked since the last pass. True when the view may have
+// changed for it, or someone began to listen.
+pub fn access_pump[Msg: plain](mut a: Access, mut rr: ui_core.root.RenderRoot[Msg]) -> bool waits {
+    let mut asked_any = false
+    let was_ready = atspi.phase(a.session) == Ready
+    access_flush(mut a)
+    while atspi.phase(a.session) != Dead {
+        let got = win_native.bus_recv(a.cap, a.bus, mut a.buf)
+        if got < 0 {
+            atspi.fail(mut a.session)
+        } else if got == 0 {
+            break
+        } else {
+            let asked = atspi.feed(mut a.session, a.buf, int.widen(int.unsigned_abs(got)))
+            for m in asked {
+                atspi.serve(mut a.session, mut rr, m)
+                asked_any = true
+            }
+            if atspi.phase(a.session) == Found {
+                let path = atspi.address(a.session)
+                if win_native.bus_connect(a.cap, a.bus, string.as_bytes(path)) == 1 {
+                    atspi.join(mut a.session)
+                } else {
+                    atspi.fail(mut a.session)
+                }
+            }
+            access_flush(mut a)
+        }
+    }
+    if !was_ready && atspi.phase(a.session) == Ready {
+        access_publish(mut a, mut rr)
+        return true
+    }
+    asked_any
+}
+
+// Brings the accessibility tree up to date and tells assistive technology what changed. With
+// nobody listening there is no tree to keep.
+pub fn access_publish[Msg](mut a: Access, mut rr: ui_core.root.RenderRoot[Msg]) waits {
+    if atspi.phase(a.session) == Ready {
+        let _ = ui_core.root.sync_a11y(mut rr)
+        atspi.publish(mut a.session, rr.a11y)
+        access_flush(mut a)
+    }
+}
+
+// Waits up to `ms` for assistive technology to say something; false when it did not.
+pub fn access_wait(a: Access, ms: u32) -> bool waits {
+    win_native.bus_wait(a.cap, a.bus, ms) > 0
 }
 
 // Connects the notification client on its first use. With no bus it is dead from then on.
@@ -432,7 +562,7 @@ fn notify_begin(mut w: LinuxWindow) waits {
         return
     }
     bus_begin(w.win_cap, w.bus, mut w.note, bus_path(win_native.in_flatpak(w.win_cap) != 0))
-    win_native.set_wake_source(w.win_cap, w.win, win_native.bus_fd(w.win_cap, w.bus))
+    win_native.set_wake_source(w.win_cap, w.win, WAKE_NOTIFY, win_native.bus_fd(w.win_cap, w.bus))
 }
 
 // Hands the root the clicks and the permission answer the notification client has.
@@ -452,7 +582,7 @@ fn notify_deliver[Msg](mut w: LinuxWindow, mut rr: ui_core.root.RenderRoot[Msg])
         None => {},
     }
     if notify.phase(w.note) == Dead {
-        win_native.set_wake_source(w.win_cap, w.win, -1)
+        win_native.set_wake_source(w.win_cap, w.win, WAKE_NOTIFY, -1)
     }
     any
 }
@@ -653,9 +783,16 @@ pub fn pump_into_root[Msg: plain](
             w.should_close = true
         }
     }
-    // The bus is read on every pass: EV_WAKE_SOURCE only ends the wait for it.
+    // The buses are read on every pass: EV_WAKE_SOURCE only ends the wait for them.
     if notify_deliver(mut w, mut rr) {
         needs_redraw = true
+    }
+    let was = access_fd(w.access)
+    if access_pump(mut w.access, mut rr) {
+        needs_redraw = true
+    }
+    if access_fd(w.access) != was {
+        win_native.set_wake_source(w.win_cap, w.win, WAKE_ACCESS, access_fd(w.access))
     }
     needs_redraw
 }
@@ -668,7 +805,7 @@ pub fn present_root[Msg](
     bg: ui_core.geom.Color,
 ) -> Result[(), HostError] waits {
     ui_core.root.redraw(mut rr)
-    let _ = ui_core.root.sync_a11y(mut rr)
+    access_publish(mut w.access, mut rr)
 
     let gen = rr.fonts.outlines.generation
     if gen != w.uploaded_outline_gen {

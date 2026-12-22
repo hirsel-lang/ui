@@ -1,0 +1,95 @@
+// The Linux accessibility bridge from a program with no window: a small view served to whatever
+// assistive technology the session bus names.
+//
+// `a11y <session bus socket> <milliseconds>` prints a line per message the view sends and per
+// edit of its text field. "Replace" gives the next buttons new identities, so a client can
+// see what becomes of the objects it still holds.
+
+type Msg = Add | Take | Replace
+
+type Model {
+    count: u32,
+    built: u64,
+    name: String,
+}
+
+fn show(m: Model) -> ui_core.vnode.Element[Msg] {
+    ui_core.vnode.col(
+        [W(400.0), H(300.0), Pad(16.0), Gap(8.0)],
+        [
+            ui_core.vnode.text_v("Count: \(m.count)", []),
+            ui_core.vnode.button(ui_core.vnode.key_indexed("add", m.built), "Add", [], [], Add),
+            ui_core.vnode.button(ui_core.vnode.key_indexed("take", m.built), "Take", [], [], Take),
+            ui_core.vnode.button(ui_core.vnode.key_str("replace"), "Replace", [], [], Replace),
+            ui_core.vnode.text_input(
+                ui_core.vnode.key_str("name"),
+                string.from(m.name),
+                "Name",
+                [],
+                [],
+                None,
+            ),
+        ],
+    )
+}
+
+fn say(out: Stdout, line: String) waits {
+    let _ = stdout.write(out, "\(line)\n")
+}
+
+pub fn main(
+    cap: Foreign[ui_host_linux.host.LinuxWin],
+    out: Stdout,
+    argv: Args,
+) -> Result[(), Exit] waits {
+    let (Some(bus), Some(ms)) = (args.get(argv, 0), args.get(argv, 1)) else {
+        return Error(Exit(status: 2))
+    }
+    let parsed: Result[u32, ParseError] = int.parse(ms)
+    let Ok(limit) = parsed else {
+        return Error(Exit(status: 2))
+    }
+    let mut model = Model(count: 0, built: 0, name: "né x")
+    let mut rr: ui_core.root.RenderRoot[Msg] = ui_core.root.root_new(400.0, 300.0, 1.0)
+    ui_core.root.set_view(mut rr, show(model))
+    ui_core.root.redraw(mut rr)
+    let Some(mut access) = ui_host_linux.host.access_open(cap, "Hirsel UI", bus) else {
+        return Error(Exit(status: 1))
+    }
+    let mut quiet: u32 = 0
+    while quiet < limit {
+        if ui_host_linux.host.access_wait(access, 50) {
+            quiet = 0
+        } else {
+            quiet += 50
+        }
+        if !ui_host_linux.host.access_pump(mut access, mut rr) {
+            continue
+        }
+        for sig in ui_core.root.drain_signals(mut rr) {
+            match sig {
+                SigAction(Add) => {
+                    model.count += 1
+                    say(out, "add")
+                },
+                SigAction(Take) => {
+                    model.count -= std.order.min(model.count, 1)
+                    say(out, "take")
+                },
+                SigAction(Replace) => {
+                    model.built += 1
+                    say(out, "replace")
+                },
+                SigTextChanged(value: value, ..) => {
+                    model.name = string.from(value)
+                    say(out, "text \(value)")
+                },
+                _ => {},
+            }
+        }
+        ui_core.root.set_view(mut rr, show(model))
+        ui_core.root.redraw(mut rr)
+        ui_host_linux.host.access_publish(mut access, mut rr)
+    }
+    Ok(())
+}

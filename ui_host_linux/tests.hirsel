@@ -100,8 +100,13 @@ fn signal(
 
 // Everything the client has written since the last call, as messages, marked as sent.
 fn written(mut s: notify.Session) -> List[dbus.Message] {
-    let mut buf = notify.pending_out(s)
+    let buf = notify.pending_out(s)
     notify.sent(mut s, list.len(buf))
+    messages_in(take buf)
+}
+
+fn messages_in(take sent: Bytes) -> List[dbus.Message] {
+    let mut buf = take sent
     let mut found: List[dbus.Message] = list.new()
     if list.len(buf) > 0 && buf[0] == 0 {
         let auth = list.len(dbus.auth_request())
@@ -450,5 +455,197 @@ fn notify_sandboxed_session_uses_the_portal() -> Result[(), ()] {
     assert(clicks[0].id == "build-1")
     assert(clicks[0].action == "open")
     assert(clicks[0].token == "tok-2")
+    Ok(())
+}
+
+// ---- accessibility bridge -----------------------------------------------------------------
+
+type AccessMsg = Pressed()
+
+fn access_view(built: u64, value: String) -> ui_core.vnode.Element[AccessMsg] {
+    ui_core.vnode.col(
+        [W(200.0), H(100.0)],
+        [
+            ui_core.vnode.button(ui_core.vnode.key_indexed("go", built), "Go", [], [], Pressed),
+            ui_core.vnode.text_input(
+                ui_core.vnode.key_str("f"),
+                string.from(value),
+                "",
+                [],
+                [],
+                None,
+            ),
+        ],
+    )
+}
+
+fn access_root(value: String) -> ui_core.root.RenderRoot[AccessMsg] {
+    let mut rr: ui_core.root.RenderRoot[AccessMsg] = ui_core.root.root_new(200.0, 100.0, 1.0)
+    ui_core.root.set_view(mut rr, access_view(0, value))
+    ui_core.root.redraw(mut rr)
+    let _ = ui_core.root.sync_a11y(mut rr)
+    rr
+}
+
+fn access_written(mut s: atspi.Session) -> List[dbus.Message] {
+    let buf = atspi.pending_out(s)
+    atspi.sent(mut s, list.len(buf))
+    messages_in(take buf)
+}
+
+fn access_ask(
+    mut s: atspi.Session,
+    mut rr: ui_core.root.RenderRoot[AccessMsg],
+    path: String,
+    iface: String,
+    member: String,
+    sig: String,
+    body: Bytes,
+) -> dbus.Message {
+    let _ = access_written(mut s)
+    let wire = message(
+        dbus.KIND_CALL,
+        77,
+        0,
+        path, "org.a11y.atspi.\(iface)",
+        member,
+        ":1.9",
+        sig,
+        body,
+    )
+    for m in atspi.feed(mut s, wire, list.len(wire)) {
+        atspi.serve(mut s, mut rr, m)
+    }
+    let mut answers = access_written(mut s)
+    list.swap_remove(mut answers, 0)
+}
+
+fn access_reply(mut s: atspi.Session, to: u32, sig: String, body: Bytes) {
+    let wire = message(dbus.KIND_RETURN, 900, to, "", "", "", "x", sig, body)
+    let _ = atspi.feed(mut s, wire, list.len(wire))
+}
+
+fn access_ok() -> Bytes {
+    clone(string.as_bytes("DATA\r\nOK 0123\r\n"))
+}
+
+// A session on the accessibility bus, by way of a session bus that says at first that no
+// assistive technology runs.
+fn access_joined() -> atspi.Session {
+    let mut s = atspi.new("App")
+    atspi.start(mut s)
+    let first = access_written(mut s)
+    let _ = atspi.feed(mut s, access_ok(), list.len(access_ok()))
+    let mut off: Bytes = list.new()
+    let entries = dbus.begin_array(mut off, 8)
+    dbus.put_entry_bool(mut off, "IsEnabled", false)
+    dbus.put_entry_bool(mut off, "ScreenReaderEnabled", false)
+    dbus.end_array(mut off, entries)
+    access_reply(mut s, serial_of(first, "GetAll"), "a{sv}", off)
+    assert(serial_of(access_written(mut s), "GetAddress") == 0)
+
+    let mut on: Bytes = list.new()
+    dbus.put_str(mut on, "org.a11y.Status")
+    let changed = dbus.begin_array(mut on, 8)
+    dbus.put_entry_bool(mut on, "ScreenReaderEnabled", true)
+    dbus.end_array(mut on, changed)
+    let gone = dbus.begin_array(mut on, 4)
+    dbus.end_array(mut on, gone)
+    let wire = message(
+        dbus.KIND_SIGNAL,
+        901,
+        0,
+        "/org/a11y/bus",
+        "org.freedesktop.DBus.Properties",
+        "PropertiesChanged",
+        ":1.2",
+        "sa{sv}as",
+        on,
+    )
+    let _ = atspi.feed(mut s, wire, list.len(wire))
+    let mut place: Bytes = list.new()
+    dbus.put_str(mut place, "unix:guid=9,abstract=/tmp/a11y,x=1;unix:path=/other")
+    let asked_where = serial_of(access_written(mut s), "GetAddress")
+    access_reply(mut s, asked_where, "s", place)
+    assert(atspi.phase(s) == Found && atspi.address(s) == "@/tmp/a11y")
+
+    atspi.join(mut s)
+    let hello = serial_of(access_written(mut s), "Hello")
+    let _ = atspi.feed(mut s, access_ok(), list.len(access_ok()))
+    let mut name: Bytes = list.new()
+    dbus.put_str(mut name, ":1.5")
+    access_reply(mut s, hello, "s", name)
+    let mut desktop: Bytes = list.new()
+    dbus.put_str(mut desktop, ":1.0")
+    dbus.put_str(mut desktop, "/org/a11y/atspi/accessible/root")
+    let embed = serial_of(access_written(mut s), "Embed")
+    access_reply(mut s, embed, "(so)", desktop)
+    s
+}
+
+fn access_path(rr: ui_core.root.RenderRoot[AccessMsg], role: ui_core.a11y.A11yRole) -> String {
+    for n in rr.a11y.nodes {
+        if n.role == role {
+            return "/org/a11y/atspi/accessible/\(n.node_id)_\(n.incarnation)"
+        }
+    }
+    string.new()
+}
+
+fn pressed(mut rr: ui_core.root.RenderRoot[AccessMsg]) -> u64 {
+    let mut count: u64 = 0
+    for sig in ui_core.root.drain_signals(mut rr) {
+        if let SigAction(Pressed) = sig {
+            count += 1
+        }
+    }
+    count
+}
+
+@test
+fn accessible_action_reaches_only_the_object_it_was_asked_of() -> Result[(), ()] {
+    let mut s = access_joined()
+    assert(atspi.phase(s) == Ready)
+    let mut rr = access_root("")
+    let button = access_path(rr, RoleButton)
+    let mut first: Bytes = list.new()
+    dbus.put_u32(mut first, 0)
+    let did = access_ask(mut s, mut rr, button, "Action", "DoAction", "i", first)
+    let mut r = dbus.reader()
+    assert(did.sig == "b" && dbus.get_u32(did.body, mut r) == 1 && pressed(mut rr) == 1)
+
+    // The next button may take the same slot: what a client still holds is not that button.
+    ui_core.root.set_view(mut rr, access_view(1, ""))
+    ui_core.root.redraw(mut rr)
+    let _ = ui_core.root.sync_a11y(mut rr)
+    let late = access_ask(mut s, mut rr, button, "Action", "DoAction", "i", first)
+    assert(late.error == "org.freedesktop.DBus.Error.UnknownObject" && pressed(mut rr) == 0)
+    Ok(())
+}
+
+@test
+fn accessible_text_is_counted_in_characters() -> Result[(), ()] {
+    let mut s = access_joined()
+    let mut rr = access_root("né日x")
+    let field = access_path(rr, RoleTextInput)
+    let mut span: Bytes = list.new()
+    dbus.put_u32(mut span, 1)
+    dbus.put_i32(mut span, -1)
+    let rest = access_ask(mut s, mut rr, field, "Text", "GetText", "ii", span)
+    let mut r = dbus.reader()
+    assert(dbus.get_str(rest.body, mut r) == "é日x")
+
+    let _ = access_ask(mut s, mut rr, field, "Component", "GrabFocus", "", list.new())
+    let mut middle: Bytes = list.new()
+    dbus.put_u32(mut middle, 2)
+    dbus.put_u32(mut middle, 3)
+    let _ = access_ask(mut s, mut rr, field, "EditableText", "DeleteText", "ii", middle)
+    let mut value = string.new()
+    for sig in ui_core.root.drain_signals(mut rr) {
+        if let SigTextChanged(value: v, ..) = sig {
+            value = string.from(v)
+        }
+    }
+    assert(value == "néx")
     Ok(())
 }

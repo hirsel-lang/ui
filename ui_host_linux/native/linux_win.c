@@ -406,6 +406,8 @@ enum {
 #define CLIP_MAX 65536u
 #define IME_BUF_MAX 4096u
 
+#define EXTRA_FDS 2u
+
 typedef struct {
     uint32_t layer_id;
     struct wl_proxy *surface;
@@ -445,7 +447,7 @@ typedef struct {
     struct xkb_compose_state *compose_st;
 
     int wake_fd;
-    int extra_fd; // a second descriptor to wake on (the session bus), or -1
+    int extra_fds[EXTRA_FDS]; // more descriptors to wake on (the buses), each -1 for none
     struct wl_proxy *activation;
     uint32_t width;
     uint32_t height;
@@ -1256,7 +1258,7 @@ void *hlinw_open(
     st->repeat_rate = 25;
     st->repeat_delay_ms = 600;
     st->wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-    st->extra_fd = -1;
+    for (uint32_t i = 0u; i < EXTRA_FDS; i++) st->extra_fds[i] = -1;
     if (st->wake_fd < 0) {
         free(st);
         return NULL;
@@ -1409,21 +1411,26 @@ uint32_t hlinw_poll_events(void *win, uint32_t timeout_ms, uint32_t *ring_out_pt
     if (repeat_in_ms >= 0 && (uint32_t)repeat_in_ms < timeout_ms) timeout_ms = (uint32_t)repeat_in_ms;
 
     if (st->ring_count == 0u) {
-        struct pollfd fds[3];
+        struct pollfd fds[2 + EXTRA_FDS];
         fds[0].fd = wl_display_get_fd(st->display);
         fds[0].events = POLLIN;
         fds[0].revents = 0;
         fds[1].fd = st->wake_fd;
         fds[1].events = POLLIN;
         fds[1].revents = 0;
-        fds[2].fd = st->extra_fd;
-        fds[2].events = POLLIN;
-        fds[2].revents = 0;
+        // poll skips a negative descriptor.
+        for (uint32_t i = 0u; i < EXTRA_FDS; i++) {
+            fds[2 + i].fd = st->extra_fds[i];
+            fds[2 + i].events = POLLIN;
+            fds[2 + i].revents = 0;
+        }
 
-        int rc = poll(fds, st->extra_fd >= 0 ? 3 : 2, (int)timeout_ms);
+        int rc = poll(fds, 2 + EXTRA_FDS, (int)timeout_ms);
         // What is on the extra descriptor is its owner's to read: the event only says so.
-        if (rc > 0 && st->extra_fd >= 0 && (fds[2].revents & (POLLIN | POLLHUP | POLLERR))) {
-            push_event(st, EV_WAKE_SOURCE, 0, 0, 0, 0);
+        for (uint32_t i = 0u; rc > 0 && i < EXTRA_FDS; i++) {
+            if (fds[2 + i].revents & (POLLIN | POLLHUP | POLLERR)) {
+                push_event(st, EV_WAKE_SOURCE, i, 0, 0, 0);
+            }
         }
         if (rc > 0 && (fds[0].revents & POLLIN)) {
             wl_display_read_events(st->display);
@@ -1654,9 +1661,9 @@ uint32_t hlinw_sync_sublayers(void *win, const uint32_t *layers_ptr, uint64_t la
 
 // A descriptor the event pump also waits on (-1 for none): data on it ends the wait with an
 // EV_WAKE_SOURCE event.
-void hlinw_set_wake_source(void *win, int32_t fd) {
+void hlinw_set_wake_source(void *win, uint32_t slot, int32_t fd) {
     LinuxWinState *st = (LinuxWinState *)win;
-    if (st) st->extra_fd = fd;
+    if (st && slot < EXTRA_FDS) st->extra_fds[slot] = fd;
 }
 
 // Brings the window forward with an xdg-activation token (from a notification click). A

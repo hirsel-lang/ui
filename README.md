@@ -26,6 +26,7 @@ Every platform shares the same pure-Hirsel UI engine (`authority: []`), flat 128
 - **`examples/demo_linux`** & **`examples/demo_darwin`**: Native counter demos on Linux and macOS.
 - **[Hirsel Notes](examples/desktop_darwin/main.hirsel)** pairs a [portable editor and desktop layout](examples/notes_app/notes.hirsel) with independent macOS windows, Settings, menu commands, Open and Save As panels, close confirmation and optional restoration of recent documents. It needs no writable directory grant.
 - **`examples/notify_linux`**: a notification from a program with no window: `notify <title> [body] [button]...` posts it and prints the click.
+- **`examples/a11y_linux`**: a small view served over AT-SPI from a program with no window: `a11y <session bus socket> <milliseconds>`.
 - **`examples/gpu_diff`**: Differential Vulkan-vs-CPU golden test harness rendering every scene primitive (including `BackdropBlur` and `KIND_LAYER`) through both `ui_test.raster` and `ui_host_linux.host.render_offscreen_rgba`, emitting visual diff heatmaps.
 - **[Hirsel Atlas](examples/atlas_darwin/main.hirsel)** uses a Hirsel toolbar to control a MapKit map, PDFKit viewer and Quick Look preview. Displaying a map requires no access to the device’s location.
 - **[Hirsel Preview](examples/native_darwin/preview.hirsel)** combines a Hirsel photo viewer and controls with a WebKit guide, movie player and map. Try opening, remembering, copying and printing a photo or requesting device verification.

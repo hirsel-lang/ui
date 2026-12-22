@@ -1,6 +1,6 @@
-// The part of the D-Bus wire protocol the notification client needs: the EXTERNAL
-// authentication exchange, little-endian message marshalling, and readers for the replies
-// and signals it gets. Pure Hirsel over byte lists; `host` moves the bytes to and from the
+// The part of the D-Bus wire protocol the notification client and the accessibility bridge
+// need: the EXTERNAL authentication exchange, little-endian message marshalling, and readers
+// for the messages they get. Pure Hirsel over byte lists; `host` moves the bytes to and from the
 // session bus socket.
 //
 // D-Bus aligns every value to its natural size from the start of the message, and the body
@@ -32,6 +32,36 @@ pub fn put_u32(mut out: Bytes, v: u32) {
     list.push(mut out, int.narrow((v >> 8u32) & 0xff))
     list.push(mut out, int.narrow((v >> 16u32) & 0xff))
     list.push(mut out, int.narrow((v >> 24u32) & 0xff))
+}
+
+pub fn put_i32(mut out: Bytes, v: i32) {
+    let size: u32 = int.narrow(int.unsigned_abs(v))
+    put_u32(
+        mut out,
+        if v < 0 {
+            int.wrapping_sub(0u32, size)
+        } else {
+            size
+        },
+    )
+}
+
+pub fn put_bool(mut out: Bytes, v: bool) {
+    put_u32(
+        mut out,
+        if v {
+            1
+        } else {
+            0
+        },
+    )
+}
+
+pub fn put_f64(mut out: Bytes, v: f64) {
+    align(mut out, 8)
+    let bits = float.to_bits64(v)
+    put_u32(mut out, int.narrow(bits & 0xffffffff))
+    put_u32(mut out, int.narrow(bits >> 32u64))
 }
 
 fn set_u32(mut out: Bytes, at: u64, v: u32) noalloc {
@@ -87,14 +117,7 @@ pub fn put_entry_bool(mut out: Bytes, key: String, value: bool) {
     align(mut out, 8)
     put_str(mut out, key)
     put_sig(mut out, "b")
-    put_u32(
-        mut out,
-        if value {
-            1
-        } else {
-            0
-        },
-    )
+    put_bool(mut out, value)
 }
 
 fn put_field_str(mut out: Bytes, code: u8, sig: String, value: String) {
@@ -102,6 +125,55 @@ fn put_field_str(mut out: Bytes, code: u8, sig: String, value: String) {
     list.push(mut out, code)
     put_sig(mut out, sig)
     put_str(mut out, value)
+}
+
+fn put_message(
+    kind: u8,
+    serial: u32,
+    reply_serial: u32,
+    dest: String,
+    path: String,
+    iface: String,
+    member: String,
+    error: String,
+    sig: String,
+    body: Bytes,
+) -> Bytes {
+    let mut out: Bytes = [b'l', kind, 0u8, 1u8]
+    put_u32(mut out, int.narrow(list.len(body)))
+    put_u32(mut out, serial)
+    let fields = begin_array(mut out, 8)
+    if string.byte_len(path) > 0 {
+        put_field_str(mut out, 1, "o", path)
+    }
+    if string.byte_len(iface) > 0 {
+        put_field_str(mut out, 2, "s", iface)
+    }
+    if string.byte_len(member) > 0 {
+        put_field_str(mut out, 3, "s", member)
+    }
+    if string.byte_len(error) > 0 {
+        put_field_str(mut out, 4, "s", error)
+    }
+    if reply_serial != 0 {
+        align(mut out, 8)
+        list.push(mut out, 5u8)
+        put_sig(mut out, "u")
+        put_u32(mut out, reply_serial)
+    }
+    if string.byte_len(dest) > 0 {
+        put_field_str(mut out, 6, "s", dest)
+    }
+    if string.byte_len(sig) > 0 {
+        align(mut out, 8)
+        list.push(mut out, 8u8)
+        put_sig(mut out, "g")
+        put_sig(mut out, sig)
+    }
+    end_array(mut out, fields)
+    align(mut out, 8)
+    list.append(mut out, body)
+    out
 }
 
 // A method call with `body` marshalled for `sig` (both empty for a call without arguments).
@@ -114,26 +186,27 @@ pub fn call(
     sig: String,
     body: Bytes,
 ) -> Bytes {
-    let mut out: Bytes = [b'l', KIND_CALL, 0u8, 1u8]
-    put_u32(mut out, int.narrow(list.len(body)))
-    put_u32(mut out, serial)
-    let fields = begin_array(mut out, 8)
-    put_field_str(mut out, 1, "o", path)
-    put_field_str(mut out, 2, "s", iface)
-    put_field_str(mut out, 3, "s", member)
-    put_field_str(mut out, 6, "s", dest)
-    if string.byte_len(sig) > 0 {
-        align(mut out, 8)
-        list.push(mut out, 8u8)
-        put_sig(mut out, "g")
-        put_sig(mut out, sig)
-    }
-    end_array(mut out, fields)
-    align(mut out, 8)
-    for c in body {
-        list.push(mut out, c)
-    }
-    out
+    put_message(KIND_CALL, serial, 0, dest, path, iface, member, "", sig, body)
+}
+
+// The answer to `to`.
+pub fn answer(serial: u32, to: Message, sig: String, body: Bytes) -> Bytes {
+    put_message(KIND_RETURN, serial, to.serial, to.sender, "", "", "", "", sig, body)
+}
+
+pub fn refuse(serial: u32, to: Message, error: String) -> Bytes {
+    put_message(KIND_ERROR, serial, to.serial, to.sender, "", "", "", error, "", list.new())
+}
+
+pub fn signal(
+    serial: u32,
+    path: String,
+    iface: String,
+    member: String,
+    sig: String,
+    body: Bytes,
+) -> Bytes {
+    put_message(KIND_SIGNAL, serial, 0, "", path, iface, member, "", sig, body)
 }
 
 // What a client sends first: the credentials byte, EXTERNAL authentication with the
@@ -167,7 +240,7 @@ fn line_starts(buf: Bytes, from: u64, end: u64, word: String) -> bool noalloc {
     true
 }
 
-fn drop_front(mut buf: Bytes, n: u64) {
+pub fn drop_front(mut buf: Bytes, n: u64) {
     let total = list.len(buf)
     let mut rest: Bytes = list.with_capacity(total - n)
     for i in n .. total {
@@ -267,6 +340,16 @@ fn text_of(buf: Bytes, from: u64, n: u64, mut r: Reader) -> String {
             r.ok = false
             string.new()
         },
+    }
+}
+
+pub fn get_i32(buf: Bytes, mut r: Reader) -> i32 noalloc {
+    let v = get_u32(buf, mut r)
+    if v < 0x80000000 {
+        int.narrow(v)
+    } else {
+        let below: i32 = int.narrow(0xffffffff - v)
+        -below - 1
     }
 }
 
@@ -428,6 +511,34 @@ pub fn dict_string(buf: Bytes, mut r: Reader, key: String) -> String {
             let v = get_str(buf, mut r)
             if k == key {
                 found = take v
+            }
+        } else {
+            skip(buf, mut r, sig)
+        }
+    }
+    found
+}
+
+// Whether any of `keys` is true in an `a{sv}` at the reader, which is left after it.
+pub fn dict_any_true(buf: Bytes, mut r: Reader, keys: List[String]) -> bool {
+    let mut found = false
+    let n: u64 = int.widen(get_u32(buf, mut r))
+    skip_to(buf, mut r, 8)
+    let end = r.at + n
+    if !r.ok || end > list.len(buf) {
+        r.ok = false
+        return false
+    }
+    while r.ok && r.at < end {
+        skip_to(buf, mut r, 8)
+        let k = get_str(buf, mut r)
+        let sig = get_sig(buf, mut r)
+        if sig == "b" {
+            let on = get_u32(buf, mut r) != 0
+            for key in keys {
+                if on && k == key {
+                    found = true
+                }
             }
         } else {
             skip(buf, mut r, sig)
