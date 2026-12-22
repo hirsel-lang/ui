@@ -4,6 +4,12 @@
 // 3) Paragraph wrapping + BrushIndex indirection
 // 4) TextEdit + IME state machine
 
+fn selected(lay: text.TextLayout, lo: u64, hi: u64) -> List[text.SelectionRect] {
+    let mut out: List[text.SelectionRect] = list.new()
+    text.selection_rects(lay, lo, hi, mut out)
+    out
+}
+
 @test
 fn ttf_parser_end_to_end_outline_and_kerning() -> Result[(), ()] {
     let raw = testfont.minimal_ttf()
@@ -102,7 +108,7 @@ fn list_scripts(mut table: Bytes, features: u16) {
     let at: u16 = int.narrow(list.len(table))
     table[4] = int.narrow(at >> 8)
     table[5] = int.narrow(at & 0xFF)
-    for v in [1u16, 0x4446, 0x4C54, 8, 4, 0, 0, 0xFFFF, features] {
+    for v in [1u16, 0x4446u16, 0x4C54u16, 8u16, 4u16, 0u16, 0u16, 0xFFFFu16, features] {
         testfont.push_u16_be(mut table, v)
     }
     for i in 0u16 .. features {
@@ -427,7 +433,7 @@ fn opentype_gpos_kerning_and_gsub_ligatures() -> Result[(), ()] {
     // 4. A cursor stands between the letters of a ligature.
     assert(near(text.caret_pos(lay_fi, 1, Downstream).x, 6.2))
     assert(byte_at(lay_fi, 6.0, 0.0) == 1)
-    let half = text.selection_rects(lay_fi, 1, 2)
+    let half = selected(lay_fi, 1, 2)
     assert(list.len(half) == 1 && near(half[0].x, 6.2) && near(half[0].w, 6.2))
     Ok(())
 }
@@ -559,7 +565,7 @@ fn multiline_hit_test_and_selection_rects() -> Result[(), ()] {
     assert(byte_at(lay, cp0.x, cp0.y + cp0.height * 2.5) == 14)
 
     // A selection from line 0 to line 2 is one rect per line.
-    let rects = text.selection_rects(lay, 2, 14)
+    let rects = selected(lay, 2, 14)
     assert(list.len(rects) == 3)
     Ok(())
 }
@@ -724,7 +730,7 @@ fn emoji_are_single_glyphs_with_the_original_selection_boundaries() -> Result[()
     let lo = byte_at(lay, key.x + key.advance * 0.25, 0.0)
     let hi = byte_at(lay, key.x + key.advance * 0.75, 0.0)
     assert(lo == 1 && hi == 8 && string.slice(sample, lo, hi) == "🗝️")
-    let rects = text.selection_rects(lay, lo, hi)
+    let rects = selected(lay, lo, hi)
     assert(list.len(rects) == 1 && float.lt(float.abs(rects[0].w - key.advance), 0.01f32))
 
     let spans: List[text.StyledSpan] = [plain_span("A"), plain_span("🗝️B")]
@@ -870,10 +876,10 @@ fn a_wrapped_line_and_the_next_share_a_byte_and_not_a_cursor() -> Result[(), ()]
     let second = text.caret_pos(lay, 6, Downstream)
     assert(second.line_index == 1 && near(second.x, 0.0) && near(second.y, row))
     // Only a line feed that is selected widens its line.
-    let wrapped = text.selection_rects(lay, 0, 11)
+    let wrapped = selected(lay, 0, 11)
     assert(list.len(wrapped) == 2 && near(wrapped[0].w, 60.0))
     let fed = text.layout_text(mut reg, "hello\nworld", 0, 20.0, 0, Some(80.0f32))
-    let broken = text.selection_rects(fed, 0, 11)
+    let broken = selected(fed, 0, 11)
     assert(list.len(broken) == 2 && near(broken[0].w, 65.0))
     Ok(())
 }
@@ -934,7 +940,7 @@ fn hebrew_inside_english_draws_right_to_left() -> Result[(), ()] {
     assert(near(text.caret_pos(lay, 3, Downstream).x, 72.0))
     assert(byte_at(lay, 70.0, 0.0) == 3 && byte_at(lay, 38.0, 0.0) == 9)
     // "b alef" is one run of the text and two boxes on the line.
-    let rects = text.selection_rects(lay, 1, 5)
+    let rects = selected(lay, 1, 5)
     assert(list.len(rects) == 2)
     assert(near(rects[0].x, 12.0) && near(rects[0].w, 24.0))
     assert(near(rects[1].x, 60.0) && near(rects[1].w, 12.0))
@@ -1203,7 +1209,7 @@ fn matches_reference(mut reg: text.FontRegistry, fid: u32, per_em: f32, rows: Li
             assert(near(text.caret_pos(lay, hit, side).x, x))
             let next = grapheme.next_boundary(s, at)
             let mut wide: f32 = 0.0
-            for r in text.selection_rects(lay, at, next) {
+            for r in selected(lay, at, next) {
                 wide += r.w
             }
             let step = text.caret_pos(lay, next, Upstream).x - x

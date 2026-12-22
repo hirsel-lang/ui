@@ -2040,13 +2040,13 @@ pub fn selection_side(lay: TextLayout, lo: u64, hi: u64, right: bool) -> (u64, A
     }
 }
 
-// The boxes behind the selected bytes `lo .. hi`, from left to right and top to bottom. A
-// line whose line feed is selected is 5 px wider.
-pub fn selection_rects(lay: TextLayout, lo: u64, hi: u64) -> List[SelectionRect] {
-    let mut out: List[SelectionRect] = list.new()
+// Makes `out` the boxes behind the selected bytes `lo .. hi`, from left to right and top to
+// bottom. A line whose line feed is selected is 5 px wider.
+pub fn selection_rects(lay: TextLayout, lo: u64, hi: u64, mut out: List[SelectionRect]) {
+    list.clear(mut out)
     let n = list.len(lay.lines)
     if lo >= hi || n == 0 {
-        return out
+        return
     }
     for li in line_of_byte(lay, lo, Downstream) .. n {
         let ln = lay.lines[li]
@@ -2087,7 +2087,6 @@ pub fn selection_rects(lay: TextLayout, lo: u64, hi: u64) -> List[SelectionRect]
         }
         push_rect(mut out, x0, x1, y, ln.height)
     }
-    out
 }
 
 // Adds a box, or widens the last one when they touch.
@@ -2115,7 +2114,8 @@ fn push_mixed_rects(
     y: f32,
 ) {
     let (start, end) = line_glyphs(ln)
-    let mut spans: List[(f32, f32)] = list.new()
+    // The boxes of the glyphs first, in order, and then those that touch as one.
+    let first = list.len(out)
     let mut past = start
     while past < end {
         let (i, to) = group_of(lay, ln, past)
@@ -2140,18 +2140,31 @@ fn push_mixed_rects(
         } else {
             into_glyph(g, wide)
         }
-        let span = (std.float.min_f32(a, b), std.float.max_f32(a, b))
-        let mut at = list.len(spans)
-        list.push(mut spans, span)
-        while at > 0 && float.gt(spans[at - 1].0, span.0) {
-            spans[at] = spans[at - 1]
+        let x = std.float.min_f32(a, b)
+        let r = SelectionRect(x: x, y: y, w: std.float.max_f32(a, b) - x, h: ln.height)
+        if !float.gt(r.w, 0.0) {
+            continue
+        }
+        let mut at = list.len(out)
+        list.push(mut out, r)
+        while at > first && float.gt(out[at - 1].x, x) {
+            out[at] = out[at - 1]
             at -= 1
         }
-        spans[at] = span
+        out[at] = r
     }
-    for (x0, x1) in spans {
-        push_rect(mut out, x0, x1, y, ln.height)
+    let mut kept = first
+    for i in first .. list.len(out) {
+        let r = out[i]
+        if kept > first && float.le(r.x, out[kept - 1].x + out[kept - 1].w + 0.01) {
+            let last = out[kept - 1]
+            out[kept - 1].w = std.float.max_f32(last.w, r.x + r.w - last.x)
+        } else {
+            out[kept] = r
+            kept += 1
+        }
     }
+    list.truncate(mut out, kept)
 }
 
 // ============================================================================

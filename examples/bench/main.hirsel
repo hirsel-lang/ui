@@ -1,5 +1,9 @@
 // Reproducible performance and memory stress benchmark suite for hirsel-ui.
-// Runs identically on Linux and macOS (pure Hirsel, zero FFI) and writes out/bench_report.txt.
+// Runs identically on Linux and macOS (pure Hirsel, zero FFI).
+//
+//   bench                              everything, briefly, into out/bench_report.txt
+//   bench controls MIX RUN [FRAMES]    one run of `control_grid` (2,880 frames without a number):
+//                                      plain|mixed, pointing|changing|one_edit|everything
 
 type BenchMsg = Tick(u64)
 
@@ -140,10 +144,7 @@ fn bench_rich_text_1000_glyphs(clk: Clock) -> (u64, u64) {
     ((t1 - t0) / 1000, list.len(lay.glyphs))
 }
 
-fn bench_scene_and_springs(clk: Clock) -> (u64, u64, u32) {
-    let vp = ui_core.geom.rect(0.0, 0.0, 1280.0, 720.0)
-    let mut sc = ui_core.scene.scene_new(vp)
-    let t0 = host.mono_ns(clk)
+fn fill_scene(mut sc: ui_core.scene.Scene) {
     for i in 0u64 .. 2000 {
         let col_f: f32 = float.from_int(i % 50)
         let row_f: f32 = float.from_int(i / 50)
@@ -158,9 +159,24 @@ fn bench_scene_and_springs(clk: Clock) -> (u64, u64, u32) {
             int.narrow(i),
         )
     }
+}
+
+// 2,000 records into a new scene, which grows as they come, and into one that held as many.
+fn bench_scene(clk: Clock) -> (u64, u64, u32) {
+    let vp = ui_core.geom.rect(0.0, 0.0, 1280.0, 720.0)
+    let mut sc = ui_core.scene.scene_new(vp)
+    let t0 = host.mono_ns(clk)
+    fill_scene(mut sc)
     let t1 = host.mono_ns(clk)
-    let scene_us = (t1 - t0) / 1000
-    let inst_n = ui_core.scene.scene_instance_count(sc)
+    for _ in 0u64 .. 200 {
+        ui_core.scene.scene_reset(mut sc, vp)
+        fill_scene(mut sc)
+    }
+    let t2 = host.mono_ns(clk)
+    ((t1 - t0) / 1000, (t2 - t1) / 200000, ui_core.scene.scene_instance_count(sc))
+}
+
+fn bench_springs(clk: Clock) -> u64 {
 
     let mut rr: ui_core.root.RenderRoot[
         BenchMsg,
@@ -177,8 +193,7 @@ fn bench_scene_and_springs(clk: Clock) -> (u64, u64, u32) {
         }
     }
     let t3 = host.mono_ns(clk)
-    let springs_us = (t3 - t2) / 1000
-    (scene_us, springs_us, inst_n)
+    (t3 - t2) / 1000
 }
 
 // A list of 100,000 rows, a tenth of them measured: 100 rows put in above and taken out again,
@@ -264,11 +279,104 @@ fn bench_semantics(clk: Clock) -> (u64, u64, u64) {
     (whole / 1000, scrolled / 20000, said / 20000)
 }
 
-pub fn main(clk: Clock, out_dir: Dir) -> Result[(), ()] waits {
+fn run_name(run: control_grid.grid.Run) -> String {
+    match run {
+        Pointing => "pointing",
+        Changing => "changing",
+        OneEdit => "one_edit",
+        Everything => "everything",
+    }
+}
+
+// A run over 576 controls, after a lap of it that is not counted. The means of a frame: words
+// painted anew, words of the scene, and those in records the renderer does not have yet.
+fn bench_controls(
+    clk: Clock,
+    mix: control_grid.grid.Mix,
+    run: control_grid.grid.Run,
+    frames: u64,
+) -> String {
+    let mut rr: ui_core.root.RenderRoot[
+        control_grid.grid.Msg,
+    ] = ui_core.root.root_new(control_grid.grid.WIDTH, control_grid.grid.HEIGHT, 1.0f32)
+    let mut g = control_grid.grid.grid_new(mix)
+    for n in 0 .. control_grid.grid.CELLS {
+        control_grid.grid.frame(mut rr, mut g, run, n)
+    }
+    let mut us: List[u64] = list.with_capacity(frames)
+    let mut painted: u64 = 0
+    let mut scene: u64 = 0
+    let mut changed: u64 = 0
+    for n in control_grid.grid.CELLS .. control_grid.grid.CELLS + frames {
+        let held = list.len(rr.tree.fragments.words)
+        let drawn = rr.frames
+        let t = host.mono_ns(clk)
+        control_grid.grid.frame(mut rr, mut g, run, n)
+        list.push(mut us, (host.mono_ns(clk) - t) / 1000)
+        if rr.frames == drawn {
+            continue
+        }
+        if list.len(rr.tree.fragments.words) >= held {
+            painted += list.len(rr.tree.fragments.words) - held
+        }
+        scene += list.len(rr.scene.words)
+        if let Some(before) = rr.last_words {
+            changed += ui_test.cost.changed_records(before, rr.scene.words)
+                * ui_core.scene.INSTANCE_WORDS
+        }
+    }
+    let s = ui_test.cost.in_order(us)
+    let name = match mix {
+        Plain => "plain",
+        Mixed => "mixed",
+    }
+    "controls.\(name).\(run_name(run)) frames=\(frames) p50_us=\(ui_test.cost.percentile(s, 50)) p95_us=\(ui_test.cost.percentile(s, 95)) p99_us=\(ui_test.cost.percentile(s, 99)) max_us=\(ui_test.cost.percentile(s, 100)) painted_bytes=\(painted * 4 / frames) scene_bytes=\(scene * 4 / frames) changed_bytes=\(changed * 4 / frames)\n"
+}
+
+// Frames of a run in the report, which a whole run of 2,880 would hold up.
+const BRIEF: u64 = 144
+
+pub type Failed: key = BadArguments | NotWritten
+
+fn one_run(clk: Clock, out: Stdout, argv: Args) -> Result[(), Failed] waits {
+    let mix: control_grid.grid.Mix = match args.get(argv, 1) {
+        Some("plain") => Plain,
+        Some("mixed") => Mixed,
+        _ => return Error(BadArguments),
+    }
+    let run: control_grid.grid.Run = match args.get(argv, 2) {
+        Some("pointing") => Pointing,
+        Some("changing") => Changing,
+        Some("one_edit") => OneEdit,
+        Some("everything") => Everything,
+        _ => return Error(BadArguments),
+    }
+    let frames = match args.get(argv, 3) {
+        Some(word) => match std.int.parse_uint(word, 10u32) {
+            Ok(n) => n,
+            Error(_) => return Error(BadArguments),
+        },
+        None => control_grid.grid.FRAMES,
+    }
+    match stdout.write(out, bench_controls(clk, mix, run, frames)) {
+        Ok(_) => Ok(()),
+        Error(_) => Error(NotWritten),
+    }
+}
+
+pub fn main(clk: Clock, out: Stdout, out_dir: Dir, argv: Args) -> Result[(), Failed] waits {
+    if args.len(argv) > 0 {
+        return if args.get(argv, 0) == Some("controls") {
+            one_run(clk, out, argv)
+        } else {
+            Error(BadArguments)
+        }
+    }
     let (init_us, inc_us, kept) = bench_tree_diff(clk)
     let (vlist_us, peak_alive) = bench_virtual_list_scroll(clk)
     let (text_us, glyph_count) = bench_rich_text_1000_glyphs(clk)
-    let (scene_us, springs_us, inst_n) = bench_scene_and_springs(clk)
+    let (scene_new_us, scene_us, inst_n) = bench_scene(clk)
+    let springs_us = bench_springs(clk)
 
     let (rows_new_us, rows_batch_us, rows_one_us, rows_width_us) = bench_rows(clk)
     let (read_us, read_scroll_us, read_one_us) = bench_semantics(clk)
@@ -282,7 +390,7 @@ pub fn main(clk: Clock, out_dir: Dir) -> Result[(), ()] waits {
     )
     string.push(mut report, "3. RichText shaping + wrap (\(glyph_count) glyphs): \(text_us) us\n")
     string.push(
-        mut report, "4. Scene (\(inst_n) instances): \(scene_us) us | 50 springs x 240 frames @ 120 Hz: \(springs_us) us\n",
+        mut report, "4. Scene (\(inst_n) instances): \(scene_new_us) us new, \(scene_us) us filled again | 50 springs x 240 frames @ 120 Hz: \(springs_us) us\n",
     )
     string.push(
         mut report, "5. 100,000 rows: made in \(rows_new_us) us | 100 in and out at the top: \(rows_batch_us) us | one in at the top: \(rows_one_us) us | new width: \(rows_width_us) us\n",
@@ -292,9 +400,17 @@ pub fn main(clk: Clock, out_dir: Dir) -> Result[(), ()] waits {
         mut report, "6. Semantics of 1,200 buttons: \(read_us) us | after a scroll: \(read_scroll_us) us | after one changed: \(read_one_us) us\n",
     )
 
+    let mixes: List[control_grid.grid.Mix] = [Plain, Mixed]
+    let runs: List[control_grid.grid.Run] = [Pointing, Changing, OneEdit, Everything]
+    for mix in mixes {
+        for run in runs {
+            string.push(mut report, bench_controls(clk, mix, run, BRIEF))
+        }
+    }
+
     match std.file.write(out_dir, "bench_report.txt", string.as_bytes(report)) {
         Ok(()) => Ok(()),
-        Error(_) => Error(()),
+        Error(_) => Error(NotWritten),
     }
 }
 

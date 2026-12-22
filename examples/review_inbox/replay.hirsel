@@ -39,7 +39,6 @@ pub type Lane {
     cue: u64,
     down: ui_core.geom.Point,
     aim: Option[ui_core.root.ActionTarget],
-    sent: List[u32],
     // The next turn will differ with nothing else happening.
     moving: bool,
     faults: List[String],
@@ -56,7 +55,6 @@ pub fn lane_new(
         cue: 0,
         down: ui_core.geom.pt(0.0, 0.0),
         aim: None,
-        sent: list.new(),
         moving: true,
         faults: list.new(),
     )
@@ -176,30 +174,6 @@ fn look_for_blanks(mut l: Lane) {
     }
 }
 
-// Records of `words` that differ from `sent`, which becomes a copy of them.
-fn changed_records(mut sent: List[u32], words: List[u32]) -> u64 {
-    let size = ui_core.scene.INSTANCE_WORDS
-    let mut n: u64 = 0
-    let mut at: u64 = 0
-    while at < list.len(words) {
-        let end = at + size
-        if end > list.len(sent) {
-            n += 1
-        } else {
-            for i in at .. end {
-                if sent[i] != words[i] {
-                    n += 1
-                    break
-                }
-            }
-        }
-        at = end
-    }
-    list.clear(mut sent)
-    list.append(mut sent, words)
-    n
-}
-
 // The frame at `at`: the cues up to then, each at its own time, then what the host does.
 pub fn frame(mut l: Lane, cues: List[Cue], at: f64) -> Work {
     ui_core.root.reset_stats(mut l.sess.root)
@@ -212,7 +186,7 @@ pub fn frame(mut l: Lane, cues: List[Cue], at: f64) -> Work {
     }
     ui_core.root.tick(mut l.sess.root, at)
     let mut rest: List[ui_core.root.RenderRootSignal[inbox.Msg]] = list.new()
-    let first = list.len(l.sent) == 0
+    let first = list.is_empty(l.sess.root.scene.words)
     let turn = run.turn(mut l.sess, mut l.st, first, mut rest)
     l.moving = turn.moving
     let drawn = ui_core.root.wants_frame(l.sess.root)
@@ -234,7 +208,10 @@ pub fn frame(mut l: Lane, cues: List[Cue], at: f64) -> Work {
 pub fn inspect(mut l: Lane, mut work: Work) {
     if work.drawn {
         look_for_blanks(mut l)
-        work.sent = changed_records(mut l.sent, l.sess.root.scene.words)
+        work.sent = match l.sess.root.last_words {
+            Some(before) => ui_test.cost.changed_records(before, l.sess.root.scene.words),
+            None => 0,
+        }
         work.records = list.len(l.sess.root.scene.words) / ui_core.scene.INSTANCE_WORDS
     }
 }

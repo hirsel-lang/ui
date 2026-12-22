@@ -1,0 +1,362 @@
+// 16 columns by 36 rows of ordinary controls, for measuring frames: the pointer crosses them
+// one a frame, and what they show changes with the frame's number, so a run is the same on
+// every machine.
+
+pub const COLS: u64 = 16
+
+pub const ROWS: u64 = 36
+
+pub const CELLS: u64 = 576
+
+pub const WIDTH: f32 = 1440.0
+
+pub const HEIGHT: f32 = 900.0
+
+// A run crosses every control five times.
+pub const FRAMES: u64 = 2880
+
+const PITCH_X: f32 = 90.0
+
+const PITCH_Y: f32 = 25.0
+
+const CELL_W: f32 = 86.0
+
+const CELL_H: f32 = 23.0
+
+// `Plain`: button, checkbox, switch, badge, disclosure and progress bar. `Mixed`: icon button,
+// badge, checkbox, dial, loader, split button, range, stepper, plot, spinner, labelled
+// switch and disclosure.
+pub type Mix: key = Plain | Mixed
+
+pub type Run: key =
+// The pointer moves and nothing else happens.
+    Pointing
+    // And the values change: a few controls every frame, half of them every 36.
+    | Changing
+    // And one control changes each frame.
+    | OneEdit
+    // And every control is another colour.
+    | Everything
+
+pub type Msg: key + plain = Flip(cell: u64)
+
+pub type Grid {
+    mix: Mix,
+    light: bool,
+    beat: u64,
+    // Controls turned the other way.
+    flipped: List[bool],
+}
+
+pub fn grid_new(mix: Mix) -> Grid {
+    let mut flipped: List[bool] = list.with_capacity(CELLS)
+    list.fill(mut flipped, CELLS, false)
+    Grid(mix: mix, light: false, beat: 0, flipped: take flipped)
+}
+
+pub fn background(g: Grid) -> ui_core.geom.Color noalloc {
+    theme_of(g).bg
+}
+
+fn theme_of(g: Grid) -> ui_widgets.theme.Theme noalloc {
+    if g.light {
+        ui_widgets.theme.theme_light()
+    } else {
+        ui_widgets.theme.theme_dark()
+    }
+}
+
+// Where the pointer is on `frame`: inside the control it has reached.
+pub fn pointer(frame: u64) -> ui_core.geom.Point noalloc {
+    let col: f32 = float.from_int(frame % COLS)
+    let row: f32 = float.from_int(frame / COLS % ROWS)
+    ui_core.geom.pt(col * PITCH_X + 14.0, row * PITCH_Y + 12.0)
+}
+
+// Whether `frame` shows other values than the one before.
+pub fn advance(mut g: Grid, run: Run, frame: u64) -> bool noalloc {
+    match run {
+        Pointing => return false,
+        Changing => {
+            g.beat = frame
+        },
+        OneEdit => update(mut g, Flip(cell: frame * 7 % CELLS)),
+        Everything => {
+            g.light = !g.light
+        },
+    }
+    true
+}
+
+pub fn update(mut g: Grid, m: Msg) noalloc {
+    match m {
+        Flip(cell) => {
+            g.flipped[cell] = !g.flipped[cell]
+        },
+    }
+}
+
+type Cell: codec {
+    kind: u64,
+    light: bool,
+    on: bool,
+    // Out of 120, for the controls that show an amount.
+    level: u64,
+}
+
+fn cell_of(g: Grid, i: u64) -> Cell noalloc {
+    let (kind, amount) = match g.mix {
+        Plain => (i % 6, i % 6 == 5),
+        Mixed => (6 + i % 12, i % 12 >= 3 && i % 12 <= 9 && i % 12 != 5),
+    }
+    Cell(
+        kind: kind,
+        light: g.light,
+        on: ((g.beat / 36 + i) % 2 == 0) != g.flipped[i],
+        level: if amount {
+            (g.beat + i) % 120
+        } else {
+            0
+        },
+    )
+}
+
+fn words(th: ui_widgets.theme.Theme, take s: String, size: f32) -> ui_core.vnode.Element[Msg] {
+    ui_core.vnode.text_v(take s, [FontSize(size), FontId(th.font_ui), TextColor(th.text)])
+}
+
+fn push_button(
+    th: ui_widgets.theme.Theme,
+    key: u64,
+    take label: String,
+    width: f32,
+    on: bool,
+    take m: Msg,
+) -> ui_core.vnode.Element[Msg] {
+    ui_core.vnode.button(
+        key,
+        take label,
+        [
+            W(width),
+            H(CELL_H),
+            Radius(th.radius_sm),
+            Bg(
+                if on {
+                    th.surface_raised
+                } else {
+                    th.surface_alt
+                },
+            ),
+            Border(width: 1.0, color: th.border),
+            TextColor(th.text),
+            FontSize(12.0),
+            FontId(th.font_ui),
+            AlignItems(AlignCenter),
+            JustifyContent(JustifyCenter),
+        ],
+        [Bg(th.hover)],
+        take m,
+    )
+}
+
+fn disclosure(
+    th: ui_widgets.theme.Theme,
+    key: u64,
+    open: bool,
+    take m: Msg,
+) -> ui_core.vnode.Element[Msg] {
+    let mark = if open {
+        ui_text.outline.ICON_CHEVRON_DOWN
+    } else {
+        ui_text.outline.ICON_CHEVRON_RIGHT
+    }
+    ui_core.vnode.clickable(
+        key,
+        [Row, W(CELL_W), H(CELL_H), Gap(6.0), AlignItems(AlignCenter), SemExpanded(open)],
+        [Bg(th.hover)],
+        take m,
+        [ui_core.vnode.icon(mark, 10.0, th.text_muted), words(th, "Details", 12.0)],
+    )
+}
+
+fn plot(th: ui_widgets.theme.Theme, level: u64) -> ui_core.vnode.Element[Msg] {
+    let mut lines: List[ui_core.vnode.Element[Msg]] = list.with_capacity(7)
+    let mut from = plot_y(level)
+    for k in 1u64 .. 8 {
+        let to = plot_y(level + k * 17)
+        let none: List[ui_core.vnode.Element[Msg]] = list.new()
+        list.push(
+            mut lines,
+            ui_core.vnode.box_v(
+                [W(11.0), H(CELL_H), Stroke(y0: from, y1: to, width: 1.5, color: th.accent)],
+                take none,
+            ),
+        )
+        from = to
+    }
+    ui_core.vnode.row([W(CELL_W), H(CELL_H), Bg(th.surface_alt)], take lines)
+}
+
+fn plot_y(level: u64) -> f32 noalloc {
+    let up: f32 = float.from_int(level * 7 % 19)
+    2.0 + up
+}
+
+fn control(i: u64, c: Cell) -> ui_core.vnode.Element[Msg] {
+    let th = if c.light {
+        ui_widgets.theme.theme_light()
+    } else {
+        ui_widgets.theme.theme_dark()
+    }
+    let key = control_key(i)
+    let other = ui_core.vnode.key_indexed("grid_other", i)
+    let m: Msg = Flip(cell: i)
+    let level: f32 = float.from_int(c.level)
+    let ratio = level / 120.0
+    match c.kind {
+        0 => push_button(th, key, "Apply", CELL_W, c.on, m),
+        1 => ui_widgets.controls.checkbox(th, key, "Include", c.on, m),
+        2 => ui_widgets.controls.toggle_switch(th, key, "Enabled", c.on, m),
+        3 | 7 => ui_widgets.controls.badge(
+            th,
+            if c.on {
+                "Ready"
+            } else {
+                "Waiting"
+            },
+            if c.on {
+                th.success
+            } else {
+                th.warning
+            },
+        ),
+        5 => ui_widgets.controls.progress_bar(th, "Upload", CELL_W, 8.0, ratio, th.accent),
+        6 => ui_widgets.controls.icon_button(
+            th,
+            key,
+            "Close",
+            ui_text.outline.ICON_CLOSE,
+            10.0,
+            if c.on {
+                th.text
+            } else {
+                th.text_muted
+            },
+            m,
+        ),
+        8 => ui_widgets.controls.checkbox(th, key, "Pinned", c.on, m),
+        9 => ui_widgets.indicators.progress_circle(th, 20.0, ratio, "Gain"),
+        10 => ui_widgets.indicators.loader(th, 20.0, ratio, "Loading"),
+        11 => ui_core.vnode.row(
+            [Gap(2.0)],
+            [
+                push_button(th, key, "Send", CELL_W - 26.0, c.on, m),
+                ui_widgets.controls.icon_button(
+                    th,
+                    other,
+                    "More",
+                    ui_text.outline.ICON_CHEVRON_DOWN,
+                    10.0,
+                    th.text_muted,
+                    m,
+                ),
+            ],
+        ),
+        12 => {
+            let low: f64 = float.from_int(c.level / 2)
+            ui_widgets.range_slider.range_slider_view(
+                th,
+                key,
+                ui_widgets.range_slider.range_new(0.0, 120.0, low, low + 50.0, 1.0, 1.0),
+                "",
+                CELL_W,
+                None,
+                false,
+            )
+        },
+        13 => ui_core.vnode.row(
+            [W(CELL_W), AlignItems(AlignCenter), JustifyContent(JustifyBetween)],
+            [
+                push_button(th, key, "−", 22.0, false, m),
+                words(th, "\(c.level)", 12.0),
+                push_button(th, other, "+", 22.0, false, m),
+            ],
+        ),
+        14 => plot(th, c.level),
+        15 => ui_widgets.indicators.spinner(th, 20.0, ratio, "Working"),
+        16 => ui_core.vnode.row(
+            [W(CELL_W), AlignItems(AlignCenter), JustifyContent(JustifyBetween)],
+            [words(th, "Sync", 12.0), ui_widgets.controls.toggle_switch(th, key, "Sync", c.on, m)],
+        ),
+        _ => disclosure(th, key, c.on, m),
+    }
+}
+
+// Key of the control in cell `i`, for the ones that take the pointer.
+pub fn control_key(i: u64) -> u64 noalloc {
+    ui_core.vnode.key_indexed("grid_control", i)
+}
+
+// A cell is built again when what it shows is something else.
+pub fn grid_view(mut held: ui_core.reuse.Regions, g: Grid) -> ui_core.vnode.Element[Msg] {
+    let mut rows: List[ui_core.vnode.Element[Msg]] = list.with_capacity(ROWS)
+    for y in 0 .. ROWS {
+        let mut cells: List[ui_core.vnode.Element[Msg]] = list.with_capacity(COLS)
+        for x in 0 .. COLS {
+            let i = y * COLS + x
+            let c = cell_of(g, i)
+            let shown: ui_core.vnode.Element[
+                Msg,
+            ] = ui_core.reuse.keep(
+                mut held,
+                ui_core.vnode.key_indexed("grid_cell", i),
+                ui_core.reuse.of(c),
+                fn(mut _: ui_core.reuse.Regions) -> ui_core.vnode.Element[Msg] {
+                    ui_core.vnode.keyed_box(
+                        ui_core.vnode.key_indexed("grid_cell", i),
+                        [
+                            Row,
+                            W(PITCH_X),
+                            H(PITCH_Y),
+                            AlignItems(AlignCenter),
+                            PadXY(x: 2.0, y: 1.0),
+                        ],
+                        [control(i, c)],
+                    )
+                },
+            )
+            list.push(mut cells, take shown)
+        }
+        list.push(mut rows, ui_core.vnode.row([H(PITCH_Y)], take cells))
+    }
+    ui_core.vnode.col([W(WIDTH), H(HEIGHT)], take rows)
+}
+
+// One frame of `run`, without the GPU: the pointer, the controls it pressed, the values, the
+// view if any of them changed, and the scene.
+pub fn frame(mut rr: ui_core.root.RenderRoot[Msg], mut g: Grid, run: Run, number: u64) {
+    let p = pointer(number)
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: p.x, y: p.y))
+    let changed = advance(mut g, run, number)
+    settle(mut rr, mut g, changed || number == 0)
+    if ui_core.root.wants_frame(rr) {
+        ui_core.root.redraw(mut rr)
+    }
+}
+
+// Takes in what the root has for the grid, and builds its view when that or the caller asks.
+pub fn settle(mut rr: ui_core.root.RenderRoot[Msg], mut g: Grid, due: bool) {
+    let mut changed = due
+    while !list.is_empty(rr.signals) {
+        for s in ui_core.root.drain_signals(mut rr) {
+            if let SigAction(m) = s {
+                update(mut g, m)
+                changed = true
+            }
+        }
+    }
+    if changed {
+        let shown = grid_view(mut rr.tree.regions, g)
+        ui_core.root.set_view(mut rr, take shown)
+    }
+}

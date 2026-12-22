@@ -256,8 +256,12 @@ pub type RenderRoot[Msg] {
     reduce_motion: bool,
     scene: scene.Scene,
     // The words of the frame before the one in `scene`, and how many frames were drawn.
-    last_words: List[u32],
+    last_words: Option[List[u32]],
+    // Top-layer overlays a compose pass met on its way.
+    deferred: List[u32],
     frames: u64,
+    // What the view was drawn in last.
+    window: arena.Port,
     transition: Option[Transition],
     // Drawn under the whole view when set (`set_card_field`).
     card_field: Option[scene.CardField],
@@ -410,8 +414,10 @@ pub fn root_new[Msg](width: f32, height: f32, scale_factor: f32) -> RenderRoot[M
         now: 0.0f64,
         reduce_motion: false,
         scene: scene.scene_new(geom.rect(0.0, 0.0, width, height)),
-        last_words: list.new(),
+        last_words: None,
+        deferred: list.new(),
         frames: 1,
+        window: arena.port_none(),
         transition: None,
         card_field: None,
         focus_look: focus_look_default(),
@@ -1172,20 +1178,15 @@ fn compose_pass[Msg](
 // Where a raised node stacks among top-layer overlays.
 const RAISED_Z: i32 = 10
 
-fn compose_top_layers[Msg](
-    mut rr: RenderRoot[Msg],
-    take deferred: List[u32],
-    vp: geom.Rect,
-) -> u64 {
-    let mut pending = take deferred
+fn compose_top_layers[Msg](mut rr: RenderRoot[Msg], vp: geom.Rect) -> u64 {
     let mut visited: u64 = 0
     list.clear(mut rr.top_layers)
-    while list.len(pending) > 0 {
+    while list.len(rr.deferred) > 0 {
         let mut best: u64 = 0
         let mut best_z: i32 = 0
-        for i in 0u64 .. list.len(pending) {
+        for i in 0u64 .. list.len(rr.deferred) {
             // A raised node sits under every popup.
-            let z = match arena.top_overlay_spec(rr.tree, pending[i]) {
+            let z = match arena.top_overlay_spec(rr.tree, rr.deferred[i]) {
                 Some(spec) => spec.z_index,
                 None => RAISED_Z,
             }
@@ -1194,13 +1195,7 @@ fn compose_top_layers[Msg](
                 best_z = z
             }
         }
-        let id = pending[best]
-        let mut rest: List[u32] = list.new()
-        for i in 0u64 .. list.len(pending) {
-            if i != best {
-                list.push(mut rest, pending[i])
-            }
-        }
+        let id = list.remove(mut rr.deferred, best)
         let idx: u64 = int.widen(id)
         if rr.tree.styles[idx].raised {
             // Where its parent would have composed it, against the whole window.
@@ -1218,7 +1213,7 @@ fn compose_top_layers[Msg](
             ) = compose_pass(
                 mut rr.tree,
                 mut rr.hitboxes,
-                mut rest,
+                mut rr.deferred,
                 rr.scale_factor,
                 id,
                 pr.x + sx,
@@ -1269,7 +1264,7 @@ fn compose_top_layers[Msg](
             ) = compose_pass(
                 mut rr.tree,
                 mut rr.hitboxes,
-                mut rest,
+                mut rr.deferred,
                 rr.scale_factor,
                 id,
                 placed.x - lr.x,
@@ -1283,7 +1278,6 @@ fn compose_top_layers[Msg](
                 TopLayer(node_id: id, hit_start: hit_start, dismiss: spec.dismiss),
             )
         }
-        pending = take rest
     }
     visited
 }
@@ -1372,6 +1366,9 @@ fn sync_dismiss_stack[Msg](mut rr: RenderRoot[Msg]) {
                 || rr.tree.links[int.widen(rr.focused_node)].generation != rr.focused_gen
         ) {
         set_focus(mut rr, arena.NONE_NODE)
+    }
+    if list.is_empty(rr.top_layers) && list.is_empty(rr.dismiss_stack) {
+        return
     }
     let mut next: List[DismissLayer] = list.new()
     let mut opened_modal = arena.NONE_NODE
@@ -1636,14 +1633,14 @@ pub fn run_rewrite_passes[Msg](mut rr: RenderRoot[Msg]) {
 
         if need_lay || need_comp {
             list.clear(mut rr.hitboxes)
-            let mut deferred: List[u32] = list.new()
+            list.clear(mut rr.deferred)
             let (
                 _,
                 cnt,
             ) = compose_pass(
                 mut rr.tree,
                 mut rr.hitboxes,
-                mut deferred,
+                mut rr.deferred,
                 rr.scale_factor,
                 root_id,
                 0.0f32,
@@ -1652,7 +1649,7 @@ pub fn run_rewrite_passes[Msg](mut rr: RenderRoot[Msg]) {
                 geom.clip_rect(vp_rect),
             )
             rr.stats.compose_nodes += cnt
-            let top_cnt = compose_top_layers(mut rr, take deferred, vp_rect)
+            let top_cnt = compose_top_layers(mut rr, vp_rect)
             rr.stats.compose_nodes += top_cnt
             // Hit-test between prepaint/compose and paint (GPUI pattern: zero 1-frame hover lag!).
             run_hit_test(mut rr)
@@ -3999,7 +3996,6 @@ pub fn handle_key_event[Msg: plain](mut rr: RenderRoot[Msg], ev: KeyEvent) {
 // Lazy 3-fragment paint pass (reuses cached fragments across compose-only scrolls!)
 // ============================================================================
 
-// The fill behind the selected bytes of a text or rich text node (`TextSel`).
 // Whether the fill `g` carries on where a fill that began as `f` has reached `x1`: on the
 // same line, starting where that one ends, in the same colour.
 fn fill_joins(
@@ -4017,8 +4013,10 @@ fn fill_joins(
         && float.eq(f_bg.a, g_bg.a)
 }
 
+// The fill behind the selected bytes of a text or rich text node (`TextSel`).
 fn paint_text_sel(
     mut scratch: scene.Scene,
+    mut rows: List[ui_text.text.SelectionRect],
     lay: ui_text.text.TextLayout,
     vis: style.VisualStyle,
     ox: f32,
@@ -4027,14 +4025,8 @@ fn paint_text_sel(
     id: u32,
 ) {
     let fill = geom.color_scale_alpha(vis.sel_color, opacity)
-    paint_sel_rows(
-        mut scratch,
-        ui_text.text.selection_rects(lay, vis.sel_lo, vis.sel_hi),
-        ox,
-        oy,
-        fill,
-        id,
-    )
+    ui_text.text.selection_rects(lay, vis.sel_lo, vis.sel_hi, mut rows)
+    paint_sel_rows(mut scratch, rows, ox, oy, fill, id)
 }
 
 // The rows of a selection, one per line, each the whole line box tall so that they meet.
@@ -4183,6 +4175,9 @@ fn paint_glyph(
     }
 }
 
+// A selection of more rows than this gives its room back.
+const KEPT_ROWS: u64 = 1024
+
 fn paint_node_into_fragment[Msg](
     mut t: arena.RetainedTree[Msg],
     mut fonts: ui_text.text.FontRegistry,
@@ -4202,13 +4197,13 @@ fn paint_node_into_fragment[Msg](
         vis.opacity
     }
 
-    let mut scratch = scene.scene_new(geom.rect(-1.0e6, -1.0e6, 2.0e6, 2.0e6))
-    let pre_start = scene.scene_instance_count(scratch)
+    t.fragments.opaque_count = 0
+    let pre_start = scene.scene_instance_count(t.fragments)
 
     // Pre-paint 0: frosted-glass backdrop blur (samples framebuffer behind this node).
     if float.gt(vis.backdrop_blur, 0.0f32) {
         scene.scene_push_backdrop_blur(
-            mut scratch,
+            mut t.fragments,
             wr,
             vis.radii,
             vis.squircle,
@@ -4222,7 +4217,7 @@ fn paint_node_into_fragment[Msg](
         && geom.color_is_visible(vis.shadow_color)
         && float.gt(vis.shadow_blur, 0.0f32) {
         scene.scene_push_shadow(
-            mut scratch,
+            mut t.fragments,
             wr,
             vis.radii,
             geom.color_scale_alpha(vis.shadow_color, eff_opacity),
@@ -4245,7 +4240,7 @@ fn paint_node_into_fragment[Msg](
     match vis.bg_bottom {
         Some(bot) => {
             scene.scene_push_gradient(
-                mut scratch,
+                mut t.fragments,
                 wr,
                 vis.radii,
                 vis.squircle,
@@ -4255,7 +4250,7 @@ fn paint_node_into_fragment[Msg](
             )
             if has_inset_shadow {
                 scene.scene_push_shadow(
-                    mut scratch,
+                    mut t.fragments,
                     wr,
                     vis.radii,
                     geom.color_scale_alpha(vis.shadow_color, eff_opacity),
@@ -4270,7 +4265,7 @@ fn paint_node_into_fragment[Msg](
         None => {
             if geom.color_is_visible(vis.bg) {
                 scene.scene_push_rect(
-                    mut scratch,
+                    mut t.fragments,
                     wr,
                     vis.radii,
                     vis.squircle,
@@ -4282,7 +4277,7 @@ fn paint_node_into_fragment[Msg](
             }
             if has_inset_shadow {
                 scene.scene_push_shadow(
-                    mut scratch,
+                    mut t.fragments,
                     wr,
                     vis.radii,
                     geom.color_scale_alpha(vis.shadow_color, eff_opacity),
@@ -4299,7 +4294,7 @@ fn paint_node_into_fragment[Msg](
     // Pre-paint 3: the node's line, over its background.
     if float.gt(vis.stroke_width, 0.0f32) {
         scene.scene_push_segment(
-            mut scratch,
+            mut t.fragments,
             wr.x,
             wr.y + vis.stroke_y0,
             wr.x + wr.w,
@@ -4312,7 +4307,7 @@ fn paint_node_into_fragment[Msg](
     if float.gt(vis.arc_width, 0.0f32) && float.gt(vis.arc_sweep, 0.0f32) {
         let half_w = vis.arc_width * 0.5
         scene.scene_push_arc(
-            mut scratch,
+            mut t.fragments,
             wr.x + wr.w * 0.5,
             wr.y + wr.h * 0.5,
             std.float.max_f32(std.float.min_f32(wr.w, wr.h) * 0.5 - half_w, 0.0f32),
@@ -4324,7 +4319,7 @@ fn paint_node_into_fragment[Msg](
         )
     }
 
-    let content_start = scene.scene_instance_count(scratch)
+    let content_start = scene.scene_instance_count(t.fragments)
     let pre_count = content_start - pre_start
 
     // Content paint: shaped text glyphs (and TextInput selection + caret).
@@ -4336,10 +4331,10 @@ fn paint_node_into_fragment[Msg](
         let col = geom.color_scale_alpha(vis.text_color, eff_opacity)
         if let Some(lay) = t.text_layouts[idx] {
             if vis.sel_hi > vis.sel_lo {
-                paint_text_sel(mut scratch, lay, vis, ox, oy, eff_opacity, id)
+                paint_text_sel(mut t.fragments, mut t.selected, lay, vis, ox, oy, eff_opacity, id)
             }
             for g in lay.glyphs {
-                paint_glyph(mut scratch, mut fonts, scale, mut images, g, ox, oy, col, id)
+                paint_glyph(mut t.fragments, mut fonts, scale, mut images, g, ox, oy, col, id)
             }
         }
     } else if kind == KindRichText {
@@ -4351,11 +4346,20 @@ fn paint_node_into_fragment[Msg](
             // Chips (inline code, pills) go under the selection, which shows over them like
             // over any text; search matches and other plain fills go over it, so a match
             // still shows inside a selection. All of them are under the text.
-            paint_span_fills(mut scratch, lay, t.rich_spans[idx], true, ox, oy, eff_opacity, id)
+            paint_span_fills(mut t.fragments, lay, t.rich_spans[idx], true, ox, oy, eff_opacity, id)
             if vis.sel_hi > vis.sel_lo {
-                paint_text_sel(mut scratch, lay, vis, ox, oy, eff_opacity, id)
+                paint_text_sel(mut t.fragments, mut t.selected, lay, vis, ox, oy, eff_opacity, id)
             }
-            paint_span_fills(mut scratch, lay, t.rich_spans[idx], false, ox, oy, eff_opacity, id)
+            paint_span_fills(
+                mut t.fragments,
+                lay,
+                t.rich_spans[idx],
+                false,
+                ox,
+                oy,
+                eff_opacity,
+                id,
+            )
             for g in lay.glyphs {
                 let bi: u64 = int.widen(g.brush_index)
                 let base_col = if bi < span_n {
@@ -4364,7 +4368,7 @@ fn paint_node_into_fragment[Msg](
                     vis.text_color
                 }
                 let col = geom.color_scale_alpha(base_col, eff_opacity)
-                paint_glyph(mut scratch, mut fonts, scale, mut images, g, ox, oy, col, id)
+                paint_glyph(mut t.fragments, mut fonts, scale, mut images, g, ox, oy, col, id)
             }
             for u in lay.underlines {
                 let bi: u64 = int.widen(u.brush_index)
@@ -4375,7 +4379,7 @@ fn paint_node_into_fragment[Msg](
                 }
                 let col = geom.color_scale_alpha(base_col, eff_opacity)
                 scene.scene_push_rect(
-                    mut scratch,
+                    mut t.fragments,
                     geom.rect(ox + u.x0, oy + u.y, std.float.max_f32(u.x1 - u.x0, 0.0f32), 1.2),
                     geom.corners_zero(),
                     false,
@@ -4394,7 +4398,7 @@ fn paint_node_into_fragment[Msg](
                 }
                 let col = geom.color_scale_alpha(base_col, eff_opacity)
                 scene.scene_push_rect(
-                    mut scratch,
+                    mut t.fragments,
                     geom.rect(ox + u.x0, oy + u.y, std.float.max_f32(u.x1 - u.x0, 0.0f32), 1.2),
                     geom.corners_zero(),
                     false,
@@ -4407,7 +4411,7 @@ fn paint_node_into_fragment[Msg](
             if vis.caret {
                 let cp = ui_text.text.caret_pos(lay, vis.caret_at, vis.caret_affinity)
                 scene.scene_push_rect(
-                    mut scratch,
+                    mut t.fragments,
                     geom.rect(
                         ox + cp.x - 0.75,
                         oy + cp.y + 1.0,
@@ -4469,14 +4473,8 @@ fn paint_node_into_fragment[Msg](
             // 1. Selection highlight behind glyphs when focused.
             if focused && !is_empty && sel_lo < sel_hi {
                 let sel_col = geom.color_scale_alpha(look.selection, eff_opacity)
-                paint_sel_rows(
-                    mut scratch,
-                    ui_text.text.selection_rects(lay, sel_lo, sel_hi),
-                    ox,
-                    oy,
-                    sel_col,
-                    id,
-                )
+                ui_text.text.selection_rects(lay, sel_lo, sel_hi, mut t.selected)
+                paint_sel_rows(mut t.fragments, t.selected, ox, oy, sel_col, id)
             }
 
             // 2. Shaped glyphs (muted color for placeholder, full text_color for active text).
@@ -4486,7 +4484,7 @@ fn paint_node_into_fragment[Msg](
                 geom.color_scale_alpha(vis.text_color, eff_opacity)
             }
             for g in lay.glyphs {
-                paint_glyph(mut scratch, mut fonts, scale, mut images, g, ox, oy, col, id)
+                paint_glyph(mut t.fragments, mut fonts, scale, mut images, g, ox, oy, col, id)
             }
 
             // Diagnostic underlines use the same prepared lines as selection,
@@ -4496,7 +4494,8 @@ fn paint_node_into_fragment[Msg](
                     if !ui_edit.edit.is_composing(ed) && ed.revision == lines.revision {
                         let ink = geom.color_scale_alpha(lines.color, eff_opacity)
                         for (a, b) in lines.ranges {
-                            for row in ui_text.text.selection_rects(lay, a, b) {
+                            ui_text.text.selection_rects(lay, a, b, mut t.selected)
+                            for row in t.selected {
                                 let y = oy + row.y + row.h - 2.0f32
                                 if float.lt(y, wr.y) || float.ge(y, wr.y + wr.h) {
                                     continue
@@ -4511,7 +4510,7 @@ fn paint_node_into_fragment[Msg](
                                         1.6f32,
                                     )
                                     scene.scene_push_rect(
-                                        mut scratch,
+                                        mut t.fragments,
                                         dot,
                                         geom.corners_all(0.8),
                                         false,
@@ -4537,7 +4536,7 @@ fn paint_node_into_fragment[Msg](
                     (cp.x, cp.y, cp.height)
                 }
                 scene.scene_push_rect(
-                    mut scratch,
+                    mut t.fragments,
                     geom.rect(ox + cx, oy + cy + 1.0, 1.5, std.float.max_f32(ch - 2.0, 10.0f32)),
                     geom.corners_all(0.75),
                     false,
@@ -4558,7 +4557,7 @@ fn paint_node_into_fragment[Msg](
                 std.float.max_f32(0.0f32, wr.h - st.pad.top - st.pad.bottom),
             )
             let tint = geom.color_scale_alpha(geom.rgba(1.0, 1.0, 1.0, 1.0), eff_opacity)
-            scene.scene_push_image(mut scratch, img_r, vis.radii, vis.squircle, tint, rec, id)
+            scene.scene_push_image(mut t.fragments, img_r, vis.radii, vis.squircle, tint, rec, id)
         }
     } else if kind == KindIcon {
         let icon_id = t.icon_ids[idx]
@@ -4569,7 +4568,7 @@ fn paint_node_into_fragment[Msg](
             let st = t.styles[idx]
             let col = geom.color_scale_alpha(vis.text_color, eff_opacity)
             scene.scene_push_glyph(
-                mut scratch,
+                mut t.fragments,
                 wr.x + st.pad.left,
                 wr.y + st.pad.top + icon_sz,
                 icon_sz,
@@ -4580,13 +4579,13 @@ fn paint_node_into_fragment[Msg](
         }
     }
 
-    let post_start = scene.scene_instance_count(scratch)
+    let post_start = scene.scene_instance_count(t.fragments)
     let content_count = post_start - content_start
 
     // Post-paint: the border, drawn after the children so it frames them.
     if is_dashed {
         scene.scene_push_dashed_rect(
-            mut scratch,
+            mut t.fragments,
             wr,
             vis.radii,
             vis.squircle,
@@ -4598,7 +4597,7 @@ fn paint_node_into_fragment[Msg](
         )
     } else if has_border {
         scene.scene_push_rect(
-            mut scratch,
+            mut t.fragments,
             wr,
             vis.radii,
             vis.squircle,
@@ -4608,19 +4607,19 @@ fn paint_node_into_fragment[Msg](
             id,
         )
     }
-    let post_count = scene.scene_instance_count(scratch) - post_start
+    let post_count = scene.scene_instance_count(t.fragments) - post_start
 
-    // Append fragment words to retained frag_words slab.
-    let slab_base: u32 = int.narrow(list.len(t.frag_words) / scene.INSTANCE_WORDS)
-    list.append(mut t.frag_words, scratch.words)
+    if list.len(t.selected) > KEPT_ROWS {
+        t.selected = list.new()
+    }
     t.frag_ranges[
         idx
     ] = arena.FragmentRange(
-        pre_start: slab_base + pre_start,
+        pre_start: pre_start,
         pre_count: pre_count,
-        content_start: slab_base + content_start,
+        content_start: content_start,
         content_count: content_count,
-        post_start: slab_base + post_start,
+        post_start: post_start,
         post_count: post_count,
         cached_origin_x: wr.x,
         cached_origin_y: wr.y,
@@ -4753,7 +4752,9 @@ fn stitch_paint_tree[Msg](mut rr: RenderRoot[Msg], id: u32, x: f32, y: f32, arou
         && float.eq(last.x, x)
         && float.eq(last.y, y)
         && !std.bitset.get(rr.tree.needs_paint, idx) {
-        scene.scene_append_same(mut rr.scene, rr.last_words, was, last.count, last.solid)
+        if let Some(words) = rr.last_words {
+            scene.scene_append_same(mut rr.scene, words, was, last.count, last.solid)
+        }
         rr.stats.reused_fragments += last.nodes
         rr.tree.runs[idx] = last
         rr.tree.runs[idx].from = from - around.now
@@ -4795,7 +4796,7 @@ fn stitch_paint_tree[Msg](mut rr: RenderRoot[Msg], id: u32, x: f32, y: f32, arou
     // Pre-paint (unclipped: shadow, background).
     scene.scene_append_translated(
         mut rr.scene,
-        rr.tree.frag_words,
+        rr.tree.fragments.words,
         fr.pre_start,
         fr.pre_count,
         dx,
@@ -4807,26 +4808,36 @@ fn stitch_paint_tree[Msg](mut rr: RenderRoot[Msg], id: u32, x: f32, y: f32, arou
         rr.scene.bound += 1
     }
     let clips = arena.clips(rr.tree, idx)
-    let mut within = if clips || around.now == arena.NO_RUN {
+    let scrolls = rr.tree.links[idx].kind == KindScroll
+    let mut within = if scrolls || around.now == arena.NO_RUN {
         NOTHING_AROUND
     } else {
         Around(now: from, was: was)
     }
     if clips {
         scene.scene_push_clip(mut rr.scene, arena.clip_of(rr.tree, idx, here, edge))
+        if within.now != arena.NO_RUN {
+            // A node around it that was copied whole had its clip then as it was before.
+            let area = rr.scene.frame.clip
+            if !geom.clip_eq(rr.tree.ports[idx].area, area) {
+                within.was = arena.NO_RUN
+            }
+            rr.tree.ports[
+                idx
+            ] = arena.Port(frame: rr.frames, space: rr.scene.frame.space.id, area: area)
+        }
     }
 
     // Content paint + children (clipped).
     scene.scene_append_translated(
         mut rr.scene,
-        rr.tree.frag_words,
+        rr.tree.fragments.words,
         fr.content_start,
         fr.content_count,
         dx,
         dy,
     )
 
-    let scrolls = rr.tree.links[idx].kind == KindScroll
     if scrolls {
         let (sx, sy) = scroll_shift(rr.tree, idx, rr.scale_factor)
         let outer = rr.scene.frame.space
@@ -4844,12 +4855,12 @@ fn stitch_paint_tree[Msg](mut rr: RenderRoot[Msg], id: u32, x: f32, y: f32, arou
         )
         if shown {
             let space = rr.scene.frame.space
-            let square = geom.corners_square(space.clip.radii)
+            let area = geom.Clip(rect: space.keep, radii: space.clip.radii)
             let port = rr.tree.ports[idx]
             let same = port.frame + 1 == rr.frames
                 && port.space == space.id
-                && port.square == square
-                && geom.rect_eq(port.keep, space.keep)
+                && geom.corners_square(port.area.radii) == geom.corners_square(area.radii)
+                && geom.rect_eq(port.area.rect, area.rect)
             within = Around(
                 now: space.id,
                 was: if same {
@@ -4858,9 +4869,7 @@ fn stitch_paint_tree[Msg](mut rr: RenderRoot[Msg], id: u32, x: f32, y: f32, arou
                     arena.NO_RUN
                 },
             )
-            rr.tree.ports[
-                idx
-            ] = arena.Port(frame: rr.frames, space: space.id, keep: space.keep, square: square)
+            rr.tree.ports[idx] = arena.Port(frame: rr.frames, space: space.id, area: area)
         }
     }
     let mut sticky = arena.NONE_NODE
@@ -4924,7 +4933,7 @@ fn stitch_paint_tree[Msg](mut rr: RenderRoot[Msg], id: u32, x: f32, y: f32, arou
     // Post-paint (unclipped: the border over the children, then keyboard-only focus rings).
     scene.scene_append_translated(
         mut rr.scene,
-        rr.tree.frag_words,
+        rr.tree.fragments.words,
         fr.post_start,
         fr.post_count,
         dx,
@@ -5072,36 +5081,40 @@ fn flush_focus_ring[Msg](mut rr: RenderRoot[Msg]) {
     }
 }
 
-fn copy_fragment(src: List[u32], mut dst: List[u32], start: u32, count: u32) -> u32 {
-    let base: u32 = int.narrow(list.len(dst) / scene.INSTANCE_WORDS)
-    let start64: u64 = int.widen(start)
-    let count64: u64 = int.widen(count)
-    let lo: u64 = start64 * scene.INSTANCE_WORDS
-    let hi: u64 = lo + count64 * scene.INSTANCE_WORDS
-    if hi <= list.len(src) {
-        list.append(mut dst, list.slice(src, lo, hi))
-    }
-    base
-}
-
-// Every repaint of a node appends its fragment to the `frag_words` slab and leaves the previous
-// one behind. This copies the fragments still referenced by a live node into a fresh slab.
-fn compact_fragments[Msg](mut t: arena.RetainedTree[Msg]) {
-    let old = replace(mut t.frag_words, list.new())
-    let n = list.len(t.links)
-    for i in 0 .. n {
-        let fr = t.frag_ranges[i]
-        if t.links[i].alive && fr.valid {
-            let pre = copy_fragment(old, mut t.frag_words, fr.pre_start, fr.pre_count)
-            let content = copy_fragment(old, mut t.frag_words, fr.content_start, fr.content_count)
-            let post = copy_fragment(old, mut t.frag_words, fr.post_start, fr.post_count)
-            t.frag_ranges[i].pre_start = pre
-            t.frag_ranges[i].content_start = content
-            t.frag_ranges[i].post_start = post
-        } else {
-            t.frag_ranges[i].valid = false
+// Every repaint of a node appends its fragment to the slab and leaves the previous one
+// behind. This moves the fragments of live nodes down over those, in the order they stand
+// in. Every record names its node.
+fn compact_fragments[Msg](mut t: arena.RetainedTree[Msg]) noalloc {
+    let n: u32 = int.narrow(list.len(t.fragments.words) / scene.INSTANCE_WORDS)
+    let mut from = 0u32
+    let mut to = 0u32
+    while from < n {
+        let at: u64 = int.widen(from)
+        let idx: u64 = int.widen(t.fragments.words[at * scene.INSTANCE_WORDS + 31])
+        let fr = t.frag_ranges[idx]
+        let count = fr.pre_count + fr.content_count + fr.post_count
+        if !t.links[idx].alive || !fr.valid || fr.pre_start != from || count == 0 {
+            from += 1
+            continue
         }
+        if to != from {
+            let down: u64 = int.widen(to)
+            let len: u64 = int.widen(count)
+            list.copy_within(
+                mut t.fragments.words,
+                at * scene.INSTANCE_WORDS,
+                down * scene.INSTANCE_WORDS,
+                len * scene.INSTANCE_WORDS,
+            )
+            t.frag_ranges[idx].pre_start = to
+            t.frag_ranges[idx].content_start = to + fr.pre_count
+            t.frag_ranges[idx].post_start = to + fr.pre_count + fr.content_count
+        }
+        from += count
+        to += count
     }
+    let kept: u64 = int.widen(to)
+    list.truncate(mut t.fragments.words, kept * scene.INSTANCE_WORDS)
 }
 
 // Capture the last drawn region before replacing the view. As for cached
@@ -5151,20 +5164,18 @@ fn replay_frame(mut sc: scene.Scene, frame: Transition) {
     scene.scene_pop(mut sc)
 }
 
-fn stitch_in_window[Msg](mut rr: RenderRoot[Msg], id: u32) {
-    let wr = rr.tree.window_rects[int.widen(id)]
-    stitch_paint_tree(mut rr, id, wr.x, wr.y, NOTHING_AROUND)
-}
-
 pub fn redraw[Msg](mut rr: RenderRoot[Msg]) {
     let vp = geom.rect(0.0, 0.0, rr.viewport.w, rr.viewport.h)
     // The slab holds roughly one scene's worth of live fragments; well past that it is mostly
     // garbage from earlier repaints.
-    if list.len(rr.tree.frag_words) > list.len(rr.scene.words) * 4 + 262144 {
+    if list.len(rr.tree.fragments.words) > list.len(rr.scene.words) * 4 + 262144 {
         compact_fragments(mut rr.tree)
     }
-    let spare = replace(mut rr.last_words, list.new())
-    rr.last_words = replace(mut rr.scene.words, take spare)
+    let spare = match replace(mut rr.last_words, None) {
+        Some(take words) => take words,
+        None => list.new(),
+    }
+    rr.last_words = Some(replace(mut rr.scene.words, take spare))
     rr.frames += 1
     if rr.focused_via_keyboard && rr.focused_node != arena.NONE_NODE {
         arena.bubble_paint(mut rr.tree, rr.focused_node)
@@ -5175,7 +5186,23 @@ pub fn redraw[Msg](mut rr: RenderRoot[Msg]) {
         scene.scene_push_card_field(mut rr.scene, field)
     }
     if rr.tree.root != arena.NONE_NODE {
-        stitch_in_window(mut rr, rr.tree.root)
+        let same = rr.window.frame + 1 == rr.frames && geom.rect_eq(rr.window.area.rect, vp)
+        rr.window = arena.Port(frame: rr.frames, space: 0, area: geom.clip_rect(vp))
+        let at = rr.tree.window_rects[int.widen(rr.tree.root)]
+        stitch_paint_tree(
+            mut rr,
+            rr.tree.root,
+            at.x,
+            at.y,
+            Around(
+                now: 0,
+                was: if same {
+                    0
+                } else {
+                    arena.NO_RUN
+                },
+            ),
+        )
         flush_focus_ring(mut rr)
         if let Some(frame) = rr.transition {
             replay_frame(mut rr.scene, frame)
@@ -5197,7 +5224,8 @@ pub fn redraw[Msg](mut rr: RenderRoot[Msg]) {
                         top_id,
                     )
                 }
-                stitch_in_window(mut rr, top_id)
+                let at = rr.tree.window_rects[int.widen(top_id)]
+                stitch_paint_tree(mut rr, top_id, at.x, at.y, NOTHING_AROUND)
                 flush_focus_ring(mut rr)
             }
         }

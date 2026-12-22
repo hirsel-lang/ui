@@ -62,10 +62,10 @@ pub type FragmentRange {
     valid: bool,
 }
 
-// The records a node and what it holds took in the last frame that drew it inside a space.
+// The records a node and what it holds took in the last frame that drew it.
 pub type Run {
     // Where they began, counted from where its parent's did (from the space's own record for
-    // what stands right in it). `NO_RUN` when it was not drawn in a space.
+    // what stands right in it). `NO_RUN` when there is nothing to copy them from.
     from: u32,
     count: u32,
     // How many of them are opaque.
@@ -83,16 +83,16 @@ pub fn run_none() -> Run noalloc {
     Run(from: NO_RUN, count: 0, solid: 0, nodes: 0, x: 0.0, y: 0.0, whole: false)
 }
 
-// What a scroll view's content was drawn in, and in which frame.
+// What the content of the window, or of a node that clips, was drawn in, and in which frame.
 pub type Port {
     frame: u64,
     space: u32,
-    keep: geom.Rect,
-    square: bool,
+    // The clip it was cut to; for a scroll view, the part it kept and the corners around it.
+    area: geom.Clip,
 }
 
 pub fn port_none() -> Port noalloc {
-    Port(frame: 0, space: 0, keep: geom.rect_zero(), square: true)
+    Port(frame: 0, space: 0, area: geom.clip_rect(geom.rect_zero()))
 }
 
 pub type ScrollState {
@@ -181,9 +181,13 @@ pub type RetainedTree[Msg] {
     window_rects: List[geom.Rect],
     bounding_boxes: List[geom.Rect],
     frag_ranges: List[FragmentRange],
-    frag_words: List[u32],
+    // The painted fragments, one after another: every repaint of a node adds one, and leaves
+    // the one before it to be compacted.
+    fragments: scene.Scene,
     runs: List[Run],
     ports: List[Port],
+    // Room for the rows of a selection while its node is painted.
+    selected: List[ui_text.text.SelectionRect],
     regions: reuse.Regions,
     // How many times a text or rich text node was shaped and broken into lines: what a
     // change of colour, selection or position must not add to.
@@ -260,7 +264,6 @@ pub fn tree_new[Msg]() -> RetainedTree[Msg] {
     let window_rects: List[geom.Rect] = list.new()
     let bounding_boxes: List[geom.Rect] = list.new()
     let frag_ranges: List[FragmentRange] = list.new()
-    let frag_words: List[u32] = list.new()
     let free_list: List[u32] = list.new()
     RetainedTree(
         root: NONE_NODE,
@@ -300,9 +303,11 @@ pub fn tree_new[Msg]() -> RetainedTree[Msg] {
         window_rects: take window_rects,
         bounding_boxes: take bounding_boxes,
         frag_ranges: take frag_ranges,
-        frag_words: take frag_words,
+        // Nothing is cut away until a fragment is placed in a scene.
+        fragments: scene.scene_new(geom.rect(-1.0e6, -1.0e6, 2.0e6, 2.0e6)),
         runs: list.new(),
         ports: list.new(),
+        selected: list.new(),
         regions: reuse.regions_new(),
         text_shapes: 0,
         layout_pass: 0,
