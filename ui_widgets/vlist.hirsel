@@ -1,5 +1,26 @@
-// O(visible) virtualized list widget: only builds and retains rows intersecting the viewport
-// plus a small overscan margin, allowing 10,000+ rows at constant layout & paint cost.
+// A scrolling list whose rows are all equally high, of which only the rows on screen and a few
+// around them are built.
+//
+// The app keeps a `VList`, builds the rows `window(l).start .. window(l).end`, shows them with
+// `virtual_list` (or `stacked` in a scroll view of its own) and calls `sync` after each layout.
+// Finding a row and its place is a division and a multiplication, however long the list is, and
+// positions are exact all the way down (`vscroll`).
+
+pub type VList {
+    count: u64,
+    // From the top of one row to the top of the next.
+    row_h: f32,
+    // How much of that is the gap below a row. The last row has none.
+    gap: f32,
+    viewport: f32,
+    // Rows built beyond each end of the viewport, at least. The window moves by as many rows
+    // at a time, so a scroll inside it needs no new view.
+    overscan: u64,
+    y: f64,
+    // A row to show whole that waits for the list's real size: it wins over staying in place.
+    aim: Option[u64],
+    grip: vscroll.Grip,
+}
 
 pub type VirtualRange {
     start: u64,
@@ -9,7 +30,142 @@ pub type VirtualRange {
     // What a very long list leaves out above and below its spacers (`ScrollSpan`).
     before: f32,
     after: f32,
-    total_height: f32,
+    // The offset to give the scroll view.
+    scroll_y: f32,
+}
+
+pub fn list_new(count: u64, row_h: f32, viewport: f32, overscan: u64) -> VList noalloc {
+    VList(
+        count: count,
+        row_h: std.float.max_f32(row_h, 1.0f32),
+        gap: 0.0f32,
+        viewport: viewport,
+        overscan: overscan,
+        y: 0.0,
+        aim: None,
+        grip: vscroll.no_grip(),
+    )
+}
+
+// Where row `i` starts in the content.
+pub fn offset_of(l: VList, i: u64) -> f64 noalloc {
+    let n: f64 = float.from_int(i)
+    n * float.widen(l.row_h)
+}
+
+pub fn total_height(l: VList) -> f64 noalloc {
+    if l.count == 0 {
+        0.0
+    } else {
+        offset_of(l, l.count) - float.widen(l.gap)
+    }
+}
+
+pub fn max_scroll(l: VList) -> f64 noalloc {
+    let room = total_height(l) - float.widen(l.viewport)
+    if float.gt(room, 0.0) {
+        room
+    } else {
+        0.0
+    }
+}
+
+// How far the list is scrolled.
+pub fn scroll_y(l: VList) -> f64 noalloc {
+    vscroll.within(l.y, max_scroll(l))
+}
+
+pub fn at_end(l: VList) -> bool noalloc {
+    float.ge(scroll_y(l), max_scroll(l) - 1.0)
+}
+
+// The row at offset `y` of the content. Past the end it is the last row.
+pub fn row_at(l: VList, y: f64) -> u64 noalloc {
+    if l.count == 0 {
+        return 0
+    }
+    let last = l.count - 1
+    let at: Result[u64, FloatError] = float.to_int(float.floor(y / float.widen(l.row_h)))
+    match at {
+        Ok(i) => if i < last {
+            i
+        } else {
+            last
+        },
+        Error(_) => 0,
+    }
+}
+
+// Sends the list to offset `y` (a scrollbar, a key).
+pub fn scrolled_to(mut l: VList, y: f64) noalloc {
+    l.aim = None
+    l.y = vscroll.within(y, max_scroll(l))
+    l.grip.sought = true
+}
+
+fn show_row(mut l: VList, i: u64) noalloc {
+    // Before the first layout nothing says whether the row is in view already.
+    if !float.gt(l.viewport, 0.0f32) {
+        return
+    }
+    let top = offset_of(l, i)
+    let end = top + float.widen(l.row_h) - float.widen(l.gap)
+    let y = scroll_y(l)
+    let port = float.widen(l.viewport)
+    if float.lt(top, y) || float.ge(end - top, port) {
+        l.y = top
+    } else if float.gt(end, y + port) {
+        l.y = end - port
+    }
+    l.y = scroll_y(l)
+}
+
+// Scrolls just far enough to show row `i` whole.
+pub fn reveal(mut l: VList, i: u64) noalloc {
+    if i >= l.count {
+        return
+    }
+    show_row(mut l, i)
+    l.aim = Some(i)
+    l.grip.sought = true
+}
+
+// The list now has `n` rows; they come and go at the end.
+pub fn set_count(mut l: VList, n: u64) noalloc {
+    l.count = n
+    if let Some(i) = l.aim {
+        if i >= n {
+            l.aim = None
+        }
+    }
+    l.y = scroll_y(l)
+}
+
+// The rows are now `row_h` high. The row at the top of the view stays there.
+pub fn set_row_height(mut l: VList, row_h: f32) noalloc {
+    let to = std.float.max_f32(row_h, 1.0f32)
+    if float.to_bits32(to) == float.to_bits32(l.row_h) {
+        return
+    }
+    let top = row_at(l, scroll_y(l))
+    let into = scroll_y(l) - offset_of(l, top)
+    l.row_h = to
+    l.y = offset_of(l, top) + vscroll.within(into, float.widen(to))
+    settle(mut l)
+}
+
+pub fn set_viewport(mut l: VList, h: f32) noalloc {
+    l.viewport = h
+    settle(mut l)
+}
+
+fn settle(mut l: VList) noalloc {
+    match l.aim {
+        Some(i) => show_row(mut l, i),
+        None => {
+            l.y = scroll_y(l)
+        },
+    }
 }
 
 // The rows to build around those on screen, `first ..= last`: at least `overscan` more at each
@@ -37,127 +193,127 @@ pub fn paged(first: u64, last: u64, overscan: u64, count: u64) -> (u64, u64) noa
     )
 }
 
-pub fn visible_range(
-    total_items: u64,
-    row_height: f32,
-    viewport_height: f32,
-    scroll_y: f32,
-    overscan: u64,
-) -> VirtualRange noalloc {
-    let rh = std.float.max_f32(row_height, 1.0f32)
-    let total_f: f32 = float.from_int(total_items)
-    let total_h = total_f * rh
-    if total_items == 0 {
-        return VirtualRange(
-            start: 0,
-            end: 0,
-            top_spacer: 0.0f32,
-            bottom_spacer: 0.0f32,
-            before: 0.0f32,
-            after: 0.0f32,
-            total_height: 0.0f32,
-        )
-    }
-
-    let clamped_scroll = std.float.clamp(
-        scroll_y,
-        0.0f32,
-        std.float.max_f32(0.0f32, total_h - viewport_height),
-    )
-    let first_res: Result[u64, FloatError] = float.to_int(float.floor(clamped_scroll / rh))
-    let first_raw: u64 = match first_res {
-        Ok(v) => v,
-        Error(_) => 0,
-    }
-    let vis_res: Result[
+// The rows on screen at the current scroll position, with the overscan.
+pub fn window(l: VList) -> VirtualRange noalloc {
+    let y = scroll_y(l)
+    let first = row_at(l, y)
+    let shown: Result[
         u64,
         FloatError,
-    ] = float.to_int(float.ceil(std.float.max_f32(viewport_height, rh) / rh))
-    let vis_count: u64 = match vis_res {
-        Ok(v) => v,
-        Error(_) => 1,
+    ] = float.to_int(float.ceil(std.float.max_f32(l.viewport, l.row_h) / l.row_h))
+    let last = first
+        + match shown {
+            Ok(n) => n,
+            Error(_) => 1,
+        }
+    let (start, end) = paged(first, last, l.overscan, l.count)
+    let left = if end < l.count {
+        total_height(l) - offset_of(l, end)
+    } else {
+        0.0
     }
-    let (start, end) = paged(first_raw, first_raw + vis_count, overscan, total_items)
-
-    let start_f: f32 = float.from_int(start)
-    let rem_f: f32 = float.from_int(total_items - end)
+    let part = vscroll.cut(offset_of(l, start), left, y)
     VirtualRange(
         start: start,
         end: end,
-        top_spacer: start_f * rh,
-        bottom_spacer: rem_f * rh,
-        before: 0.0f32,
-        after: 0.0f32,
-        total_height: total_h,
+        top_spacer: part.top,
+        bottom_spacer: part.bottom,
+        before: part.before,
+        after: part.after,
+        scroll_y: part.scroll_y,
     )
 }
 
-// Whether a scroll from `from` to `to` asks for other rows than `visible_range` gave.
-pub fn turned(
-    total_items: u64,
-    row_height: f32,
-    viewport_height: f32,
-    from: f32,
-    to: f32,
-    overscan: u64,
-) -> bool noalloc {
-    let a = visible_range(total_items, row_height, viewport_height, from, overscan)
-    let b = visible_range(total_items, row_height, viewport_height, to, overscan)
-    a.start != b.start || a.end != b.end
+// Takes in what the user scrolled in the scroll view with `key`. True when other rows are to
+// be built.
+pub fn take_scroll[Msg](mut l: VList, rr: ui_core.root.RenderRoot[Msg], key: u64) -> bool noalloc {
+    let sid = ui_core.root.node_of_key(rr, key)
+    if sid == ui_core.arena.NONE_NODE {
+        return false
+    }
+    let by = vscroll.take_motion(mut l.grip, rr, sid, scroll_y(l))
+    if float.eq(by, 0.0) {
+        return false
+    }
+    let was = window(l)
+    l.aim = None
+    l.y = vscroll.within(scroll_y(l) + by, max_scroll(l))
+    let win = window(l)
+    win.start != was.start || win.end != was.end
 }
 
+// The scroll view with `key` stands where the list does.
+pub fn shown[Msg](l: VList, rr: ui_core.root.RenderRoot[Msg], key: u64) -> bool noalloc {
+    let sid = ui_core.root.node_of_key(rr, key)
+    sid == ui_core.arena.NONE_NODE
+        || float.le(float.abs(scroll_y(l) - vscroll.shown_at(rr, sid)), 0.01)
+}
+
+// Takes in the last layout of the scroll view with `key`: its height and a scroll the user
+// made. Call it after every layout. True when the view must be rebuilt.
+pub fn sync[Msg](mut l: VList, rr: ui_core.root.RenderRoot[Msg], key: u64) -> bool noalloc {
+    let sid = ui_core.root.node_of_key(rr, key)
+    if sid == ui_core.arena.NONE_NODE {
+        return false
+    }
+    let mut changed = take_scroll(mut l, rr, key)
+    let h = rr.tree.local_rects[int.widen(sid)].h
+    if float.gt(float.abs(h - l.viewport), 0.01f32) {
+        set_viewport(mut l, h)
+        changed = true
+    }
+    l.aim = None
+    changed || !shown(l, rr, key)
+}
+
+// `rows`, one node for each row of `win`, between the space that stands in for the others:
+// the children of the content of the scroll view with `key`.
+pub fn stacked[Msg](
+    key: u64,
+    win: VirtualRange,
+    take rows: List[ui_core.vnode.Element[Msg]],
+) -> List[ui_core.vnode.Element[Msg]] {
+    let mut kids: List[ui_core.vnode.Element[Msg]] = list.with_capacity(list.len(rows) + 2)
+    if float.gt(win.top_spacer, 0.0f32) {
+        list.push(mut kids, vscroll.spacer("vlist_top", key, win.top_spacer))
+    }
+    for take row in take rows {
+        list.push(mut kids, take row)
+    }
+    if float.gt(win.bottom_spacer, 0.0f32) {
+        list.push(mut kids, vscroll.spacer("vlist_bot", key, win.bottom_spacer))
+    }
+    kids
+}
+
+// The scroll view with `key` over the list, its rows made by `render_row`.
 pub fn virtual_list[Msg](
     key: u64,
     ops: List[ui_core.style.StyleOp],
-    total_items: u64,
-    row_height: f32,
-    viewport_height: f32,
-    scroll_y: f32,
-    overscan: u64,
+    l: VList,
     take name: String,
     render_row: fn(u64) -> ui_core.vnode.Element[Msg],
 ) -> ui_core.vnode.Element[Msg] {
-    let vr = visible_range(total_items, row_height, viewport_height, scroll_y, overscan)
-    let mut kids: List[ui_core.vnode.Element[Msg]] = list.with_capacity((vr.end - vr.start) + 2)
-    if float.gt(vr.top_spacer, 0.0f32) {
-        let empty_top: List[ui_core.vnode.Element[Msg]] = list.new()
-        list.push(
-            mut kids,
-            ui_core.vnode.keyed_box(
-                ui_core.vnode.key_indexed("vlist_top", key),
-                [H(vr.top_spacer)],
-                take empty_top,
-            ),
-        )
+    let win = window(l)
+    let mut rows: List[ui_core.vnode.Element[Msg]] = list.with_capacity(win.end - win.start)
+    for i in win.start .. win.end {
+        list.push(mut rows, render_row(i))
     }
-    for i in vr.start .. vr.end {
-        list.push(mut kids, render_row(i))
-    }
-    if float.gt(vr.bottom_spacer, 0.0f32) {
-        let empty_bot: List[ui_core.vnode.Element[Msg]] = list.new()
-        list.push(
-            mut kids,
-            ui_core.vnode.keyed_box(
-                ui_core.vnode.key_indexed("vlist_bot", key),
-                [H(vr.bottom_spacer)],
-                take empty_bot,
-            ),
-        )
-    }
-    let content = ui_core.vnode.col([AlignItems(AlignStretch)], take kids)
-    let mut all: List[ui_core.style.StyleOp] = list.with_capacity(list.len(ops) + 2)
+    let content = ui_core.vnode.col([AlignItems(AlignStretch)], stacked(key, win, take rows))
+    let mut all: List[ui_core.style.StyleOp] = list.with_capacity(list.len(ops) + 3)
     for op in ops {
         list.push(mut all, op)
     }
+    list.push(mut all, ScrollSpan(before: win.before, after: win.after))
     list.push(mut all, SemRole(RoleList))
-    let count: u32 = if total_items > 0xFFFFFFFF {
+    let count: u32 = if l.count > 0xFFFFFFFF {
         0xFFFFFFFF
     } else {
-        int.narrow(total_items)
+        int.narrow(l.count)
     }
     list.push(mut all, SemPos(pos: 0u32, count: count))
     ui_core.vnode.named(
-        ui_core.vnode.scroll(key, take all, 0.0f32, scroll_y, take content),
+        ui_core.vnode.scroll(key, take all, 0.0f32, win.scroll_y, take content),
         take name,
     )
 }

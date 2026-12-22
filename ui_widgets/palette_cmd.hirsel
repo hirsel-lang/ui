@@ -326,10 +326,7 @@ pub type Palette {
     at: Option[u64],
     // Ids of the commands last run, the latest first.
     recent: List[u32],
-    scroll_y: f32,
-    // The list's offset as `sync` last found it: one that is neither this nor `scroll_y` was
-    // the user's doing.
-    seen_y: f32,
+    list: vlist.VList,
     // The search field takes the keyboard focus at the next `sync`.
     focus_wanted: bool,
     // Counts openings, so each opening gets a fresh search field.
@@ -352,8 +349,7 @@ pub fn palette_new() -> Palette {
         rows: list.new(),
         at: None,
         recent: list.new(),
-        scroll_y: 0.0f32,
-        seen_y: 0.0f32,
+        list: vlist.list_new(0, ROW_H, ROW_H, 2),
         focus_wanted: false,
         opened: 0u64,
         pointer_seen: false,
@@ -496,7 +492,7 @@ fn refill(mut p: Palette, cmds: List[Command]) {
     }
     p.rows = take rows
     p.at = first_command_row(p, cmds)
-    p.scroll_y = 0.0
+    p.list = vlist.list_new(list.len(p.rows), ROW_H, list_height(p), 2)
 }
 
 // Height of the list: its rows, up to `ROWS_MAX` of them.
@@ -515,20 +511,11 @@ pub fn list_height(p: Palette) -> f32 noalloc {
 fn keep_in_view(mut p: Palette) noalloc {
     match p.at {
         Some(i) => {
-            let fi: f32 = float.from_int(i)
-            let top = fi * ROW_H
-            let h = list_height(p)
             // A heading just above the first command stays in sight with it.
-            let lead = if i > 0 && p.rows[i - 1].heading {
-                ROW_H
-            } else {
-                0.0f32
+            if i > 0 && p.rows[i - 1].heading {
+                vlist.reveal(mut p.list, i - 1)
             }
-            if float.lt(top - lead, p.scroll_y) {
-                p.scroll_y = top - lead
-            } else if float.gt(top + ROW_H, p.scroll_y + h) {
-                p.scroll_y = top + ROW_H - h
-            }
+            vlist.reveal(mut p.list, i)
         },
         None => {},
     }
@@ -654,8 +641,7 @@ pub fn bar_key(key: u64) -> u64 noalloc {
 }
 
 fn list_pos(p: Palette) -> scrollbar.ScrollPos noalloc {
-    let all: f32 = float.from_int(list.len(p.rows))
-    scrollbar.scroll_pos(list_height(p), all * ROW_H, p.scroll_y)
+    scrollbar.scroll_pos(list_height(p), vlist.total_height(p.list), vlist.scroll_y(p.list))
 }
 
 // The scroll bar is fading or paging: keep drawing frames and calling `sync`.
@@ -672,9 +658,7 @@ pub fn on_drag(mut p: Palette, key: u64, d: ui_core.root.PointerDrag, now: f64) 
     let jump = (d.mods & ui_core.root.MOD_ALT) != 0
     let at = list_pos(p)
     match scrollbar.dragged(mut p.bar, at, track, d.rel_y * track, jump, now) {
-        Some(y) => {
-            p.scroll_y = y
-        },
+        Some(y) => vlist.scrolled_to(mut p.list, y),
         None => {},
     }
     true
@@ -720,20 +704,8 @@ pub fn sync[Msg](mut p: Palette, mut rr: ui_core.root.RenderRoot[Msg], key: u64,
         p.focus_wanted = false
         changed = true
     }
-    let sid = ui_core.root.node_of_key(rr, list_key(key))
-    if sid != ui_core.arena.NONE_NODE {
-        let off = rr.tree.scrolls[int.widen(sid)].offset_y
-        if float.gt(float.abs(off - p.seen_y), 0.01f32)
-            && float.gt(float.abs(off - p.scroll_y), 0.01f32) {
-            if vlist.turned(list.len(p.rows), ROW_H, list_height(p), p.scroll_y, off, 2) {
-                changed = true
-            }
-            p.scroll_y = off
-        }
-        p.seen_y = off
-        if float.gt(float.abs(off - p.scroll_y), 0.01f32) {
-            changed = true
-        }
+    if vlist.sync(mut p.list, rr, list_key(key)) {
+        changed = true
     }
     let at = rr.mouse_pos
     let moved = p.pointer_seen
@@ -747,8 +719,7 @@ pub fn sync[Msg](mut p: Palette, mut rr: ui_core.root.RenderRoot[Msg], key: u64,
     }
     p.pointer_seen = true
     if moved && rr.mouse_inside {
-        let n = list.len(p.rows)
-        let vr = vlist.visible_range(n, ROW_H, list_height(p), p.scroll_y, 2)
+        let vr = vlist.window(p.list)
         for i in vr.start .. vr.end {
             let r = p.rows[i]
             if r.live
@@ -768,7 +739,7 @@ pub fn sync[Msg](mut p: Palette, mut rr: ui_core.root.RenderRoot[Msg], key: u64,
     let bs = scrollbar.sync(mut p.bar, mut rr, bar_key(key), pos, now)
     match bs.scroll_to {
         Some(y) => {
-            p.scroll_y = y;
+            vlist.scrolled_to(mut p.list, y);
             changed = true
         },
         None => {},
@@ -980,10 +951,9 @@ pub fn palette_view[Msg](
         "Command",
     )
     let n = list.len(p.rows)
-    let all: f32 = float.from_int(n)
     let list_h = list_height(p)
+    let win = vlist.window(p.list)
     let mut rows: List[ui_core.vnode.Element[Msg]] = list.new()
-    let mut shown_scroll: f32 = 0.0
     if n == 0 {
         let mut one: List[
             ui_core.vnode.Element[Msg],
@@ -1007,59 +977,34 @@ pub fn palette_view[Msg](
             ),
         )
     } else {
-        let vr = vlist.visible_range(n, ROW_H, list_h, p.scroll_y, 2)
-        shown_scroll = std.float.clamp(
-            p.scroll_y,
-            0.0f32,
-            std.float.max_f32(0.0f32, vr.total_height - list_h),
-        )
-        if float.gt(vr.top_spacer, 0.0f32) {
-            let none: List[ui_core.vnode.Element[Msg]] = list.new()
-            list.push(
-                mut rows,
-                ui_core.vnode.keyed_box(
-                    ui_core.vnode.key_indexed("palette_top", key),
-                    [H(vr.top_spacer)],
-                    take none,
-                ),
-            )
-        }
         // Only the rows in view are in the tree: each says where it stands among all commands.
         let mut total: u32 = 0
         let mut before: u32 = 0
         for i in 0 .. n {
             if !p.rows[i].heading {
                 total += 1
-                if i < vr.start {
+                if i < win.start {
                     before += 1
                 }
             }
         }
-        for i in vr.start .. vr.end {
+        for i in win.start .. win.end {
             if !p.rows[i].heading {
                 before += 1
             }
             list.push(mut rows, row_view(th, key, p, cmds, i, before, total, on_pick))
         }
-        if float.gt(vr.bottom_spacer, 0.0f32) {
-            let none: List[ui_core.vnode.Element[Msg]] = list.new()
-            list.push(
-                mut rows,
-                ui_core.vnode.keyed_box(
-                    ui_core.vnode.key_indexed("palette_bot", key),
-                    [H(vr.bottom_spacer)],
-                    take none,
-                ),
-            )
-        }
     }
     let scroller = ui_core.vnode.named(
         ui_core.vnode.scroll(
             list_key(key),
-            [H(list_h), SemRole(RoleListBox)],
+            [H(list_h), SemRole(RoleListBox), ScrollSpan(before: win.before, after: win.after)],
             0.0f32,
-            shown_scroll,
-            ui_core.vnode.col([AlignItems(AlignStretch)], take rows),
+            win.scroll_y,
+            ui_core.vnode.col(
+                [AlignItems(AlignStretch)],
+                vlist.stacked(list_key(key), win, take rows),
+            ),
         ),
         "Commands",
     )
@@ -1070,14 +1015,7 @@ pub fn palette_view[Msg](
         ui_core.vnode.key_indexed("palette_bar_at", key),
         ui_core.vnode.spec_inline(AnchorTopRight, AnchorTopRight, 9.0, 0.0),
         [SemHidden],
-        scrollbar.scrollbar_v(
-            th,
-            bar_key(key),
-            list_key(key),
-            p.bar,
-            scrollbar.scroll_pos(list_h, all * ROW_H, shown_scroll),
-            list_h,
-        ),
+        scrollbar.scrollbar_v(th, bar_key(key), list_key(key), p.bar, list_pos(p), list_h),
     )
     let scrolled = ui_core.vnode.box_v(
         [Col, H(list_h), AlignItems(AlignStretch)],

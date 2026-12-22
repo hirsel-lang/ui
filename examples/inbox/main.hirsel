@@ -2,6 +2,7 @@
 //
 //   inbox [ROWS]          a window, with that many reviews (1,000 without a number)
 //   inbox replay [ROWS]   the recorded script without a window: what its frames cost
+//   inbox far [ROWS]      the script that goes to the middle of a list of 100,000 or more
 //
 // Every line the replay prints is `name key=value ...`; times are microseconds of this thread
 // from taking the input to a finished scene, without the GPU.
@@ -136,12 +137,19 @@ fn report(out: Stdout, name: String, k: Kind) waits {
     )
 }
 
-// Plays the script at `hz` frames a second, one of them late. False when a frame showed
-// something wrong.
-fn replay_at(clock: Clock, out: Stdout, fonts_root: Dir, rows: u64, hz: u64) -> bool waits {
+// Plays `cues` at `hz` frames a second until `ends`, one of them late. False when a frame
+// showed something wrong.
+fn replay_at(
+    clock: Clock,
+    out: Stdout,
+    fonts_root: Dir,
+    rows: u64,
+    hz: u64,
+    cues: List[review_inbox.replay.Cue],
+    ends: f64,
+) -> bool waits {
     let mut sess = new_session(2.0)
     let fonts = load_fonts(mut sess.root, fonts_root)
-    let cues = review_inbox.replay.script()
     let t0 = host.mono_ns(clock)
     let mut l = review_inbox.replay.lane_new(rows, fonts, take sess)
     let made_us = (host.mono_ns(clock) - t0) / 1000
@@ -155,7 +163,7 @@ fn replay_at(clock: Clock, out: Stdout, fonts_root: Dir, rows: u64, hz: u64) -> 
     loop {
         let ticks: f64 = float.from_int(n)
         let at = ticks / float.from_int(hz)
-        if float.gt(at, review_inbox.replay.ENDS) {
+        if float.gt(at, ends) {
             break
         }
         n += 1
@@ -210,12 +218,15 @@ pub fn main(
 ) -> Result[(), Failed] waits {
     let mut rows: u64 = 1000
     let mut replayed = false
+    let mut far = false
     for i in 0 .. args.len(argv) {
         let Some(word) = args.get(argv, i) else {
             break
         }
         if word == "replay" {
             replayed = true
+        } else if word == "far" {
+            far = true
         } else {
             match std.int.parse_uint(word, 10u32) {
                 Ok(n) => {
@@ -225,9 +236,15 @@ pub fn main(
             }
         }
     }
-    if replayed {
-        let at_60 = replay_at(clock, out, fonts_root, rows, 60)
-        let at_120 = replay_at(clock, out, fonts_root, rows, 120)
+    if replayed || far {
+        let (cues, ends) = if far {
+            rows = std.order.max(rows, 100000)
+            (review_inbox.replay.far_script(), review_inbox.replay.FAR_ENDS)
+        } else {
+            (review_inbox.replay.script(), review_inbox.replay.ENDS)
+        }
+        let at_60 = replay_at(clock, out, fonts_root, rows, 60, cues, ends)
+        let at_120 = replay_at(clock, out, fonts_root, rows, 120, cues, ends)
         return if at_60 && at_120 {
             Ok(())
         } else {

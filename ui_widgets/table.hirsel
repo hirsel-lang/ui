@@ -225,21 +225,20 @@ pub type Table {
     row_h: f32,
     // How many rows the app has (`set_row_count`).
     total: u64,
-    // Rows are as high as their cells make them; `rows` then holds their heights and the
-    // vertical scroll position.
+    // Rows are as high as their cells make them. `rows` then holds their heights and the
+    // vertical scroll position, and `lines` does for rows of one height.
     variable: bool,
     rows: vrows.Rows,
+    lines: vlist.VList,
     vbar: scrollbar.Bar,
     hbar: scrollbar.Bar,
     scroll_x: f32,
-    scroll_y: f32,
     // Size of the area the rows scroll in, read back from layout.
     view_w: f32,
     view_h: f32,
-    // The scroll view's offsets as `sync` last found them: offsets that are neither these nor
-    // `scroll_x`, `scroll_y` were the user's doing.
+    // The scroll view's sideways offset as `sync` last found it: one that is neither this nor
+    // `scroll_x` was the user's doing.
     seen_x: f32,
-    seen_y: f32,
     // Width of each column as set or defaulted, before a flexible one takes its share.
     base: List[f32],
     // The user sized this column, so it no longer flexes.
@@ -318,6 +317,7 @@ fn make(take cols: List[Column], row_h: f32, variable: bool) -> Table {
         total: 0u64,
         variable: variable,
         rows: vrows.rows_new(0, h, 2),
+        lines: vlist.list_new(0, h, 0.0, 2),
         vbar: scrollbar.bar_new(
             true,
             if variable {
@@ -328,11 +328,9 @@ fn make(take cols: List[Column], row_h: f32, variable: bool) -> Table {
         ),
         hbar: scrollbar.bar_new(true, 0.0),
         scroll_x: 0.0f32,
-        scroll_y: 0.0f32,
         view_w: 0.0f32,
         view_h: 0.0f32,
         seen_x: 0.0f32,
-        seen_y: 0.0f32,
         base: take base,
         sized: take sized,
         order: take order,
@@ -368,6 +366,13 @@ fn make(take cols: List[Column], row_h: f32, variable: bool) -> Table {
 
 // Works out which columns show, how wide each is and where each starts.
 fn refresh(mut t: Table) {
+    let mut had: List[f32] = list.with_capacity(list.len(t.widths))
+    for _ in t.widths {
+        list.push(mut had, 0.0)
+    }
+    for c in t.shown {
+        had[c] = t.widths[c]
+    }
     let mut shown: List[u64] = list.with_capacity(list.len(t.order))
     let mut sum: f32 = 0.0
     let mut flex: f32 = 0.0
@@ -383,6 +388,7 @@ fn refresh(mut t: Table) {
     let spare = t.view_w - sum
     let mut xs: List[f32] = list.with_capacity(list.len(shown) + 1)
     let mut x: f32 = 0.0
+    let mut rewrapped = false
     list.push(mut xs, x)
     for c in shown {
         let part = t.cols[c].flex
@@ -391,6 +397,9 @@ fn refresh(mut t: Table) {
             w = clamp_width(t, c, w + spare * part / flex)
         }
         t.widths[c] = w
+        if float.gt(float.abs(replace(mut had[c], 0.0) - w), 0.001f32) {
+            rewrapped = true
+        }
         x += w
         list.push(mut xs, x)
     }
@@ -399,8 +408,18 @@ fn refresh(mut t: Table) {
             t.widths[c] = t.base[c]
         }
     }
+    for w in had {
+        // A column that shows no longer.
+        if float.gt(w, 0.0f32) {
+            rewrapped = true
+        }
+    }
     t.shown = take shown
     t.xs = take xs
+    // Cells of another width wrap differently, also in rows that are not built.
+    if t.variable && rewrapped {
+        vrows.invalidate_all(mut t.rows)
+    }
 }
 
 // A table whose rows are all `row_h` high.
@@ -418,14 +437,6 @@ pub fn table_new_variable(take cols: List[Column], estimate: f32) -> Table {
 // ============================================================================
 // Rows
 // ============================================================================
-
-fn max_scroll_y(t: Table) -> f32 noalloc {
-    std.float.max_f32(0.0f32, content_height(t) - t.view_h)
-}
-
-fn at_bottom(t: Table) -> bool noalloc {
-    float.gt(t.view_h, 0.0f32) && float.ge(t.scroll_y, max_scroll_y(t) - 1.0)
-}
 
 // Keeps the selection and the cursor inside the rows there are.
 fn fit_selection(mut t: Table) {
@@ -467,15 +478,17 @@ fn fit_selection(mut t: Table) {
 
 // The table now has `n` rows; rows come and go at the end.
 pub fn set_row_count(mut t: Table, n: u64) {
-    let follow = t.stick && !t.variable && at_bottom(t)
+    let follow = t.stick && float.gt(t.view_h, 0.0f32) && vlist.at_end(t.lines)
     t.total = n
     if t.variable {
         vrows.set_count(mut t.rows, n)
+    } else {
+        vlist.set_count(mut t.lines, n)
+        if follow {
+            t.lines.y = vlist.max_scroll(t.lines)
+        }
     }
     fit_selection(mut t)
-    if follow {
-        t.scroll_y = max_scroll_y(t)
-    }
 }
 
 // Rows added while the table is scrolled to its end keep it at its end (a log that follows
@@ -511,6 +524,9 @@ pub fn rows_inserted(mut t: Table, at: u64, n: u64) {
     t.total += n
     if t.variable {
         vrows.insert_rows(mut t.rows, at, n)
+    } else {
+        let total = t.total
+        vlist.set_count(mut t.lines, total)
     }
     let mut moved: List[Run] = list.with_capacity(list.len(t.sel) + 1)
     for r in t.sel {
@@ -543,6 +559,9 @@ pub fn rows_removed(mut t: Table, at: u64, n: u64) {
     t.total -= gone
     if t.variable {
         vrows.remove_rows(mut t.rows, at, gone)
+    } else {
+        let total = t.total
+        vlist.set_count(mut t.lines, total)
     }
     let mut moved: List[Run] = list.with_capacity(list.len(t.sel))
     for r in t.sel {
@@ -564,30 +583,29 @@ pub fn rows_removed(mut t: Table, at: u64, n: u64) {
 }
 
 // Height of all the rows.
-pub fn content_height(t: Table) -> f32 noalloc {
+pub fn content_height(t: Table) -> f64 noalloc {
     if t.variable {
-        return vrows.total_height(t.rows)
+        vrows.total_height(t.rows)
+    } else {
+        vlist.total_height(t.lines)
     }
-    let n: f32 = float.from_int(t.total)
-    n * t.row_h
 }
 
 // Where the rows are scrolled to.
-pub fn scroll_top(t: Table) -> f32 noalloc {
+pub fn scroll_top(t: Table) -> f64 noalloc {
     if t.variable {
         vrows.scroll_y(t.rows)
     } else {
-        std.float.clamp(t.scroll_y, 0.0f32, max_scroll_y(t))
+        vlist.scroll_y(t.lines)
     }
 }
 
 // Scrolls the rows to offset `y`.
-pub fn scroll_to(mut t: Table, y: f32) noalloc {
+pub fn scroll_to(mut t: Table, y: f64) noalloc {
     if t.variable {
         vrows.scrolled_to(mut t.rows, y)
-        t.scroll_y = vrows.scroll_y(t.rows)
     } else {
-        t.scroll_y = std.float.clamp(y, 0.0f32, max_scroll_y(t))
+        vlist.scrolled_to(mut t.lines, y)
     }
 }
 
@@ -602,29 +620,18 @@ pub fn visible_rows(t: Table) -> vlist.VirtualRange noalloc {
             bottom_spacer: w.bottom_spacer,
             before: w.before,
             after: w.after,
-            total_height: w.total_height,
+            scroll_y: w.scroll_y,
         )
     }
-    vlist.visible_range(t.total, t.row_h, rows_port(t), t.scroll_y, 2)
-}
-
-fn rows_port(t: Table) -> f32 noalloc {
-    std.float.max_f32(t.view_h, t.row_h)
+    vlist.window(t.lines)
 }
 
 // Scrolls just far enough to show row `i` whole.
 pub fn reveal_row(mut t: Table, i: u64) noalloc {
     if t.variable {
         vrows.scroll_to_row(mut t.rows, i, AlignRowNearest)
-        t.scroll_y = vrows.scroll_y(t.rows)
-        return
-    }
-    let fi: f32 = float.from_int(i)
-    let top = fi * t.row_h
-    if float.lt(top, t.scroll_y) {
-        t.scroll_y = top
-    } else if float.gt(top + t.row_h, t.scroll_y + t.view_h) {
-        t.scroll_y = std.float.max_f32(0.0f32, top + t.row_h - t.view_h)
+    } else {
+        vlist.reveal(mut t.lines, i)
     }
 }
 
@@ -633,19 +640,11 @@ fn row_at(t: Table, y: f32) -> u64 noalloc {
     if t.total == 0 {
         return 0
     }
-    let at = scroll_top(t) + std.float.max_f32(y, 0.0f32)
+    let at = scroll_top(t) + float.widen(std.float.max_f32(y, 0.0f32))
     if t.variable {
-        return vrows.row_at(t.rows, at).index
-    }
-    let whole: Result[u64, FloatError] = float.to_int(float.floor(at / t.row_h))
-    let i: u64 = match whole {
-        Ok(v) => v,
-        Error(_) => 0,
-    }
-    if i < t.total {
-        i
+        vrows.row_at(t.rows, at).index
     } else {
-        t.total - 1
+        vlist.row_at(t.lines, at)
     }
 }
 
@@ -1568,7 +1567,7 @@ fn max_scroll_x(t: Table) -> f32 noalloc {
 }
 
 fn hpos(t: Table) -> scrollbar.ScrollPos noalloc {
-    scrollbar.scroll_pos(std.float.max_f32(t.view_w, 1.0f32), total_width(t), t.scroll_x)
+    scrollbar.scroll_pos_f32(std.float.max_f32(t.view_w, 1.0f32), total_width(t), t.scroll_x)
 }
 
 fn vpos(t: Table) -> scrollbar.ScrollPos noalloc {
@@ -1617,7 +1616,7 @@ pub fn on_drag(mut t: Table, key: u64, d: ui_core.root.PointerDrag) -> bool {
         let track = t.view_w
         match scrollbar.dragged(mut t.hbar, at, track, d.rel_x * track, jump, now) {
             Some(x) => {
-                t.scroll_x = x
+                t.scroll_x = float.narrow(x)
             },
             None => {},
         }
@@ -1698,13 +1697,13 @@ fn grid_key_pressed(mut t: Table, key_code: u32, mods: u32) -> bool {
         } else if right {
             scroll_side(mut t, SIDE_STEP)
         } else if key_code == ui_core.root.KEY_UP {
-            scroll_to(mut t, scroll_top(t) - t.row_h)
+            scroll_to(mut t, scroll_top(t) - float.widen(t.row_h))
         } else if key_code == ui_core.root.KEY_DOWN {
-            scroll_to(mut t, scroll_top(t) + t.row_h)
+            scroll_to(mut t, scroll_top(t) + float.widen(t.row_h))
         } else if key_code == ui_core.root.KEY_PAGE_UP {
-            scroll_to(mut t, scroll_top(t) - t.view_h)
+            scroll_to(mut t, scroll_top(t) - float.widen(t.view_h))
         } else if key_code == ui_core.root.KEY_PAGE_DOWN {
-            scroll_to(mut t, scroll_top(t) + t.view_h)
+            scroll_to(mut t, scroll_top(t) + float.widen(t.view_h))
         } else if home {
             scroll_to(mut t, 0.0)
         } else if end {
@@ -1883,7 +1882,13 @@ pub fn sync[Msg](mut t: Table, mut rr: ui_core.root.RenderRoot[Msg], key: u64, n
         return false
     }
     let idx: u64 = int.widen(sid)
-    let mut changed = false
+    // The rows keep their own scroll position. Their heights are those of the columns as they
+    // were laid out, so they are read before the columns change.
+    let mut changed = if t.variable {
+        vrows.sync(mut t.rows, rr, body_key(key))
+    } else {
+        vlist.sync(mut t.lines, rr, body_key(key))
+    }
     let r = rr.tree.local_rects[idx]
     if float.gt(float.abs(r.w - t.view_w), 0.01f32)
         || float.gt(float.abs(r.h - t.view_h), 0.01f32) {
@@ -1937,27 +1942,6 @@ pub fn sync[Msg](mut t: Table, mut rr: ui_core.root.RenderRoot[Msg], key: u64, n
     t.seen_x = sc.offset_x
     // Narrowing a column can leave the offset past the new end.
     t.scroll_x = std.float.clamp(t.scroll_x, 0.0f32, max_scroll_x(t))
-    if t.variable {
-        // The rows keep their own scroll position and read their heights.
-        if vrows.sync(mut t.rows, rr, body_key(key)) {
-            changed = true
-        }
-        t.scroll_y = vrows.scroll_y(t.rows)
-    } else {
-        if float.gt(float.abs(sc.offset_y - t.seen_y), 0.01f32)
-            && float.gt(float.abs(sc.offset_y - t.scroll_y), 0.01f32) {
-            let to = sc.offset_y
-            if vlist.turned(t.total, t.row_h, rows_port(t), t.scroll_y, to, 2) {
-                changed = true
-            }
-            t.scroll_y = to
-        }
-        t.scroll_y = std.float.clamp(t.scroll_y, 0.0f32, max_scroll_y(t))
-        if float.gt(float.abs(sc.offset_y - t.scroll_y), 0.01f32) {
-            changed = true
-        }
-    }
-    t.seen_y = sc.offset_y
     if float.gt(float.abs(sc.offset_x - t.scroll_x), 0.01f32) {
         changed = true
     }
@@ -1965,7 +1949,7 @@ pub fn sync[Msg](mut t: Table, mut rr: ui_core.root.RenderRoot[Msg], key: u64, n
     let hs = scrollbar.sync_h(mut t.hbar, mut rr, hbar_key(key), hat, now)
     match hs.scroll_to {
         Some(x) => {
-            t.scroll_x = x;
+            t.scroll_x = float.narrow(x);
             changed = true
         },
         None => {},
@@ -2631,38 +2615,15 @@ pub fn table_view[Msg](
     take rows: List[ui_core.vnode.Element[Msg]],
 ) -> ui_core.vnode.Element[Msg] {
     let total_w = row_width(t)
-    let mut body: List[ui_core.vnode.Element[Msg]] = list.with_capacity(list.len(rows) + 2)
-    if float.gt(range.top_spacer, 0.0f32) {
-        let none: List[ui_core.vnode.Element[Msg]] = list.new()
-        list.push(
-            mut body,
-            ui_core.vnode.keyed_box(
-                ui_core.vnode.key_indexed("table_top", key),
-                [W(total_w), H(range.top_spacer)],
-                take none,
-            ),
-        )
-    }
-    for take row in take rows {
-        list.push(mut body, take row)
-    }
-    if float.gt(range.bottom_spacer, 0.0f32) {
-        let none: List[ui_core.vnode.Element[Msg]] = list.new()
-        list.push(
-            mut body,
-            ui_core.vnode.keyed_box(
-                ui_core.vnode.key_indexed("table_bot", key),
-                [W(total_w), H(range.bottom_spacer)],
-                take none,
-            ),
-        )
-    }
     // The rows are one tab stop.
     let content = ui_core.vnode.focusable(
         grid_focus_key(key),
         0,
         0u64,
-        ui_core.vnode.col([W(total_w), AlignItems(AlignStart)], take body),
+        ui_core.vnode.col(
+            [W(total_w), AlignItems(AlignStart)],
+            vlist.stacked(body_key(key), range, take rows),
+        ),
     )
     let scroller: ui_core.vnode.Element[
         Msg,
@@ -2677,11 +2638,7 @@ pub fn table_view[Msg](
             ScrollSpan(before: range.before, after: range.after),
         ])),
         scroll_x: side(t),
-        scroll_y: if t.variable {
-            vrows.window(t.rows).scroll_y
-        } else {
-            scroll_top(t)
-        },
+        scroll_y: range.scroll_y,
         label: string.new(),
         child: box.new(take content),
     )

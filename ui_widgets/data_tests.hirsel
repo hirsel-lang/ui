@@ -7,6 +7,10 @@ fn near(a: f32, b: f32) -> bool {
     float.lt(float.abs(a - b), 0.51f32)
 }
 
+fn near64(a: f64, b: f64) -> bool {
+    float.lt(float.abs(a - b), 0.01)
+}
+
 fn rect_of(rr: ui_core.root.RenderRoot[DataMsg], key: u64) -> ui_core.geom.Rect {
     match ui_core.root.rect_of_key(rr, key) {
         Some(r) => r,
@@ -66,7 +70,7 @@ fn settle_log(mut rr: ui_core.root.RenderRoot[DataMsg], mut r: vrows.Rows) {
 @test
 fn rows_of_mixed_heights_are_found_by_offset_exactly_among_a_hundred_thousand() -> Result[(), ()] {
     let mut r = vrows.rows_new(100000, 24.0, 2)
-    assert(near(vrows.total_height(r), 2400000.0))
+    assert(near64(vrows.total_height(r), 2400000.0))
     assert(vrows.row_at(r, 0.0).index == 0)
     assert(vrows.row_at(r, 2399.0).index == 99)
     assert(near(vrows.row_at(r, 2399.0).inset, 23.0))
@@ -75,10 +79,10 @@ fn rows_of_mixed_heights_are_found_by_offset_exactly_among_a_hundred_thousand() 
     for i in 0u64 .. 3000 {
         let _ = vrows.set_height(mut r, i, real_h(i))
     }
-    assert(near(vrows.offset_of(r, 3000), 90000.0))
-    assert(near(vrows.offset_of(r, 3001), 90024.0))
-    assert(near(vrows.offset_of(r, 1), 20.0) && near(vrows.offset_of(r, 2), 50.0))
-    assert(near(vrows.total_height(r), 2400000.0f32 + 18000.0))
+    assert(near64(vrows.offset_of(r, 3000), 90000.0))
+    assert(near64(vrows.offset_of(r, 3001), 90024.0))
+    assert(near64(vrows.offset_of(r, 1), 20.0) && near64(vrows.offset_of(r, 2), 50.0))
+    assert(near64(vrows.total_height(r), 2400000.0 + 18000.0))
     // Offset 95 is 5 pixels into row 3 (rows 0..3 take 90).
     assert(vrows.row_at(r, 95.0).index == 3 && near(vrows.row_at(r, 95.0).inset, 5.0))
     assert(vrows.row_at(r, 89.9).index == 2)
@@ -88,13 +92,13 @@ fn rows_of_mixed_heights_are_found_by_offset_exactly_among_a_hundred_thousand() 
 
     // Rows added and removed at the end keep the sums right.
     vrows.set_count(mut r, 100003)
-    assert(near(vrows.total_height(r), 2418000.0f32 + 72.0))
+    assert(near64(vrows.total_height(r), 2418000.0 + 72.0))
     assert(vrows.set_height(mut r, 100002, 100.0))
-    assert(near(vrows.offset_of(r, 100003) - vrows.offset_of(r, 100002), 100.0))
+    assert(near64(vrows.offset_of(r, 100003) - vrows.offset_of(r, 100002), 100.0))
     vrows.set_count(mut r, 10)
-    assert(near(vrows.total_height(r), 290.0))
+    assert(near64(vrows.total_height(r), 290.0))
     vrows.set_count(mut r, 0)
-    assert(near(vrows.total_height(r), 0.0) && vrows.window(r).end == 0)
+    assert(near64(vrows.total_height(r), 0.0) && vrows.window(r).end == 0)
     Ok(())
 }
 
@@ -143,14 +147,14 @@ fn a_scroll_over_rows_already_built_needs_no_view_and_the_bar_still_follows() ->
         // No blank rows: the row at each end of the viewport is a row, not a spacer.
         for y in [1.0f32, 199.0f32] {
             let under = ui_core.root.node_at(rr, ui_core.geom.Point(x: 150.0, y: y))
-            let i = vrows.row_at(r, vrows.scroll_y(r) + y).index
+            let i = vrows.row_at(r, vrows.scroll_y(r) + float.widen(y)).index
             let row = ui_core.root.node_of_key(rr, vrows.row_key(log_key(), vrows.row_id(r, i)))
             assert(frame < 3 || under == row || rr.tree.links[int.widen(under)].parent == row)
         }
     }
     // 770 pixels go by 26 rows of 30 on the average: four windows of 8, each built and
     // measured, and never a view for a scroll or a fade alone.
-    assert(near(vrows.scroll_y(r), 770.0))
+    assert(near64(vrows.scroll_y(r), 770.0))
     assert(views <= 14 && still >= 186)
     // Drawn as if the view had been built for this very frame.
     let mut anew: ui_core.root.RenderRoot[
@@ -161,7 +165,9 @@ fn a_scroll_over_rows_already_built_needs_no_view_and_the_bar_still_follows() ->
     let thumb = ui_core.vnode.key_indexed("scrollbar_thumb", 71)
     assert(near(rect_of(rr, thumb).y, rect_of(anew, thumb).y))
     // 770 of the way through what does not show, along what the thumb leaves of the track.
-    let way = 770.0f32 / (vrows.total_height(r) - 200.0) * (200.0f32 - scrollbar.MIN_THUMB)
+    let way = 770.0f32
+        / float.narrow(vrows.total_height(r) - 200.0)
+        * (200.0f32 - scrollbar.MIN_THUMB)
     assert(near(rect_of(rr, thumb).y, way))
     Ok(())
 }
@@ -272,7 +278,7 @@ fn a_row_scrolled_to_stays_put_while_rows_above_it_are_measured() -> Result[(), 
     assert(near(low.y + low.h, top + 200.0))
     let before = vrows.scroll_y(r)
     vrows.scroll_to_row(mut r, 69999, AlignRowNearest)
-    assert(near(vrows.scroll_y(r), before))
+    assert(near64(vrows.scroll_y(r), before))
     vrows.scroll_to_row(mut r, 69000, AlignRowNearest)
     settle_log(mut rr, mut r)
     assert(near(rect_of(rr, vrows.row_key(log_key(), vrows.row_id(r, 69000))).y, top))
@@ -302,7 +308,7 @@ fn a_list_kept_at_its_end_follows_new_rows_until_the_user_scrolls_away() -> Resu
     let parked = vrows.scroll_y(r)
     vrows.set_count(mut r, 60)
     settle_log(mut rr, mut r)
-    assert(near(vrows.scroll_y(r), parked) && !vrows.at_end(r))
+    assert(near64(vrows.scroll_y(r), parked) && !vrows.at_end(r))
 
     // Back at the end, it follows again.
     ui_core.root.handle_pointer_event(
@@ -340,7 +346,7 @@ fn sections_view(r: vrows.Rows) -> ui_core.vnode.Element[DataMsg] {
 }
 
 fn sections_at(mut rr: ui_core.root.RenderRoot[DataMsg], mut r: vrows.Rows, y: f32) {
-    vrows.scrolled_to(mut r, y)
+    vrows.scrolled_to(mut r, float.widen(y))
     for _ in 0u64 .. 4 {
         ui_core.root.set_view(mut rr, sections_view(r))
         ui_core.root.redraw(mut rr)
@@ -687,7 +693,7 @@ fn table_handles_drag_and_take_keys_headers_sort_and_the_header_follows_the_rows
         PointerWheel(x: 200.0, y: 150.0, dx: -50.0, dy: -480.0),
     )
     settle_grid(mut rr, mut t, 14.0)
-    assert(near(t.scroll_x, 50.0) && near(t.scroll_y, 480.0))
+    assert(near(t.scroll_x, 50.0) && near64(table.scroll_top(t), 480.0))
     let head2 = rect_of(
         rr,
         ui_core.vnode.key_indexed(
@@ -737,7 +743,7 @@ fn table_bars_show_on_a_scroll_drag_from_the_grab_page_on_the_track_and_jump_wit
     settle_grid(mut rr, mut t, 1.1)
     settle_grid(mut rr, mut t, 1.2)
     settle_grid(mut rr, mut t, 1.3)
-    assert(near(t.scroll_y, 48.0))
+    assert(near64(table.scroll_top(t), 48.0))
     assert(float.gt(t.vbar.alpha, 0.9f32) && table.animating(t, 1.3))
     settle_grid(mut rr, mut t, 4.0)
     assert(float.lt(t.vbar.alpha, 0.01f32) && !table.animating(t, 4.0))
@@ -750,22 +756,26 @@ fn table_bars_show_on_a_scroll_drag_from_the_grab_page_on_the_track_and_jump_wit
     let bx = vb.x + vb.w - 4.0
     press_at(mut rr, bx, vb.y + 12.0)
     settle_grid(mut rr, mut t, 5.0)
-    assert(near(t.scroll_y, 0.0) && float.gt(t.vbar.alpha, 0.0f32))
+    assert(near64(table.scroll_top(t), 0.0) && float.gt(t.vbar.alpha, 0.0f32))
     ui_core.root.handle_pointer_event(mut rr, PointerMove(x: bx, y: vb.y + 12.0 + 49.0))
     settle_grid(mut rr, mut t, 5.1)
     let want = 49.0f32 / (track - 24.0) * max_y
-    assert(within(t.scroll_y, want, 2.0))
+    assert(within(float.narrow(table.scroll_top(t)), want, 2.0))
     release_at(mut rr, bx, vb.y + 61.0)
     settle_grid(mut rr, mut t, 5.2)
     // Only the rows in view exist, wherever the thumb went.
     assert(live_nodes(rr) < 260)
 
     // A press on the track below the thumb pages down, landing a quarter row into a row.
-    let before = t.scroll_y
+    let before = table.scroll_top(t)
     press_at(mut rr, bx, vb.y + 220.0)
     release_at(mut rr, bx, vb.y + 220.0)
     settle_grid(mut rr, mut t, 6.0)
-    assert(within(t.scroll_y - before, scrollbar.page_step(track, 24.0), 1.0))
+    assert(within(
+        float.narrow(table.scroll_top(t) - before),
+        scrollbar.page_step(track, 24.0),
+        1.0,
+    ))
 
     // With Alt the thumb's middle goes to the pointer.
     ui_core.root.handle_pointer_event(mut rr, PointerMove(x: bx, y: vb.y + track / 2.0))
@@ -781,8 +791,8 @@ fn table_bars_show_on_a_scroll_drag_from_the_grab_page_on_the_track_and_jump_wit
     )
     release_at(mut rr, bx, vb.y + track / 2.0)
     settle_grid(mut rr, mut t, 7.0)
-    assert(within(t.scroll_y, max_y / 2.0, 300.0))
-    assert(float.gt(t.scroll_y, 50000.0f32))
+    assert(within(float.narrow(table.scroll_top(t)), max_y / 2.0, 300.0))
+    assert(float.gt(table.scroll_top(t), 50000.0))
 
     // The horizontal bar: the thumb dragged to the far end shows the last column.
     let hb = rect_of(rr, table.hbar_key(grid_key()))
@@ -842,6 +852,117 @@ fn settle_tall(mut rr: ui_core.root.RenderRoot[DataMsg], mut t: table.Table, now
 
 fn tall_row(rr: ui_core.root.RenderRoot[DataMsg], t: table.Table, i: u64) -> ui_core.geom.Rect {
     rect_of(rr, vrows.row_key(table.body_key(grid_key()), vrows.row_id(t.rows, i)))
+}
+
+// A row with `i % 4 + 1` lines of 20 in a cell 200 wide, and half as many in one twice as wide.
+fn wrapped_view(t: table.Table) -> ui_core.vnode.Element[DataMsg] {
+    let th = theme.theme_dark()
+    let range = table.visible_rows(t)
+    let mut rows: List[ui_core.vnode.Element[DataMsg]] = list.new()
+    for i in range.start .. range.end {
+        let lines: f32 = float.from_int(i % 4 + 1)
+        let none: List[ui_core.vnode.Element[DataMsg]] = list.new()
+        let cell = ui_core.vnode.box_v([W(20.0), H(lines * 4000.0 / t.widths[0])], take none)
+        list.push(mut rows, table.grid_row(th, grid_key(), i, t, false, [take cell]))
+    }
+    table.table_view(
+        th,
+        grid_key(),
+        [W(600.0), H(331.0)],
+        t,
+        range,
+        0,
+        "Notes",
+        make_sort,
+        take rows,
+    )
+}
+
+@test
+fn a_column_of_another_width_leaves_no_row_out_of_view_with_the_height_it_had() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[
+        DataMsg,
+    ] = ui_core.root.root_checked(600.0f32, 331.0f32, 1.0f32)
+    let mut t = table.table_new_variable([table.column("Note", 200.0)], 40.0)
+    table.set_row_count(mut t, 400)
+    let mut now: f64 = 0.0
+    for goal in [0u64, 200u64] {
+        table.reveal_row(mut t, goal)
+        for _ in 0u64 .. 4 {
+            now += 1.0
+            let _ = table.sync(mut t, mut rr, grid_key(), now)
+            ui_core.root.set_view(mut rr, wrapped_view(t))
+            ui_core.root.redraw(mut rr)
+            let _ = table.sync(mut t, mut rr, grid_key(), now)
+        }
+    }
+    assert(vrows.measured(t.rows, 0) && vrows.measured(t.rows, 200))
+    let top = held_row(t.rows)
+    let inset = t.rows.inset
+    let was = vrows.row_height(t.rows, 3)
+    // The width it has, and one it cannot have, change nothing.
+    assert(!table.set_width(mut t, 0, 200.0) && vrows.measured(t.rows, 0))
+    // Twice as wide in a view as large as before: what was measured is a guess now.
+    assert(table.set_width(mut t, 0, 400.0))
+    assert(!vrows.measured(t.rows, 0) && !vrows.measured(t.rows, 200))
+    assert(float.eq(vrows.row_height(t.rows, 3), was))
+    assert(held_row(t.rows) == top && float.eq(t.rows.inset, inset))
+    // So a row asked for at the foot of the view ends there once it is laid out.
+    vrows.scroll_to_row(mut t.rows, 3, AlignRowEnd)
+    vrows.scroll_to_row(mut t.rows, 23, AlignRowEnd)
+    for _ in 0u64 .. 6 {
+        now += 1.0
+        let _ = table.sync(mut t, mut rr, grid_key(), now)
+        ui_core.root.set_view(mut rr, wrapped_view(t))
+        ui_core.root.redraw(mut rr)
+        let _ = table.sync(mut t, mut rr, grid_key(), now)
+    }
+    let last = tall_row(rr, t, 23)
+    assert(near(last.h, vrows.row_height(t.rows, 23)) && near(last.y + last.h, 331.0))
+    assert(float.lt(last.h, was))
+    // A column that hides takes its lines with it, and one that moves does not.
+    let mut two = table.table_new_variable(
+        [table.column("A", 100.0), table.column("B", 100.0)],
+        40.0,
+    )
+    table.set_row_count(mut two, 9)
+    let _ = vrows.set_height(mut two.rows, 5, 90.0)
+    assert(table.move_column(mut two, 0, 1) && vrows.measured(two.rows, 5))
+    assert(table.set_hidden(mut two, 0, true) && !vrows.measured(two.rows, 5))
+    Ok(())
+}
+
+@test
+fn a_measured_row_asked_for_before_the_first_layout_is_placed_once_there_is_a_view() -> Result[
+    (),
+    (),
+] {
+    let cases: List[
+        (vrows.RowAlign, f32),
+    ] = [(AlignRowEnd, 160.0), (AlignRowCenter, 80.0), (AlignRowNearest, 160.0)]
+    for (align, want) in cases {
+        let mut rr: ui_core.root.RenderRoot[
+            DataMsg,
+        ] = ui_core.root.root_checked(300.0f32, 200.0f32, 1.0f32)
+        let mut r = vrows.rows_new(400, 24.0, 2)
+        for i in 0u64 .. 400 {
+            let _ = vrows.set_height(mut r, i, real_h(i))
+        }
+        // Row 200 is 40 high.
+        vrows.scroll_to_row(mut r, 200, align)
+        settle_log(mut rr, mut r)
+        let row = rect_of(rr, vrows.row_key(log_key(), vrows.row_id(r, 200)))
+        assert(near(row.h, 40.0) && near(row.y, want))
+    }
+    // One that is in view as things are stays where it is.
+    let mut rr: ui_core.root.RenderRoot[
+        DataMsg,
+    ] = ui_core.root.root_checked(300.0f32, 200.0f32, 1.0f32)
+    let mut r = vrows.rows_new(400, 24.0, 2)
+    vrows.scroll_to_row(mut r, 2, AlignRowNearest)
+    settle_log(mut rr, mut r)
+    assert(near64(vrows.scroll_y(r), 0.0))
+    Ok(())
 }
 
 @test
@@ -992,7 +1113,7 @@ fn rows_are_measured_again_at_a_new_width_and_rows_come_and_go_anywhere_without_
             && near(vrows.row_height(r, 10), 24.0)
             && !vrows.measured(r, 12),
     )
-    assert(near(vrows.scroll_y(r), vrows.offset_of(r, 605)))
+    assert(near64(vrows.scroll_y(r), vrows.offset_of(r, 605)))
     settle_wrap(mut rr, mut r, 200.0)
     assert(near(rect_of(rr, vrows.row_key(log_key(), vrows.row_id(r, 605))).y, top))
     // The sums still answer exactly after the rebuild.
@@ -1013,7 +1134,7 @@ fn rows_are_measured_again_at_a_new_width_and_rows_come_and_go_anywhere_without_
     vrows.insert_rows(mut r, 895, 3)
     assert(vrows.row_count(r) == 898 && held_row(r) == 500)
     vrows.remove_rows(mut r, 0, 898)
-    assert(vrows.row_count(r) == 0 && near(vrows.total_height(r), 0.0))
+    assert(vrows.row_count(r) == 0 && near64(vrows.total_height(r), 0.0))
     Ok(())
 }
 
@@ -1035,7 +1156,7 @@ fn a_held_row_keeps_its_place_while_rows_put_in_above_it_are_measured() -> Resul
     settle_wrap(mut rr, mut r, 400.0)
     assert(near(rect_of(rr, vrows.row_key(log_key(), vrows.row_id(r, 60))).y, top + 30.0))
     assert(vrows.measured(r, 59) && near(vrows.row_height(r, 59), 20.0))
-    assert(near(vrows.scroll_y(r), vrows.offset_of(r, 60) - 30.0))
+    assert(near64(vrows.scroll_y(r), vrows.offset_of(r, 60) - 30.0))
 
     // Held with its top above the edge, and a row past the end is the last one.
     vrows.hold_row(mut r, 60, 8.0)
@@ -1053,14 +1174,14 @@ fn a_row_estimate_stands_until_the_row_is_laid_out() -> Result[(), ()] {
     vrows.estimate_height(mut r, 3, 100.0)
     assert(near(vrows.row_height(r, 3), 100.0) && !vrows.measured(r, 3))
     assert(
-        near(vrows.total_height(r), 9.0 * 24.0 + 100.0)
-            && near(vrows.offset_of(r, 4), 3.0 * 24.0 + 100.0),
+        near64(vrows.total_height(r), 9.0 * 24.0 + 100.0)
+            && near64(vrows.offset_of(r, 4), 3.0 * 24.0 + 100.0),
     )
     // A measured row keeps what it measured, and a row past the end is nobody's.
     let _ = vrows.set_height(mut r, 3, 40.0)
     vrows.estimate_height(mut r, 3, 100.0)
     vrows.estimate_height(mut r, 99, 100.0)
-    assert(near(vrows.row_height(r, 3), 40.0) && near(vrows.total_height(r), 9.0 * 24.0 + 40.0))
+    assert(near(vrows.row_height(r, 3), 40.0) && near64(vrows.total_height(r), 9.0 * 24.0 + 40.0))
     Ok(())
 }
 
@@ -1112,7 +1233,10 @@ fn check_plain(mut p: Plain, r: vrows.Rows, mut seed: u64) {
     let mut pinned: Option[u64] = None
     for i in 0 .. n {
         let x = p.rows[i]
-        assert(near(vrows.offset_of(r, i), px_of(y)) && near(vrows.row_height(r, i), px_of(x.h)))
+        assert(
+            near64(vrows.offset_of(r, i), float.widen(px_of(y)))
+                && near(vrows.row_height(r, i), px_of(x.h)),
+        )
         assert(vrows.measured(r, i) == x.seen && vrows.is_header(r, i) == x.head)
         let id = vrows.row_id(r, i)
         match map.get(p.ids, x.name) {
@@ -1136,10 +1260,10 @@ fn check_plain(mut p: Plain, r: vrows.Rows, mut seed: u64) {
         }
         y += x.h
     }
-    assert(vrows.header_count(r) == heads && near(vrows.total_height(r), px_of(y)))
+    assert(vrows.header_count(r) == heads && near64(vrows.total_height(r), float.widen(px_of(y))))
     assert(vrows.header_at(r) == pinned)
     if let Some((i, into)) = under {
-        let at = vrows.row_at(r, px_of(probe))
+        let at = vrows.row_at(r, float.widen(px_of(probe)))
         assert(at.index == i && near(at.inset, px_of(into)))
     }
 }
@@ -1158,8 +1282,8 @@ fn in_view(p: Plain, r: vrows.Rows) -> List[(u64, f32)] {
     let y = vrows.scroll_y(r)
     let mut out: List[(u64, f32)] = list.new()
     let mut i = vrows.row_at(r, y).index
-    while i < vrows.row_count(r) && float.lt(vrows.offset_of(r, i) - y, r.viewport) {
-        list.push(mut out, (p.rows[i].name, vrows.offset_of(r, i) - y))
+    while i < vrows.row_count(r) && float.lt(vrows.offset_of(r, i) - y, float.widen(r.viewport)) {
+        list.push(mut out, (p.rows[i].name, float.narrow(vrows.offset_of(r, i) - y)))
         i += 1
     }
     out
@@ -1260,7 +1384,12 @@ fn rows_that_come_go_and_move_agree_with_a_plain_list_and_leave_the_view_where_i
         } else if what == 5 {
             for _ in 0u64 .. 40 {
                 let i = roll(mut seed, n)
-                let h = 10 + roll(mut seed, 90)
+                // Some rows are folded away.
+                let h = if roll(mut seed, 4) == 0 {
+                    0
+                } else {
+                    10 + roll(mut seed, 90)
+                }
                 p.rows[i].h = h
                 p.rows[i].seen = true
                 let _ = vrows.set_height(mut r, i, px_of(h))
@@ -1285,13 +1414,13 @@ fn rows_that_come_go_and_move_agree_with_a_plain_list_and_leave_the_view_where_i
         // Away from the ends of the list the view stays with what it showed: the first row of it
         // that is left, or when rows changed places one of them, is where it was.
         let now = vrows.scroll_y(r)
-        let end = vrows.total_height(r) - r.viewport
+        let end = vrows.total_height(r) - float.widen(r.viewport)
         let free = float.gt(y, 0.0) && float.gt(now, 0.0) && float.lt(now, end)
         let mut still: List[bool] = list.new()
         for (name, was_at) in before {
             if let Some(i) = vrows.row_index(r, option.unwrap(map.get(p.ids, name))) {
                 assert(p.rows[i].name == name)
-                list.push(mut still, near(vrows.offset_of(r, i) - now, was_at))
+                list.push(mut still, near64(vrows.offset_of(r, i) - now, float.widen(was_at)))
             }
         }
         if shifts && free && list.len(still) > 0 {
@@ -1304,7 +1433,7 @@ fn rows_that_come_go_and_move_agree_with_a_plain_list_and_leave_the_view_where_i
                 },
             )
         }
-        vrows.scrolled_to(mut r, px_of(roll(mut seed, vrows_px(r) + 1)))
+        vrows.scrolled_to(mut r, float.widen(px_of(roll(mut seed, vrows_px(r) + 1))))
     }
     assert(held > 60)
     Ok(())
@@ -1553,10 +1682,10 @@ fn palette_lists_groups_filters_by_score_and_remembers_what_ran() -> Result[(), 
     assert(palette_cmd.key_pressed(mut p, cmds, ui_core.root.KEY_UP, 0) == KeyMoved)
     assert(cmd_at(p, cmds) == 119)
     // The last row is kept in view: the list shows ten rows of thirty pixels.
-    assert(near(p.scroll_y, 29.0f32 * 30.0 - 300.0))
+    assert(near64(vlist.scroll_y(p.list), 29.0 * 30.0 - 300.0))
     assert(palette_cmd.key_pressed(mut p, cmds, ui_core.root.KEY_PAGE_UP, 0) == KeyMoved)
     assert(cmd_at(p, cmds) == 110)
-    assert(float.le(p.scroll_y, 19.0f32 * 30.0))
+    assert(float.le(vlist.scroll_y(p.list), 19.0 * 30.0))
     // Keys that are the text's are left alone.
     assert(palette_cmd.key_pressed(mut p, cmds, ui_core.root.KEY_LEFT, 0) == KeyIgnored)
 
@@ -1692,7 +1821,7 @@ fn palette_highlight_follows_a_moving_pointer_but_not_one_the_list_scrolls_under
         PointerWheel(x: cx(zoom_row), y: cy(zoom_row), dx: 0.0, dy: -120.0),
     )
     let _ = settle_pal(mut rr, mut p, cmds)
-    assert(float.gt(p.scroll_y, 110.0f32) && p.at == held)
+    assert(float.gt(vlist.scroll_y(p.list), 110.0) && p.at == held)
     // One more move, and it goes to the command now under the pointer.
     ui_core.root.handle_pointer_event(mut rr, PointerMove(x: cx(zoom_row) + 3.0, y: cy(zoom_row)))
     let _ = settle_pal(mut rr, mut p, cmds)

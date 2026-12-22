@@ -11,8 +11,11 @@ pub type Collection {
     height: f32,
     columns: u64,
     tile_width: f32,
-    scroll_y: f32,
-    seen_y: f32,
+    // The rows of tiles.
+    lines: vlist.VList,
+    // The item in the first visible row that a new width keeps there, so that widths tried one
+    // after another do not wander off.
+    held: u64,
     selected: Option[u64],
     focused: bool,
 }
@@ -38,24 +41,23 @@ fn pitch(c: Collection) -> f32 noalloc {
     c.tile_height + c.gap
 }
 
-fn top(c: Collection, index: u64) -> f32 noalloc {
-    let n: f32 = float.from_int(index / c.columns)
-    n * pitch(c)
+// How far the collection is scrolled.
+pub fn scroll_y(c: Collection) -> f64 noalloc {
+    vlist.scroll_y(c.lines)
 }
 
-pub fn scroll_to(mut c: Collection, y: f32) noalloc {
-    let rows: f32 = float.from_int(row_count(c))
-    let maximum = std.float.max_f32(0.0f32, rows * pitch(c) - c.gap - c.height)
-    c.scroll_y = std.float.clamp(y, 0.0f32, maximum)
+pub fn scroll_to(mut c: Collection, y: f64) noalloc {
+    vlist.scrolled_to(mut c.lines, y)
 }
 
+// The first visible tile stays at the top, or a tile just selected stays in view.
 pub fn resize(mut c: Collection, width: f32, height: f32) noalloc {
-    let at: Result[u64, FloatError] = float.to_int(float.floor(c.scroll_y / pitch(c)))
-    let anchor = match at {
-        Ok(n) => n * c.columns,
-        Error(_) => 0u64
+    let line = vlist.row_at(c.lines, vlist.scroll_y(c.lines))
+    if c.held / c.columns != line {
+        c.held = line * c.columns
     }
-    let offset = c.scroll_y - top(c, anchor)
+    let offset = vlist.scroll_y(c.lines) - vlist.offset_of(c.lines, line)
+    let aimed = c.lines.aim != None
     c.width = std.float.max_f32(1.0f32, width)
     c.height = std.float.max_f32(1.0f32, height)
     let cols: Result[
@@ -72,8 +74,15 @@ pub fn resize(mut c: Collection, width: f32, height: f32) noalloc {
     }
     let across: f32 = float.from_int(c.columns)
     c.tile_width = (c.width + c.gap) / across - c.gap
-    let pos = top(c, anchor) + offset
-    scroll_to(mut c, pos)
+    c.lines.aim = None
+    c.lines.count = row_count(c)
+    c.lines.y = vlist.offset_of(c.lines, c.held / c.columns) + offset
+    vlist.set_viewport(mut c.lines, c.height)
+    if let Some(i) = c.selected {
+        if aimed {
+            vlist.reveal(mut c.lines, i / c.columns)
+        }
+    }
 }
 
 pub fn collection_new(
@@ -85,18 +94,22 @@ pub fn collection_new(
     tile_height: f32,
     gap: f32,
 ) -> Collection noalloc {
+    let tall = std.float.max_f32(1.0f32, tile_height)
+    let space = std.float.max_f32(0.0f32, gap)
+    let mut lines = vlist.list_new(0, tall + space, height, 1)
+    lines.gap = space
     let mut c = Collection(
         key,
         count: int.widen(count),
         min_width: std.float.max_f32(1.0f32, min_width),
-        tile_height: std.float.max_f32(1.0f32, tile_height),
-        gap: std.float.max_f32(0.0f32, gap),
+        tile_height: tall,
+        gap: space,
         width,
         height,
         columns: 1,
         tile_width: width,
-        scroll_y: 0.0,
-        seen_y: 0.0,
+        lines,
+        held: 0,
         selected: None,
         focused: false,
     )
@@ -111,16 +124,12 @@ pub fn set_count(mut c: Collection, count: u32) noalloc {
             c.selected = None
         }
     }
-    let y = c.scroll_y
-    scroll_to(mut c, y)
-}
-
-fn rows(c: Collection) -> vlist.VirtualRange noalloc {
-    vlist.visible_range(row_count(c), pitch(c), c.height, c.scroll_y, 1)
+    let lines = row_count(c)
+    vlist.set_count(mut c.lines, lines)
 }
 
 pub fn visible(c: Collection) -> Range noalloc {
-    let part = rows(c)
+    let part = vlist.window(c.lines)
     let start = part.start * c.columns
     let end = part.end * c.columns
     Range(
@@ -142,13 +151,7 @@ pub fn select(mut c: Collection, index: u64) -> bool noalloc {
         return false
     }
     c.selected = Some(index)
-    let y = top(c, index)
-    let end = y + c.tile_height - c.height
-    if float.lt(y, c.scroll_y) || float.ge(c.tile_height, c.height) {
-        scroll_to(mut c, y)
-    } else if float.gt(end, c.scroll_y) {
-        scroll_to(mut c, end)
-    }
+    vlist.reveal(mut c.lines, index / c.columns)
     true
 }
 
@@ -236,24 +239,19 @@ pub fn sync[Msg](mut c: Collection, rr: ui_core.root.RenderRoot[Msg]) -> bool {
     }
     let i: u64 = int.widen(id)
     let r = rr.tree.local_rects[i]
-    let y = rr.tree.scrolls[i].offset_y
-    let was = visible(c)
-    if float.gt(float.abs(y - c.seen_y), 0.01f32) && float.gt(float.abs(y - c.scroll_y), 0.01f32) {
-        scroll_to(mut c, y)
-    }
-    let shows = visible(c)
-    let mut changed = shows.start != was.start || shows.end != was.end
-    c.seen_y = y
+    // What was scrolled counts from the tiles as they were laid out.
+    let mut changed = vlist.take_scroll(mut c.lines, rr, c.key)
     if float.gt(float.abs(r.w - c.width), 0.01f32) || float.gt(float.abs(r.h - c.height), 0.01f32) {
         resize(mut c, r.w, r.h)
         changed = true
     }
+    c.lines.aim = None
     let focused = ui_core.root.focused_key(rr) == focus_key(c.key)
     if focused != c.focused {
         changed = true;
         c.focused = focused
     }
-    changed || float.gt(float.abs(y - c.scroll_y), 0.01f32)
+    changed || !vlist.shown(c.lines, rr, c.key)
 }
 
 pub fn tile[Msg](
@@ -314,14 +312,8 @@ pub fn collection_view[Msg](
     take name: String,
     take tiles: List[ui_core.vnode.Element[Msg]],
 ) -> ui_core.vnode.Element[Msg] {
-    let part = rows(c)
+    let part = vlist.window(c.lines)
     let mut children: List[ui_core.vnode.Element[Msg]] = list.new()
-    if float.gt(part.top_spacer, 0.0) {
-        list.push(
-            mut children,
-            ui_core.vnode.box_v([H(part.top_spacer), Shrink(0.0), SemHidden], []),
-        )
-    }
     let mut line: List[ui_core.vnode.Element[Msg]] = list.new()
     let mut i = part.start * c.columns
     for take cell in take tiles {
@@ -349,17 +341,11 @@ pub fn collection_view[Msg](
             )
         }
     }
-    if float.gt(part.bottom_spacer, 0.0) {
-        list.push(
-            mut children,
-            ui_core.vnode.box_v([H(part.bottom_spacer - c.gap), Shrink(0.0), SemHidden], []),
-        )
-    }
     let inner = ui_core.vnode.focusable(
         focus_key(c.key),
         0,
         0,
-        ui_core.vnode.col([W(c.width)], take children),
+        ui_core.vnode.col([W(c.width)], vlist.stacked(c.key, part, take children)),
     )
     ui_core.vnode.named(
         ui_core.vnode.scroll(
@@ -367,11 +353,12 @@ pub fn collection_view[Msg](
             [
                 W(c.width),
                 H(c.height),
+                ScrollSpan(before: part.before, after: part.after),
                 SemRole(RoleListBox),
                 SemPos(pos: 0, count: int.narrow(c.count)),
             ],
             0.0,
-            c.scroll_y,
+            part.scroll_y,
             take inner,
         ),
         take name,

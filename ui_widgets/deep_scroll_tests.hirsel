@@ -1,0 +1,502 @@
+// Lists of rows of one height, scrolled to where an f32 no longer tells one pixel from the
+// next: a million rows of 48 pixels are 48,000,000 high, and there an f32 steps by four.
+// The virtual list, the table and the tile collection are held to the same laws.
+
+type PMsg = PSort(u32) | PRow(u64)
+
+type Kind: key = AsList | AsTable | AsTiles
+
+const PITCH: f64 = 48.0
+
+const PORT: f32 = 432.0
+
+// What the table puts over its rows.
+const HEAD: f32 = 31.0
+
+const SAY: u64 = 77
+
+type Page {
+    kind: Kind,
+    l: vlist.VList,
+    t: table.Table,
+    c: collection.Collection,
+    rr: ui_core.root.RenderRoot[PMsg],
+}
+
+fn page_new(kind: Kind, count: u64, scale: f32) -> Page {
+    let mut t = table.table_new([table.column("A", 200.0), table.column("B", 100.0)], 48.0)
+    table.set_select(mut t, PickRows)
+    table.set_row_count(mut t, count)
+    let head = if kind == AsTable {
+        HEAD
+    } else {
+        0.0
+    }
+    Page(
+        kind: kind,
+        l: vlist.list_new(count, 48.0, PORT, 2),
+        t: take t,
+        c: collection.collection_new(SAY, int.narrow(count), 300.0, PORT, 200.0, 40.0, 8.0),
+        rr: ui_core.root.root_checked(300.0f32, PORT + head, scale),
+    )
+}
+
+fn scroll_key(p: Page) -> u64 {
+    match p.kind {
+        AsList => ui_core.vnode.key_str("deep"),
+        AsTable => table.body_key(SAY),
+        AsTiles => SAY,
+    }
+}
+
+fn row_key(p: Page, i: u64) -> u64 {
+    match p.kind {
+        AsList => ui_core.vnode.key_indexed("deep_row", i),
+        AsTable => table.grid_row_key(SAY, p.t, i),
+        AsTiles => ui_core.vnode.key_indexed("deep_tile", i),
+    }
+}
+
+fn deep_row(i: u64) -> ui_core.vnode.Element[PMsg] {
+    ui_core.vnode.keyed_box(
+        ui_core.vnode.key_indexed("deep_row", i),
+        [H(48.0), SemRole(RoleListItem), SemPos(pos: vrows.spoken_count(i + 1), count: 0)],
+        [ui_core.vnode.text_v("entry \(i)", [FontSize(12.0)])],
+    )
+}
+
+fn page_sort(c: u32) -> PMsg {
+    PSort(c)
+}
+
+fn page_view(p: Page) -> ui_core.vnode.Element[PMsg] {
+    let th = theme.theme_light()
+    let shown = built(p)
+    match p.kind {
+        AsList => vlist.virtual_list(scroll_key(p), [W(300.0), H(PORT)], p.l, "Deep", deep_row),
+        AsTable => {
+            let mut rows: List[ui_core.vnode.Element[PMsg]] = list.new()
+            for i in shown.start .. shown.end {
+                let cells: List[
+                    ui_core.vnode.Element[PMsg],
+                ] = [table.text_cell(th, "a\(i)", false), table.text_cell(th, "b", false)]
+                list.push(mut rows, table.grid_row(th, SAY, i, p.t, false, take cells))
+            }
+            table.table_view(
+                th,
+                SAY,
+                [W(300.0), H(PORT + HEAD)],
+                p.t,
+                table.visible_rows(p.t),
+                0,
+                "Deep",
+                page_sort,
+                take rows,
+            )
+        },
+        AsTiles => {
+            let mut tiles: List[ui_core.vnode.Element[PMsg]] = list.new()
+            for i in shown.start .. shown.end {
+                list.push(
+                    mut tiles,
+                    collection.tile(
+                        th,
+                        p.c,
+                        i,
+                        row_key(p, i), "Tile \(i)",
+                        ui_core.vnode.text_v("\(i)", [FontSize(12.0)]),
+                        PRow(i),
+                    ),
+                )
+            }
+            collection.collection_view(p.c, "Deep", take tiles)
+        },
+    }
+}
+
+fn built(p: Page) -> collection.Range {
+    match p.kind {
+        AsList => {
+            let win = vlist.window(p.l)
+            collection.Range(start: win.start, end: win.end)
+        },
+        AsTable => {
+            let win = table.visible_rows(p.t)
+            collection.Range(start: win.start, end: win.end)
+        },
+        AsTiles => collection.visible(p.c),
+    }
+}
+
+fn sync(mut p: Page) -> bool {
+    match p.kind {
+        AsList => vlist.sync(mut p.l, p.rr, ui_core.vnode.key_str("deep")),
+        AsTable => table.sync(mut p.t, mut p.rr, SAY, 0.0f64),
+        AsTiles => collection.sync(mut p.c, p.rr),
+    }
+}
+
+// As a host's loop goes: a view is built when the last layout asks for one.
+fn settle(mut p: Page) {
+    for _ in 0u64 .. 4 {
+        let _ = sync(mut p)
+        let v = page_view(p)
+        ui_core.root.set_view(mut p.rr, take v)
+        ui_core.root.redraw(mut p.rr)
+        if !sync(mut p) {
+            return
+        }
+    }
+    fail("the view never comes to rest")
+}
+
+fn seek(mut p: Page, y: f64) {
+    match p.kind {
+        AsList => vlist.scrolled_to(mut p.l, y),
+        AsTable => table.scroll_to(mut p.t, y),
+        AsTiles => collection.scroll_to(mut p.c, y),
+    }
+}
+
+fn at(p: Page) -> f64 {
+    match p.kind {
+        AsList => vlist.scroll_y(p.l),
+        AsTable => table.scroll_top(p.t),
+        AsTiles => collection.scroll_y(p.c),
+    }
+}
+
+fn head_of(p: Page) -> f32 {
+    if p.kind == AsTable {
+        HEAD
+    } else {
+        0.0
+    }
+}
+
+fn wheel(mut p: Page, dy: f32) {
+    ui_core.root.handle_pointer_event(mut p.rr, PointerWheel(x: 100.0, y: 200.0, dx: 0.0, dy: dy))
+}
+
+// The top of row `i` on screen, from the top of the view.
+fn top_of(p: Page, i: u64) -> f64 {
+    match ui_core.root.rect_of_key(p.rr, row_key(p, i)) {
+        Some(r) => float.widen(r.y - head_of(p)),
+        None => {
+            fail("row \(i) is not built")
+            0.0
+        },
+    }
+}
+
+// The row under a point `y` below the top of the view.
+fn row_hit(p: Page, y: f32) -> Option[u64] {
+    let mut under = ui_core.root.node_at(p.rr, ui_core.geom.Point(x: 40.0, y: head_of(p) + y))
+    while under != ui_core.arena.NONE_NODE {
+        let shown = built(p)
+        for i in shown.start .. shown.end {
+            if ui_core.root.node_of_key(p.rr, row_key(p, i)) == under {
+                return Some(i)
+            }
+        }
+        under = p.rr.tree.links[int.widen(under)].parent
+    }
+    None
+}
+
+fn close(a: f64, b: f64, by: f64) -> bool {
+    float.le(float.abs(a - b), by)
+}
+
+// Every row is where `y` says, to a pixel of the device, and so is what the pointer finds
+// there and what assistive technology is told. Only rows in view and a few more are built.
+fn check(mut p: Page, count: u64, y: f64, scale: f64) {
+    assert(close(at(p), y, 0.0001))
+    let shown = built(p)
+    assert(shown.end - shown.start <= 18)
+    let pixel = 1.0 / scale
+    for i in shown.start .. shown.end {
+        let n: f64 = float.from_int(i)
+        if !close(top_of(p, i), n * PITCH - y, pixel) {
+            fail("row \(i) at \(top_of(p, i)) and not \(n * PITCH - y)")
+        }
+    }
+    let _ = ui_core.root.sync_a11y(mut p.rr)
+    // In the middle of a row on screen, clear of the gap below it and of the bar at the foot.
+    for down in [30.0f64, 210.0f64, 380.0f64] {
+        let row = float.floor((y + down) / PITCH)
+        let i: u64 = option.unwrap(result.ok(float.to_int(row)))
+        if i >= count {
+            continue
+        }
+        let mid = float.narrow(row * PITCH - y + 20.0)
+        if row_hit(p, mid) != Some(i) {
+            let hit = option.unwrap_or(row_hit(p, mid), 0)
+            fail("row \(hit) at \(mid) and not \(i)")
+        }
+        let node = ui_core.root.node_of_key(p.rr, row_key(p, i))
+        let mut told = false
+        for a in p.rr.a11y.nodes {
+            if a.sem.pos == vrows.spoken_count(i + 1) && a.node_id == node {
+                told = close(float.widen(a.bounds.y - head_of(p)), row * PITCH - y, pixel)
+            }
+        }
+        assert(told)
+    }
+}
+
+fn kinds() -> List[Kind] {
+    [AsList, AsTable, AsTiles]
+}
+
+@test
+fn one_pixel_at_the_end_of_a_million_rows_is_one_pixel_and_the_next_row() -> Result[(), ()] {
+    for kind in kinds() {
+        let mut p = page_new(kind, 1000000, 1.0)
+        seek(mut p, 47999519.0)
+        settle(mut p)
+        check(mut p, 1000000, 47999519.0, 1.0)
+        assert(close(top_of(p, 999990), 1.0, 0.0) && row_hit(p, 0.5) != Some(999990))
+        // The same pixel by a seek and by the wheel, and back.
+        seek(mut p, 47999520.0)
+        settle(mut p)
+        check(mut p, 1000000, 47999520.0, 1.0)
+        assert(close(top_of(p, 999990), 0.0, 0.0) && row_hit(p, 0.5) == Some(999990))
+        wheel(mut p, 1.0)
+        settle(mut p)
+        assert(close(top_of(p, 999990), 1.0, 0.0) && row_hit(p, 0.5) != Some(999990))
+        for _ in 0u64 .. 4 {
+            wheel(mut p, -0.25)
+            settle(mut p)
+        }
+        check(mut p, 1000000, 47999520.0, 1.0)
+        assert(close(top_of(p, 999990), 0.0, 0.0) && row_hit(p, 0.5) == Some(999990))
+    }
+    Ok(())
+}
+
+// The wheel turned at random, both ways and by up to most of a hundred thousand pixels at
+// once, against a running sum.
+fn turned(kind: Kind, scale: f64, seed: u64) {
+    let count: u64 = 1000000
+    let mut p = page_new(kind, count, float.narrow(scale))
+    let gap: f64 = if kind == AsTiles {
+        8.0
+    } else {
+        0.0
+    }
+    let end = 48000000.0 - gap - float.widen(PORT)
+    let mut y: f64 = 47800000.0
+    seek(mut p, y)
+    settle(mut p)
+    let mut r = seed
+    for step in 0u64 .. 60 {
+        r = int.wrapping_add(int.wrapping_mul(r, 6364136223846793005u64), 1442695040888963407u64)
+        let quarters: f64 = float.from_int((r >> 33) % 800)
+        let mut by = (quarters - 400.0) * 0.25
+        if step % 5 == 4 {
+            by = by * 600.0
+        }
+        wheel(mut p, float.narrow(0.0 - by))
+        y = vscroll.within(y + by, end)
+        // Some turns wait for the next frame, and the next one comes on top.
+        if step % 3 == 0 {
+            continue
+        }
+        settle(mut p)
+        check(mut p, count, y, scale)
+    }
+}
+
+@test
+fn a_wheel_over_a_million_rows_adds_up_in_the_list() -> Result[(), ()] {
+    turned(AsList, 1.0, 11)
+    turned(AsList, 1.5, 12)
+    Ok(())
+}
+
+@test
+fn a_wheel_over_a_million_rows_adds_up_in_the_table() -> Result[(), ()] {
+    turned(AsTable, 1.25, 13)
+    turned(AsTable, 2.0, 14)
+    Ok(())
+}
+
+@test
+fn a_wheel_over_a_million_rows_adds_up_in_the_tiles() -> Result[(), ()] {
+    turned(AsTiles, 1.0, 15)
+    turned(AsTiles, 1.25, 16)
+    Ok(())
+}
+
+// Where the rows on screen are, counted from the end of the list.
+fn from_end(mut p: Page, count: u64, back: f64) -> List[(u64, f64)] {
+    let total: f64 = float.from_int(count)
+    seek(mut p, total * PITCH - back)
+    settle(mut p)
+    let mut out: List[(u64, f64)] = list.new()
+    let shown = built(p)
+    for i in shown.start .. shown.end {
+        let y = top_of(p, i)
+        if float.gt(y, 0.0 - PITCH) && float.lt(y, float.widen(PORT)) {
+            list.push(mut out, (count - i, y))
+        }
+    }
+    out
+}
+
+@test
+fn the_same_rows_show_the_same_at_any_length() -> Result[(), ()] {
+    for kind in kinds() {
+        let mut few = page_new(kind, 641, 1.5)
+        let mut some = page_new(kind, 10000, 1.5)
+        let mut most = page_new(kind, 1000000, 1.5)
+        for back in [440.0f64, 451.25f64, 1000.5f64, 20000.75f64, 30000.0f64] {
+            let want = from_end(mut few, 641, back)
+            assert(list.len(want) >= 9)
+            for got in [from_end(mut some, 10000, back), from_end(mut most, 1000000, back)] {
+                assert(list.len(got) == list.len(want))
+                for n in 0 .. list.len(want) {
+                    let (row, y) = got[n]
+                    let (same_row, same_y) = want[n]
+                    assert(row == same_row && close(y, same_y, 0.01))
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+@test
+fn a_seek_wins_over_a_wheel_not_yet_read_and_a_later_wheel_adds_to_it() -> Result[(), ()] {
+    for kind in kinds() {
+        let mut p = page_new(kind, 1000000, 1.0)
+        settle(mut p)
+        wheel(mut p, -100.0)
+        seek(mut p, 30000001.0)
+        settle(mut p)
+        check(mut p, 1000000, 30000001.0, 1.0)
+        // The thumb at the end of its track, and at the middle.
+        let bar = scrollbar.scroll_pos(PORT, 48000000.0, at(p))
+        let low = PORT - scrollbar.MIN_THUMB
+        seek(mut p, scrollbar.offset_at(bar, PORT, low / 2.0, scrollbar.MIN_THUMB))
+        settle(mut p)
+        check(mut p, 1000000, 23999784.0, 1.0)
+        wheel(mut p, -3.0)
+        settle(mut p)
+        check(mut p, 1000000, 23999787.0, 1.0)
+        seek(mut p, scrollbar.offset_at(bar, PORT, low, scrollbar.MIN_THUMB))
+        settle(mut p)
+        let last = option.unwrap(ui_core.root.rect_of_key(p.rr, row_key(p, 999999)))
+        assert(close(float.widen(last.y + last.h - head_of(p)), float.widen(PORT), 0.0))
+    }
+    Ok(())
+}
+
+@test
+fn end_and_home_reach_the_last_row_and_the_first() -> Result[(), ()] {
+    for kind in kinds() {
+        let mut p = page_new(kind, 1000000, 1.0)
+        settle(mut p)
+        for (
+            code,
+            row,
+            edge,
+        ) in [
+            (ui_core.root.KEY_END, 999999u64, PORT),
+            (ui_core.root.KEY_HOME, 0u64, 0.0f32),
+            (ui_core.root.KEY_END, 999999u64, PORT),
+        ] {
+            match kind {
+                AsList => vlist.reveal(mut p.l, row),
+                AsTable => assert(table.on_key(mut p.t, SAY, table.grid_focus_key(SAY), code, 0)),
+                AsTiles => assert(collection.on_key(mut p.c, collection.focus_key(SAY), code, 0)),
+            }
+            settle(mut p)
+            let r = option.unwrap(ui_core.root.rect_of_key(p.rr, row_key(p, row)))
+            let touches = if row == 0 {
+                r.y - head_of(p)
+            } else {
+                r.y + r.h - head_of(p)
+            }
+            assert(float.eq(touches, edge))
+        }
+    }
+    Ok(())
+}
+
+@test
+fn a_deep_row_stays_at_the_top_through_a_new_size_unless_another_was_asked_for() -> Result[(), ()] {
+    // The view gets shorter and taller.
+    let key = ui_core.vnode.key_str("deep")
+    let mut p = page_new(AsList, 1000000, 1.0)
+    seek(mut p, 40000013.0)
+    settle(mut p)
+    for h in [300.0f32, 432.0f32, 100.0f32] {
+        ui_core.root.set_view(
+            mut p.rr,
+            ui_core.vnode.col(
+                [],
+                [vlist.virtual_list(key, [W(300.0), H(h)], p.l, "Deep", deep_row)],
+            ),
+        )
+        ui_core.root.redraw(mut p.rr)
+        assert(vlist.sync(mut p.l, p.rr, key) && float.eq(p.l.viewport, h))
+        assert(float.eq(at(p), 40000013.0))
+    }
+    // Rows of another height: row 833,333 keeps its 29 pixels above the edge, or all it has.
+    vlist.set_row_height(mut p.l, 100.0)
+    assert(float.eq(at(p), 83333329.0))
+    vlist.set_row_height(mut p.l, 20.0)
+    assert(vlist.row_at(p.l, at(p)) == 833334 && float.eq(at(p), 833334.0 * 20.0))
+    // A row asked for while the view is still tall shows at the foot of the short one.
+    vlist.set_viewport(mut p.l, 432.0)
+    vlist.reveal(mut p.l, 900000)
+    vlist.set_viewport(mut p.l, 100.0)
+    assert(float.eq(at(p), 900001.0 * 20.0 - 100.0))
+    // Before the first layout a row that will be in view moves nothing.
+    let mut early = vlist.list_new(1000000, 48.0, 0.0, 2)
+    vlist.reveal(mut early, 3)
+    vlist.set_viewport(mut early, 432.0)
+    assert(float.eq(vlist.scroll_y(early), 0.0))
+
+    // Tiles reflow around the first one in view, however many widths come and go.
+    let mut c = collection.collection_new(5, 1000000, 432.0, 310.0, 100.0, 70.0, 10.0)
+    collection.scroll_to(mut c, 200000.0 * 80.0 + 7.0)
+    for w in [330.0f32, 220.0f32, 700.0f32, 330.0f32, 1000.0f32] {
+        collection.resize(mut c, w, 310.0)
+        let shown = collection.visible(c)
+        assert(shown.start <= 800000 && shown.end > 800000)
+    }
+    collection.resize(mut c, 432.0, 310.0)
+    assert(float.eq(collection.scroll_y(c), 200000.0 * 80.0 + 7.0))
+    assert(collection.select(mut c, 900001))
+    collection.resize(mut c, 220.0, 310.0)
+    // Row 450,000 of two, at the foot of the view.
+    assert(float.eq(collection.scroll_y(c), 450000.0 * 80.0 + 70.0 - 310.0))
+    Ok(())
+}
+
+@test
+fn a_list_that_fits_does_not_scroll_and_has_no_empty_space() -> Result[(), ()] {
+    for kind in kinds() {
+        for count in [0u64, 1u64, 5u64, 9u64] {
+            let mut p = page_new(kind, count, 1.0)
+            settle(mut p)
+            seek(mut p, 1000.0)
+            wheel(mut p, -500.0)
+            settle(mut p)
+            wheel(mut p, 700.0)
+            settle(mut p)
+            let shown = built(p)
+            assert(float.eq(at(p), 0.0) && shown.start == 0 && shown.end == count)
+            for i in 0 .. count {
+                let n: f64 = float.from_int(i)
+                assert(close(top_of(p, i), n * PITCH, 0.0))
+            }
+            let s = ui_core.root.node_of_key(p.rr, scroll_key(p))
+            assert(float.le(p.rr.tree.scrolls[int.widen(s)].content_h, PORT))
+        }
+    }
+    Ok(())
+}

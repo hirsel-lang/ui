@@ -148,7 +148,9 @@ pub type WorkbenchState {
     squircle_cards: bool,
     reuse_enabled: bool,
     runs_completed: u64,
-    scroll_y: f32,
+    // The two virtual lists: the pipeline's rows and the retained tree's.
+    list: ui_widgets.vlist.VList,
+    tree: ui_widgets.vlist.VList,
     // Window size in points; the whole layout derives from it.
     view_w: f32,
     view_h: f32,
@@ -175,10 +177,6 @@ pub type WorkbenchState {
     press_mods: u32,
     // The title bar's tooltips.
     tips: ui_widgets.tooltip.Tips,
-    tree_scroll: f32,
-    // Viewport heights of the two virtual lists, read back from layout.
-    list_h: f32,
-    tree_h: f32,
     list_bar: ui_widgets.scrollbar.Bar,
     tree_bar: ui_widgets.scrollbar.Bar,
     // The node outlined from the Scene Tree tab.
@@ -397,20 +395,15 @@ fn pkg_name(idx: u32) -> String {
     }
 }
 
-fn row_height(st: WorkbenchState) -> f32 {
-    if st.density == 1 {
-        44.0
-    } else {
-        58.0
-    }
-}
+const ROW_H: f32 = 58.0
 
-fn tree_row_height(st: WorkbenchState) -> f32 {
-    if st.density == 1 {
-        20.0
-    } else {
-        26.0
-    }
+const TREE_ROW_H: f32 = 26.0
+
+// The tree's list over the rows there are now.
+fn tree_list(st: WorkbenchState, live: Live) -> ui_widgets.vlist.VList {
+    let mut l = st.tree
+    ui_widgets.vlist.set_count(mut l, list.len(live.tree_rows))
+    l
 }
 
 fn list_total(st: WorkbenchState) -> u64 {
@@ -1228,7 +1221,7 @@ fn pipeline_row(
     fonts: FontSet,
     i: u64,
 ) -> ui_core.vnode.Element[WorkbenchMsg] {
-    let rh = row_height(st)
+    let rh = st.list.row_h
     let cached = st.filter_mode == 2 || (st.filter_mode == 0 && i % 4 == 3)
     // A stable pseudo-duration per row, 0.02 .. 0.97 ms.
     let us = 20u64 + (i * 37 + (i / 7) * 11) % 950
@@ -1304,12 +1297,10 @@ fn scrollbar(
     of: String,
     p: Pal,
     bar: ui_widgets.scrollbar.Bar,
-    viewport_h: f32,
-    total_h: f32,
-    scroll: f32,
+    l: ui_widgets.vlist.VList,
     out: f32,
 ) -> ui_core.vnode.Element[WorkbenchMsg] {
-    let vh = std.float.max_f32(viewport_h, 1.0f32)
+    let at = pos_of(l)
     ui_core.vnode.overlay(
         ui_core.vnode.key_indexed("scrollbar", ui_core.vnode.key_str(key_name)),
         ui_core.vnode.spec_inline(AnchorTopRight, AnchorTopRight, out, 0.0),
@@ -1320,8 +1311,8 @@ fn scrollbar(
             ui_core.vnode.key_str(key_name),
             ui_core.vnode.key_str(of),
             bar,
-            ui_widgets.scrollbar.scroll_pos(vh, total_h, scroll),
-            vh,
+            at,
+            at.viewport,
         ),
     )
 }
@@ -1333,26 +1324,13 @@ fn pipeline_rows(
     vr: ui_widgets.vlist.VirtualRange,
 ) -> ui_core.vnode.Element[WorkbenchMsg] {
     let mut rows: List[ui_core.vnode.Element[WorkbenchMsg]] = list.new()
-    if float.gt(vr.top_spacer, 0.0f32) {
-        list.push(
-            mut rows,
-            ui_core.vnode.keyed_box(ui_core.vnode.key_str("pl_top"), [H(vr.top_spacer)], no_kids()),
-        )
-    }
     for i in vr.start .. vr.end {
         list.push(mut rows, pipeline_row(st, p, fonts, i))
     }
-    if float.gt(vr.bottom_spacer, 0.0f32) {
-        list.push(
-            mut rows,
-            ui_core.vnode.keyed_box(
-                ui_core.vnode.key_str("pl_bot"),
-                [H(vr.bottom_spacer)],
-                no_kids(),
-            ),
-        )
-    }
-    ui_core.vnode.col([], take rows)
+    ui_core.vnode.col(
+        [],
+        ui_widgets.vlist.stacked(ui_core.vnode.key_str("timeline_scroll"), vr, take rows),
+    )
 }
 
 fn pipeline_panel(
@@ -1427,8 +1405,7 @@ fn pipeline_panel(
         radius_slider(st, p, fonts),
     ]
 
-    let rh = row_height(st)
-    let vr = ui_widgets.vlist.visible_range(total, rh, st.list_h, st.scroll_y, 2)
+    let vr = ui_widgets.vlist.window(st.list)
     let rows_col = kept_panel(
         mut held,
         st.reuse_enabled,
@@ -1446,9 +1423,9 @@ fn pipeline_panel(
     let list_scroll = ui_core.vnode.named(
         ui_core.vnode.scroll(
             ui_core.vnode.key_str("timeline_scroll"),
-            [HGrow(1.0), SemRole(RoleList)],
+            [HGrow(1.0), SemRole(RoleList), ScrollSpan(before: vr.before, after: vr.after)],
             0.0f32,
-            st.scroll_y,
+            vr.scroll_y,
             take rows_col,
         ),
         "Pipeline",
@@ -1461,9 +1438,7 @@ fn pipeline_panel(
             "timeline_scroll",
             p,
             st.list_bar,
-            st.list_h,
-            vr.total_height,
-            st.scroll_y,
+            st.list,
             ui_widgets.scrollbar.STRIP,
         ),
     ]
@@ -1802,7 +1777,7 @@ fn tree_row(
             SemLevel(r.depth + 1),
             SemSelected(on),
             Row,
-            H(tree_row_height(st)),
+            H(st.tree.row_h),
             JustifyContent(JustifyBetween),
             AlignItems(AlignCenter),
             PadXY(x: 8.0, y: 0.0),
@@ -1877,37 +1852,20 @@ fn tree_tab(
         density_select(st, p),
     ]
 
-    let rh = tree_row_height(st)
-    let vr = ui_widgets.vlist.visible_range(total, rh, st.tree_h, st.tree_scroll, 2)
+    let vr = ui_widgets.vlist.window(tree_list(st, live))
     let mut rows: List[ui_core.vnode.Element[WorkbenchMsg]] = list.new()
-    if float.gt(vr.top_spacer, 0.0f32) {
-        list.push(
-            mut rows,
-            ui_core.vnode.keyed_box(ui_core.vnode.key_str("tr_top"), [H(vr.top_spacer)], no_kids()),
-        )
-    }
     for i in vr.start .. vr.end {
         list.push(mut rows, tree_row(st, p, fonts, live, i))
-    }
-    if float.gt(vr.bottom_spacer, 0.0f32) {
-        list.push(
-            mut rows,
-            ui_core.vnode.keyed_box(
-                ui_core.vnode.key_str("tr_bot"),
-                [H(vr.bottom_spacer)],
-                no_kids(),
-            ),
-        )
     }
     let tree_scroll = ui_core.vnode.named(
         ui_core.vnode.scroll(
             ui_core.vnode.key_str("tree_scroll"),
-            [HGrow(1.0), SemRole(RoleTree)],
+            [HGrow(1.0), SemRole(RoleTree), ScrollSpan(before: vr.before, after: vr.after)],
             0.0f32,
-            st.tree_scroll,
+            vr.scroll_y,
             ui_core.vnode.col(
                 [PadEdges(ui_core.geom.Edges(top: 0.0, right: 16.0, bottom: 0.0, left: 0.0))],
-                take rows,
+                ui_widgets.vlist.stacked(ui_core.vnode.key_str("tree_scroll"), vr, take rows),
             ),
         ),
         "Retained tree",
@@ -1916,16 +1874,7 @@ fn tree_tab(
         ui_core.vnode.Element[WorkbenchMsg],
     ] = [
         take tree_scroll,
-        scrollbar(
-            "tree_track",
-            "tree_scroll",
-            p,
-            st.tree_bar,
-            st.tree_h,
-            vr.total_height,
-            st.tree_scroll,
-            0.0f32,
-        ),
+        scrollbar("tree_track", "tree_scroll", p, st.tree_bar, tree_list(st, live), 0.0f32),
     ]
 
     let mut kids: List[
@@ -2801,15 +2750,13 @@ fn ancestor_with_key(rr: ui_core.root.RenderRoot[WorkbenchMsg], node: u32, key: 
     ui_core.arena.NONE_NODE
 }
 
-// Where the two virtual lists are scrolled, for their scrollbars.
-fn list_pos(st: WorkbenchState) -> ui_widgets.scrollbar.ScrollPos {
-    let total_f: f32 = float.from_int(list_total(st))
-    ui_widgets.scrollbar.scroll_pos(st.list_h, total_f * row_height(st), st.scroll_y)
-}
-
-fn tree_pos(st: WorkbenchState, live: Live) -> ui_widgets.scrollbar.ScrollPos {
-    let total_f: f32 = float.from_int(list.len(live.tree_rows))
-    ui_widgets.scrollbar.scroll_pos(st.tree_h, total_f * tree_row_height(st), st.tree_scroll)
+// Where a virtual list is scrolled, for its scrollbar.
+fn pos_of(l: ui_widgets.vlist.VList) -> ui_widgets.scrollbar.ScrollPos {
+    ui_widgets.scrollbar.scroll_pos(
+        std.float.max_f32(l.viewport, 1.0f32),
+        ui_widgets.vlist.total_height(l),
+        ui_widgets.vlist.scroll_y(l),
+    )
 }
 
 fn differs(a: f32, b: f32) -> bool {
@@ -3432,11 +3379,11 @@ fn bar_drag(
     track: f32,
     d: ui_core.root.PointerDrag,
     now: f64,
-) -> Option[f32] {
+) -> Option[f64] {
     // Alt or Option held at the press jumps the thumb to the pointer instead of paging.
     let jump = (d.mods & ui_core.root.MOD_ALT) != 0
     match ui_widgets.scrollbar.dragged(mut bar, at, track, d.rel_y * track, jump, now) {
-        Some(to) => if differs(to, at.offset) {
+        Some(to) => if float.gt(float.abs(to - at.offset), 0.01) {
             Some(to)
         } else {
             None
@@ -3485,36 +3432,23 @@ pub fn handle_drag(
         return true
     }
     if key == ui_core.vnode.key_str("list_track") {
-        let at = list_pos(st)
-        let track = st.list_h
+        let at = pos_of(st.list)
+        let track = at.viewport
         let next = match bar_drag(mut st.list_bar, at, track, d, now) {
             Some(to) => to,
             None => return false,
         }
-        // The retained scroll node moves too, or `sync_from_root` would read the old offset back.
-        ui_core.root.set_scroll(
-            mut rr,
-            find_key(rr, ui_core.vnode.key_str("timeline_scroll")),
-            0.0f32,
-            next,
-        )
-        st.scroll_y = next
+        ui_widgets.vlist.scrolled_to(mut st.list, next)
         return true
     }
     if key == ui_core.vnode.key_str("tree_track") {
-        let at = tree_pos(st, live)
-        let track = st.tree_h
+        let at = pos_of(tree_list(st, live))
+        let track = at.viewport
         let next = match bar_drag(mut st.tree_bar, at, track, d, now) {
             Some(to) => to,
             None => return false,
         }
-        ui_core.root.set_scroll(
-            mut rr,
-            find_key(rr, ui_core.vnode.key_str("tree_scroll")),
-            0.0f32,
-            next,
-        )
-        st.tree_scroll = next
+        ui_widgets.vlist.scrolled_to(mut st.tree, next)
         return true
     }
     if key == ui_core.vnode.key_str("editor") {
@@ -3661,26 +3595,14 @@ pub fn sync_from_root(
     }
 
     // Wheel scrolling and viewport heights of the two virtual lists.
-    let list_node = find_key(rr, ui_core.vnode.key_str("timeline_scroll"))
-    if list_node != ui_core.arena.NONE_NODE {
-        let idx: u64 = int.widen(list_node)
-        let off = rr.tree.scrolls[idx].offset_y
-        let h = rr.tree.local_rects[idx].h
-        if ui_widgets.vlist.turned(list_total(st), row_height(st), st.list_h, st.scroll_y, off, 2) {
-            changed = true
-        }
-        st.scroll_y = off
-        let bounded = std.float.clamp(h, 40.0f32, std.float.max_f32(st.view_h, 40.0f32))
-        if differs(bounded, st.list_h) {
-            st.list_h = bounded;
-            changed = true
-        }
+    if ui_widgets.vlist.sync(mut st.list, rr, ui_core.vnode.key_str("timeline_scroll")) {
+        changed = true
     }
     // The scrollbars: shown by a scroll or the pointer at their edge, and a held track press
     // keeps paging.
-    st.list_bar.pitch = row_height(st)
+    st.list_bar.pitch = st.list.row_h
     let now = st.now_s
-    let list_at = list_pos(st)
+    let list_at = pos_of(st.list)
     let list_synced = ui_widgets.scrollbar.sync(
         mut st.list_bar,
         mut rr,
@@ -3693,38 +3615,17 @@ pub fn sync_from_root(
     }
     match list_synced.scroll_to {
         Some(to) => {
-            if list_node != ui_core.arena.NONE_NODE {
-                ui_core.root.set_scroll(mut rr, list_node, 0.0f32, to)
-            }
-            st.scroll_y = to
+            ui_widgets.vlist.scrolled_to(mut st.list, to)
             changed = true
         },
         None => {},
     }
-    let tree_node = find_key(rr, ui_core.vnode.key_str("tree_scroll"))
-    if tree_node != ui_core.arena.NONE_NODE {
-        let idx: u64 = int.widen(tree_node)
-        let off = rr.tree.scrolls[idx].offset_y
-        let h = rr.tree.local_rects[idx].h
-        if ui_widgets.vlist.turned(
-            list.len(live.tree_rows),
-            tree_row_height(st),
-            st.tree_h,
-            st.tree_scroll,
-            off,
-            2,
-        ) {
-            changed = true
-        }
-        st.tree_scroll = off
-        let bounded = std.float.clamp(h, 40.0f32, std.float.max_f32(st.view_h, 40.0f32))
-        if differs(bounded, st.tree_h) {
-            st.tree_h = bounded;
-            changed = true
-        }
+    ui_widgets.vlist.set_count(mut st.tree, list.len(live.tree_rows))
+    if ui_widgets.vlist.sync(mut st.tree, rr, ui_core.vnode.key_str("tree_scroll")) {
+        changed = true
     }
-    st.tree_bar.pitch = tree_row_height(st)
-    let tree_at = tree_pos(st, live)
+    st.tree_bar.pitch = st.tree.row_h
+    let tree_at = pos_of(st.tree)
     let tree_synced = ui_widgets.scrollbar.sync(
         mut st.tree_bar,
         mut rr,
@@ -3737,10 +3638,7 @@ pub fn sync_from_root(
     }
     match tree_synced.scroll_to {
         Some(to) => {
-            if tree_node != ui_core.arena.NONE_NODE {
-                ui_core.root.set_scroll(mut rr, tree_node, 0.0f32, to)
-            }
-            st.tree_scroll = to
+            ui_widgets.vlist.scrolled_to(mut st.tree, to)
             changed = true
         },
         None => {},
@@ -3753,14 +3651,7 @@ pub fn sync_from_root(
     let hov = rr.hovered_node
     if hov != ui_core.arena.NONE_NODE {
         if st.page == nav.PAGE_TREE {
-            let total = list.len(live.tree_rows)
-            let vr = ui_widgets.vlist.visible_range(
-                total,
-                tree_row_height(st),
-                st.tree_h,
-                st.tree_scroll,
-                2,
-            )
+            let vr = ui_widgets.vlist.window(tree_list(st, live))
             for i in vr.start .. vr.end {
                 if ancestor_with_key(rr, hov, ui_core.vnode.key_indexed("tree_row", i))
                     != ui_core.arena.NONE_NODE {
@@ -4004,14 +3895,7 @@ pub fn handle_right_click(mut st: WorkbenchState, live: Live, key: u64, x: f32, 
     }
     let mut matched_row = st.inspect_row
     if st.page == nav.PAGE_TREE {
-        let total = list.len(live.tree_rows)
-        let vr = ui_widgets.vlist.visible_range(
-            total,
-            tree_row_height(st),
-            st.tree_h,
-            st.tree_scroll,
-            2,
-        )
+        let vr = ui_widgets.vlist.window(tree_list(st, live))
         for i in vr.start .. vr.end {
             if ui_core.vnode.key_indexed("tree_row", i) == key {
                 matched_row = i
@@ -4081,8 +3965,13 @@ fn shell_done(mut st: WorkbenchState, r: ui_widgets.shell_page.ShellResult) -> b
 
 fn set_density(mut st: WorkbenchState, d: u32) {
     st.density = d
-    st.scroll_y = 0.0
-    st.tree_scroll = 0.0
+    let (row_h, tree_row_h) = if d == 1 {
+        (44.0f32, 20.0f32)
+    } else {
+        (ROW_H, TREE_ROW_H)
+    }
+    ui_widgets.vlist.set_row_height(mut st.list, row_h)
+    ui_widgets.vlist.set_row_height(mut st.tree, tree_row_h)
 }
 
 // Shows page `i` and shuts what belonged to the one before.
@@ -4310,7 +4199,9 @@ pub fn apply_msg(mut st: WorkbenchState, msg: WorkbenchMsg) {
         },
         SelectFilter(i) => {
             st.filter_mode = i;
-            st.scroll_y = 0.0;
+            let rows = list_total(st)
+            ui_widgets.vlist.set_count(mut st.list, rows)
+            ui_widgets.vlist.scrolled_to(mut st.list, 0.0);
             st.toast_gen += 1;
             clear_toasts(mut st)
         },
@@ -4442,7 +4333,8 @@ pub fn initial_state() -> WorkbenchState {
         squircle_cards: true,
         reuse_enabled: true,
         runs_completed: 0u64,
-        scroll_y: 0.0f32,
+        list: ui_widgets.vlist.list_new(10000, ROW_H, 230.0, 2),
+        tree: ui_widgets.vlist.list_new(0, TREE_ROW_H, 420.0, 2),
         view_w: 1040.0f32,
         view_h: 640.0f32,
         light: false,
@@ -4462,9 +4354,6 @@ pub fn initial_state() -> WorkbenchState {
         focus_key: 0u64,
         press_mods: 0u32,
         tips: ui_widgets.tooltip.tips_new(),
-        tree_scroll: 0.0f32,
-        list_h: 230.0f32,
-        tree_h: 420.0f32,
         list_bar: ui_widgets.scrollbar.bar_new(true, 0.0),
         tree_bar: ui_widgets.scrollbar.bar_new(true, 0.0),
         inspect_on: false,

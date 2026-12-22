@@ -1,0 +1,124 @@
+// The scroll view of a list that builds only the rows on screen.
+//
+// A place in the list is an f64, exact to a small part of a pixel over many millions of rows.
+// The scroll view lays out in f32, so a long list hands it a stretch of itself (`cut`): the
+// rows built, some space on either side to scroll into, and what is left out above and below
+// as a `ScrollSpan`. The stretch starts at a whole number of SPANs, which an f32 holds exactly,
+// and every distance is taken in f64 before it is narrowed.
+//
+// What the user scrolled is read as a movement, not as an offset (`take_motion`): the same
+// turn of the wheel is taken in once, also when the stretch, the heights or the row that holds
+// the view changed in between.
+
+// How much of the space on each side of its rows a long list lays out: at least this, and less
+// than twice as much above and exactly this much below.
+pub const SPAN: f64 = 65536.0
+
+pub type Cut {
+    // Space that stands in for rows above and below the ones built.
+    top: f32,
+    bottom: f32,
+    // What is left out above and below that (`ScrollSpan`).
+    before: f32,
+    after: f32,
+    // The offset to give the scroll view.
+    scroll_y: f32,
+}
+
+// The stretch to lay out for rows that start at `start`, with `left` of the list below them,
+// while it is scrolled to `y`.
+pub fn cut(start: f64, left: f64, y: f64) -> Cut noalloc {
+    let base = if float.lt(start, SPAN * 2.0) {
+        0.0
+    } else {
+        (float.floor(start / SPAN) - 1.0) * SPAN
+    }
+    let below = if float.lt(left, SPAN * 2.0) {
+        left
+    } else {
+        SPAN
+    }
+    Cut(
+        top: float.narrow(start - base),
+        bottom: float.narrow(below),
+        before: float.narrow(base),
+        after: float.narrow(left - below),
+        scroll_y: float.narrow(y - base),
+    )
+}
+
+// What a list knows of the scroll view that shows it.
+pub type Grip {
+    // The scroll view last read, and how far it had been scrolled in all by then.
+    port: ui_core.root.ActionTarget,
+    moved: f64,
+    // The list was sent somewhere since.
+    sought: bool,
+}
+
+pub fn no_grip() -> Grip noalloc {
+    Grip(
+        port: ui_core.root.ActionTarget(
+            node: ui_core.arena.NONE_NODE,
+            incarnation: 0u32,
+            revision: 0u64,
+        ),
+        moved: 0.0,
+        sought: false,
+    )
+}
+
+// How far the user has scrolled the scroll view `sid` since it was last read.
+pub fn motion[Msg](g: Grip, rr: ui_core.root.RenderRoot[Msg], sid: u32) -> f64 noalloc {
+    if sid == ui_core.arena.NONE_NODE {
+        return 0.0
+    }
+    let now = ui_core.root.target_of(rr, sid)
+    if g.port.node != now.node || g.port.incarnation != now.incarnation {
+        return 0.0
+    }
+    rr.tree.scrolls[int.widen(sid)].moved_y - g.moved
+}
+
+// Where in the whole list the scroll view `sid` stands on screen.
+pub fn shown_at[Msg](rr: ui_core.root.RenderRoot[Msg], sid: u32) -> f64 noalloc {
+    let idx: u64 = int.widen(sid)
+    float.widen(rr.tree.styles[idx].span_before) + float.widen(rr.tree.scrolls[idx].offset_y)
+}
+
+// Takes in what the user scrolled since the last time: how far a list that is at `y` goes on
+// from there. Movement from before the list was sent to `y` is dropped, for where it was sent
+// is where it goes.
+pub fn take_motion[Msg](
+    mut g: Grip,
+    rr: ui_core.root.RenderRoot[Msg],
+    sid: u32,
+    y: f64,
+) -> f64 noalloc {
+    let by = motion(g, rr, sid)
+    g.port = ui_core.root.target_of(rr, sid)
+    g.moved = rr.tree.scrolls[int.widen(sid)].moved_y
+    // A view that showed `y` stands where the movement took it from there.
+    if replace(mut g.sought, false) && float.gt(float.abs(shown_at(rr, sid) - y - by), 0.02) {
+        0.0
+    } else {
+        by
+    }
+}
+
+// `v` between 0 and `hi`.
+pub fn within(v: f64, hi: f64) -> f64 noalloc {
+    if !float.gt(v, 0.0) || !float.gt(hi, 0.0) {
+        0.0
+    } else if float.gt(v, hi) {
+        hi
+    } else {
+        v
+    }
+}
+
+// Empty space `h` high in the list with `key`.
+pub fn spacer[Msg](name: String, key: u64, h: f32) -> ui_core.vnode.Element[Msg] {
+    let none: List[ui_core.vnode.Element[Msg]] = list.new()
+    ui_core.vnode.keyed_box(ui_core.vnode.key_indexed(name, key), [H(h)], take none)
+}

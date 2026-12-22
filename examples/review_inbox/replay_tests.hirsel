@@ -37,7 +37,7 @@ fn agrees_with_fresh(mut l: replay.Lane, at: f64) {
 fn moved_alike(a: replay.Lane, b: replay.Lane, name: String, at: f64) {
     let ya = ui_widgets.vrows.scroll_y(a.st.rows)
     let yb = ui_widgets.vrows.scroll_y(b.st.rows)
-    if float.gt(float.abs(ya - yb), 0.01f32) {
+    if float.gt(float.abs(ya - yb), 0.01) {
         fail("\(name) at \(at): scrolled to \(ya) and \(yb)")
     }
 }
@@ -100,15 +100,21 @@ fn compared() -> List[u64] {
     ]
 }
 
-fn workload(count: u64) {
-    let cues = replay.script()
-    let full = compared()
+// `count` reviews under `cues`, at every rate until `ends`, with the frames in `full` compared
+// in full.
+fn workload(
+    count: u64,
+    cues: List[replay.Cue],
+    ends: f64,
+    full: List[u64],
+    happened: List[inbox.Effect],
+) {
     let mut slow = lane(count)
     let mut fast = lane(count)
     let mut late = lane(count)
     let mut n: u64 = 0
     let mut at: f64 = 0.0
-    while float.lt(at, replay.ENDS) {
+    while float.lt(at, ends) {
         let ticks: f64 = float.from_int(n)
         at = ticks / 60.0
         if n > 0 {
@@ -139,21 +145,90 @@ fn workload(count: u64) {
     no_faults(slow, "60 Hz")
     no_faults(fast, "120 Hz")
     no_faults(late, "late frame")
-    let happened: List[
-        inbox.Effect,
-    ] = [
-        Approved(id: replay.ARRIVED + 1, revision: 1),
-        Approved(id: 1, revision: 3),
-        Replied(id: 2, text: "日本語!"),
-    ]
     for l in [slow, fast, late] {
         assert(l.cue == list.len(cues))
         assert(l.st.effects == happened)
     }
 }
 
+fn whole_script(count: u64) {
+    workload(
+        count,
+        replay.script(),
+        replay.ENDS,
+        compared(),
+        [
+            Approved(id: replay.ARRIVED + 1, revision: 1),
+            Approved(id: 1, revision: 3),
+            Replied(id: 2, text: "日本語!"),
+        ],
+    )
+}
+
 @test
 fn the_inbox_of_a_thousand_is_the_same_at_every_frame_rate() -> Result[(), ()] {
-    workload(1000)
+    whole_script(1000)
+    Ok(())
+}
+
+@test
+fn the_inbox_of_a_hundred_thousand_is_the_same_at_every_frame_rate() -> Result[(), ()] {
+    whole_script(100000)
+    Ok(())
+}
+
+// The review in the middle of the window, and where its row begins on screen.
+fn middle(l: replay.Lane) -> (u64, f32) {
+    let mut at = ui_core.root.node_at(l.sess.root, ui_core.geom.pt(8.0, 360.0))
+    let win = ui_widgets.vrows.built(ui_widgets.vrows.window(l.st.rows))
+    while at != ui_core.arena.NONE_NODE {
+        let key = l.sess.root.tree.links[int.widen(at)].key
+        for i in win {
+            let id = ui_widgets.vrows.row_id(l.st.rows, i)
+            if key == ui_widgets.vrows.row_key(inbox.list_key(), id) {
+                return match ui_core.root.rect_of_key(l.sess.root, key) {
+                    Some(r) => (l.st.names[i], r.y),
+                    None => fail("a row without a place"),
+                }
+            }
+        }
+        at = l.sess.root.tree.links[int.widen(at)].parent
+    }
+    fail("no row in the middle")
+}
+
+@test
+fn rows_far_down_the_inbox_stay_while_others_come_and_go_above() -> Result[(), ()] {
+    let count: u64 = 100000
+    let cues = replay.far_script()
+    workload(
+        count,
+        cues,
+        replay.FAR_ENDS,
+        [6, 61, 66, 92, 98, 104, 110, 130, 137, 154, 170, 185, 195, 213, 260, 302, 315, 326, 350],
+        [],
+    )
+    // The changes that come while nothing moves leave every row where it is, although the
+    // rows above them add up to another height.
+    let mut l = lane(count)
+    let mut held: Option[(u64, f32)] = None
+    for n in 0u64 .. 118 {
+        let ticks: f64 = float.from_int(n)
+        let _ = replay.frame(mut l, cues, ticks / 60.0)
+        if n < 88 {
+            continue
+        }
+        let port = ui_core.root.node_of_key(l.sess.root, inbox.list_key())
+        assert(float.gt(l.sess.root.tree.styles[int.widen(port)].span_before, 4000000.0))
+        let now = middle(l)
+        assert(now.0 > 40000 && now.0 < 60000)
+        if let Some(was) = held {
+            assert(now.0 == was.0)
+            assert(float.eq(now.1, was.1))
+        }
+        held = Some(now)
+    }
+    // All four are in.
+    assert(l.st.feed.next == 5)
     Ok(())
 }

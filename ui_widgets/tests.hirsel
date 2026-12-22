@@ -31,12 +31,14 @@ fn sample_row(i: u64) -> ui_core.vnode.Element[WidgetMsg] {
 
 @test
 fn virtual_list_ten_thousand_rows_allocates_only_visible_window() -> Result[(), ()] {
-    let vr0 = vlist.visible_range(10000, 28.0, 280.0, 0.0, 2)
+    let mut l = vlist.list_new(10000, 28.0, 280.0, 2)
+    let vr0 = vlist.window(l)
     // Ten rows show, two more are built at least, and a page of two at most besides.
     assert(vr0.start == 0 && vr0.end >= 12 && vr0.end <= 16)
-    assert(float.lt(float.abs(vr0.total_height - 280000.0), 1.0f32))
+    assert(float.eq(vlist.total_height(l), 280000.0))
 
-    let vr_mid = vlist.visible_range(10000, 28.0, 280.0, 140000.0, 2)
+    vlist.scrolled_to(mut l, 140000.0)
+    let vr_mid = vlist.window(l)
     assert(vr_mid.start <= 4998 && vr_mid.start >= 4996)
     assert(vr_mid.end >= 5012 && vr_mid.end <= 5016)
 
@@ -47,11 +49,7 @@ fn virtual_list_ten_thousand_rows_allocates_only_visible_window() -> Result[(), 
     let v = vlist.virtual_list(
         ui_core.vnode.key_str("big_list"),
         [W(320.0), H(280.0)],
-        10000u64,
-        28.0f32,
-        280.0f32,
-        140000.0f32,
-        2u64,
+        l,
         "Rows",
         sample_row,
     )
@@ -884,6 +882,17 @@ fn close(a: f32, b: f32) -> bool {
     float.lt(float.abs(a - b), 0.01f32)
 }
 
+fn close64(a: f64, b: f64) -> bool {
+    float.lt(float.abs(a - b), 0.01)
+}
+
+fn some_close64(got: Option[f64], want: f64) -> bool {
+    match got {
+        Some(v) => close64(v, want),
+        None => false,
+    }
+}
+
 fn some_close(got: Option[f32], want: f32) -> bool {
     match got {
         Some(v) => close(v, want),
@@ -904,10 +913,10 @@ fn scrollbar_thumb_follows_the_offset_and_back() -> Result[(), ()] {
     let at = scrollbar.scroll_pos(200.0, 1000.0, 400.0)
     let t = scrollbar.thumb(at, 200.0, scrollbar.MIN_THUMB)
     assert(close(t.len, 40.0) && close(t.top, 80.0))
-    assert(close(scrollbar.offset_at(at, 200.0, t.top, scrollbar.MIN_THUMB), 400.0))
+    assert(close64(scrollbar.offset_at(at, 200.0, t.top, scrollbar.MIN_THUMB), 400.0))
     // Past either end clamps.
-    assert(close(scrollbar.offset_at(at, 200.0, -30.0, scrollbar.MIN_THUMB), 0.0))
-    assert(close(scrollbar.offset_at(at, 200.0, 500.0, scrollbar.MIN_THUMB), 800.0))
+    assert(close64(scrollbar.offset_at(at, 200.0, -30.0, scrollbar.MIN_THUMB), 0.0))
+    assert(close64(scrollbar.offset_at(at, 200.0, 500.0, scrollbar.MIN_THUMB), 800.0))
     // A long document keeps a thumb that can be caught, and it still reaches the end.
     let long = scrollbar.scroll_pos(200.0, 100000.0, 99800.0)
     let lt = scrollbar.thumb(long, 200.0, scrollbar.MIN_THUMB)
@@ -975,33 +984,33 @@ fn scrollbar_thumb_drags_from_its_grab_and_the_track_pages() -> Result[(), ()] {
     let mut at = scrollbar.scroll_pos(200.0, 1000.0, 400.0)
     let mut bar = scrollbar.bar_new(true, 0.0)
     // Caught 10 below its top, it does not move; dragged 20 down, it scrolls a share of 800 over 160.
-    assert(some_close(scrollbar.dragged(mut bar, at, 200.0, 90.0, false, 0.0), 400.0))
+    assert(some_close64(scrollbar.dragged(mut bar, at, 200.0, 90.0, false, 0.0), 400.0))
     assert(scrollbar.pressed(bar) && scrollbar.widened(bar))
-    assert(some_close(scrollbar.dragged(mut bar, at, 200.0, 110.0, false, 0.1), 500.0))
+    assert(some_close64(scrollbar.dragged(mut bar, at, 200.0, 110.0, false, 0.1), 500.0))
     scrollbar.released(mut bar)
     assert(!scrollbar.pressed(bar))
 
     // A press below the thumb pages toward it at once, 90% of the viewport.
-    assert(some_close(scrollbar.dragged(mut bar, at, 200.0, 190.0, false, 1.0), 580.0))
+    assert(some_close64(scrollbar.dragged(mut bar, at, 200.0, 190.0, false, 1.0), 580.0))
     at = scrollbar.scroll_pos(200.0, 1000.0, 580.0)
     // Moving the pointer does not scroll, and nothing repeats before the delay.
-    assert(is_none_f32(scrollbar.dragged(mut bar, at, 200.0, 190.0, false, 1.1)))
-    assert(is_none_f32(scrollbar.page_tick(mut bar, at, 200.0, 1.2)))
+    assert(option.is_none(scrollbar.dragged(mut bar, at, 200.0, 190.0, false, 1.1)))
+    assert(option.is_none(scrollbar.page_tick(mut bar, at, 200.0, 1.2)))
     assert(scrollbar.animating(bar, 1.2))
-    assert(some_close(scrollbar.page_tick(mut bar, at, 200.0, 1.31), 760.0))
+    assert(some_close64(scrollbar.page_tick(mut bar, at, 200.0, 1.31), 760.0))
     at = scrollbar.scroll_pos(200.0, 1000.0, 760.0)
     // The thumb (152..192) is now under the pointer: paging stops while the press is held.
-    assert(is_none_f32(scrollbar.page_tick(mut bar, at, 200.0, 1.38)))
+    assert(option.is_none(scrollbar.page_tick(mut bar, at, 200.0, 1.38)))
     // The pointer moves further down, past the thumb: it pages again, PAGE_EVERY later.
-    assert(is_none_f32(scrollbar.dragged(mut bar, at, 200.0, 198.0, false, 1.4)))
-    assert(is_none_f32(scrollbar.page_tick(mut bar, at, 200.0, 1.41)))
-    assert(some_close(scrollbar.page_tick(mut bar, at, 200.0, 1.45), 800.0))
+    assert(option.is_none(scrollbar.dragged(mut bar, at, 200.0, 198.0, false, 1.4)))
+    assert(option.is_none(scrollbar.page_tick(mut bar, at, 200.0, 1.41)))
+    assert(some_close64(scrollbar.page_tick(mut bar, at, 200.0, 1.45), 800.0))
     scrollbar.released(mut bar)
     assert(!scrollbar.animating(bar, 1.5))
 
     // With the jump modifier a track press centres the thumb on the spot.
     at = scrollbar.scroll_pos(200.0, 1000.0, 0.0)
-    assert(some_close(scrollbar.dragged(mut bar, at, 200.0, 100.0, true, 2.0), 400.0))
+    assert(some_close64(scrollbar.dragged(mut bar, at, 200.0, 100.0, true, 2.0), 400.0))
     Ok(())
 }
 
