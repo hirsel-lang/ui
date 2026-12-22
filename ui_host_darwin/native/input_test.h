@@ -60,13 +60,13 @@ static void feed(Fixture *f, InputFixture *input) {
 static void accessibleEditing(void) {
     Fixture f = {0};
     NSWindow *window = create(&f, @"Accessible editor", 0);
-    uint32_t nodes[40] = {[0] = 1, [11] = 1, [20] = 2, [21] = 4, [22] = 1, [38] = 1, [39] = 5};
+    uint32_t nodes[46] = {[0] = 1, [11] = 1, [23] = 2, [24] = 4, [25] = 1, [41] = 1, [42] = 5};
     float frame[] = {7, 9, 180, 28};
-    memcpy(nodes + 23, frame, sizeof frame);
+    memcpy(nodes + 26, frame, sizeof frame);
     NSString *value = @"a😀café";
     NSData *encoded = utf8(value);
-    nodes[30] = (uint32_t)encoded.length;
-    assert(hdarw_sync_a11y(f.host, 1, 2, 0x30000000aull, nodes, 40, encoded.bytes, encoded.length) == 1);
+    nodes[33] = (uint32_t)encoded.length;
+    assert(hdarw_sync_a11y(f.host, 1, 2, 0x30000000aull, nodes, 46, encoded.bytes, encoded.length) == 1);
     id<NSAccessibility> field = window.contentView.accessibilityChildren.firstObject;
     SEL change = @selector(setAccessibilityValue:);
     SEL select = @selector(setAccessibilitySelectedTextRange:);
@@ -94,12 +94,12 @@ static void accessibleEditing(void) {
     drain(&f);
     r = record(&f, 35);
     assert(r && r[2] == 3 && [payload(&f, r) isEqual:utf8(@"new text")]);
-    nodes[22] |= 1u << 13;
-    assert(hdarw_sync_a11y(f.host, 1, 2, 11, nodes, 40, encoded.bytes, encoded.length) == 1);
+    nodes[25] |= 1u << 13;
+    assert(hdarw_sync_a11y(f.host, 1, 2, 11, nodes, 46, encoded.bytes, encoded.length) == 1);
     assert(![field isAccessibilitySelectorAllowed:change] && [field isAccessibilitySelectorAllowed:select]);
     [field setAccessibilityValue:@"read only"];
-    nodes[22] = 0;
-    assert(hdarw_sync_a11y(f.host, 1, 0, 12, nodes, 40, encoded.bytes, encoded.length) == 1);
+    nodes[25] = 0;
+    assert(hdarw_sync_a11y(f.host, 1, 0, 12, nodes, 46, encoded.bytes, encoded.length) == 1);
     assert(![field isAccessibilitySelectorAllowed:select]);
     [field setAccessibilitySelectedText:@"unfocused"];
     drain(&f);
@@ -268,14 +268,14 @@ static void gesturesAndKeys(void) {
     assert(hdarw_plugin_focus(f.host, 41));
     assert(hdarw_focused_plugin(f.host) == 41);
     // Querying an accessibility action must leave the field editor alone.
-    // Performing the click transfers subsequent keys back to the surface.
+    // A press on a button does too: only a text field takes the keyboard.
     id<NSAccessibility> button = accessibleElement(&f, w, 2, 1u << 17);
     assert([button isAccessibilitySelectorAllowed:@selector(accessibilityPerformPress)]);
     assert(hdarw_focused_plugin(f.host) == 41);
     assert([button accessibilityPerformPress]);
-    assert(hdarw_focused_plugin(f.host) == 0 && w.firstResponder == w.contentView);
+    assert(hdarw_focused_plugin(f.host) == 41);
     drain(&f);
-    assert(record(&f, 2) && record(&f, 3));
+    assert(record(&f, 34));
     assert(hdarw_plugin_focus(f.host, 41));
     event.keyCode = 48;
     event.characters = event.charactersIgnoringModifiers = @"\t";

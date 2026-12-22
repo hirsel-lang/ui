@@ -495,6 +495,7 @@ static uint64_t grown(uint64_t capacity, uint64_t count) {
 
 // An empty store still has a buffer, because fs_main always binds both.
 static BOOL set_words(DarwinGpuState *st, WordStore *store, const uint32_t *words, uint64_t count, BOOL replaced) {
+    if (!words && count) return 0;
     uint64_t from = replaced || count < store->held ? 0u : store->held;
     if (!store->buf || count > store->capacity || (from == 0u && store->held)) {
         uint64_t capacity = !store->buf ? (count > 4096u ? count : 4096u)

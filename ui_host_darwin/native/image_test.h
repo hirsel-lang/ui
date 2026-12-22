@@ -79,23 +79,22 @@ static void imageTests(void) {
     // Check an update that cannot fit. It should leave the last frame
     // intact, including the image's non-zero atlas offset.
     void *renderer = hdarg_create(0, 12, 20, NULL, 0);
-    assert(renderer && !hdarg_upload_images(renderer, pixels, 241));
-    assert(hdarg_upload_images(renderer, NULL, 1) < 0);
-    assert(hdarg_upload_images(renderer, pixels, UINT64_MAX) < 0);
-    assert(hdarg_upload_outlines(renderer, pixels, UINT64_MAX, 1) < 0);
+    assert(renderer && !hdarg_upload_images(renderer, pixels, 241, 0));
+    assert(hdarg_upload_images(renderer, NULL, 1, 0) < 0);
+    assert(hdarg_upload_images(renderer, pixels, UINT64_MAX, 0) < 0);
+    assert(hdarg_upload_outlines(renderer, pixels, UINT64_MAX) < 0);
     union { uint32_t words[32]; float f[32]; } instance = {0};
     instance.f[2] = instance.f[26] = 12;
     instance.f[3] = instance.f[27] = 20;
     instance.f[8] = instance.f[9] = instance.f[10] = instance.f[11] = 1;
     instance.words[17] = 7; // KIND_IMAGE
-    instance.words[19] = 1;
     instance.f[22] = instance.f[23] = 1;
     instance.words[28] = 1;
     instance.words[29] = (20 << 16) | 12;
     uint8_t rgba[12 * 20 * 4];
     assert(!hdarg_render_offscreen(renderer, instance.words, 32, 12, 20, 1, 0xff, rgba, sizeof(rgba)));
     assert(rgba[(12 * 3 + 6) * 4] > 240 && rgba[(12 * 16 + 6) * 4 + 2] > 240);
-    assert(!hdarg_upload_images(renderer, NULL, 0));
+    assert(!hdarg_upload_images(renderer, NULL, 0, 0));
 
     // The same opaque underline covers different fractions of a pixel
     // on a normal and a Retina display. Check both edges over black.
@@ -105,7 +104,6 @@ static void imageTests(void) {
     instance.f[2] = 10;
     instance.f[3] = 1.25f;
     instance.f[8] = instance.f[11] = 1;
-    instance.words[19] = 1;
     instance.f[26] = 12;
     instance.f[27] = 20;
     instance.words[30] = 1; // FLAG_OPAQUE

@@ -7,7 +7,7 @@ static const uint32_t redPixel = 0xff0000ff, bluePixel = 0xffff0000;
 static void *posterRenderer(Fixture *f) {
     void *gpu = hdarg_create(f->meta[0], 360, 240, NULL, 0);
     uint32_t atlas[10] = {0, green, white};
-    assert(gpu && !hdarg_upload_images(gpu, atlas, 10));
+    assert(gpu && !hdarg_upload_images(gpu, atlas, 10, 0));
     return gpu;
 }
 
@@ -20,7 +20,6 @@ static uint32_t samplePosters(void *gpu, uint32_t expectedSecond) {
         f[2] = f[3] = 12;
         f[8] = f[9] = f[10] = f[11] = 1;
         u[17] = 7; // KIND_IMAGE
-        u[19] = i + 1;
         f[22] = f[23] = 1;
         f[26] = 24;
         f[27] = 12;

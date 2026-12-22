@@ -7,6 +7,10 @@
 #include <string.h>
 #include <time.h>
 #include <stdatomic.h>
+#ifdef __APPLE__
+#include <libproc.h>
+#include <unistd.h>
+#endif
 #include <sys/resource.h>
 
 #define TRACE_SLOTS 640u
@@ -91,12 +95,14 @@ static FrameTrace *trace_new(uint64_t uploaded, uint64_t run) {
 }
 
 static uint64_t trace_peak_kib(void) {
-    struct rusage used;
-    if (getrusage(RUSAGE_SELF, &used)) return 0;
 #ifdef __APPLE__
-    return (uint64_t)used.ru_maxrss / 1024u;
+    // A foreign archive may not import getrusage on macOS.
+    struct rusage_info_v4 used;
+    if (proc_pid_rusage(getpid(), RUSAGE_INFO_V4, (rusage_info_t *)&used)) return 0;
+    return used.ri_lifetime_max_phys_footprint / 1024u;
 #else
-    return (uint64_t)used.ru_maxrss;
+    struct rusage used;
+    return getrusage(RUSAGE_SELF, &used) ? 0 : (uint64_t)used.ru_maxrss;
 #endif
 }
 
@@ -264,7 +270,7 @@ static int trace_stamp(unsigned j) {
 }
 
 // Enough bytes for any capture: a comma or bracket and at most 20 digits for every number.
-static uint64_t trace_size(FrameTrace *t) {
+static inline uint64_t trace_size(FrameTrace *t) {
     return t ? 256u + t->capacity * (TRACE_FIELDS * 21u + 2u) : 0u;
 }
 

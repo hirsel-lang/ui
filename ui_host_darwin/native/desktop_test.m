@@ -618,10 +618,11 @@ static bool begin(Fixture *f, uint32_t req, NSData *wire) {
 
 static id<NSAccessibility> accessibleElement(Fixture *f, NSWindow *window, uint32_t role, uint32_t flags) {
     // Both windows intentionally use the same local node id.
-    uint32_t nodes[40] = {[0] = 1, [11] = 1, [20] = 2, [21] = role, [22] = flags, [28] = 5};
+    uint32_t nodes[46] = {[0] = 1, [11] = 1, [23] = 2, [24] = role, [25] = flags, [31] = 5,
+                          [43] = 7, [44] = 10, [45] = 3};
     float frame[] = {7, 9, 40, 26};
-    memcpy(nodes + 23, frame, sizeof frame);
-    assert(hdarw_sync_a11y(f->host, 1, 0, 0x30000000aull, nodes, 40, (const uint8_t *)"Print", 5) == 1);
+    memcpy(nodes + 26, frame, sizeof frame);
+    assert(hdarw_sync_a11y(f->host, 1, 0, 0x30000000aull, nodes, 46, (const uint8_t *)"Print", 5) == 1);
     return window.contentView.accessibilityChildren.firstObject;
 }
 
@@ -645,15 +646,18 @@ static void dialogs(Fixture *a, NSWindow *wa, Fixture *b, NSWindow *wb) {
     assert([button isAccessibilitySelectorAllowed:press]);
     assert(button == disabled && button != other && [button accessibilityPerformPress]);
     drain(a); drain(b);
-    assert(record(a, 2) && record(a, 3) && !record(b, 2));
-    assert(scalar(record(a, 2)[1]) == 27 && scalar(record(a, 2)[2]) == 22);
+    // The action names the control and the version of it that was pressed.
+    uint32_t *action = record(a, 34);
+    assert(action && action[1] == 2 && action[2] == 7 && action[3] == 10 && action[4] == 3 && action[5] == 0);
+    assert(!record(b, 34) && !record(a, 2));
     SEL increment = @selector(accessibilityPerformIncrement);
     SEL decrement = @selector(accessibilityPerformDecrement);
     assert(![button isAccessibilitySelectorAllowed:increment] && ![button accessibilityPerformShowMenu]);
     id<NSAccessibility> popup = accessibleElement(a, wa, 15, clickable | (1u << 11));
     assert([popup accessibilityPerformShowMenu]);
     drain(a);
-    assert(record(a, 2) && record(a, 3));
+    action = record(a, 34);
+    assert(action && action[1] == 2 && action[5] == 0);
     uint32_t range = (1u << 15) | (1u << 18) | (1u << 19);
     id<NSAccessibility> slider = accessibleElement(a, wa, 12, range);
     assert([slider isAccessibilitySelectorAllowed:increment] && [slider isAccessibilitySelectorAllowed:decrement]);
@@ -661,8 +665,8 @@ static void dialogs(Fixture *a, NSWindow *wa, Fixture *b, NSWindow *wb) {
     assert([slider accessibilityPerformIncrement] && [slider accessibilityPerformDecrement]);
     drain(a); drain(b);
     uint32_t *step = record(a, 34);
-    assert(step && step[1] == 2 && step[2] == 1 && step[3] == 10 && step[4] == 3 && !record(b, 34));
-    assert(step[Words] == 34 && step[Words + 2] == 2 && !record(a, 2));
+    assert(step && step[1] == 2 && step[5] == 1 && !record(b, 34));
+    assert(step[Words] == 34 && step[Words + 5] == 2 && !record(a, 2));
     slider = accessibleElement(a, wa, 12, range | (1u << 13));
     assert(![slider isAccessibilitySelectorAllowed:decrement] && ![slider accessibilityPerformIncrement]);
     button = accessibleElement(a, wa, 2, clickable);

@@ -192,7 +192,7 @@ accept v4 files with 36 columns, v3 with 33, v2 with 32 and v1 with the first 15
 | 37–38 | View calls and glyphs shaped in this turn |
 | 39 | Bytes of instances, outlines and images written for the GPU since the frame before |
 | 40 | Polls that returned since the frame before, including this one |
-| 41 | Peak resident memory of the process in KiB |
+| 41 | Peak memory of the process in KiB (resident memory on Linux, physical footprint on macOS, the memory the page counts on the web) |
 
 ## What Linux can and cannot time
 
