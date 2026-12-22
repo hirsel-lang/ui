@@ -92,13 +92,13 @@ Measured with `hirsel build --release -o out/bench examples/bench && ./out/bench
 
 ## Commands
 
-Every package here needs Hirsel 0.6.0, whose toolchain is written in Hirsel and which has no release yet. Hirsel 0.5.2-pre refuses them. Until 0.6.0 is out, use the compiler seed CI pins, [bootstrap-680eae57](https://github.com/hirsel-lang/hirsel/releases/tag/bootstrap-680eae57). Unpack it, put its directory first on `PATH` and export `HIRSEL="$(command -v hirsel)"` for the build scripts. What was seen to work with it, on 2026-12-22:
+Every package here needs Hirsel 0.6.0, whose toolchain is written in Hirsel and which has no release yet. Hirsel 0.5.2-pre refuses them. Until 0.6.0 is out, use the compiler seed CI pins, [bootstrap-3a13db20](https://github.com/hirsel-lang/hirsel/releases/tag/bootstrap-3a13db20). Unpack it, put its directory first on `PATH` and export `HIRSEL="$(command -v hirsel)"` for the build scripts. What was seen to work with it, on 2026-12-22:
 
 | Target | State |
 | --- | --- |
-| Linux x86-64 | Checks, tests, the native archives and release builds work. Programs that open a window or use the GPU build but crash at start, because this seed does not link the system libraries they declare. Compiler commit `a34a392ba6` does. Do not take a compiler between `181907e1` and `1436916213`: it stops with `Bounds` on any program with a native module. |
+| Linux x86-64 | Checks, the native archives, release builds, windows and the GPU work. All tests pass but one, `the_hub_orders_operations_and_tells_every_viewer` in `examples/card_field_store`, where the test runner stops at a timed receive on the real clock. The program itself works. Earlier seeds do not link the system libraries a program declares, so a program with a window crashes at start, and they keep a core busy while a window is idle. |
 | Web | No 0.6.0 compiler builds for `wasm32` yet, so the `build.sh` scripts of the web examples stop there and leave the last `dist/` in place. |
-| macOS | Not tried. There is a seed for Apple Silicon, but [Pyra](docs/macos-apps.md) still expects the 0.5.2 link recipe, which the seed does not have. |
+| macOS | Not tried on a Mac. The Apple Silicon seed has no link recipe, which [Pyra](docs/macos-apps.md) needs, and `hirsel build` accepts neither of the ways Pyra could name its installed Exec policy: `Exec` takes only a relative path and `InstalledExec` is refused. |
 
 Run a package's deterministic tests (cached on repeat runs). A `--workspace` run stops at the first package without an archive for your system, so CI goes through the packages one at a time:
 
