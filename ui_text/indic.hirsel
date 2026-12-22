@@ -1,0 +1,1088 @@
+// Finds the syllables of the nine Indic scripts and puts their letters in the order they are
+// drawn, before and after the font forms its conjuncts.
+//
+// The categories, the syllable grammar and every reordering rule are HarfBuzz 8.3.0's
+// (HarfBuzz-LICENSE.txt), and with them the choices it makes where the script specifications
+// are silent.
+
+pub const RPHF: u32 = 0x200
+
+pub const PREF: u32 = 0x400
+
+pub const BLWF: u32 = 0x800
+
+pub const ABVF: u32 = 0x1000
+
+pub const HALF: u32 = 0x2000
+
+pub const PSTF: u32 = 0x4000
+
+pub const INIT: u32 = 0x8000
+
+const CONSONANT: u32 = 1
+
+const VOWEL: u32 = 2
+
+const NUKTA: u32 = 3
+
+const HALANT: u32 = 4
+
+const ZWNJ: u32 = 5
+
+const ZWJ: u32 = 6
+
+const MATRA: u32 = 7
+
+const MODIFIER: u32 = 8
+
+const VEDIC: u32 = 9
+
+const PLACEHOLDER: u32 = 10
+
+const DOTTED_CIRCLE: u32 = 11
+
+const REGISTER: u32 = 12
+
+const MATRA_POST: u32 = 13
+
+const REPHA: u32 = 14
+
+const RA: u32 = 15
+
+const MEDIAL: u32 = 16
+
+const SYMBOL: u32 = 17
+
+const STACKER: u32 = 18
+
+const AT_START: u32 = 0
+
+const AT_REPH: u32 = 1
+
+const AT_PRE_MATRA: u32 = 2
+
+const AT_PRE_CONSONANT: u32 = 3
+
+const AT_BASE: u32 = 4
+
+const AT_AFTER_MAIN: u32 = 5
+
+const AT_BEFORE_SUB: u32 = 7
+
+const AT_BELOW: u32 = 8
+
+const AT_AFTER_SUB: u32 = 9
+
+const AT_BEFORE_POST: u32 = 10
+
+const AT_POST: u32 = 11
+
+const AT_AFTER_POST: u32 = 12
+
+const AT_MODIFIER: u32 = 13
+
+const AT_END: u32 = 14
+
+const CONSONANTS: u32 = 0x58C06
+
+const JOINERS: u32 = 0x60
+
+const MATRAS: u32 = 0x2080
+
+type Syllable: key = Consonant | Vowel | Standalone | Symbol | Broken | Other
+
+type Reph: key = Implicit | Explicit | Written
+
+// What a font and a script say about their syllables.
+pub type Setup {
+    script: u32,
+    old: bool,
+    virama: u32,
+    reph: Reph,
+    reph_at: u32,
+    below_before_base: bool,
+    rphf: List[u64],
+    pref: List[u64],
+    blwf: List[u64],
+    pstf: List[u64],
+    vatu: List[u64],
+}
+
+pub fn virama_of(script: u32) -> u32 noalloc {
+    0x94D + (script - shapedata.SC_DEVANAGARI) * 0x80
+}
+
+fn lookups_of(d: Bytes, t: otl.Table, script: u64, tag: u32) -> List[u64] {
+    let mut steps: List[otl.Step] = list.new()
+    if let Some(index) = otl.feature_index(d, t, script, tag) {
+        let step = otl.Step(lookup: 0, mask: 1, zwj: false, zwnj: false, syllables: true)
+        otl.add_feature(d, t, index, step, mut steps, 0)
+    }
+    let mut out: List[u64] = list.new()
+    for i in 0 .. list.len(steps) {
+        list.push(mut out, steps[i].lookup)
+    }
+    out
+}
+
+pub fn setup_new(d: Bytes, t: otl.Table, table: u64, script: u32, old: bool, virama: u32) -> Setup {
+    let places: Inline[
+        u32,
+        9,
+    ] = [
+        AT_BEFORE_POST,
+        AT_AFTER_SUB,
+        AT_BEFORE_SUB,
+        AT_BEFORE_POST,
+        AT_AFTER_MAIN,
+        AT_AFTER_POST,
+        AT_AFTER_POST,
+        AT_AFTER_POST,
+        AT_AFTER_MAIN,
+    ]
+    let reph = if script == shapedata.SC_TELUGU {
+        Explicit
+    } else if script == shapedata.SC_MALAYALAM {
+        Written
+    } else {
+        Implicit
+    }
+    Setup(
+        script: script,
+        old: old,
+        virama: virama,
+        reph: reph,
+        reph_at: places[int.widen(script - shapedata.SC_DEVANAGARI)],
+        below_before_base: script != shapedata.SC_TELUGU && script != shapedata.SC_KANNADA,
+        rphf: lookups_of(d, t, table, 0x72706866),
+        pref: lookups_of(d, t, table, 0x70726566),
+        blwf: lookups_of(d, t, table, 0x626C7766),
+        pstf: lookups_of(d, t, table, 0x70737466),
+        vatu: lookups_of(d, t, table, 0x76617475),
+    )
+}
+
+// Whether two scalars together look like another vowel, which the script spells differently.
+fn looks_like_another(a: u32, b: u32) -> bool noalloc {
+    match a {
+        0x905 => b == 0x93A
+            || b == 0x93B
+            || b == 0x93E
+            || b == 0x945
+            || b == 0x946
+            || b >= 0x949 && b <= 0x94C
+            || b == 0x94F
+            || b == 0x956
+            || b == 0x957,
+        0x906 => b == 0x93A || b >= 0x945 && b <= 0x948,
+        0x909 => b == 0x941,
+        0x90F => b >= 0x945 && b <= 0x947,
+        0x985 => b == 0x9BE,
+        0x98B => b == 0x9C3,
+        0x98C => b == 0x9E2,
+        0xA05 => b == 0xA3E || b == 0xA48 || b == 0xA4C,
+        0xA72 => b == 0xA3F || b == 0xA40 || b == 0xA47,
+        0xA73 => b == 0xA41 || b == 0xA42 || b == 0xA4B,
+        0xA85 => b == 0xABE || b == 0xAC5 || b >= 0xAC7 && b <= 0xAC9 || b == 0xACB || b == 0xACC,
+        0xAC5 => b == 0xABE,
+        0xB05 => b == 0xB3E,
+        0xB0F => b == 0xB57,
+        0xB13 => b == 0xB57,
+        0xB85 => b == 0xBC2,
+        0xC12 => b == 0xC4C || b == 0xC55,
+        0xC3F => b == 0xC55,
+        0xC46 => b == 0xC55,
+        0xC4A => b == 0xC55,
+        0xC89 => b == 0xCBE,
+        0xC8B => b == 0xCBE,
+        0xC92 => b == 0xCCC,
+        0xD07 => b == 0xD57,
+        0xD09 => b == 0xD57,
+        0xD0E => b == 0xD46,
+        0xD12 => b == 0xD3E || b == 0xD57,
+        _ => false,
+    }
+}
+
+fn circle(like: otl.Info) -> otl.Info noalloc {
+    let mut g = otl.info_new(0x25CC, like.byte, like.mask, like.tie)
+    g.syllable = like.syllable
+    g.cat = DOTTED_CIRCLE
+    g.pos = AT_END
+    g
+}
+
+// Puts a dotted circle between a vowel and a sign that would make it pass for another one.
+pub fn part_vowels(mut b: otl.Buffer) {
+    let n = list.len(b.info)
+    otl.rewind(mut b)
+    while b.idx + 1 < n {
+        let a = b.info[b.idx].cp
+        let next = b.info[b.idx + 1].cp
+        let mut apart = looks_like_another(a, next)
+        if a == 0x930 && next == 0x94D && b.idx + 2 < n && b.info[b.idx + 2].cp == 0x907 {
+            otl.next(mut b)
+            apart = true
+        }
+        otl.next(mut b)
+        if apart {
+            let own = circle(b.info[b.idx])
+            otl.insert(mut b, own)
+        }
+    }
+    otl.finish(mut b)
+}
+
+pub fn classify(mut b: otl.Buffer) noalloc {
+    for i in 0 .. list.len(b.info) {
+        let both = shapedata.indic(b.info[i].cp)
+        b.info[i].cat = both & 31
+        b.info[i].pos = both >> 5
+    }
+}
+
+fn cat_at(info: List[otl.Info], i: u64) -> u32 noalloc {
+    if i < list.len(info) {
+        info[i].cat
+    } else {
+        0
+    }
+}
+
+fn is_joiner_cat(cat: u32) -> bool noalloc {
+    cat == ZWJ || cat == ZWNJ
+}
+
+fn is_letter(cat: u32) -> bool noalloc {
+    cat == CONSONANT || cat == RA
+}
+
+fn after_nukta(info: List[otl.Info], from: u64) -> u64 noalloc {
+    let mut i = from
+    if cat_at(info, i) == ZWNJ && cat_at(info, i + 1) == REGISTER {
+        i += 2
+    } else if cat_at(info, i) == REGISTER {
+        i += 1
+    }
+    if cat_at(info, i) == NUKTA {
+        i += 1
+        if cat_at(info, i) == NUKTA {
+            i += 1
+        }
+    }
+    i
+}
+
+fn after_letter(info: List[otl.Info], from: u64) -> u64 noalloc {
+    let mut i = from + 1
+    if cat_at(info, i) == ZWJ {
+        i += 1
+    }
+    after_nukta(info, i)
+}
+
+// The end of a halant with what belongs to it, or `from` where there is none.
+fn after_halant(info: List[otl.Info], from: u64) -> u64 noalloc {
+    let mut i = from
+    if is_joiner_cat(cat_at(info, i)) {
+        i += 1
+    }
+    if cat_at(info, i) != HALANT {
+        return from
+    }
+    i += 1
+    if cat_at(info, i) == ZWJ {
+        i += 1
+        if cat_at(info, i) == NUKTA {
+            i += 1
+        }
+    }
+    i
+}
+
+fn after_modifiers(info: List[otl.Info], from: u64) -> u64 noalloc {
+    let mut i = from
+    if is_joiner_cat(cat_at(info, i)) && cat_at(info, i + 1) == MODIFIER {
+        i += 1
+    }
+    if cat_at(info, i) == MODIFIER {
+        i += 1
+        if cat_at(info, i) == MODIFIER {
+            i += 1
+        }
+        if cat_at(info, i) == ZWNJ {
+            i += 1
+        }
+    }
+    while cat_at(info, i) == VEDIC {
+        i += 1
+    }
+    i
+}
+
+fn after_matra(info: List[otl.Info], from: u64) -> u64 noalloc {
+    let mut i = from
+    while is_joiner_cat(cat_at(info, i)) {
+        i += 1
+    }
+    let cat = cat_at(info, i)
+    if cat == MODIFIER && cat_at(info, i + 1) == MATRA_POST {
+        i += 2
+    } else if cat == MATRA || cat == MATRA_POST {
+        i += 1
+    } else {
+        return from
+    }
+    if cat_at(info, i) == NUKTA {
+        i += 1
+    }
+    if cat_at(info, i) == HALANT {
+        i += 1
+    }
+    i
+}
+
+fn after_tail(info: List[otl.Info], from: u64) -> u64 noalloc {
+    let mut i = from
+    while true {
+        let next = after_halant(info, i)
+        if next == i || !is_letter(cat_at(info, next)) {
+            break
+        }
+        i = after_letter(info, next)
+    }
+    if cat_at(info, i) == MEDIAL {
+        i += 1
+    }
+    let halant = after_halant(info, i)
+    if halant > i {
+        i = if cat_at(info, i) == HALANT && cat_at(info, i + 1) == ZWNJ {
+            i + 2
+        } else {
+            halant
+        }
+    } else {
+        while true {
+            let next = after_matra(info, i)
+            if next == i {
+                break
+            }
+            i = next
+        }
+    }
+    after_modifiers(info, i)
+}
+
+fn after_reph(info: List[otl.Info], from: u64) -> u64 noalloc {
+    if cat_at(info, from) == REPHA {
+        from + 1
+    } else if cat_at(info, from) == RA && cat_at(info, from + 1) == HALANT {
+        from + 2
+    } else {
+        from
+    }
+}
+
+// The longest syllable that starts at a glyph; of two as long, the first kind named.
+fn syllable_at(info: List[otl.Info], from: u64) -> (u64, Syllable) noalloc {
+    let first = cat_at(info, from)
+    let mut end = from
+    let mut kind: Syllable = Other
+    let lead = if first == REPHA || first == STACKER {
+        from + 1
+    } else {
+        from
+    }
+    let reph = after_reph(info, from)
+    if is_letter(cat_at(info, lead)) {
+        end = after_tail(info, after_letter(info, lead))
+        kind = Consonant
+    }
+    for start in [from, reph] {
+        if cat_at(info, start) == VOWEL {
+            let own = after_nukta(info, start + 1)
+            let mut to = after_tail(info, own)
+            if to == own && cat_at(info, own) == ZWJ {
+                to = own + 1
+            }
+            if to > end {
+                end = to
+                kind = Vowel
+            }
+        }
+    }
+    if cat_at(info, lead) == PLACEHOLDER {
+        let to = after_tail(info, after_nukta(info, lead + 1))
+        if to > end {
+            end = to
+            kind = Standalone
+        }
+    }
+    if cat_at(info, reph) == DOTTED_CIRCLE {
+        let to = after_tail(info, after_nukta(info, reph + 1))
+        if to > end {
+            end = to
+            kind = Standalone
+        }
+    }
+    if first == SYMBOL {
+        let own: u64 = if cat_at(info, from + 1) == NUKTA {
+            from + 2
+        } else {
+            from + 1
+        }
+        let to = after_modifiers(info, own)
+        if to > end {
+            end = to
+            kind = Symbol
+        }
+    }
+    for start in [from, reph] {
+        let to = after_tail(info, after_nukta(info, start))
+        if to > end {
+            end = to
+            kind = Broken
+        }
+    }
+    if end == from {
+        end = from + 1
+    }
+    (end, kind)
+}
+
+fn code_of(kind: Syllable) -> u32 noalloc {
+    match kind {
+        Consonant => 0,
+        Vowel => 1,
+        Standalone => 2,
+        Symbol => 3,
+        Broken => 4,
+        Other => 5,
+    }
+}
+
+const BROKEN: u32 = 4
+
+pub fn find_syllables(mut b: otl.Buffer) noalloc {
+    let mut serial: u32 = 1
+    let mut i: u64 = 0
+    while i < list.len(b.info) {
+        let (end, kind) = syllable_at(b.info, i)
+        for k in i .. end {
+            b.info[k].syllable = serial << 4 | code_of(kind)
+        }
+        serial = if serial == 15 {
+            1
+        } else {
+            serial + 1
+        }
+        i = end
+    }
+}
+
+fn end_of(info: List[otl.Info], from: u64) -> u64 noalloc {
+    let mut end = from + 1
+    while end < list.len(info) && info[end].syllable == info[from].syllable {
+        end += 1
+    }
+    end
+}
+
+fn is(g: otl.Info, cats: u32) -> bool noalloc {
+    !otl.ligated(g) && (1u32 << g.cat) & cats != 0
+}
+
+fn is_halant(g: otl.Info) -> bool noalloc {
+    is(g, 1u32 << HALANT)
+}
+
+fn swap(mut info: List[otl.Info], i: u64, j: u64) noalloc {
+    let was = info[i]
+    info[i] = info[j]
+    info[j] = was
+}
+
+fn reverse(mut info: List[otl.Info], start: u64, end: u64) noalloc {
+    let mut i = start
+    let mut j = end
+    while i + 1 < j {
+        j -= 1
+        swap(mut info, i, j)
+        i += 1
+    }
+}
+
+// Moves one glyph to another place; the ones between make room.
+fn move_glyph(mut info: List[otl.Info], from: u64, to: u64) noalloc {
+    let own = info[from]
+    let mut i = from
+    while i < to {
+        info[i] = info[i + 1]
+        i += 1
+    }
+    while i > to {
+        info[i] = info[i - 1]
+        i -= 1
+    }
+    info[to] = own
+}
+
+fn would(
+    l: otl.Layout,
+    d: Bytes,
+    s: Setup,
+    lookups: List[u64],
+    glyphs: Inline[u32, 3],
+    first: u64,
+    count: u64,
+) -> bool noalloc {
+    let alone = !s.old && s.script != shapedata.SC_MALAYALAM
+    for i in 0 .. list.len(lookups) {
+        if otl.would_apply(l, d, lookups[i], glyphs, first, count, alone) {
+            return true
+        }
+    }
+    false
+}
+
+// Fonts written for either version of the script tags may name a pair in either order.
+fn would_pair(
+    l: otl.Layout,
+    d: Bytes,
+    s: Setup,
+    lookups: List[u64],
+    glyphs: Inline[u32, 3],
+) -> bool noalloc {
+    would(l, d, s, lookups, glyphs, 0, 2) || would(l, d, s, lookups, glyphs, 1, 2)
+}
+
+fn consonant_place(l: otl.Layout, d: Bytes, s: Setup, gid: u32) -> u32 noalloc {
+    let glyphs: Inline[u32, 3] = [s.virama, gid, s.virama]
+    if would_pair(l, d, s, s.blwf, glyphs) || would_pair(l, d, s, s.vatu, glyphs) {
+        AT_BELOW
+    } else if would_pair(l, d, s, s.pstf, glyphs) || would_pair(l, d, s, s.pref, glyphs) {
+        AT_POST
+    } else {
+        AT_BASE
+    }
+}
+
+// The first reordering: letters go where the font's lookups expect them.
+pub fn arrange(l: otl.Layout, d: Bytes, s: Setup, circle_gid: u32, mut b: otl.Buffer) {
+    let mut broken = false
+    for i in 0 .. list.len(b.info) {
+        broken = broken || b.info[i].syllable & 15 == BROKEN
+        if s.virama != 0 && b.info[i].pos == AT_BASE {
+            b.info[i].pos = consonant_place(l, d, s, b.info[i].gid)
+        }
+    }
+    if broken && circle_gid != 0 {
+        let mut last: u32 = 0
+        otl.rewind(mut b)
+        while b.idx < list.len(b.info) {
+            let own = b.info[b.idx].syllable
+            if own != last && own & 15 == BROKEN {
+                last = own
+                let mut g = circle(b.info[b.idx])
+                g.gid = circle_gid
+                while b.idx < list.len(b.info)
+                    && b.info[b.idx].syllable == last
+                    && b.info[b.idx].cat == REPHA {
+                    otl.next(mut b)
+                }
+                otl.insert(mut b, g)
+            } else {
+                otl.next(mut b)
+            }
+        }
+        otl.finish(mut b)
+        otl.digest_add(mut b.digest, circle_gid)
+    }
+    let mut i: u64 = 0
+    while i < list.len(b.info) {
+        let end = end_of(b.info, i)
+        let kind = b.info[i].syllable & 15
+        if kind != code_of(Symbol) && kind != code_of(Other) {
+            arrange_syllable(l, d, s, mut b, i, end)
+        }
+        i = end
+    }
+}
+
+fn arrange_syllable(
+    l: otl.Layout,
+    d: Bytes,
+    s: Setup,
+    mut b: otl.Buffer,
+    start: u64,
+    end: u64,
+) noalloc {
+    if s.script == shapedata.SC_KANNADA
+        && start + 3 <= end
+        && is(b.info[start], 1u32 << RA)
+        && is_halant(b.info[start + 1])
+        && is(b.info[start + 2], 1u32 << ZWJ) {
+        otl.merge(mut b, start + 1, start + 3)
+        swap(mut b.info, start + 1, start + 2)
+    }
+
+    let mut base = end
+    let mut has_reph = false
+    let mut limit = start
+    if list.len(s.rphf) > 0
+        && start + 3 <= end
+        && (
+            s.reph == Implicit && !is(b.info[start + 2], JOINERS)
+                || s.reph == Explicit && b.info[start + 2].cat == ZWJ
+        ) {
+        let glyphs: Inline[
+            u32,
+            3,
+        ] = [b.info[start].gid, b.info[start + 1].gid, b.info[start + 2].gid]
+        has_reph = would(l, d, s, s.rphf, glyphs, 0, 2)
+            || s.reph == Explicit && would(l, d, s, s.rphf, glyphs, 0, 3)
+        if has_reph {
+            limit += 2
+        }
+    } else if s.reph == Written && b.info[start].cat == REPHA {
+        has_reph = true
+        limit += 1
+    }
+    if has_reph {
+        while limit < end && is(b.info[limit], JOINERS) {
+            limit += 1
+        }
+        base = start
+    }
+    // The base is the last consonant with no form below or after another one.
+    let mut i = end
+    let mut seen_below = false
+    while true {
+        i -= 1
+        if is(b.info[i], CONSONANTS) {
+            base = i
+            if b.info[i].pos != AT_BELOW && (b.info[i].pos != AT_POST || seen_below) {
+                break
+            }
+            if b.info[i].pos == AT_BELOW {
+                seen_below = true
+            }
+        } else if start < i && b.info[i].cat == ZWJ && b.info[i - 1].cat == HALANT {
+            // An explicit half form ends the search.
+            break
+        }
+        if i <= limit {
+            break
+        }
+    }
+    if has_reph && base == start && limit - base <= 2 {
+        has_reph = false
+    }
+
+    for k in start .. base {
+        b.info[k].pos = std.order.min(AT_PRE_CONSONANT, b.info[k].pos)
+    }
+    if base < end {
+        b.info[base].pos = AT_BASE
+    }
+    if has_reph {
+        b.info[start].pos = AT_REPH
+    }
+
+    // Fonts for the older tags want the first halant after the base behind the last consonant.
+    if s.old {
+        let single = s.script == shapedata.SC_KANNADA
+        for k in base + 1 .. end {
+            if b.info[k].cat == HALANT {
+                let mut j = end - 1
+                while j > k && !is(b.info[j], CONSONANTS) && !(single && b.info[j].cat == HALANT) {
+                    j -= 1
+                }
+                if b.info[j].cat != HALANT && j > k {
+                    move_glyph(mut b.info, k, j)
+                }
+                break
+            }
+        }
+    }
+
+    // Marks move with the letter before them.
+    let mut last_pos = AT_START
+    let carried = JOINERS | 1u32 << NUKTA | 1u32 << REGISTER | 1u32 << MEDIAL | 1u32 << HALANT
+    for k in start .. end {
+        let g = b.info[k]
+        if (1u32 << g.cat) & carried != 0 {
+            b.info[k].pos = last_pos
+            if g.cat == HALANT && last_pos == AT_PRE_MATRA {
+                let mut j = k
+                while j > start {
+                    if b.info[j - 1].pos != AT_PRE_MATRA {
+                        b.info[k].pos = b.info[j - 1].pos
+                        break
+                    }
+                    j -= 1
+                }
+            }
+        } else if g.pos != AT_MODIFIER {
+            if g.cat == MATRA_POST && k > start && b.info[k - 1].cat == MODIFIER {
+                b.info[k - 1].pos = g.pos
+            }
+            last_pos = g.pos
+        }
+    }
+    // A consonant after the base owns everything since the consonant or matra before it.
+    let mut last = base
+    for k in base + 1 .. end {
+        if is(b.info[k], CONSONANTS) {
+            for j in last + 1 .. k {
+                if b.info[j].pos < AT_MODIFIER {
+                    b.info[j].pos = b.info[k].pos
+                }
+            }
+            last = k
+        } else if (1u32 << b.info[k].cat) & MATRAS != 0 {
+            last = k
+        }
+    }
+
+    let syllable = b.info[start].syllable
+    for k in start .. end {
+        b.info[k].syllable = int.truncate(k - start)
+    }
+    for k in start + 1 .. end {
+        let mut at = k
+        while at > start && b.info[at - 1].pos > b.info[at].pos {
+            swap(mut b.info, at, at - 1)
+            at -= 1
+        }
+    }
+    let mut first_left = end
+    let mut last_left = end
+    base = end
+    for k in start .. end {
+        if b.info[k].pos == AT_BASE {
+            base = k
+            break
+        }
+        if b.info[k].pos == AT_PRE_MATRA {
+            if first_left == end {
+                first_left = k
+            }
+            last_left = k
+        }
+    }
+    if first_left < last_left {
+        reverse(mut b.info, first_left, last_left + 1)
+        let mut from = first_left
+        for k in first_left ..= last_left {
+            if (1u32 << b.info[k].cat) & MATRAS != 0 {
+                reverse(mut b.info, from, k + 1)
+                from = k + 1
+            }
+        }
+    }
+    // Glyphs that changed places after the base stand for the same text.
+    if s.old || end - start > 127 {
+        if base < end {
+            otl.merge(mut b, base, end)
+        }
+    } else {
+        for k in base .. end {
+            if b.info[k].syllable == 255 {
+                continue
+            }
+            let mut lo = k
+            let mut hi = k
+            let mut j: u64 = start + int.widen(b.info[k].syllable)
+            while j != k {
+                lo = std.order.min(lo, j)
+                hi = std.order.max(hi, j)
+                let next: u64 = start + int.widen(b.info[j].syllable)
+                b.info[j].syllable = 255
+                j = next
+            }
+            otl.merge(mut b, std.order.max(base, lo), hi + 1)
+        }
+    }
+    for k in start .. end {
+        b.info[k].syllable = syllable
+    }
+
+    for k in start .. end {
+        if b.info[k].pos != AT_REPH {
+            break
+        }
+        b.info[k].mask |= RPHF
+    }
+    let mut before = HALF
+    if !s.old && s.below_before_base {
+        before |= BLWF
+    }
+    for k in start .. base {
+        b.info[k].mask |= before
+    }
+    for k in base + 1 .. end {
+        b.info[k].mask |= BLWF | ABVF | PSTF
+    }
+    if s.old && s.script == shapedata.SC_DEVANAGARI {
+        // The eyelash Ra below a half form.
+        let mut k = start
+        while k + 1 < base {
+            if b.info[k].cat == RA
+                && b.info[k + 1].cat == HALANT
+                && (k + 2 == base || b.info[k + 2].cat != ZWJ) {
+                b.info[k].mask |= BLWF
+                b.info[k + 1].mask |= BLWF
+            }
+            k += 1
+        }
+    }
+    if list.len(s.pref) > 0 {
+        let mut k = base + 1
+        while k + 1 < end {
+            let glyphs: Inline[u32, 3] = [b.info[k].gid, b.info[k + 1].gid, 0]
+            if would(l, d, s, s.pref, glyphs, 0, 2) {
+                b.info[k].mask |= PREF
+                b.info[k + 1].mask |= PREF
+                break
+            }
+            k += 1
+        }
+    }
+    for k in start + 1 .. end {
+        if b.info[k].cat == ZWNJ && !otl.ligated(b.info[k]) {
+            let mut j = k
+            while true {
+                j -= 1
+                b.info[j].mask = b.info[j].mask & ~HALF
+                if j <= start || is(b.info[j], CONSONANTS) {
+                    break
+                }
+            }
+        }
+    }
+}
+
+// The second reordering, once the font formed its conjuncts: vowel signs and Reph go next to
+// what they belong to.
+pub fn rearrange(s: Setup, mut b: otl.Buffer) noalloc {
+    let mut i: u64 = 0
+    while i < list.len(b.info) {
+        let end = end_of(b.info, i)
+        rearrange_syllable(s, mut b, i, end)
+        i = end
+    }
+}
+
+fn rearrange_syllable(s: Setup, mut b: otl.Buffer, start: u64, end: u64) noalloc {
+    for i in start .. end {
+        if s.virama != 0
+            && b.info[i].gid == s.virama
+            && otl.ligated(b.info[i])
+            && !otl.ligated_and_not_multiplied(b.info[i]) {
+            b.info[i].cat = HALANT
+            otl.forget_history(mut b.info[i])
+        }
+    }
+    let halfless = s.script == shapedata.SC_MALAYALAM || s.script == shapedata.SC_TAMIL
+    let mut try_pref = list.len(s.pref) > 0
+    let mut base = start
+    while base < end && b.info[base].pos < AT_BASE {
+        base += 1
+    }
+    if base < end {
+        if try_pref && base + 1 < end {
+            for i in base + 1 .. end {
+                if b.info[i].mask & PREF == 0 {
+                    continue
+                }
+                if !(otl.substituted(b.info[i]) && otl.ligated_and_not_multiplied(b.info[i])) {
+                    base = i
+                    while base < end && is_halant(b.info[base]) {
+                        base += 1
+                    }
+                    if base < end {
+                        b.info[base].pos = AT_BASE
+                    }
+                    try_pref = false
+                }
+                break
+            }
+        }
+        if base < end {
+            if s.script == shapedata.SC_MALAYALAM {
+                let mut i = base + 1
+                while i < end {
+                    while i < end && is(b.info[i], JOINERS) {
+                        i += 1
+                    }
+                    if i == end || !is_halant(b.info[i]) {
+                        break
+                    }
+                    i += 1
+                    while i < end && is(b.info[i], JOINERS) {
+                        i += 1
+                    }
+                    if i < end && is(b.info[i], CONSONANTS) && b.info[i].pos == AT_BELOW {
+                        base = i
+                        b.info[base].pos = AT_BASE
+                    }
+                    i += 1
+                }
+            }
+            if start < base && b.info[base].pos > AT_BASE {
+                base -= 1
+            }
+        }
+    }
+    if base == end && start < base && is(b.info[base - 1], 1u32 << ZWJ) {
+        base -= 1
+    }
+    if base < end {
+        while start < base && is(b.info[base], 1u32 << NUKTA | 1u32 << HALANT) {
+            base -= 1
+        }
+    }
+
+    if start + 1 < end && start < base {
+        place_left_matras(s, mut b, start, end, base, halfless)
+    }
+    if start + 1 < end
+        && b.info[start].pos == AT_REPH
+        && (b.info[start].cat == REPHA) != otl.ligated_and_not_multiplied(b.info[start]) {
+        let to = reph_place(s, b.info, start, end, base)
+        otl.merge(mut b, start, to + 1)
+        move_glyph(mut b.info, start, to)
+        if start < base && base <= to {
+            base -= 1
+        }
+    }
+    if try_pref && base + 1 < end {
+        for i in base + 1 .. end {
+            if b.info[i].mask & PREF == 0 {
+                continue
+            }
+            if otl.ligated_and_not_multiplied(b.info[i]) {
+                let mut to = base
+                if !halfless {
+                    while to > start && !is(b.info[to - 1], MATRAS | 1u32 << HALANT) {
+                        to -= 1
+                    }
+                }
+                if to > start && is_halant(b.info[to - 1]) && is(b.info[to], JOINERS) {
+                    to += 1
+                }
+                otl.merge(mut b, to, i + 1)
+                move_glyph(mut b.info, i, to)
+            }
+            break
+        }
+    }
+    if b.info[start].pos == AT_PRE_MATRA {
+        if start == 0 || !in_word(b.info[start - 1]) {
+            b.info[start].mask |= INIT
+        }
+    }
+}
+
+fn in_word(g: otl.Info) -> bool noalloc {
+    let digit = g.cp & 0x7F >= 0x66 && g.cp & 0x7F <= 0x6F
+    g.flags & otl.IGNORABLE != 0
+        || g.mark != 0
+        || g.cp >= 0x900 && g.cp < 0xD80 && !digit && shapedata.indic(g.cp) & 31 != 0
+}
+
+// Moves the vowel signs before the base next to it, as far as the half forms let them.
+fn place_left_matras(
+    s: Setup,
+    mut b: otl.Buffer,
+    start: u64,
+    end: u64,
+    base: u64,
+    halfless: bool,
+) noalloc {
+    let mut to = if base == end {
+        base - 2
+    } else {
+        base - 1
+    }
+    if !halfless {
+        while true {
+            while to > start && !is(b.info[to], MATRAS | 1u32 << HALANT) {
+                to -= 1
+            }
+            if !is_halant(b.info[to]) || b.info[to].pos == AT_PRE_MATRA {
+                to = start
+                break
+            }
+            if to + 1 < end && b.info[to + 1].cat == ZWJ && to > start {
+                to -= 1
+                continue
+            }
+            break
+        }
+    }
+    if start < to && b.info[to].pos != AT_PRE_MATRA {
+        let mut i = to
+        while i > start {
+            if b.info[i - 1].pos == AT_PRE_MATRA {
+                move_glyph(mut b.info, i - 1, to)
+                otl.merge(mut b, to, std.order.min(end, base + 1))
+                to -= 1
+            }
+            i -= 1
+        }
+    } else {
+        for i in start .. base {
+            if b.info[i].pos == AT_PRE_MATRA {
+                otl.merge(mut b, i, std.order.min(end, base + 1))
+                break
+            }
+        }
+    }
+}
+
+// Where Reph goes: after the first halant left before the base, or where its script has it.
+fn reph_place(s: Setup, info: List[otl.Info], start: u64, end: u64, base: u64) -> u64 noalloc {
+    let mut to = start + 1
+    while to < base && !is_halant(info[to]) {
+        to += 1
+    }
+    if to < base {
+        if to + 1 < base && is(info[to + 1], JOINERS) {
+            to += 1
+        }
+        return to
+    }
+    if s.reph_at == AT_AFTER_MAIN && base < end {
+        to = base
+        while to + 1 < end && info[to + 1].pos <= AT_AFTER_MAIN {
+            to += 1
+        }
+        return to
+    }
+    if s.reph_at == AT_AFTER_SUB && base < end {
+        to = base
+        while to + 1 < end
+            && info[to + 1].pos != AT_POST
+            && info[to + 1].pos != AT_AFTER_POST
+            && info[to + 1].pos != AT_MODIFIER {
+            to += 1
+        }
+        return to
+    }
+    to = end - 1
+    while to > start && info[to].pos == AT_MODIFIER {
+        to -= 1
+    }
+    // Reph goes before a halant that ends a vowel sign.
+    if is_halant(info[to]) {
+        let last = to
+        for i in base + 1 .. last {
+            if (1u32 << info[i].cat) & MATRAS != 0 {
+                to -= 1
+            }
+        }
+    }
+    to
+}

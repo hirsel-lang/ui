@@ -19,10 +19,19 @@ pub type FontFace {
     line_gap_em: f32,
     default_advance_em: f32,
     ascii_gids: List[u32],
-    has_liga: bool,
-    liga_starts: Map[u32, bool],
-    has_kern: bool,
-    kern_cache: Map[u64, f32],
+    // Where its shaping tables are, and what each script does with them.
+    layout: Option[otl.Layout],
+    plans: List[FacePlan],
+    // The gaps between two outlines, by (left << 32) | right.
+    pairs: Map[u64, f32],
+    // The pairs its positioning tables were last asked for.
+    asked: List[otl.Pair],
+}
+
+type FacePlan {
+    script: u32,
+    rtl: bool,
+    plan: shaper.Plan,
 }
 
 pub type FontRegistry {
@@ -34,6 +43,8 @@ pub type FontRegistry {
     emoji_text: List[String],
     // Glyphs shaped so far: what text costs, whatever the frames that ask for it.
     shaped: u64,
+    // What shaping works in, kept for its room.
+    buffer: otl.Buffer,
 }
 
 // A host with colour glyph support opts in before the first layout. Like
@@ -50,8 +61,6 @@ pub fn registry_new() -> FontRegistry {
     for i in 0u64 .. 128 {
         ascii_gids[i] = int.narrow(i)
     }
-    let liga_starts: Map[u32, bool] = map.new()
-    let kern_cache: Map[u64, f32] = map.new()
     // Font 0 is always the built-in hermetic geometric fallback font (deterministic across OSes).
     list.push(
         mut faces,
@@ -65,10 +74,10 @@ pub fn registry_new() -> FontRegistry {
             line_gap_em: 0.2f32,
             default_advance_em: 0.6f32,
             ascii_gids: take ascii_gids,
-            has_liga: false,
-            liga_starts: take liga_starts,
-            has_kern: false,
-            kern_cache: take kern_cache,
+            layout: None,
+            plans: [],
+            asked: [],
+            pairs: map.new(),
         ),
     )
     let fallbacks: List[u32] = list.new()
@@ -82,6 +91,7 @@ pub fn registry_new() -> FontRegistry {
         emoji_ids: take emoji_ids,
         emoji_text: take emoji_text,
         shaped: 0,
+        buffer: otl.buffer_new(),
     )
 }
 
@@ -104,18 +114,9 @@ pub fn register_ttf(mut reg: FontRegistry, take raw: Bytes) -> Result[u32, ttf.T
     let mut ascii_gids: List[u32] = std.list.filled(128, 0u32)
     for i in 0u64 .. 128 {
         let cp: u32 = int.narrow(i)
-        ascii_gids[i] = match ttf.glyph_index(parsed, cp) {
-            Ok(g) => g,
-            Error(_) => 0,
-        }
+        ascii_gids[i] = ttf.glyph_index(parsed, cp)
     }
-    let mut liga_starts: Map[u32, bool] = map.new()
-    let has_liga = match ttf.collect_liga_starts(parsed, mut liga_starts) {
-        Ok(b) => b,
-        Error(_) => false,
-    }
-    let has_kern = ttf.has_kern_data(parsed)
-    let kern_cache: Map[u64, f32] = map.new()
+    let layout = otl.layout_new(parsed)
     let id: u32 = int.narrow(list.len(reg.faces))
     list.push(
         mut reg.faces,
@@ -129,10 +130,10 @@ pub fn register_ttf(mut reg: FontRegistry, take raw: Bytes) -> Result[u32, ttf.T
             line_gap_em: line_gap_em,
             default_advance_em: 0.6f32,
             ascii_gids: take ascii_gids,
-            has_liga: has_liga,
-            liga_starts: take liga_starts,
-            has_kern: has_kern,
-            kern_cache: take kern_cache,
+            layout: Some(layout),
+            plans: [],
+            asked: [],
+            pairs: map.new(),
         ),
     )
     Ok(id)
@@ -156,7 +157,6 @@ pub fn register_vectors(
         }
     }
     let id: u32 = int.narrow(list.len(reg.faces))
-    let has_kern = !map.is_empty(pairs)
     list.push(
         mut reg.faces,
         FontFace(
@@ -169,10 +169,10 @@ pub fn register_vectors(
             line_gap_em: gap,
             default_advance_em: 0.6,
             ascii_gids: take ascii_gids,
-            has_liga: false,
-            liga_starts: map.new(),
-            has_kern,
-            kern_cache: take pairs,
+            layout: None,
+            plans: [],
+            asked: [],
+            pairs: take pairs,
         ),
     )
     id
@@ -196,20 +196,20 @@ pub fn paint_outline(
     r: f32,
     g: f32,
     b: f32,
-) -> Option[outline.GlyphRecord] {
+) -> outline.GlyphRecord {
     let idx: u64 = int.widen(id)
     if idx < list.len(reg.faces) && reg.faces[idx].smooth && gid > 0 && gid <= 0x10ffff {
         let units = smoothing.radius(r, g, b, ppem)
         let key = gid | (units << 21)
         if let Some(rec) = outline.store_lookup(reg.outlines, id, key) {
-            return Some(rec)
+            return rec
         }
         if let Some(v) = map.get(reg.faces[idx].vectors, gid) {
             let curves = smoothing.dilate(v.curves, units)
-            return Some(outline.store_insert_glyph(mut reg.outlines, id, key, curves, v.advance))
+            return outline.store_insert_glyph(mut reg.outlines, id, key, curves, v.advance)
         }
     }
-    outline.store_lookup(reg.outlines, id, gid)
+    ensure_glyph_by_id(mut reg, id, gid)
 }
 
 pub fn line_height_px(reg: FontRegistry, font_id: u32, size_px: f32) -> f32 noalloc {
@@ -277,14 +277,6 @@ pub fn ensure_glyph_by_id(mut reg: FontRegistry, font_id: u32, gid: u32) -> outl
     if let Some(g) = map.get(reg.faces[use_idx].vectors, gid) {
         return outline.store_insert_glyph(mut reg.outlines, use_id, gid, g.curves, g.advance)
     }
-    let adv_em = match reg.faces[use_idx].ttf {
-        Some(f) => match ttf.glyph_advance_em(f, gid) {
-            Ok(v) => v,
-            Error(_) => 0.6f32,
-        },
-        None => reg.faces[use_idx].default_advance_em,
-    }
-
     let mut curves: List[outline.QuadCurve] = list.new()
     match reg.faces[use_idx].ttf {
         Some(f) => {
@@ -294,7 +286,28 @@ pub fn ensure_glyph_by_id(mut reg: FontRegistry, font_id: u32, gid: u32) -> outl
             builtin_glyph_curves(gid, mut curves)
         },
     }
-    outline.store_insert_glyph(mut reg.outlines, use_id, gid, curves, adv_em)
+    let wide = advance_em(reg, use_id, gid)
+    outline.store_insert_glyph(mut reg.outlines, use_id, gid, curves, wide)
+}
+
+fn advance_em(reg: FontRegistry, font_id: u32, gid: u32) -> f32 noalloc {
+    if font_id == EMOJI_FONT_ID {
+        return 1.1
+    }
+    let asked: u64 = int.widen(font_id)
+    let idx = if asked < list.len(reg.faces) {
+        asked
+    } else {
+        0
+    }
+    if let Some(font) = view reg.faces[idx].ttf {
+        let upem: f32 = float.from_int(font.metrics.units_per_em)
+        return scaled(ttf.advance(font, gid), 1.0 / upem)
+    }
+    match map.get(reg.faces[idx].vectors, gid) {
+        Some(g) => g.advance,
+        None => reg.faces[idx].default_advance_em,
+    }
 }
 
 // Ensures a glyph is uploaded into reg.outlines and returns its GlyphRecord.
@@ -314,36 +327,6 @@ pub fn ensure_glyph(
     (gid, rec)
 }
 
-fn can_start_ligature(reg: FontRegistry, font_id: u32, gid: u32) -> bool noalloc {
-    let idx: u64 = int.widen(font_id)
-    if idx >= list.len(reg.faces) || !reg.faces[idx].has_liga {
-        return false
-    }
-    match map.get(reg.faces[idx].liga_starts, gid) {
-        Some(_) => true,
-        None => false,
-    }
-}
-
-fn match_ligature(
-    reg: FontRegistry,
-    font_id: u32,
-    gids: List[u32],
-    at: u64,
-) -> Option[(u32, u64)] noalloc {
-    let idx: u64 = int.widen(font_id)
-    if idx >= list.len(reg.faces) {
-        return None
-    }
-    match reg.faces[idx].ttf {
-        Some(f) => match ttf.gsub_match_ligature(f, gids, at) {
-            Ok(res) => res,
-            Error(_) => None,
-        },
-        None => None,
-    }
-}
-
 fn cmap_glyph_id(reg: FontRegistry, font_id: u32, cp: u32) -> u32 noalloc {
     let idx: u64 = int.widen(font_id)
     let use_idx: u64 = if idx < list.len(reg.faces) {
@@ -356,10 +339,7 @@ fn cmap_glyph_id(reg: FontRegistry, font_id: u32, cp: u32) -> u32 noalloc {
         return reg.faces[use_idx].ascii_gids[ci]
     }
     match reg.faces[use_idx].ttf {
-        Some(f) => match ttf.glyph_index(f, cp) {
-            Ok(g) => g,
-            Error(_) => 0,
-        },
+        Some(f) => ttf.glyph_index(f, cp),
         None => if use_idx == 0 || option.is_some(map.get(reg.faces[use_idx].vectors, cp)) {
             cp
         } else {
@@ -368,27 +348,67 @@ fn cmap_glyph_id(reg: FontRegistry, font_id: u32, cp: u32) -> u32 noalloc {
     }
 }
 
-fn resolve_font_and_gid(reg: FontRegistry, primary_font_id: u32, cp: u32) -> (u32, u32) noalloc {
-    let primary_gid = cmap_glyph_id(reg, primary_font_id, cp)
-    if primary_gid != 0 || cp <= 32 {
-        return (primary_font_id, primary_gid)
+// Whether a font can show a scalar, on its own or put together from others.
+fn face_covers(reg: FontRegistry, font_id: u32, cp: u32) -> bool noalloc {
+    if cp <= 32 || invisible(cp) || cmap_glyph_id(reg, font_id, cp) != 0 {
+        return true
     }
-    for fb_id in reg.fallbacks {
-        if fb_id != primary_font_id {
-            let fgid = cmap_glyph_id(reg, fb_id, cp)
-            if fgid != 0 {
-                return (fb_id, fgid)
+    let idx: u64 = int.widen(font_id)
+    if idx >= list.len(reg.faces) {
+        return false
+    }
+    match view reg.faces[idx].ttf {
+        Some(f) => shaper.covers(f, cp),
+        None => false,
+    }
+}
+
+// Gives the scalars of one cluster the first font that can show them all, or each its own.
+fn choose_font(reg: FontRegistry, mut pieces: List[Piece], first: u64) noalloc {
+    let own = pieces[first].font_id
+    let n = list.len(pieces)
+    for turn in 0 ..= list.len(reg.fallbacks) {
+        let id = if turn == 0 {
+            own
+        } else {
+            reg.fallbacks[turn - 1]
+        }
+        let mut all = true
+        for i in first .. n {
+            all = all && face_covers(reg, id, pieces[i].cp)
+        }
+        if all {
+            for i in first .. n {
+                pieces[i].font_id = id
+            }
+            return
+        }
+    }
+    if n == first + 1 {
+        return
+    }
+    for i in first .. n {
+        for id in reg.fallbacks {
+            if face_covers(reg, own, pieces[i].cp) {
+                break
+            }
+            if face_covers(reg, id, pieces[i].cp) {
+                pieces[i].font_id = id
+                break
             }
         }
     }
-    (primary_font_id, 0u32)
 }
 
 // A joiner, selector, tag or direction mark says how to lay out its neighbours and has no
 // glyph of its own.
 fn invisible(cp: u32) -> bool noalloc {
-    cp == 0xAD
+    if cp < 0x300 {
+        return cp == 0xAD
+    }
+    cp == 0x34F
         || cp == 0x61C
+        || (cp >= 0x180B && cp <= 0x180F)
         || (cp >= 0x200B && cp <= 0x200F)
         || (cp >= 0x202A && cp <= 0x202E)
         || (cp >= 0x2060 && cp <= 0x2069)
@@ -396,6 +416,15 @@ fn invisible(cp: u32) -> bool noalloc {
         || (cp >= 0xFE00 && cp <= 0xFE0F)
         || (cp >= 0xE0020 && cp <= 0xE007F)
         || (cp >= 0xE0100 && cp <= 0xE01EF)
+}
+
+// Those that decide which glyphs their neighbours get.
+fn shapes_neighbours(cp: u32) -> bool noalloc {
+    cp == 0x34F
+        || (cp >= 0x180B && cp <= 0x180F)
+        || cp == 0x200C
+        || cp == 0x200D
+        || (cp >= 0xFE00 && cp <= 0xFE0F)
 }
 
 // There are finitely many base pictographs, but arbitrarily many ways to
@@ -424,55 +453,18 @@ fn emoji_gid(mut reg: FontRegistry, s: String, at: u64, next: u64, end: u64) -> 
     id
 }
 
-fn resolve_cluster(
-    mut reg: FontRegistry,
-    font_id: u32,
-    s: String,
-    at: u64,
-    cp: u32,
-    next: u64,
-) -> (u32, u32, u64) {
-    if cp == 10 {
-        return (font_id, 0u32, next)
-    }
-    if reg.emoji_enabled {
-        let end = grapheme.emoji_end(s, at, cp, next)
-        if end > at {
-            let id = emoji_gid(mut reg, s, at, next, end)
-            return (EMOJI_FONT_ID, id, end)
-        }
-    }
-    let (fid, gid) = resolve_font_and_gid(reg, font_id, cp)
-    (fid, gid, next)
-}
-
-fn glyph_advance_em(mut reg: FontRegistry, fid: u32, gid: u32) -> f32 {
-    if fid == EMOJI_FONT_ID {
-        return 1.1
-    }
-    ensure_glyph_by_id(mut reg, fid, gid).advance_em
-}
-
-fn pair_kern_em(mut reg: FontRegistry, font_id: u32, left_gid: u32, right_gid: u32) -> f32 {
+// The gap a face of resolved outlines wants between two glyphs.
+fn pair_gap_em(reg: FontRegistry, font_id: u32, left_gid: u32, right_gid: u32) -> f32 noalloc {
     let idx: u64 = int.widen(font_id)
-    if idx >= list.len(reg.faces) || !reg.faces[idx].has_kern {
+    if idx >= list.len(reg.faces) || map.is_empty(reg.faces[idx].pairs) {
         return 0.0
     }
     let l64: u64 = int.widen(left_gid)
     let r64: u64 = int.widen(right_gid)
-    let key: u64 = (l64 << 32u64) | r64
-    if let Some(cached) = map.get(reg.faces[idx].kern_cache, key) {
-        return cached
+    match map.get(reg.faces[idx].pairs, (l64 << 32u64) | r64) {
+        Some(gap) => gap,
+        None => 0.0,
     }
-    let computed = match reg.faces[idx].ttf {
-        Some(f) => match ttf.kern_em(f, left_gid, right_gid) {
-            Ok(k) => k,
-            Error(_) => 0.0f32,
-        },
-        None => return 0.0f32,
-    }
-    let _ = map.insert(mut reg.faces[idx].kern_cache, key, computed)
-    computed
 }
 
 pub type ShapedGlyph {
@@ -483,6 +475,10 @@ pub type ShapedGlyph {
     y: f32,
     advance: f32,
     size_px: f32,
+    // How far from the pen to draw it, to the right and down: a mark finds its letter so.
+    dx: f32,
+    dy: f32,
+    // Where the characters it shows start. Several glyphs in a row may show the same ones.
     // Glyphs stay in the order of the text; `x` alone says where each is drawn.
     byte_index: u64,
     // Read from right to left: the edge it starts at is its right one.
@@ -539,7 +535,7 @@ pub type TextLine {
 }
 
 // A place inside a ligature where a cursor may stand: before `byte`, `at` pixels from the
-// edge the glyph starts at.
+// edge its first glyph, `glyph`, starts at.
 pub type LigatureStop {
     glyph: u32,
     byte: u64,
@@ -571,17 +567,32 @@ type Run {
 
 const MAY_BREAK: u32 = 1
 
-const CLUSTER: u32 = 2
-
 const SPACE: u32 = 4
 
 // A blank that takes the paragraph's direction at the end of a line.
 const BLANK: u32 = 8
 
-// Keeps its neighbours from forming a ligature, and is not drawn.
-const NO_GLYPH: u32 = 0xFFFFFFFF
+// Shaped without its neighbours.
+const ALONE: u32 = 16
 
-// A glyph before it has a line. `kern` is the gap to the glyph before it in the text.
+const SOFT_HYPHEN: u32 = 0xAD
+
+// One scalar about to be shaped. `byte` is where its cluster starts, `scalar` its place in the
+// text, and only those with the same `tie` may become one glyph.
+type Piece {
+    cp: u32,
+    font_id: u32,
+    gid: u32,
+    level: u32,
+    script: u32,
+    flags: u32,
+    tie: u32,
+    scalar: u32,
+    byte: u64,
+}
+
+// A glyph before it has a line. Glyphs with the same `byte` belong together. `kern` is the gap
+// to the glyph before it in the text; `dx` and `dy` move the drawing and not the pen.
 type Glyph {
     gid: u32,
     font_id: u32,
@@ -591,6 +602,8 @@ type Glyph {
     byte: u64,
     advance: f32,
     kern: f32,
+    dx: f32,
+    dy: f32,
 }
 
 // A line feed: how many glyphs come before it, and its byte.
@@ -599,12 +612,35 @@ type HardEnd {
     byte: u64,
 }
 
+// A soft hyphen at `byte`: how wide the hyphen is that a line ending there shows.
+type SoftHyphen {
+    byte: u64,
+    next: u64,
+    advance: f32,
+}
+
 type Shaped {
     glyphs: List[Glyph],
     ends: List[HardEnd],
     stops: List[LigatureStop],
+    softs: List[SoftHyphen],
     // The direction of each paragraph, when any text runs from right to left.
     bases: List[u32],
+}
+
+// Where the lines after the first start, unless a line feed starts them, and the soft hyphens
+// that show because a line ends at them.
+type Wrapping {
+    starts: List[u64],
+    hyphens: List[u64],
+}
+
+// A line before it is placed: where its glyphs and its text end.
+type Cut {
+    glyphs: u64,
+    byte: u64,
+    soft: bool,
+    base: u32,
 }
 
 // The levels of every scalar of a text, and which are blanks at a line's end.
@@ -655,281 +691,421 @@ fn in_joining_script(cp: u32) -> bool noalloc {
         || (cp >= 0x1E900 && cp < 0x1E960)
 }
 
-// Gives the letters of a joined script the shape for the neighbours each connects to.
-fn join_letters(reg: FontRegistry, content: String, mut glyphs: List[Glyph]) noalloc {
-    let n = list.len(glyphs)
-    // The last letter that marks do not hide, and whether it connects to the one before it
-    // and could to the one after.
-    let mut held: Option[u64] = None
-    let mut held_back = false
-    let mut held_on = false
-    for i in 0 ..= n {
-        let mut kind = ucd.JT_NONE
-        if i < n && glyphs[i].gid != NO_GLYPH {
-            if let Some((ch, _)) = string.next_scalar(content, glyphs[i].byte) {
-                kind = ucd.joining(char.to_u32(ch))
-            }
-        }
-        if kind == ucd.JT_TRANSPARENT {
-            continue
-        }
-        let back = kind == ucd.JT_RIGHT || kind == ucd.JT_DUAL || kind == ucd.JT_CAUSE
-        let joined = held_on && back
-        if let Some(h) = held {
-            let tag = if held_back && joined {
-                ttf.TAG_MEDI
-            } else if held_back {
-                ttf.TAG_FINA
-            } else if joined {
-                ttf.TAG_INIT
-            } else {
-                ttf.TAG_ISOL
-            }
-            let face: u64 = int.widen(glyphs[h].font_id)
-            if face < list.len(reg.faces) {
-                if let Some(f) = view reg.faces[face].ttf {
-                    if let Ok(Some(gid)) = ttf.gsub_single(f, tag, glyphs[h].gid) {
-                        glyphs[h].gid = gid
-                    }
-                }
-            }
-        }
-        held = if i < n && kind != ucd.JT_NONE {
-            Some(i)
+fn holds(sorted: List[u64], value: u64) -> bool noalloc {
+    let mut lo: u64 = 0
+    let mut hi = list.len(sorted)
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if sorted[mid] < value {
+            lo = mid + 1
         } else {
-            None
+            hi = mid
         }
-        held_back = joined
-        held_on = kind == ucd.JT_LEFT || kind == ucd.JT_DUAL || kind == ucd.JT_CAUSE
     }
+    lo < list.len(sorted) && sorted[lo] == value
 }
 
-// Replaces glyphs with the font's ligatures. One never joins two runs, two fonts or two
-// directions.
-fn ligate(
-    reg: FontRegistry,
-    take raw: List[Glyph],
-    mut stops: List[LigatureStop],
-    mut ends: List[HardEnd],
-    runs: List[Run],
-) -> List[Glyph] {
-    let n = list.len(raw)
-    let mut gids: List[u32] = list.with_capacity(n)
-    for g in raw {
-        list.push(mut gids, g.gid)
-    }
-    let mut out: List[Glyph] = list.with_capacity(n)
-    let mut ei: u64 = 0
-    let mut i: u64 = 0
-    while i < n {
-        while ei < list.len(ends) && ends[ei].glyphs <= i {
-            ends[ei].glyphs = list.len(out)
-            ei += 1
-        }
-        let mut g = raw[i]
-        i += 1
-        if g.gid != NO_GLYPH && can_start_ligature(reg, g.font_id, g.gid) {
-            if let Some((gid, used)) = match_ligature(reg, g.font_id, gids, i - 1) {
-                let mut whole = ei >= list.len(ends) || ends[ei].glyphs >= i - 1 + used
-                for k in i .. i - 1 + used {
-                    if raw[k].font_id != g.font_id
-                        || raw[k].run != g.run
-                        || raw[k].level != g.level
-                        || raw[k].flags & SPACE != 0 {
-                        whole = false
-                    }
-                }
-                if whole {
-                    g.gid = gid
-                    let parts: f32 = float.from_int(used)
-                    for k in 1 .. used {
-                        let part: f32 = float.from_int(k)
-                        list.push(
-                            mut stops,
-                            LigatureStop(
-                                glyph: int.narrow(list.len(out)),
-                                byte: raw[i - 1 + k].byte,
-                                at: part / parts,
-                            ),
-                        )
-                    }
-                    i += used - 1
-                }
-            }
-        }
-        list.push(mut out, g)
-    }
-    while ei < list.len(ends) {
-        ends[ei].glyphs = list.len(out)
-        ei += 1
-    }
-    out
-}
-
-// Shapes a text in the order it is written: glyphs, their advances and the kerning between
+// Shapes a text in the order it is written: glyphs, their advances and the gaps between
 // neighbours. Nothing here depends on a width, so the text can be cut into lines anywhere.
-fn shape(mut reg: FontRegistry, content: String, runs: List[Run]) -> Shaped {
-    let est_n = string.byte_len(content)
-    let mut raw: List[Glyph] = list.with_capacity(est_n)
-    let mut ends: List[HardEnd] = list.new()
-    let mut stops: List[LigatureStop] = list.new()
+// `wrap` says where it was cut, once that is known; until then a line may end at every soft
+// hyphen.
+fn shape(
+    mut reg: FontRegistry,
+    content: String,
+    runs: List[Run],
+    wrap: Option[Wrapping],
+) -> Shaped {
+    let mut pieces: List[Piece] = list.with_capacity(string.byte_len(content))
+    let mut out = Shaped(
+        glyphs: list.with_capacity(string.byte_len(content)),
+        ends: list.new(),
+        stops: list.new(),
+        softs: list.new(),
+        bases: list.new(),
+    )
     let two_ways = bidi.needed(content)
-    let mut ways = if two_ways {
+    let ways = if two_ways {
         directions(content)
     } else {
         Directions(levels: [], blank: [], bases: [])
     }
-    let mut ligatures = false
+    // The run of each tie.
+    let mut ties: List[u32] = [0u32]
     let mut joins = false
-    let mut hidden = false
     let mut run: u64 = 0
     let mut scalar: u64 = 0
+    let mut paragraph: u64 = 0
+    let mut script = shapedata.SC_COMMON
     let mut at: u64 = 0
     while let Some((ch, next)) = string.next_scalar(content, at) {
-        let here = scalar
-        scalar += 1
+        let cp = char.to_u32(ch)
+        let mut untied = false
         while run + 1 < list.len(runs) && at >= runs[run].end {
             run += 1
+            untied = true
         }
-        let mut cp: u32 = char.to_u32(ch)
+        if let Some(w) = view wrap {
+            untied = untied || holds(w.starts, at)
+        }
+        if untied {
+            list.push(mut ties, int.narrow(run))
+        }
         if cp == 10 {
-            list.push(mut ends, HardEnd(glyphs: list.len(raw), byte: at))
+            list.push(mut out.ends, HardEnd(glyphs: list.len(pieces), byte: at))
+            paragraph = list.len(pieces)
+            script = shapedata.SC_COMMON
+            scalar += 1
             at = next
             continue
         }
-        if invisible(cp) && cp != 0x200C {
-            at = next
-            continue
-        }
-        let mut flags: u32 = if cp == 32 {
-            SPACE
-        } else {
-            0
-        }
-        let mut level: u32 = 0
-        if two_ways {
-            level = ways.levels[here]
-            if ways.blank[here] {
-                flags |= BLANK
-            }
-            if level % 2 == 1 {
-                cp = ucd.mirrored(cp)
-            }
-        }
-        let (fid, gid, end) = if cp == 0x200C {
-            hidden = true
-            (runs[run].font_id, NO_GLYPH, next)
-        } else {
-            resolve_cluster(mut reg, runs[run].font_id, content, at, cp, next)
-        }
-        ligatures = ligatures || can_start_ligature(reg, fid, gid)
-        joins = joins || in_joining_script(cp)
-        list.push(
-            mut raw,
-            Glyph(
-                gid: gid,
-                font_id: fid,
-                run: int.narrow(run),
-                level: level,
-                flags: flags,
-                byte: at,
-                advance: 0.0,
-                kern: 0.0,
-            ),
+        let mut one = Piece(
+            cp: cp,
+            font_id: runs[run].font_id,
+            gid: 0,
+            level: 0,
+            script: script,
+            flags: 0,
+            tie: int.narrow(list.len(ties) - 1),
+            scalar: int.narrow(scalar),
+            byte: at,
         )
-        if two_ways && end > next {
-            let mut inner = next
-            while inner < end {
-                let Some((_, after)) = string.next_scalar(content, inner) else {
-                    break
-                }
-                scalar += 1
-                inner = after
+        if two_ways {
+            one.level = ways.levels[scalar]
+        }
+        if cp == SOFT_HYPHEN {
+            one.cp = if face_covers(reg, one.font_id, 0x2010) {
+                0x2010
+            } else {
+                0x2D
             }
+            one.flags = ALONE
+            match view wrap {
+                Some(w) => if holds(w.hyphens, at) {
+                    list.push(mut pieces, one)
+                },
+                None => {
+                    let gid = cmap_glyph_id(reg, one.font_id, one.cp)
+                    let wide = advance_em(reg, one.font_id, gid) * runs[run].size_px
+                    list.push(mut out.softs, SoftHyphen(byte: at, next: next, advance: wide))
+                    list.push(mut ties, int.narrow(run))
+                },
+            }
+            scalar += 1
+            at = next
+            continue
+        }
+        let first = list.len(pieces)
+        let pictured = if reg.emoji_enabled {
+            grapheme.emoji_end(content, at, cp, next)
+        } else {
+            at
+        }
+        let emoji = pictured > at
+        let end = if emoji {
+            one.font_id = EMOJI_FONT_ID
+            one.gid = emoji_gid(mut reg, content, at, next, pictured)
+            list.push(mut pieces, one)
+            pictured
+        } else {
+            cluster_end(content, at, cp, next)
+        }
+        let mut found = shapedata.SC_COMMON
+        let mut inner = at
+        while inner < end {
+            let Some((c, after)) = string.next_scalar(content, inner) else {
+                break
+            }
+            if !emoji {
+                let own = char.to_u32(c)
+                one.cp = own
+                one.scalar = int.narrow(scalar)
+                one.flags = if own == 32 {
+                    SPACE
+                } else {
+                    0
+                }
+                if two_ways {
+                    one.level = ways.levels[scalar]
+                    if ways.blank[scalar] {
+                        one.flags |= BLANK
+                    }
+                }
+                if found <= shapedata.SC_INHERITED {
+                    found = shapedata.script(own)
+                }
+                joins = joins || in_joining_script(own)
+                if !invisible(own) || shapes_neighbours(own) {
+                    list.push(mut pieces, one)
+                }
+            }
+            scalar += 1
+            inner = after
         }
         at = end
+        if emoji || list.len(pieces) == first {
+            continue
+        }
+        if found > shapedata.SC_INHERITED {
+            if script == shapedata.SC_COMMON {
+                for i in paragraph .. first {
+                    pieces[i].script = found
+                }
+            }
+            script = found
+        }
+        for i in first .. list.len(pieces) {
+            pieces[i].script = script
+        }
+        choose_font(reg, mut pieces, first)
     }
+    let mut masks: List[u32] = list.new()
     if joins {
-        join_letters(reg, content, mut raw)
-        ligatures = true
-    }
-    if ligatures {
-        raw = ligate(reg, take raw, mut stops, mut ends, runs)
-    }
-    if hidden {
-        drop_hidden(mut raw, mut stops, mut ends)
-    }
-    let mut si: u64 = 0
-    let mut ei: u64 = 0
-    for i in 0 .. list.len(raw) {
-        let g = raw[i]
-        let size = runs[int.widen(g.run)].size_px
-        raw[i].advance = glyph_advance_em(mut reg, g.font_id, g.gid) * size
-        while si < list.len(stops) && int.widen(stops[si].glyph) == i {
-            stops[si].at *= raw[i].advance
-            si += 1
+        let mut cps: List[u32] = list.with_capacity(scalar)
+        at = 0
+        while let Some((ch, next)) = string.next_scalar(content, at) {
+            list.push(mut cps, char.to_u32(ch))
+            at = next
         }
-        let mut first = i == 0
-        while ei < list.len(ends) && ends[ei].glyphs <= i {
-            first = first || ends[ei].glyphs == i
-            ei += 1
-        }
-        if !first && raw[i - 1].font_id == g.font_id {
-            raw[i].kern = pair_kern_em(mut reg, g.font_id, raw[i - 1].gid, g.gid) * size
-        }
+        list.fill(mut masks, scalar, 0u32)
+        shaper.join(cps, mut masks)
     }
-    reg.shaped += list.len(raw)
-    Shaped(glyphs: take raw, ends: take ends, stops: take stops, bases: clone(ways.bases))
-}
-
-fn drop_hidden(
-    mut glyphs: List[Glyph],
-    mut stops: List[LigatureStop],
-    mut ends: List[HardEnd],
-) noalloc {
-    let n = list.len(glyphs)
-    let mut kept: u64 = 0
-    let mut si: u64 = 0
-    let mut ei: u64 = 0
-    for i in 0 ..= n {
-        while ei < list.len(ends) && ends[ei].glyphs <= i {
-            ends[ei].glyphs = kept
-            ei += 1
+    let mut b = replace(mut reg.buffer, otl.buffer_new())
+    let n = list.len(pieces)
+    let mut feed: u64 = 0
+    let mut i: u64 = 0
+    while true {
+        while feed < list.len(out.ends) && out.ends[feed].glyphs <= i {
+            out.ends[feed].glyphs = list.len(out.glyphs)
+            feed += 1
         }
         if i == n {
             break
         }
-        while si < list.len(stops) && int.widen(stops[si].glyph) == i {
-            stops[si].glyph = int.narrow(kept)
-            si += 1
+        let stop = if feed < list.len(out.ends) {
+            out.ends[feed].glyphs
+        } else {
+            n
         }
-        if glyphs[i].gid != NO_GLYPH {
-            glyphs[kept] = glyphs[i]
-            kept += 1
+        let from = pieces[i]
+        let size = runs[int.widen(ties[int.widen(from.tie)])].size_px
+        let mut j = i + 1
+        while j < stop {
+            let p = pieces[j]
+            if p.font_id != from.font_id
+                || p.level != from.level
+                || p.script != from.script
+                || (p.flags | from.flags) & ALONE != 0
+                || p.tie != from.tie
+                    && !float.eq(runs[int.widen(ties[int.widen(p.tie)])].size_px, size) {
+                break
+            }
+            j += 1
+        }
+        shape_segment(mut reg, mut out, mut b, pieces, i, j, masks, ties, size)
+        i = j
+    }
+    reg.buffer = take b
+    reg.shaped += list.len(out.glyphs)
+    out.bases = clone(ways.bases)
+    out
+}
+
+// Where the cluster of the scalar `cp` ends. Below the first combining mark each scalar is one.
+fn cluster_end(content: String, at: u64, cp: u32, next: u64) -> u64 noalloc {
+    if cp < 0x300 {
+        match string.next_scalar(content, next) {
+            Some((ch, _)) => {
+                if char.to_u32(ch) < 0x300 {
+                    return next
+                }
+            },
+            None => return next,
         }
     }
-    while list.len(glyphs) > kept {
-        let _ = list.pop(mut glyphs)
+    grapheme.next_boundary(content, at)
+}
+
+// Shapes the pieces `from .. to`, which share a font, a size, a script and a direction.
+fn shape_segment(
+    mut reg: FontRegistry,
+    mut out: Shaped,
+    mut b: otl.Buffer,
+    pieces: List[Piece],
+    from: u64,
+    to: u64,
+    masks: List[u32],
+    ties: List[u32],
+    size: f32,
+) {
+    let one = pieces[from]
+    let rtl = one.level % 2 == 1
+    let face: u64 = int.widen(one.font_id)
+    let mut glyph = Glyph(
+        gid: 0,
+        font_id: one.font_id,
+        run: 0,
+        level: one.level,
+        flags: 0,
+        byte: 0,
+        advance: 0.0,
+        kern: 0.0,
+        dx: 0.0,
+        dy: 0.0,
+    )
+    if face >= list.len(reg.faces) || option.is_none(reg.faces[face].ttf) {
+        for i in from .. to {
+            let p = pieces[i]
+            if invisible(p.cp) && p.font_id != EMOJI_FONT_ID {
+                continue
+            }
+            let before = glyph.gid
+            glyph.gid = if p.font_id == EMOJI_FONT_ID {
+                p.gid
+            } else if rtl {
+                cmap_glyph_id(reg, p.font_id, ucd.mirrored(p.cp))
+            } else {
+                cmap_glyph_id(reg, p.font_id, p.cp)
+            }
+            glyph.run = ties[int.widen(p.tie)]
+            glyph.flags = p.flags
+            glyph.byte = p.byte
+            glyph.advance = advance_em(reg, p.font_id, glyph.gid) * size
+            glyph.kern = pair_gap_em(reg, p.font_id, before, glyph.gid) * size
+            list.push(mut out.glyphs, glyph)
+        }
+        return
+    }
+    let which = plan_for(mut reg, face, one.script, rtl)
+    b.pairs = replace(mut reg.faces[face].asked, list.new())
+    list.clear(mut b.info)
+    for i in from .. to {
+        let p = pieces[i]
+        let mask = if list.len(masks) > 0 {
+            masks[int.widen(p.scalar)]
+        } else {
+            0
+        }
+        list.push(mut b.info, otl.info_new(p.cp, p.byte, mask, p.tie))
+    }
+    let upem: f32 = if let (
+        Some(font),
+        Some(layout),
+    ) = (view reg.faces[face].ttf, view reg.faces[face].layout) {
+        shaper.shape(font, layout, reg.faces[face].plans[which].plan, mut b)
+        float.from_int(font.metrics.units_per_em)
+    } else {
+        return
+    }
+    reg.faces[face].asked = replace(mut b.pairs, list.new())
+    let scale = size / upem
+    let n = list.len(b.info)
+    let mut p = from
+    let mut i: u64 = 0
+    while i < n {
+        let byte = b.info[i].byte
+        let first = list.len(out.glyphs)
+        let mut wide: f32 = 0.0
+        let mut j = i
+        while j < n && b.info[j].byte == byte {
+            let place = b.places[j]
+            glyph.gid = b.info[j].gid
+            glyph.run = ties[int.widen(b.info[j].tie)]
+            glyph.byte = byte
+            glyph.advance = scaled(place.advance, scale)
+            glyph.kern = scaled(place.gap, scale)
+            glyph.dx = scaled(place.dx, scale)
+            glyph.dy = 0.0 - scaled(place.dy, scale)
+            if j > i {
+                wide += glyph.kern
+            }
+            wide += glyph.advance
+            list.push(mut out.glyphs, glyph)
+            j += 1
+        }
+        // The clusters the font made one of, each an equal part of it.
+        while p < to && pieces[p].byte < byte {
+            p += 1
+        }
+        let mut last = p
+        let mut parts: u32 = 0
+        let mut flags = SPACE | BLANK
+        while last < to && (j == n || pieces[last].byte < b.info[j].byte) {
+            flags &= pieces[last].flags
+            if last > p && pieces[last].byte != pieces[last - 1].byte {
+                parts += 1
+            }
+            last += 1
+        }
+        for k in first .. list.len(out.glyphs) {
+            out.glyphs[k].flags = flags
+        }
+        if parts > 0 {
+            let share: f32 = wide / float.from_int(parts + 1)
+            let mut at: f32 = 0.0
+            for k in p + 1 .. last {
+                if pieces[k].byte != pieces[k - 1].byte {
+                    at += share
+                    list.push(
+                        mut out.stops,
+                        LigatureStop(glyph: int.narrow(first), byte: pieces[k].byte, at: at),
+                    )
+                }
+            }
+        }
+        p = last
+        i = j
     }
 }
 
-// Marks the glyphs a line may start with, and those that start a cluster, for a word that
-// has no such place.
-fn mark_breaks(content: String, mut glyphs: List[Glyph]) {
+fn scaled(units: i32, scale: f32) -> f32 noalloc {
+    let v: f32 = float.from_int(units)
+    v * scale
+}
+
+// Which of a face's plans is for a script and a direction.
+fn plan_for(mut reg: FontRegistry, face: u64, script: u32, rtl: bool) -> u64 {
+    let n = list.len(reg.faces[face].plans)
+    for i in 0 .. n {
+        if reg.faces[face].plans[i].script == script && reg.faces[face].plans[i].rtl == rtl {
+            return i
+        }
+    }
+    let plan = if let (
+        Some(font),
+        Some(layout),
+    ) = (view reg.faces[face].ttf, view reg.faces[face].layout) {
+        shaper.plan_new(font, layout, script, rtl)
+    } else {
+        return n
+    }
+    list.push(mut reg.faces[face].plans, FacePlan(script: script, rtl: rtl, plan: plan))
+    n
+}
+
+// Marks the glyphs a line may start with.
+fn mark_breaks(content: String, mut s: Shaped) {
     let breaks = linebreak.opportunities(content)
     let mut bi: u64 = 0
-    let mut cluster: u64 = 0
-    for i in 0 .. list.len(glyphs) {
-        let byte = glyphs[i].byte
+    let mut si: u64 = 0
+    for i in 0 .. list.len(s.glyphs) {
+        let byte = s.glyphs[i].byte
+        if i > 0 {
+            if s.glyphs[i - 1].byte == byte {
+                continue
+            }
+            // A place to break inside one glyph is none.
+            let mut covered = s.glyphs[i - 1].byte
+            while si < list.len(s.stops) && int.widen(s.stops[si].glyph) < i {
+                covered = std.order.max(covered, s.stops[si].byte)
+                si += 1
+            }
+            while bi < list.len(breaks) && breaks[bi] <= covered {
+                bi += 1
+            }
+        }
         while bi < list.len(breaks) && breaks[bi] <= byte {
-            glyphs[i].flags |= MAY_BREAK
+            s.glyphs[i].flags |= MAY_BREAK
             bi += 1
-        }
-        while cluster < byte {
-            cluster = grapheme.next_boundary(content, cluster)
-        }
-        if cluster == byte {
-            glyphs[i].flags |= CLUSTER
         }
     }
 }
@@ -981,14 +1157,16 @@ fn close_line(
     )
 }
 
-// Cuts shaped text into lines no wider than the layout's limit. Spaces at the end of a line
-// hang past it, and a word wider than a whole line is cut between two clusters.
-fn break_lines(mut lay: TextLayout, content: String, mut s: Shaped) {
+// Finds where to end each line so that none is wider than `max`. Spaces at the end of a line
+// hang past it, a soft hyphen shows only where its line ends, and a word wider than a whole
+// line is cut between two clusters.
+fn break_lines(content: String, mut s: Shaped, max: f32, mut hyphens: List[u64]) -> List[Cut] {
+    let mut cuts: List[Cut] = list.with_capacity(list.len(s.ends) + 1)
     let n = list.len(s.glyphs)
-    let limit = lay.limit + 0.25
-    let mut marked = float.ge(lay.limit, UNLIMITED)
+    let limit = max + 0.25
+    let mut marked = float.ge(max, UNLIMITED)
     let mut start: u64 = 0
-    let mut byte: u64 = 0
+    let mut soft: u64 = 0
     for par in 0 ..= list.len(s.ends) {
         let (end, end_byte) = if par < list.len(s.ends) {
             (s.ends[par].glyphs, s.ends[par].byte)
@@ -1002,12 +1180,24 @@ fn break_lines(mut lay: TextLayout, content: String, mut s: Shaped) {
         }
         let mut pen: f32 = 0.0
         let mut cut = start
+        let mut hyphen: Option[u64] = None
         let mut k = start
         while k < end {
-            if k > start && s.glyphs[k].flags & MAY_BREAK != 0 {
-                cut = k
-            }
             let g = s.glyphs[k]
+            if k > start && g.flags & MAY_BREAK != 0 {
+                while soft < list.len(s.softs) && s.softs[soft].next < g.byte {
+                    soft += 1
+                }
+                if soft < list.len(s.softs) && s.softs[soft].next == g.byte {
+                    if float.le(pen + s.softs[soft].advance, limit) {
+                        cut = k
+                        hyphen = Some(s.softs[soft].byte)
+                    }
+                } else {
+                    cut = k
+                    hyphen = None
+                }
+            }
             let gap = if k > start {
                 g.kern
             } else {
@@ -1018,7 +1208,7 @@ fn break_lines(mut lay: TextLayout, content: String, mut s: Shaped) {
                 if !marked {
                     // Most text fits, and never needs its breaks found.
                     marked = true
-                    mark_breaks(content, mut s.glyphs)
+                    mark_breaks(content, mut s)
                     pen = 0.0
                     cut = start
                     k = start
@@ -1026,27 +1216,33 @@ fn break_lines(mut lay: TextLayout, content: String, mut s: Shaped) {
                 }
                 if cut == start {
                     cut = k
-                    while cut > start && s.glyphs[cut].flags & CLUSTER == 0 {
+                    while cut > start && s.glyphs[cut].byte == s.glyphs[cut - 1].byte {
                         cut -= 1
                     }
                 }
                 if cut > start {
                     let next_byte = s.glyphs[cut].byte
-                    close_line(mut lay, s, start, cut, byte, next_byte, true, base)
+                    if let Some(byte) = hyphen {
+                        list.push(mut hyphens, byte)
+                        hyphen = None
+                    }
+                    list.push(mut cuts, Cut(glyphs: cut, byte: next_byte, soft: true, base: base))
                     start = cut
-                    byte = next_byte
                     pen = 0.0
                     k = start
+                    while soft > 0 && s.softs[soft - 1].next > next_byte {
+                        soft -= 1
+                    }
                     continue
                 }
             }
             pen = reach
             k += 1
         }
-        close_line(mut lay, s, start, end, byte, end_byte, false, base)
+        list.push(mut cuts, Cut(glyphs: end, byte: end_byte, soft: false, base: base))
         start = end
-        byte = end_byte + 1
     }
+    cuts
 }
 
 // The order a line's glyphs are drawn in, when some run from right to left.
@@ -1134,9 +1330,25 @@ fn placed(g: Glyph, runs: List[Run], x: f32, y: f32) -> ShapedGlyph noalloc {
         y: y,
         advance: g.advance,
         size_px: run.size_px,
+        dx: g.dx,
+        dy: g.dy,
         byte_index: g.byte,
         rtl: g.level % 2 == 1,
     )
+}
+
+fn glyphs_before(glyphs: List[Glyph], byte: u64) -> u64 noalloc {
+    let mut lo: u64 = 0
+    let mut hi = list.len(glyphs)
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if glyphs[mid].byte < byte {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
 }
 
 fn lay_out(
@@ -1147,7 +1359,28 @@ fn lay_out(
     lh: f32,
     asc: f32,
 ) -> TextLayout {
-    let mut s = shape(mut reg, content, runs)
+    let limit = option.unwrap_or(max_width, UNLIMITED)
+    let mut s = shape(mut reg, content, runs, None)
+    let mut hyphens: List[u64] = list.new()
+    let mut cuts = break_lines(content, mut s, limit, mut hyphens)
+    if list.len(s.softs) > 0 {
+        // Now that the soft hyphens that show are known, the others leave no trace.
+        let mut starts: List[u64] = list.new()
+        for c in cuts {
+            if c.soft {
+                list.push(mut starts, c.byte)
+            }
+        }
+        s = shape(
+            mut reg,
+            content,
+            runs,
+            Some(Wrapping(starts: take starts, hyphens: take hyphens)),
+        )
+        for i in 0 .. list.len(cuts) {
+            cuts[i].glyphs = glyphs_before(s.glyphs, cuts[i].byte)
+        }
+    }
     let mut lay = TextLayout(
         glyphs: list.with_capacity(list.len(s.glyphs)),
         lines: list.with_capacity(list.len(s.ends) + 1),
@@ -1157,9 +1390,19 @@ fn lay_out(
         fills: [],
         width: 0.0,
         height: 0.0,
-        limit: option.unwrap_or(max_width, UNLIMITED),
+        limit: limit,
     )
-    break_lines(mut lay, content, mut s)
+    let mut start: u64 = 0
+    let mut byte: u64 = 0
+    for c in cuts {
+        close_line(mut lay, s, start, c.glyphs, byte, c.byte, c.soft, c.base)
+        start = c.glyphs
+        byte = if c.soft {
+            c.byte
+        } else {
+            c.byte + 1
+        }
+    }
     place(mut lay, s, runs, lh, asc)
     lay
 }
@@ -1367,6 +1610,32 @@ fn glyph_at(lay: TextLayout, ln: TextLine, byte: u64) -> u64 noalloc {
     lo
 }
 
+// The glyphs of a line that show the same characters as glyph `k`.
+fn group_of(lay: TextLayout, ln: TextLine, k: u64) -> (u64, u64) noalloc {
+    let (start, end) = line_glyphs(ln)
+    let byte = lay.glyphs[k].byte_index
+    let mut from = k
+    while from > start && lay.glyphs[from - 1].byte_index == byte {
+        from -= 1
+    }
+    let mut to = k + 1
+    while to < end && lay.glyphs[to].byte_index == byte {
+        to += 1
+    }
+    (from, to)
+}
+
+// How far apart the edges of the glyphs `from .. to`, which show the same characters, are.
+fn group_width(lay: TextLayout, from: u64, to: u64) -> f32 noalloc {
+    let a = lay.glyphs[from]
+    let b = lay.glyphs[to - 1]
+    if a.rtl {
+        a.x + a.advance - b.x
+    } else {
+        b.x + b.advance - a.x
+    }
+}
+
 // The x of a place `at` pixels into glyph `g` from the edge it starts at.
 fn into_glyph(g: ShapedGlyph, at: f32) -> f32 noalloc {
     if g.rtl {
@@ -1390,7 +1659,8 @@ fn first_stop(lay: TextLayout, glyph: u64) -> u64 noalloc {
     lo
 }
 
-// How far into glyph `gi` a cursor before `byte` stands, for a byte inside the glyph.
+// How far into the group that glyph `gi` starts a cursor before `byte` stands, for a byte
+// inside it.
 fn inside_glyph(lay: TextLayout, gi: u64, byte: u64) -> Option[f32] noalloc {
     let mut s = first_stop(lay, gi)
     while s < list.len(lay.stops) && int.widen(lay.stops[s].glyph) == gi {
@@ -1420,8 +1690,11 @@ fn caret_x(lay: TextLayout, ln: TextLine, byte: u64, affinity: Affinity) -> f32 
             if affinity == Upstream && g.rtl != lay.glyphs[k].rtl {
                 x = into_glyph(g, g.advance)
             }
-        } else if let Some(at) = inside_glyph(lay, k - 1, byte) {
-            x = into_glyph(g, at)
+        } else {
+            let (from, _) = group_of(lay, ln, k - 1)
+            if let Some(at) = inside_glyph(lay, from, byte) {
+                x = into_glyph(lay.glyphs[from], at)
+            }
         }
     }
     std.float.max_f32(0.0, std.float.min_f32(x, lay.limit))
@@ -1509,7 +1782,9 @@ pub fn hit_test(lay: TextLayout, x: f32, y: f32) -> (u64, Affinity) noalloc {
             }
         }
     }
-    let g = lay.glyphs[at]
+    let (first, mut next) = group_of(lay, ln, at)
+    let wide = group_width(lay, first, next)
+    let g = lay.glyphs[first]
     let into = if g.rtl {
         g.x + g.advance - x
     } else {
@@ -1518,8 +1793,8 @@ pub fn hit_test(lay: TextLayout, x: f32, y: f32) -> (u64, Affinity) noalloc {
     // Between each two places a cursor may stand, the nearer one wins.
     let mut from: f32 = 0.0
     let mut byte = g.byte_index
-    let mut s = first_stop(lay, at)
-    while s < list.len(lay.stops) && int.widen(lay.stops[s].glyph) == at {
+    let mut s = first_stop(lay, first)
+    while s < list.len(lay.stops) && int.widen(lay.stops[s].glyph) == first {
         let stop = lay.stops[s]
         if float.lt(into, (from + stop.at) * 0.5) {
             return (byte, Downstream)
@@ -1528,11 +1803,10 @@ pub fn hit_test(lay: TextLayout, x: f32, y: f32) -> (u64, Affinity) noalloc {
         byte = stop.byte
         s += 1
     }
-    if float.lt(into, (from + g.advance) * 0.5) {
+    if float.lt(into, (from + wide) * 0.5) {
         return (byte, Downstream)
     }
-    // Past its marks, which stand on it.
-    let mut next = at + 1
+    // Past marks without a letter of their own, which stand on it.
     while next < end && float.le(lay.glyphs[next].advance, 0.0) {
         next += 1
     }
@@ -1625,14 +1899,18 @@ fn push_mixed_rects(
 ) {
     let (start, end) = line_glyphs(ln)
     let mut spans: List[(f32, f32)] = list.new()
-    for i in start .. end {
+    let mut past = start
+    while past < end {
+        let (i, to) = group_of(lay, ln, past)
+        past = to
         let g = lay.glyphs[i]
-        let next = if i + 1 < end {
-            lay.glyphs[i + 1].byte_index
+        let wide = group_width(lay, i, to)
+        let next = if to < end {
+            lay.glyphs[to].byte_index
         } else {
             ln.byte_end
         }
-        if next <= lo || g.byte_index >= hi || float.le(g.advance, 0.0) {
+        if next <= lo || g.byte_index >= hi || float.le(wide, 0.0) {
             continue
         }
         let a = if lo > g.byte_index {
@@ -1641,9 +1919,9 @@ fn push_mixed_rects(
             into_glyph(g, 0.0)
         }
         let b = if hi < next {
-            into_glyph(g, option.unwrap_or(inside_glyph(lay, i, hi), g.advance))
+            into_glyph(g, option.unwrap_or(inside_glyph(lay, i, hi), wide))
         } else {
-            into_glyph(g, g.advance)
+            into_glyph(g, wide)
         }
         let span = (std.float.min_f32(a, b), std.float.max_f32(a, b))
         let mut at = list.len(spans)

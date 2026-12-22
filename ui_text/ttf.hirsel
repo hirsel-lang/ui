@@ -1,9 +1,7 @@
-// Pure-Hirsel SFNT / TrueType + OpenType binary parser (Option B):
-// parses head, hhea, maxp, hmtx, cmap (formats 4 and 12), loca, glyf (simple + compound),
-// kern (format 0), GPOS (LookupType 2 pair kerning + Type 9 extension), and GSUB
-// (LookupType 4 ligatures + Type 7 extension) with zero native FFI (FFI-8 deterministic).
+// Reads TrueType fonts: metrics, the glyph of a scalar, and outlines. Shaping reads the layout
+// tables in otl.hirsel.
 
-pub type TtfError = Truncated | BadSfntTag | MissingTable(u32) | UnsupportedCmap | BadGlyphData
+pub type TtfError = Truncated | BadSfntTag | MissingTable(u32) | BadGlyphData
 
 pub type TtfMetrics {
     units_per_em: u16,
@@ -15,24 +13,32 @@ pub type TtfMetrics {
     loca_is_long: bool,
 }
 
+// The table that names glyphs: groups of scalars, segments of them, or none this can read.
+pub type Cmap = NoCmap | Groups(u64) | Segments(u64)
+
 pub type TtfTables {
     head_off: u32,
     hhea_off: u32,
     maxp_off: u32,
     hmtx_off: u32,
-    cmap_off: u32,
+    cmap: Cmap,
     loca_off: u32,
     glyf_off: u32,
     kern_off: Option[u32],
     gpos_off: Option[u32],
     gsub_off: Option[u32],
+    gdef_off: Option[u32],
 }
 
 pub type TtfFont {
     data: Bytes,
     metrics: TtfMetrics,
     tables: TtfTables,
+    // The glyphs of the first scalars, which most text is made of.
+    low: List[u32],
 }
+
+const LOW: u64 = 0x300
 
 const TAG_HEAD: u32 = 0x68656164
 
@@ -54,18 +60,7 @@ const TAG_GPOS: u32 = 0x47504f53
 
 const TAG_GSUB: u32 = 0x47535542
 
-const TAG_LIGA: u32 = 0x6c696761
-
-// Ligatures a script cannot be written without.
-const TAG_RLIG: u32 = 0x726c6967
-
-pub const TAG_ISOL: u32 = 0x69736f6c
-
-pub const TAG_INIT: u32 = 0x696e6974
-
-pub const TAG_MEDI: u32 = 0x6d656469
-
-pub const TAG_FINA: u32 = 0x66696e61
+const TAG_GDEF: u32 = 0x47444546
 
 fn read_u16_be(b: Bytes, at: u64) -> Result[u16, TtfError] noalloc {
     if at + 2 > list.len(b) {
@@ -114,6 +109,7 @@ pub fn parse(take data: Bytes) -> Result[TtfFont, TtfError] {
     let mut kern_off: Option[u32] = None
     let mut gpos_off: Option[u32] = None
     let mut gsub_off: Option[u32] = None
+    let mut gdef_off: Option[u32] = None
 
     for i in 0 .. num_tables_u64 {
         let rec = 12 + i * 16
@@ -139,6 +135,8 @@ pub fn parse(take data: Bytes) -> Result[TtfFont, TtfError] {
             gpos_off = Some(off)
         } else if tag == TAG_GSUB {
             gsub_off = Some(off)
+        } else if tag == TAG_GDEF {
+            gdef_off = Some(off)
         }
     }
 
@@ -164,6 +162,7 @@ pub fn parse(take data: Bytes) -> Result[TtfFont, TtfError] {
         return Error(MissingTable(TAG_GLYF))
     }
 
+    let cmap = find_cmap(data, int.widen(cmap_o))
     let head_u64: u64 = int.widen(head_o)
     let hhea_u64: u64 = int.widen(hhea_o)
     let maxp_u64: u64 = int.widen(maxp_o)
@@ -190,696 +189,120 @@ pub fn parse(take data: Bytes) -> Result[TtfFont, TtfError] {
         hhea_off: hhea_o,
         maxp_off: maxp_o,
         hmtx_off: hmtx_o,
-        cmap_off: cmap_o,
+        cmap: cmap,
         loca_off: loca_o,
         glyf_off: glyf_o,
         kern_off: kern_off,
         gpos_off: gpos_off,
         gsub_off: gsub_off,
+        gdef_off: gdef_off,
     )
-    Ok(TtfFont(data: take data, metrics: metrics, tables: tables))
+    let mut low: List[u32] = list.with_capacity(LOW)
+    for cp in 0u32 .. 0x300 {
+        list.push(mut low, find_glyph(data, tables.cmap, cp))
+    }
+    Ok(TtfFont(data: take data, metrics: metrics, tables: tables, low: take low))
 }
 
-// Looks up glyph ID for Unicode scalar value using cmap format 12 (preferred) or format 4.
-pub fn glyph_index(font: TtfFont, codepoint: u32) -> Result[u32, TtfError] noalloc {
-    let cmap: u64 = int.widen(font.tables.cmap_off)
-    let num_sub = read_u16_be(font.data, cmap + 2)?
-    let num_sub_u64: u64 = int.widen(num_sub)
-
-    let mut sub4: Option[u64] = None
-    let mut sub12: Option[u64] = None
-    for i in 0 .. num_sub_u64 {
+fn find_cmap(d: Bytes, cmap: u64) -> Cmap noalloc {
+    let mut out: Cmap = NoCmap
+    for i in 0u64 .. int.widen(otl.read(d, cmap + 2)) {
         let rec = cmap + 4 + i * 8
-        let platform = read_u16_be(font.data, rec)?
-        let encoding = read_u16_be(font.data, rec + 2)?
-        let rel = read_u32_be(font.data, rec + 4)?
-        let sub_off: u64 = cmap + int.widen(rel)
-        let fmt = read_u16_be(font.data, sub_off)?
-        if fmt == 12 && (platform == 0 || (platform == 3 && encoding == 10)) {
-            sub12 = Some(sub_off)
-        } else if fmt == 4 && (platform == 0 || (platform == 3 && encoding == 1)) {
-            sub4 = Some(sub_off)
+        let platform = otl.read(d, rec)
+        let encoding = otl.read(d, rec + 2)
+        let at: u64 = cmap + int.widen(otl.read_long(d, rec + 4))
+        let format = otl.read(d, at)
+        if format == 12 && (platform == 0 || platform == 3 && encoding == 10) {
+            return Groups(at)
+        }
+        if format == 4 && (platform == 0 || platform == 3 && encoding == 1) {
+            out = Segments(at)
         }
     }
-
-    if let Some(off12) = sub12 {
-        let n_groups: u64 = int.widen(read_u32_be(font.data, off12 + 12)?)
-        let mut lo: u64 = 0
-        let mut hi: u64 = n_groups
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2
-            let g = off12 + 16 + mid * 12
-            let start_c = read_u32_be(font.data, g)?
-            let end_c = read_u32_be(font.data, g + 4)?
-            if codepoint < start_c {
-                hi = mid
-            } else if codepoint > end_c {
-                lo = mid + 1
-            } else {
-                let start_gid = read_u32_be(font.data, g + 8)?
-                return Ok(start_gid + (codepoint - start_c))
-            }
-        }
-        return Ok(0)
-    }
-
-    if let Some(off4) = sub4 {
-        if codepoint > 0xFFFF {
-            return Ok(0)
-        }
-        let cp16: u16 = int.narrow(codepoint)
-        let seg_count_x2 = read_u16_be(font.data, off4 + 6)?
-        let seg_count: u64 = int.widen(seg_count_x2 / 2)
-        let end_codes = off4 + 14
-        let start_codes = end_codes + seg_count * 2 + 2
-        let id_deltas = start_codes + seg_count * 2
-        let id_range_offs = id_deltas + seg_count * 2
-
-        for i in 0 .. seg_count {
-            let end_c = read_u16_be(font.data, end_codes + i * 2)?
-            if cp16 <= end_c {
-                let start_c = read_u16_be(font.data, start_codes + i * 2)?
-                if cp16 < start_c {
-                    return Ok(0)
-                }
-                let delta = read_u16_be(font.data, id_deltas + i * 2)?
-                let roff = read_u16_be(font.data, id_range_offs + i * 2)?
-                if roff == 0 {
-                    let gid: u16 = int.wrapping_add(cp16, delta)
-                    return Ok(int.widen(gid))
-                }
-                let roff_u64: u64 = int.widen(roff)
-                let diff: u64 = int.widen(cp16 - start_c)
-                let glyph_addr = id_range_offs + i * 2 + roff_u64 + diff * 2
-                let raw_gid = read_u16_be(font.data, glyph_addr)?
-                if raw_gid == 0 {
-                    return Ok(0)
-                }
-                let gid: u16 = int.wrapping_add(raw_gid, delta)
-                return Ok(int.widen(gid))
-            }
-        }
-        return Ok(0)
-    }
-
-    Error(UnsupportedCmap)
+    out
 }
 
-// Horizontal advance in em units (advance_width / units_per_em).
-pub fn glyph_advance_em(font: TtfFont, glyph_id: u32) -> Result[f32, TtfError] noalloc {
-    let hmtx: u64 = int.widen(font.tables.hmtx_off)
-    let nh: u32 = int.widen(font.metrics.num_hmetrics)
-    if nh == 0 {
-        return Ok(0.5f32)
-    }
-    let idx: u64 = if glyph_id < nh {
-        int.widen(glyph_id)
+// The glyph of a scalar, or 0.
+pub fn glyph_index(font: TtfFont, cp: u32) -> u32 noalloc {
+    let at: u64 = int.widen(cp)
+    if at < LOW {
+        font.low[at]
     } else {
-        int.widen(nh - 1)
-    }
-    let adv = read_u16_be(font.data, hmtx + idx * 4)?
-    let adv_f: f32 = float.from_int(adv)
-    let upem_f: f32 = float.from_int(font.metrics.units_per_em)
-    Ok(adv_f / upem_f)
-}
-
-// ============================================================================
-// OpenType Layout common tables (Coverage, ClassDef, ValueRecord) + GPOS/GSUB
-// ============================================================================
-
-fn ot_coverage_index(data: Bytes, cov_off: u64, gid: u16) -> Result[Option[u16], TtfError] noalloc {
-    let fmt = read_u16_be(data, cov_off)?
-    if fmt == 1 {
-        let count: u64 = int.widen(read_u16_be(data, cov_off + 2)?)
-        let mut lo: u64 = 0
-        let mut hi: u64 = count
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2
-            let g = read_u16_be(data, cov_off + 4 + mid * 2)?
-            if gid < g {
-                hi = mid
-            } else if gid > g {
-                lo = mid + 1
-            } else {
-                return Ok(Some(int.narrow(mid)))
-            }
-        }
-        return Ok(None)
-    } else if fmt == 2 {
-        let count: u64 = int.widen(read_u16_be(data, cov_off + 2)?)
-        let mut lo: u64 = 0
-        let mut hi: u64 = count
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2
-            let rec = cov_off + 4 + mid * 6
-            let start_g = read_u16_be(data, rec)?
-            let end_g = read_u16_be(data, rec + 2)?
-            if gid < start_g {
-                hi = mid
-            } else if gid > end_g {
-                lo = mid + 1
-            } else {
-                let start_cov = read_u16_be(data, rec + 4)?
-                return Ok(Some(start_cov + (gid - start_g)))
-            }
-        }
-        return Ok(None)
-    }
-    Ok(None)
-}
-
-fn ot_class_of(data: Bytes, class_off: u64, gid: u16) -> Result[u16, TtfError] noalloc {
-    let fmt = read_u16_be(data, class_off)?
-    if fmt == 1 {
-        let start_g = read_u16_be(data, class_off + 2)?
-        let count = read_u16_be(data, class_off + 4)?
-        if gid >= start_g && (gid - start_g) < count {
-            let delta: u64 = int.widen(gid - start_g)
-            return read_u16_be(data, class_off + 6 + delta * 2)
-        }
-        return Ok(0u16)
-    } else if fmt == 2 {
-        let count: u64 = int.widen(read_u16_be(data, class_off + 2)?)
-        let mut lo: u64 = 0
-        let mut hi: u64 = count
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2
-            let rec = class_off + 4 + mid * 6
-            let start_g = read_u16_be(data, rec)?
-            let end_g = read_u16_be(data, rec + 2)?
-            if gid < start_g {
-                hi = mid
-            } else if gid > end_g {
-                lo = mid + 1
-            } else {
-                return read_u16_be(data, rec + 4)
-            }
-        }
-        return Ok(0u16)
-    }
-    Ok(0u16)
-}
-
-fn ot_value_record_size(fmt: u16) -> u64 noalloc {
-    let mut bits: u16 = fmt & 0x00FF
-    let mut count: u64 = 0
-    while bits != 0 {
-        if (bits & 1) != 0 {
-            count += 2
-        }
-        bits >>= 1
-    }
-    count
-}
-
-fn ot_value_record_x_advance(data: Bytes, off: u64, fmt: u16) -> Result[i16, TtfError] noalloc {
-    if (fmt & 0x0004) == 0 {
-        return Ok(0i16)
-    }
-    let mut delta: u64 = 0
-    if (fmt & 0x0001) != 0 {
-        delta += 2
-    }
-    if (fmt & 0x0002) != 0 {
-        delta += 2
-    }
-    read_i16_be(data, off + delta)
-}
-
-fn gpos_pair_subtable(
-    data: Bytes,
-    sub_off: u64,
-    left: u16,
-    right: u16,
-) -> Result[Option[i16], TtfError] noalloc {
-    let fmt = read_u16_be(data, sub_off)?
-    let cov_rel: u64 = int.widen(read_u16_be(data, sub_off + 2)?)
-    let vf1 = read_u16_be(data, sub_off + 4)?
-    let vf2 = read_u16_be(data, sub_off + 6)?
-    let sz1 = ot_value_record_size(vf1)
-    let sz2 = ot_value_record_size(vf2)
-
-    let Some(cov_idx) = ot_coverage_index(data, sub_off + cov_rel, left)? else {
-        return Ok(None)
-    }
-
-    if fmt == 1 {
-        let pair_set_count = read_u16_be(data, sub_off + 8)?
-        if cov_idx >= pair_set_count {
-            return Ok(None)
-        }
-        let ci64: u64 = int.widen(cov_idx)
-        let ps_rel: u64 = int.widen(read_u16_be(data, sub_off + 10 + ci64 * 2)?)
-        let ps_off = sub_off + ps_rel
-        let pv_count: u64 = int.widen(read_u16_be(data, ps_off)?)
-        let stride = 2 + sz1 + sz2
-        let mut lo: u64 = 0
-        let mut hi: u64 = pv_count
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2
-            let rec = ps_off + 2 + mid * stride
-            let second = read_u16_be(data, rec)?
-            if right < second {
-                hi = mid
-            } else if right > second {
-                lo = mid + 1
-            } else {
-                let x_adv = ot_value_record_x_advance(data, rec + 2, vf1)?
-                return Ok(Some(x_adv))
-            }
-        }
-        return Ok(None)
-    } else if fmt == 2 {
-        let cd1_rel: u64 = int.widen(read_u16_be(data, sub_off + 8)?)
-        let cd2_rel: u64 = int.widen(read_u16_be(data, sub_off + 10)?)
-        let c1_count = read_u16_be(data, sub_off + 12)?
-        let c2_count = read_u16_be(data, sub_off + 14)?
-        let c1 = ot_class_of(data, sub_off + cd1_rel, left)?
-        let c2 = ot_class_of(data, sub_off + cd2_rel, right)?
-        if c1 < c1_count && c2 < c2_count {
-            let rec_sz = sz1 + sz2
-            let c1_64: u64 = int.widen(c1)
-            let c2_64: u64 = int.widen(c2)
-            let c2_cnt64: u64 = int.widen(c2_count)
-            let cell = sub_off + 16 + (c1_64 * c2_cnt64 + c2_64) * rec_sz
-            let x_adv = ot_value_record_x_advance(data, cell, vf1)?
-            return Ok(Some(x_adv))
-        }
-        return Ok(None)
-    }
-    Ok(None)
-}
-
-// Queries OpenType GPOS `kern` feature (LookupType 2 formats 1 & 2, plus Type 9 Extension).
-// Returns Ok(Some(em)) when a GPOS `kern` feature is present, or Ok(None) to fall back to `kern`.
-pub fn gpos_kern_em(
-    font: TtfFont,
-    left_gid: u32,
-    right_gid: u32,
-) -> Result[Option[f32], TtfError] noalloc {
-    let Some(gpos_o) = font.tables.gpos_off else {
-        return Ok(None)
-    }
-    if left_gid > 0xFFFF || right_gid > 0xFFFF {
-        return Ok(Some(0.0f32))
-    }
-    let left16: u16 = int.narrow(left_gid)
-    let right16: u16 = int.narrow(right_gid)
-    let base: u64 = int.widen(gpos_o)
-    let feat_list_off = base + int.widen(read_u16_be(font.data, base + 6)?)
-    let lookup_list_off = base + int.widen(read_u16_be(font.data, base + 8)?)
-    let feat_count: u64 = int.widen(read_u16_be(font.data, feat_list_off)?)
-    let lookup_count: u64 = int.widen(read_u16_be(font.data, lookup_list_off)?)
-
-    let mut found_kern_feat = false
-    for fi in 0 .. feat_count {
-        let frec = feat_list_off + 2 + fi * 6
-        let ftag = read_u32_be(font.data, frec)?
-        if ftag != TAG_KERN {
-            continue
-        }
-        found_kern_feat = true
-        let foff = feat_list_off + int.widen(read_u16_be(font.data, frec + 4)?)
-        let li_count: u64 = int.widen(read_u16_be(font.data, foff + 2)?)
-        for li in 0 .. li_count {
-            let lidx: u64 = int.widen(read_u16_be(font.data, foff + 4 + li * 2)?)
-            if lidx >= lookup_count {
-                continue
-            }
-            let loff = lookup_list_off
-                + int.widen(read_u16_be(font.data, lookup_list_off + 2 + lidx * 2)?)
-            let ltype = read_u16_be(font.data, loff)?
-            let sub_count: u64 = int.widen(read_u16_be(font.data, loff + 4)?)
-            for si in 0 .. sub_count {
-                let raw_sub = loff + int.widen(read_u16_be(font.data, loff + 6 + si * 2)?)
-                let (eff_type, eff_off) = if ltype == 9 {
-                    let ext_type = read_u16_be(font.data, raw_sub + 2)?
-                    let ext_rel: u64 = int.widen(read_u32_be(font.data, raw_sub + 4)?)
-                    (ext_type, raw_sub + ext_rel)
-                } else {
-                    (ltype, raw_sub)
-                }
-                if eff_type == 2 {
-                    if let Some(val) = gpos_pair_subtable(font.data, eff_off, left16, right16)? {
-                        if val != 0 {
-                            let vf: f32 = float.from_int(val)
-                            let upem_f: f32 = float.from_int(font.metrics.units_per_em)
-                            return Ok(Some(vf / upem_f))
-                        }
-                    }
-                }
-            }
-        }
-        // First matching `kern` feature record is authoritative for Latin shaping.
-        break
-    }
-
-    if found_kern_feat {
-        Ok(Some(0.0f32))
-    } else {
-        Ok(None)
+        find_glyph(font.data, font.tables.cmap, cp)
     }
 }
 
-fn gsub_ligature_subtable(
-    data: Bytes,
-    sub_off: u64,
-    gids: List[u32],
-    at: u64,
-) -> Result[Option[(u32, u64)], TtfError] noalloc {
-    let fmt = read_u16_be(data, sub_off)?
-    if fmt != 1 {
-        return Ok(None)
-    }
-    let first = gids[at]
-    if first > 0xFFFF {
-        return Ok(None)
-    }
-    let first16: u16 = int.narrow(first)
-    let cov_rel: u64 = int.widen(read_u16_be(data, sub_off + 2)?)
-    let Some(cov_idx) = ot_coverage_index(data, sub_off + cov_rel, first16)? else {
-        return Ok(None)
-    }
-    let set_count = read_u16_be(data, sub_off + 4)?
-    if cov_idx >= set_count {
-        return Ok(None)
-    }
-    let ci64: u64 = int.widen(cov_idx)
-    let lset_off = sub_off + int.widen(read_u16_be(data, sub_off + 6 + ci64 * 2)?)
-    let lig_count: u64 = int.widen(read_u16_be(data, lset_off)?)
-    let total_gids = list.len(gids)
-
-    for li in 0 .. lig_count {
-        let lig_off = lset_off + int.widen(read_u16_be(data, lset_off + 2 + li * 2)?)
-        let lig_gid: u32 = int.widen(read_u16_be(data, lig_off)?)
-        let comp_count: u64 = int.widen(read_u16_be(data, lig_off + 2)?)
-        if comp_count < 2 || at + comp_count > total_gids {
-            continue
-        }
-        let mut matched = true
-        for k in 1 .. comp_count {
-            let want: u32 = int.widen(read_u16_be(data, lig_off + 4 + (k - 1) * 2)?)
-            if gids[at + k] != want {
-                matched = false
-                break
-            }
-        }
-        if matched {
-            return Ok(Some((lig_gid, comp_count)))
-        }
-    }
-    Ok(None)
-}
-
-// Matches an OpenType GSUB ligature of the `liga` or `rlig` feature (LookupType 4 + Type 7 Extension)
-// starting at `gids[at]`. Returns `Some((ligature_gid, consumed_glyphs))` on hit.
-pub fn gsub_match_ligature(
-    font: TtfFont,
-    gids: List[u32],
-    at: u64,
-) -> Result[Option[(u32, u64)], TtfError] noalloc {
-    let Some(gsub_o) = font.tables.gsub_off else {
-        return Ok(None)
-    }
-    if at + 1 >= list.len(gids) {
-        return Ok(None)
-    }
-    let base: u64 = int.widen(gsub_o)
-    let feat_list_off = base + int.widen(read_u16_be(font.data, base + 6)?)
-    let lookup_list_off = base + int.widen(read_u16_be(font.data, base + 8)?)
-    let feat_count: u64 = int.widen(read_u16_be(font.data, feat_list_off)?)
-    let lookup_count: u64 = int.widen(read_u16_be(font.data, lookup_list_off)?)
-    let mut common = false
-
-    for fi in 0 .. feat_count {
-        let frec = feat_list_off + 2 + fi * 6
-        let ftag = read_u32_be(font.data, frec)?
-        if ftag != TAG_RLIG {
-            if ftag != TAG_LIGA || common {
-                continue
-            }
-            common = true
-        }
-        let foff = feat_list_off + int.widen(read_u16_be(font.data, frec + 4)?)
-        let li_count: u64 = int.widen(read_u16_be(font.data, foff + 2)?)
-        for li in 0 .. li_count {
-            let lidx: u64 = int.widen(read_u16_be(font.data, foff + 4 + li * 2)?)
-            if lidx >= lookup_count {
-                continue
-            }
-            let loff = lookup_list_off
-                + int.widen(read_u16_be(font.data, lookup_list_off + 2 + lidx * 2)?)
-            let ltype = read_u16_be(font.data, loff)?
-            let sub_count: u64 = int.widen(read_u16_be(font.data, loff + 4)?)
-            for si in 0 .. sub_count {
-                let raw_sub = loff + int.widen(read_u16_be(font.data, loff + 6 + si * 2)?)
-                let (eff_type, eff_off) = if ltype == 7 {
-                    let ext_type = read_u16_be(font.data, raw_sub + 2)?
-                    let ext_rel: u64 = int.widen(read_u32_be(font.data, raw_sub + 4)?)
-                    (ext_type, raw_sub + ext_rel)
-                } else {
-                    (ltype, raw_sub)
-                }
-                if eff_type == 4 {
-                    if let Some(hit) = gsub_ligature_subtable(font.data, eff_off, gids, at)? {
-                        return Ok(Some(hit))
-                    }
-                }
-            }
-        }
-    }
-    Ok(None)
-}
-
-fn gsub_single_subtable(data: Bytes, off: u64, gid: u16) -> Result[Option[u32], TtfError] noalloc {
-    let format = read_u16_be(data, off)?
-    let cov_rel: u64 = int.widen(read_u16_be(data, off + 2)?)
-    let Some(at) = ot_coverage_index(data, off + cov_rel, gid)? else {
-        return Ok(None)
-    }
-    if format == 1 {
-        let g: u32 = int.widen(gid)
-        let delta: u32 = int.widen(read_u16_be(data, off + 4)?)
-        return Ok(Some((g + delta) & 0xFFFF))
-    }
-    let k: u64 = int.widen(at)
-    Ok(Some(int.widen(read_u16_be(data, off + 6 + k * 2)?)))
-}
-
-// The glyph the single substitutions of feature `tag` replace `gid` with.
-pub fn gsub_single(font: TtfFont, tag: u32, gid: u32) -> Result[Option[u32], TtfError] noalloc {
-    let Some(gsub_o) = font.tables.gsub_off else {
-        return Ok(None)
-    }
-    if gid > 0xFFFF {
-        return Ok(None)
-    }
-    let base: u64 = int.widen(gsub_o)
-    let feats = base + int.widen(read_u16_be(font.data, base + 6)?)
-    let lookups = base + int.widen(read_u16_be(font.data, base + 8)?)
-    let feat_count: u64 = int.widen(read_u16_be(font.data, feats)?)
-    let lookup_count: u64 = int.widen(read_u16_be(font.data, lookups)?)
-    for fi in 0 .. feat_count {
-        let rec = feats + 2 + fi * 6
-        if read_u32_be(font.data, rec)? != tag {
-            continue
-        }
-        let feat = feats + int.widen(read_u16_be(font.data, rec + 4)?)
-        let used: u64 = int.widen(read_u16_be(font.data, feat + 2)?)
-        for li in 0 .. used {
-            let at: u64 = int.widen(read_u16_be(font.data, feat + 4 + li * 2)?)
-            if at >= lookup_count {
-                continue
-            }
-            let lookup = lookups + int.widen(read_u16_be(font.data, lookups + 2 + at * 2)?)
-            let kind = read_u16_be(font.data, lookup)?
-            let subs: u64 = int.widen(read_u16_be(font.data, lookup + 4)?)
-            for si in 0 .. subs {
-                let raw = lookup + int.widen(read_u16_be(font.data, lookup + 6 + si * 2)?)
-                let (real, off) = if kind == 7 {
-                    (
-                        read_u16_be(font.data, raw + 2)?,
-                        raw + int.widen(read_u32_be(font.data, raw + 4)?),
-                    )
-                } else {
-                    (kind, raw)
-                }
-                if real == 1 {
-                    if let Some(hit) = gsub_single_subtable(font.data, off, int.narrow(gid))? {
-                        return Ok(Some(hit))
-                    }
-                }
-            }
-        }
-    }
-    Ok(None)
-}
-
-fn collect_coverage_gids(
-    data: Bytes,
-    cov_off: u64,
-    mut starts: Map[u32, bool],
-) -> Result[bool, TtfError] {
-    let fmt = read_u16_be(data, cov_off)?
-    let mut any = false
-    if fmt == 1 {
-        let cnt: u64 = int.widen(read_u16_be(data, cov_off + 2)?)
-        for i in 0 .. cnt {
-            let gid: u32 = int.widen(read_u16_be(data, cov_off + 4 + i * 2)?)
-            let _ = map.insert(mut starts, gid, true)
-            any = true
-        }
-    } else if fmt == 2 {
-        let cnt: u64 = int.widen(read_u16_be(data, cov_off + 2)?)
-        for i in 0 .. cnt {
-            let rec = cov_off + 4 + i * 6
-            let lo: u32 = int.widen(read_u16_be(data, rec)?)
-            let hi: u32 = int.widen(read_u16_be(data, rec + 2)?)
-            let mut g = lo
-            while g <= hi {
-                let _ = map.insert(mut starts, g, true)
-                any = true
-                if g == 0xFFFF {
-                    break
-                }
-                g += 1
-            }
-        }
-    }
-    Ok(any)
-}
-
-// Pre-scans GSUB ligature Coverage tables once at font registration time so shaping can skip
-// GSUB lookup for glyphs that cannot start any ligature.
-pub fn collect_liga_starts(font: TtfFont, mut starts: Map[u32, bool]) -> Result[bool, TtfError] {
-    let Some(gsub_o) = font.tables.gsub_off else {
-        return Ok(false)
-    }
-    let base: u64 = int.widen(gsub_o)
-    let feat_list_off = base + int.widen(read_u16_be(font.data, base + 6)?)
-    let lookup_list_off = base + int.widen(read_u16_be(font.data, base + 8)?)
-    let feat_count: u64 = int.widen(read_u16_be(font.data, feat_list_off)?)
-    let lookup_count: u64 = int.widen(read_u16_be(font.data, lookup_list_off)?)
-    let mut any = false
-    let mut common = false
-    for fi in 0 .. feat_count {
-        let frec = feat_list_off + 2 + fi * 6
-        let ftag = read_u32_be(font.data, frec)?
-        if ftag != TAG_RLIG {
-            if ftag != TAG_LIGA || common {
-                continue
-            }
-            common = true
-        }
-        let foff = feat_list_off + int.widen(read_u16_be(font.data, frec + 4)?)
-        let li_count: u64 = int.widen(read_u16_be(font.data, foff + 2)?)
-        for li in 0 .. li_count {
-            let lidx: u64 = int.widen(read_u16_be(font.data, foff + 4 + li * 2)?)
-            if lidx >= lookup_count {
-                continue
-            }
-            let loff = lookup_list_off
-                + int.widen(read_u16_be(font.data, lookup_list_off + 2 + lidx * 2)?)
-            let ltype = read_u16_be(font.data, loff)?
-            let sub_count: u64 = int.widen(read_u16_be(font.data, loff + 4)?)
-            for si in 0 .. sub_count {
-                let raw_sub = loff + int.widen(read_u16_be(font.data, loff + 6 + si * 2)?)
-                let (eff_type, eff_off) = if ltype == 7 {
-                    let ext_type = read_u16_be(font.data, raw_sub + 2)?
-                    let ext_rel: u64 = int.widen(read_u32_be(font.data, raw_sub + 4)?)
-                    (ext_type, raw_sub + ext_rel)
-                } else {
-                    (ltype, raw_sub)
-                }
-                if eff_type == 4 && read_u16_be(font.data, eff_off)? == 1 {
-                    let cov_rel: u64 = int.widen(read_u16_be(font.data, eff_off + 2)?)
-                    if collect_coverage_gids(font.data, eff_off + cov_rel, mut starts)? {
-                        any = true
-                    }
-                }
-            }
-        }
-    }
-    Ok(any)
-}
-
-// Fast check at font registration time: true iff the font has a GPOS `kern` feature or `kern` table.
-pub fn has_kern_data(font: TtfFont) -> bool noalloc {
-    if let Some(_) = font.tables.kern_off {
-        return true
-    }
-    let Some(gpos_o) = font.tables.gpos_off else {
-        return false
-    }
-    let base: u64 = int.widen(gpos_o)
-    let fl_rel = match read_u16_be(font.data, base + 6) {
-        Ok(v) => v,
-        Error(_) => return false,
-    }
-    let feat_list_off = base + int.widen(fl_rel)
-    let fc = match read_u16_be(font.data, feat_list_off) {
-        Ok(v) => v,
-        Error(_) => return false,
-    }
-    let feat_count: u64 = int.widen(fc)
-    for fi in 0 .. feat_count {
-        let frec = feat_list_off + 2 + fi * 6
-        if let Ok(ftag) = read_u32_be(font.data, frec) {
-            if ftag == TAG_KERN {
-                return true
-            }
-        }
-    }
-    false
-}
-
-// Pair kerning in em units: prefers OpenType GPOS `kern` (LookupType 2), falls back to `kern` format 0.
-pub fn kern_em(font: TtfFont, left_gid: u32, right_gid: u32) -> Result[f32, TtfError] noalloc {
-    if let Some(gpos_val) = gpos_kern_em(font, left_gid, right_gid)? {
-        return Ok(gpos_val)
-    }
-    let Some(kern_o) = font.tables.kern_off else {
-        return Ok(0.0f32)
-    }
-    let base: u64 = int.widen(kern_o)
-    let n_tables = read_u16_be(font.data, base + 2)?
-    let n_tables_u64: u64 = int.widen(n_tables)
-    let mut off = base + 4
-    let pair_key: u32 = (left_gid << 16) | (right_gid & 0xFFFF)
-
-    for _ in 0 .. n_tables_u64 {
-        let len_u16 = read_u16_be(font.data, off + 2)?
-        let cov = read_u16_be(font.data, off + 4)?
-        let fmt = cov >> 8
-        let horizontal = (cov & 1) != 0
-        if fmt == 0 && horizontal {
-            let n_pairs: u64 = int.widen(read_u16_be(font.data, off + 6)?)
-            let pairs_base = off + 14
+fn find_glyph(d: Bytes, cmap: Cmap, cp: u32) -> u32 noalloc {
+    match cmap {
+        NoCmap => 0,
+        Groups(at) => {
             let mut lo: u64 = 0
-            let mut hi: u64 = n_pairs
+            let mut hi: u64 = int.widen(otl.read_long(d, at + 12))
             while lo < hi {
                 let mid = lo + (hi - lo) / 2
-                let p = pairs_base + mid * 6
-                let k = read_u32_be(font.data, p)?
-                if pair_key < k {
+                let group = at + 16 + mid * 12
+                let first = otl.read_long(d, group)
+                if cp < first {
                     hi = mid
-                } else if pair_key > k {
+                } else if cp > otl.read_long(d, group + 4) {
                     lo = mid + 1
                 } else {
-                    let v = read_i16_be(font.data, p + 4)?
-                    let vf: f32 = float.from_int(v)
-                    let upem_f: f32 = float.from_int(font.metrics.units_per_em)
-                    return Ok(vf / upem_f)
+                    return otl.read_long(d, group + 8) + (cp - first)
                 }
             }
+            0
         }
-        let step: u64 = int.widen(len_u16)
-        if step < 6 {
-            return Ok(0.0f32)
+        Segments(at) => {
+            if cp > 0xFFFF {
+                return 0
+            }
+            let count: u64 = int.widen(otl.read(d, at + 6) / 2)
+            let ends = at + 14
+            let mut lo: u64 = 0
+            let mut hi = count
+            while lo < hi {
+                let mid = (lo + hi) / 2
+                if otl.read(d, ends + mid * 2) < cp {
+                    lo = mid + 1
+                } else {
+                    hi = mid
+                }
+            }
+            if lo == count {
+                return 0
+            }
+            let first_at = ends + (count + 1 + lo) * 2
+            let first = otl.read(d, first_at)
+            if cp < first {
+                return 0
+            }
+            let delta = otl.read(d, first_at + count * 2)
+            let offset_at = first_at + count * 4
+            let offset = otl.read(d, offset_at)
+            if offset == 0 {
+                return cp + delta & 0xFFFF
+            }
+            let gid = otl.read(d, offset_at + int.widen(offset + (cp - first) * 2))
+            if gid == 0 {
+                0
+            } else {
+                gid + delta & 0xFFFF
+            }
         }
-        off += step
     }
-    Ok(0.0f32)
+}
+
+// How far a glyph moves the pen, in font units.
+pub fn advance(font: TtfFont, gid: u32) -> i32 noalloc {
+    let count: u32 = int.widen(font.metrics.num_hmetrics)
+    let at: u64 = if gid < count {
+        int.widen(gid)
+    } else if count > 0 {
+        int.widen(count - 1)
+    } else {
+        return 0
+    }
+    int.narrow(otl.read(font.data, int.widen(font.tables.hmtx_off) + at * 4))
 }
 
 fn glyph_byte_range(font: TtfFont, glyph_id: u32) -> Result[(u64, u64), TtfError] noalloc {

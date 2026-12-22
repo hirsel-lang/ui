@@ -1,0 +1,2135 @@
+// OpenType Layout: applies a font's GSUB, GPOS and kern lookups to a run of glyphs.
+//
+// The matching rules, the bookkeeping of ligature components and the attachment of marks follow
+// HarfBuzz 8.3.0 (HarfBuzz-LICENSE.txt), which its fixtures check. Glyphs stay in the order the
+// text is written whatever its direction. A read outside the font gives zero, and lookups that
+// call each other have a budget, so a damaged font costs a bounded amount of wrong text.
+
+pub const BASE: u32 = 2
+
+pub const LIGATURE: u32 = 4
+
+pub const MARK: u32 = 8
+
+const SUBSTITUTED: u32 = 0x10
+
+const LIGATED: u32 = 0x20
+
+const MULTIPLIED: u32 = 0x40
+
+const HISTORY: u32 = 0x70
+
+const USES_MARK_SET: u32 = 0x10
+
+const RIGHT_TO_LEFT: u32 = 1
+
+// A scalar with no shape of its own, and the ones lookups may still see.
+pub const IGNORABLE: u32 = 1
+
+pub const HIDDEN: u32 = 2
+
+pub const ZWNJ: u32 = 4
+
+pub const ZWJ: u32 = 8
+
+const MAX_CONTEXT: u64 = 64
+
+const MAX_DEPTH: u32 = 64
+
+// Where a missing offset leads: every read there gives zero.
+pub const NOWHERE: u64 = 0x4000000000000000
+
+// Which glyphs a lookup could touch, as three small filters that never miss one.
+pub type Digest {
+    a: u64,
+    b: u64,
+    c: u64,
+}
+
+type Lookup {
+    kind: u32,
+    props: u32,
+    first: u64,
+    count: u64,
+    digest: Digest,
+}
+
+type Subtable {
+    at: u64,
+    digest: Digest,
+}
+
+pub type Table {
+    at: u64,
+    positions: bool,
+    lookups: List[Lookup],
+    subtables: List[Subtable],
+}
+
+pub type Layout {
+    has_classes: bool,
+    classes: u64,
+    mark_classes: u64,
+    mark_sets: u64,
+    // What `glyph_props` gives for the first glyphs.
+    props: List[u32],
+    gsub: Table,
+    gpos: Table,
+    kern: Option[u64],
+}
+
+// One glyph of a run. `lig` holds the serial of the ligature it belongs to and its component,
+// `props` its class and what happened to it.
+pub type Info {
+    gid: u32,
+    cp: u32,
+    byte: u64,
+    // Only glyphs with the same one may become a ligature.
+    tie: u32,
+    mask: u32,
+    props: u32,
+    lig: u32,
+    flags: u32,
+    mark: u32,
+    ccc: u32,
+    syllable: u32,
+    cat: u32,
+    pos: u32,
+}
+
+// Where a glyph goes, in font units. `gap` is the kerning before it, which a line that starts
+// there drops; `chain` leads to the glyph it is attached to.
+pub type Place {
+    advance: i32,
+    gap: i32,
+    dx: i32,
+    dy: i32,
+    chain: i64,
+    cursive: bool,
+}
+
+// `idx` is the glyph a lookup looks at. While `split`, the ones before it are in `out`.
+pub type Buffer {
+    info: List[Info],
+    out: List[Info],
+    places: List[Place],
+    idx: u64,
+    split: bool,
+    serial: u32,
+    budget: u64,
+    limit: u64,
+    digest: Digest,
+    // Belongs to the font of the run.
+    pairs: List[Pair],
+}
+
+// What a subtable gives two glyphs: where its values are, or 0. The key is the place of the
+// subtable and the two glyphs.
+pub type Pair {
+    key: u64,
+    values: u64,
+}
+
+const PAIRS: u64 = 1024
+
+pub type Step {
+    lookup: u64,
+    mask: u32,
+    zwj: bool,
+    zwnj: bool,
+    syllables: bool,
+}
+
+type Pass {
+    positions: bool,
+    rtl: bool,
+    props: u32,
+    mask: u32,
+    zwj: bool,
+    zwnj: bool,
+    syllables: bool,
+    depth: u32,
+    base: Option[u64],
+    base_until: u64,
+    matched: List[u64],
+}
+
+// What the values of a rule name: glyphs, classes of the class table, or coverage tables.
+type Rule: key = AnyGlyph | Glyphs | Classes | Coverages
+
+pub fn read(d: Bytes, at: u64) -> u32 noalloc {
+    if at >= NOWHERE || at + 2 > list.len(d) {
+        return 0
+    }
+    let hi: u32 = int.widen(d[at])
+    let lo: u32 = int.widen(d[at + 1])
+    (hi << 8) | lo
+}
+
+pub fn read_long(d: Bytes, at: u64) -> u32 noalloc {
+    (read(d, at) << 16) | read(d, at + 2)
+}
+
+pub fn read_signed(d: Bytes, at: u64) -> i32 noalloc {
+    let v: i32 = int.narrow(read(d, at))
+    if v >= 0x8000 {
+        v - 0x10000
+    } else {
+        v
+    }
+}
+
+fn count_at(d: Bytes, at: u64) -> u64 noalloc {
+    int.widen(read(d, at))
+}
+
+fn follow(d: Bytes, base: u64, at: u64) -> u64 noalloc {
+    let rel = count_at(d, at)
+    if rel == 0 {
+        NOWHERE
+    } else {
+        base + rel
+    }
+}
+
+pub fn digest_new() -> Digest noalloc {
+    Digest(a: 0, b: 0, c: 0)
+}
+
+fn bit(v: u32) -> u64 noalloc {
+    let at: u64 = int.widen(v & 63)
+    1u64 << at
+}
+
+fn spread(lo: u32, hi: u32) -> u64 noalloc {
+    if hi - lo >= 63 {
+        return 0xFFFFFFFFFFFFFFFF
+    }
+    let mut out: u64 = 0
+    for v in lo ..= hi {
+        out |= bit(v)
+    }
+    out
+}
+
+fn digest_range(mut d: Digest, lo: u32, hi: u32) noalloc {
+    if hi >= lo {
+        d.a |= spread(lo >> 4, hi >> 4)
+        d.b |= spread(lo, hi)
+        d.c |= spread(lo >> 9, hi >> 9)
+    }
+}
+
+pub fn digest_add(mut d: Digest, gid: u32) noalloc {
+    d.a |= bit(gid >> 4)
+    d.b |= bit(gid)
+    d.c |= bit(gid >> 9)
+}
+
+fn may_have(d: Digest, gid: u32) -> bool noalloc {
+    d.b & bit(gid) != 0 && d.a & bit(gid >> 4) != 0 && d.c & bit(gid >> 9) != 0
+}
+
+fn overlap(x: Digest, y: Digest) -> bool noalloc {
+    x.a & y.a != 0 && x.b & y.b != 0 && x.c & y.c != 0
+}
+
+fn digest_coverage(d: Bytes, at: u64, mut out: Digest) noalloc {
+    let n = count_at(d, at + 2)
+    let format = read(d, at)
+    if format == 1 {
+        for i in 0 .. n {
+            digest_add(mut out, read(d, at + 4 + i * 2))
+        }
+    } else if format == 2 {
+        for i in 0 .. n {
+            digest_range(mut out, read(d, at + 4 + i * 6), read(d, at + 6 + i * 6))
+        }
+    }
+}
+
+pub fn coverage(d: Bytes, at: u64, gid: u32) -> Option[u64] noalloc {
+    let format = read(d, at)
+    let mut lo: u64 = 0
+    let mut hi = count_at(d, at + 2)
+    if format == 1 {
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            let g = read(d, at + 4 + mid * 2)
+            if g == gid {
+                return Some(mid)
+            }
+            if g < gid {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+    } else if format == 2 {
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            let rec = at + 4 + mid * 6
+            let first = read(d, rec)
+            if gid < first {
+                hi = mid
+            } else if gid > read(d, rec + 2) {
+                lo = mid + 1
+            } else {
+                return Some(count_at(d, rec + 4) + int.widen(gid - first))
+            }
+        }
+    }
+    None
+}
+
+fn class_of(d: Bytes, at: u64, gid: u32) -> u32 noalloc {
+    let format = read(d, at)
+    if format == 1 {
+        let first = read(d, at + 2)
+        if gid >= first && gid - first < read(d, at + 4) {
+            return read(d, at + 6 + int.widen(gid - first) * 2)
+        }
+    } else if format == 2 {
+        let mut lo: u64 = 0
+        let mut hi = count_at(d, at + 2)
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            let rec = at + 4 + mid * 6
+            if gid < read(d, rec) {
+                hi = mid
+            } else if gid > read(d, rec + 2) {
+                lo = mid + 1
+            } else {
+                return read(d, rec + 4)
+            }
+        }
+    }
+    0
+}
+
+fn table_new(d: Bytes, off: Option[u32], positions: bool) -> Table {
+    let extension: u32 = if positions {
+        9
+    } else {
+        7
+    }
+    let mut out = Table(
+        at: NOWHERE,
+        positions: positions,
+        lookups: list.new(),
+        subtables: list.new(),
+    )
+    let Some(rel) = off else {
+        return out
+    }
+    let at: u64 = int.widen(rel)
+    if read(d, at) != 1 {
+        return out
+    }
+    out.at = at
+    let lookups = follow(d, at, at + 8)
+    for i in 0 .. count_at(d, lookups) {
+        let lookup = follow(d, lookups, lookups + 2 + i * 2)
+        let mut kind = read(d, lookup)
+        let flags = read(d, lookup + 2)
+        let count = count_at(d, lookup + 4)
+        let mut props = flags
+        if flags & USES_MARK_SET != 0 {
+            props |= read(d, lookup + 6 + count * 2) << 16
+        }
+        let first = list.len(out.subtables)
+        let mut whole = digest_new()
+        for k in 0 .. count {
+            let mut sub = follow(d, lookup, lookup + 6 + k * 2)
+            let mut sub_kind = read(d, lookup)
+            if sub_kind == extension {
+                sub_kind = read(d, sub + 2)
+                sub += int.widen(read_long(d, sub + 4))
+            }
+            kind = sub_kind
+            let mut digest = digest_new()
+            // A coverage-based context has the coverage of its first glyph among its others.
+            let format = read(d, sub)
+            let contextual: u32 = if positions {
+                7
+            } else {
+                5
+            }
+            let first_at = if sub_kind == contextual && format == 3 {
+                sub + 6
+            } else if sub_kind == contextual + 1 && format == 3 {
+                sub + 6 + count_at(d, sub + 2) * 2
+            } else {
+                sub + 2
+            }
+            digest_coverage(d, follow(d, sub, first_at), mut digest)
+            whole.a |= digest.a
+            whole.b |= digest.b
+            whole.c |= digest.c
+            list.push(mut out.subtables, Subtable(at: sub, digest: digest))
+        }
+        list.push(
+            mut out.lookups,
+            Lookup(kind: kind, props: props, first: first, count: count, digest: whole),
+        )
+    }
+    out
+}
+
+pub fn layout_new(font: ttf.TtfFont) -> Layout {
+    let d = view font.data
+    let mut classes = NOWHERE
+    let mut mark_classes = NOWHERE
+    let mut mark_sets = NOWHERE
+    if let Some(rel) = font.tables.gdef_off {
+        let at: u64 = int.widen(rel)
+        if read(d, at) == 1 {
+            classes = follow(d, at, at + 4)
+            mark_classes = follow(d, at, at + 10)
+            if read(d, at + 2) >= 2 {
+                mark_sets = follow(d, at, at + 12)
+            }
+        }
+    }
+    let kern: Option[u64] = match font.tables.kern_off {
+        Some(rel) => Some(int.widen(rel)),
+        None => None,
+    }
+    let mut props: List[u32] = list.new()
+    if classes != NOWHERE {
+        for gid in 0u32 .. std.order.min(int.widen(font.metrics.num_glyphs), 4096) {
+            list.push(mut props, find_props(d, classes, mark_classes, gid))
+        }
+    }
+    Layout(
+        has_classes: classes != NOWHERE,
+        props: take props,
+        classes: classes,
+        mark_classes: mark_classes,
+        mark_sets: mark_sets,
+        gsub: table_new(d, font.tables.gsub_off, false),
+        gpos: table_new(d, font.tables.gpos_off, true),
+        kern: kern,
+    )
+}
+
+pub fn script_table(d: Bytes, t: Table, tag: u32) -> Option[u64] noalloc {
+    let scripts = follow(d, t.at, t.at + 4)
+    for i in 0 .. count_at(d, scripts) {
+        let rec = scripts + 2 + i * 6
+        if read_long(d, rec) == tag {
+            return Some(follow(d, scripts, rec + 4))
+        }
+    }
+    None
+}
+
+// Adds the lookups of a feature to a stage, which starts at `from`: a stage applies its lookups
+// in the font's order and each once.
+pub fn add_feature(d: Bytes, t: Table, feature: u64, step: Step, mut out: List[Step], from: u64) {
+    let features = follow(d, t.at, t.at + 6)
+    let at = follow(d, features, features + 2 + feature * 6 + 4)
+    for i in 0 .. count_at(d, at + 2) {
+        let lookup = count_at(d, at + 4 + i * 2)
+        if lookup >= list.len(t.lookups) {
+            continue
+        }
+        let mut at_step = list.len(out)
+        while at_step > from && out[at_step - 1].lookup > lookup {
+            at_step -= 1
+        }
+        if at_step > from && out[at_step - 1].lookup == lookup {
+            out[at_step - 1].mask |= step.mask
+            out[at_step - 1].zwj = out[at_step - 1].zwj && step.zwj
+            out[at_step - 1].zwnj = out[at_step - 1].zwnj && step.zwnj
+            continue
+        }
+        let mut own = step
+        own.lookup = lookup
+        list.push(mut out, own)
+        let mut k = list.len(out) - 1
+        while k > at_step {
+            out[k] = out[k - 1]
+            k -= 1
+        }
+        out[at_step] = own
+    }
+}
+
+// The feature `tag` of a script's default language, by its place in the feature list.
+pub fn feature_index(d: Bytes, t: Table, script: u64, tag: u32) -> Option[u64] noalloc {
+    let features = follow(d, t.at, t.at + 6)
+    let lang = follow(d, script, script)
+    for i in 0 .. count_at(d, lang + 4) {
+        let index = count_at(d, lang + 6 + i * 2)
+        if index < count_at(d, features) && read_long(d, features + 2 + index * 6) == tag {
+            return Some(index)
+        }
+    }
+    None
+}
+
+// The feature a script always has on, and its tag.
+pub fn required_feature(d: Bytes, t: Table, script: u64) -> Option[(u64, u32)] noalloc {
+    let features = follow(d, t.at, t.at + 6)
+    let lang = follow(d, script, script)
+    if lang == NOWHERE {
+        return None
+    }
+    let index = count_at(d, lang + 2)
+    if index == 0xFFFF || index >= count_at(d, features) {
+        return None
+    }
+    Some((index, read_long(d, features + 2 + index * 6)))
+}
+
+pub fn buffer_new() -> Buffer {
+    Buffer(
+        info: list.new(),
+        out: list.new(),
+        places: list.new(),
+        idx: 0,
+        split: false,
+        serial: 0,
+        budget: 0,
+        limit: 0,
+        digest: digest_new(),
+        pairs: list.new(),
+    )
+}
+
+pub fn info_new(cp: u32, byte: u64, mask: u32, tie: u32) -> Info noalloc {
+    Info(
+        gid: 0,
+        cp: cp,
+        byte: byte,
+        tie: tie,
+        mask: mask,
+        props: 0,
+        lig: 0,
+        flags: 0,
+        mark: 0,
+        ccc: 0,
+        syllable: 0,
+        cat: 0,
+        pos: 0,
+    )
+}
+
+fn glyph_props(l: Layout, d: Bytes, gid: u32) -> u32 noalloc {
+    let at: u64 = int.widen(gid)
+    if at < list.len(l.props) {
+        l.props[at]
+    } else {
+        find_props(d, l.classes, l.mark_classes, gid)
+    }
+}
+
+fn find_props(d: Bytes, classes: u64, mark_classes: u64, gid: u32) -> u32 noalloc {
+    let class = class_of(d, classes, gid)
+    if class == 1 {
+        BASE
+    } else if class == 2 {
+        LIGATURE
+    } else if class == 3 {
+        MARK | class_of(d, mark_classes, gid) << 8
+    } else {
+        0
+    }
+}
+
+// Gets a buffer ready for lookups: the class of every glyph and a filter of them all.
+pub fn begin(l: Layout, d: Bytes, mut b: Buffer) noalloc {
+    b.digest = digest_new()
+    let n = list.len(b.info)
+    for i in 0 .. n {
+        let g = b.info[i]
+        digest_add(mut b.digest, g.gid)
+        b.info[i].lig = 0
+        b.info[i].props = if l.has_classes {
+            glyph_props(l, d, g.gid)
+        } else if g.mark == shapedata.MARK_NONSPACING && g.flags & IGNORABLE == 0 {
+            MARK
+        } else {
+            BASE
+        }
+    }
+    b.serial = 0
+    b.budget = std.order.max(n * 1024, 16384)
+    b.limit = std.order.max(n * 64, 16384)
+}
+
+pub fn ignorable(g: Info) -> bool noalloc {
+    g.flags & IGNORABLE != 0 && g.props & SUBSTITUTED == 0
+}
+
+pub fn substituted(g: Info) -> bool noalloc {
+    g.props & SUBSTITUTED != 0
+}
+
+pub fn ligated(g: Info) -> bool noalloc {
+    g.props & LIGATED != 0
+}
+
+pub fn ligated_and_not_multiplied(g: Info) -> bool noalloc {
+    g.props & (LIGATED | MULTIPLIED) == LIGATED
+}
+
+pub fn forget_history(mut g: Info) noalloc {
+    g.props = g.props & ~(LIGATED | MULTIPLIED)
+}
+
+fn lig_id(g: Info) -> u32 noalloc {
+    g.lig >> 5
+}
+
+pub fn lig_comp(g: Info) -> u32 noalloc {
+    if g.lig & 0x10 != 0 {
+        0
+    } else {
+        g.lig & 0xF
+    }
+}
+
+pub fn lig_parts(g: Info) -> u32 noalloc {
+    if g.props & LIGATURE != 0 && g.lig & 0x10 != 0 {
+        g.lig & 0xF
+    } else {
+        1
+    }
+}
+
+fn out_len(b: Buffer) -> u64 noalloc {
+    if b.split {
+        list.len(b.out)
+    } else {
+        b.idx
+    }
+}
+
+fn total_len(b: Buffer) -> u64 noalloc {
+    out_len(b) + list.len(b.info) - b.idx
+}
+
+fn earlier(b: Buffer, i: u64) -> Info noalloc {
+    if b.split {
+        b.out[i]
+    } else {
+        b.info[i]
+    }
+}
+
+fn divide(mut b: Buffer) {
+    if !b.split {
+        list.clear(mut b.out)
+        for i in 0 .. b.idx {
+            list.push(mut b.out, b.info[i])
+        }
+        b.split = true
+    }
+}
+
+pub fn next(mut b: Buffer) {
+    if b.split {
+        list.push(mut b.out, b.info[b.idx])
+    }
+    b.idx += 1
+}
+
+// Puts a glyph before the current one.
+pub fn insert(mut b: Buffer, g: Info) {
+    divide(mut b)
+    list.push(mut b.out, g)
+}
+
+pub fn drop(mut b: Buffer) {
+    divide(mut b)
+    b.idx += 1
+}
+
+pub fn rewind(mut b: Buffer) noalloc {
+    b.idx = 0
+    b.split = false
+}
+
+// Ends a pass over the buffer.
+pub fn finish(mut b: Buffer) {
+    if b.split {
+        for i in b.idx .. list.len(b.info) {
+            list.push(mut b.out, b.info[i])
+        }
+        let done = replace(mut b.out, list.new())
+        b.out = replace(mut b.info, take done)
+        b.split = false
+    }
+    b.idx = 0
+}
+
+fn move_to(mut b: Buffer, at: u64) {
+    if !b.split {
+        b.idx = std.order.min(at, list.len(b.info))
+        return
+    }
+    while list.len(b.out) < at && b.idx < list.len(b.info) {
+        next(mut b)
+    }
+    let back = list.len(b.out) - std.order.min(at, list.len(b.out))
+    if back == 0 {
+        return
+    }
+    if b.idx < back {
+        let n = list.len(b.info)
+        let more = back - b.idx
+        for _ in 0 .. more {
+            let filler = b.info[0]
+            list.push(mut b.info, filler)
+        }
+        let mut i = n
+        while i > b.idx {
+            i -= 1
+            b.info[i + more] = b.info[i]
+        }
+        b.idx += more
+    }
+    for _ in 0 .. back {
+        if let Some(g) = list.pop(mut b.out) {
+            b.idx -= 1
+            b.info[b.idx] = g
+        }
+    }
+}
+
+// Makes the glyphs `start .. end` one cluster: they stand for the same text from now on.
+pub fn merge(mut b: Buffer, start: u64, end: u64) noalloc {
+    if end - start < 2 {
+        return
+    }
+    let n = list.len(b.info)
+    let mut lo = start
+    let mut hi = end
+    let mut byte = b.info[start].byte
+    for i in start + 1 .. end {
+        byte = std.order.min(byte, b.info[i].byte)
+    }
+    if byte != b.info[end - 1].byte {
+        while hi < n && b.info[hi - 1].byte == b.info[hi].byte {
+            hi += 1
+        }
+    }
+    if byte != b.info[start].byte {
+        while lo > b.idx && b.info[lo - 1].byte == b.info[lo].byte {
+            lo -= 1
+        }
+        if b.idx == lo {
+            let was = b.info[lo].byte
+            if b.split {
+                let mut i = list.len(b.out)
+                while i > 0 && b.out[i - 1].byte == was {
+                    i -= 1
+                    b.out[i].byte = byte
+                }
+            } else {
+                let mut i = lo
+                while i > 0 && b.info[i - 1].byte == was {
+                    i -= 1
+                    b.info[i].byte = byte
+                }
+            }
+        }
+    }
+    for i in lo .. hi {
+        b.info[i].byte = byte
+    }
+}
+
+fn take_class(
+    l: Layout,
+    d: Bytes,
+    mut b: Buffer,
+    gid: u32,
+    guess: u32,
+    ligature: bool,
+    component: bool,
+) noalloc {
+    digest_add(mut b.digest, gid)
+    let mut props = b.info[b.idx].props | SUBSTITUTED
+    if ligature {
+        props = (props | LIGATED) & ~MULTIPLIED
+    }
+    if component {
+        props |= MULTIPLIED
+    }
+    if l.has_classes {
+        props = props & HISTORY | glyph_props(l, d, gid)
+    } else if guess != 0 {
+        props = props & HISTORY | guess
+    }
+    b.info[b.idx].props = props
+}
+
+fn swap_glyph(l: Layout, d: Bytes, mut b: Buffer, gid: u32) {
+    take_class(l, d, mut b, gid, 0, false, false)
+    b.info[b.idx].gid = gid
+    next(mut b)
+}
+
+fn visible(l: Layout, d: Bytes, g: Info, props: u32) -> bool noalloc {
+    if g.props & props & (BASE | LIGATURE | MARK) != 0 {
+        return false
+    }
+    if g.props & MARK != 0 {
+        if props & USES_MARK_SET != 0 {
+            let set: u64 = int.widen(props >> 16)
+            if set >= count_at(d, l.mark_sets + 2) {
+                return false
+            }
+            let rel: u64 = int.widen(read_long(d, l.mark_sets + 4 + set * 4))
+            return option.is_some(coverage(d, l.mark_sets + rel, g.gid))
+        }
+        if props & 0xFF00 != 0 {
+            return props & 0xFF00 == g.props & 0xFF00
+        }
+    }
+    true
+}
+
+fn fits(d: Bytes, how: Rule, base: u64, value: u32, gid: u32) -> bool noalloc {
+    match how {
+        AnyGlyph => true,
+        Glyphs => value == gid,
+        Classes => class_of(d, base, gid) == value,
+        Coverages => value != 0 && option.is_some(coverage(d, base + int.widen(value), gid)),
+    }
+}
+
+type Sight: key = Skipped | Seen | Blocked
+
+fn look(
+    p: Pass,
+    l: Layout,
+    d: Bytes,
+    g: Info,
+    props: u32,
+    context: bool,
+    syllable: u32,
+    how: Rule,
+    base: u64,
+    value: u32,
+) -> Sight noalloc {
+    if !visible(l, d, g, props) {
+        return Skipped
+    }
+    let maybe = g.flags & (IGNORABLE | HIDDEN) == IGNORABLE
+        && g.props & SUBSTITUTED == 0
+        && (g.flags & ZWNJ == 0 || p.positions || context && p.zwnj)
+        && (g.flags & ZWJ == 0 || context || p.zwj)
+    let open = (context || g.mask & p.mask != 0) && (syllable == 0 || syllable == g.syllable)
+    if open && (how != AnyGlyph || !maybe) && fits(d, how, base, value, g.gid) {
+        return Seen
+    }
+    if maybe {
+        Skipped
+    } else {
+        Blocked
+    }
+}
+
+fn start_syllable(p: Pass, b: Buffer, from: u64) -> u32 noalloc {
+    if !p.positions && p.syllables && from == b.idx && from < list.len(b.info) {
+        b.info[from].syllable
+    } else {
+        0
+    }
+}
+
+fn step_on(
+    p: Pass,
+    l: Layout,
+    d: Bytes,
+    b: Buffer,
+    from: u64,
+    syllable: u32,
+    context: bool,
+    how: Rule,
+    base: u64,
+    value: u32,
+) -> Option[u64] noalloc {
+    for i in from + 1 .. list.len(b.info) {
+        match look(p, l, d, b.info[i], p.props, context, syllable, how, base, value) {
+            Seen => return Some(i),
+            Blocked => return None,
+            Skipped => {},
+        }
+    }
+    None
+}
+
+fn step_back(
+    p: Pass,
+    l: Layout,
+    d: Bytes,
+    b: Buffer,
+    from: u64,
+    syllable: u32,
+    props: u32,
+    context: bool,
+    how: Rule,
+    base: u64,
+    value: u32,
+) -> Option[u64] noalloc {
+    let mut i = from
+    while i > 0 {
+        i -= 1
+        match look(p, l, d, earlier(b, i), props, context, syllable, how, base, value) {
+            Seen => return Some(i),
+            Blocked => return None,
+            Skipped => {},
+        }
+    }
+    None
+}
+
+// Finds the glyphs of a rule after the current one, whose values start at `values`. Leaves
+// where they are in `matched`, and gives the end and how many components they stand for.
+fn match_input(
+    mut p: Pass,
+    l: Layout,
+    d: Bytes,
+    b: Buffer,
+    count: u64,
+    how: Rule,
+    base: u64,
+    values: u64,
+) -> Option[(u64, u32)] {
+    if count == 0 || count > MAX_CONTEXT {
+        return None
+    }
+    let first = b.info[b.idx]
+    let first_id = lig_id(first)
+    let first_comp = lig_comp(first)
+    let syllable = start_syllable(p, b, b.idx)
+    let mut parts = lig_parts(first)
+    // Whether the ligature these marks sit on is one the lookup does not see.
+    let mut base_hidden: Option[bool] = None
+    let mut at = b.idx
+    list.clear(mut p.matched)
+    list.push(mut p.matched, at)
+    for i in 1 .. count {
+        let value = read(d, values + (i - 1) * 2)
+        at = step_on(p, l, d, b, at, syllable, false, how, base, value)?
+        list.push(mut p.matched, at)
+        let g = b.info[at]
+        let id = lig_id(g)
+        let comp = lig_comp(g)
+        if first_id != 0 && first_comp != 0 {
+            if first_id != id || first_comp != comp {
+                let hidden = match base_hidden {
+                    Some(known) => known,
+                    None => {
+                        let mut j = out_len(b)
+                        let mut found: Option[u64] = None
+                        while j > 0 && lig_id(earlier(b, j - 1)) == first_id {
+                            j -= 1
+                            if lig_comp(earlier(b, j)) == 0 {
+                                found = Some(j)
+                                break
+                            }
+                        }
+                        match found {
+                            Some(k) => !visible(l, d, earlier(b, k), p.props),
+                            None => false,
+                        }
+                    },
+                }
+                base_hidden = Some(hidden)
+                if !hidden {
+                    return None
+                }
+            }
+        } else if id != 0 && comp != 0 && id != first_id {
+            return None
+        }
+        parts += lig_parts(g)
+    }
+    Some((at + 1, parts))
+}
+
+fn tied(b: Buffer, matched: List[u64]) -> bool noalloc {
+    for i in matched {
+        if b.info[i].tie != b.info[b.idx].tie {
+            return false
+        }
+    }
+    true
+}
+
+fn ligate(l: Layout, d: Bytes, mut b: Buffer, p: Pass, end: u64, gid: u32, parts: u32) {
+    let count = list.len(p.matched)
+    merge(mut b, b.idx, end)
+    let first = b.info[b.idx]
+    let mut all_marks = true
+    for i in 1 .. count {
+        all_marks = all_marks && b.info[p.matched[i]].props & MARK != 0
+    }
+    let mark_ligature = all_marks && first.props & MARK != 0
+    let real = !mark_ligature && !(all_marks && first.props & BASE != 0)
+    let mut id: u32 = 0
+    if real {
+        b.serial += 1
+        id = b.serial
+    }
+    let mut last_id = lig_id(first)
+    let mut last_parts = lig_parts(first)
+    let mut so_far = last_parts
+    if real {
+        b.info[b.idx].lig = id << 5 | 0x10 | parts & 0xF
+        if first.mark == shapedata.MARK_NONSPACING {
+            b.info[b.idx].mark = 0
+        }
+    }
+    let guess = if real {
+        LIGATURE
+    } else {
+        0
+    }
+    take_class(l, d, mut b, gid, guess, true, false)
+    b.info[b.idx].gid = gid
+    divide(mut b)
+    next(mut b)
+    for i in 1 .. count {
+        while b.idx < p.matched[i] {
+            if real {
+                let own = lig_comp(b.info[b.idx])
+                let comp = if own == 0 {
+                    last_parts
+                } else {
+                    own
+                }
+                let now = so_far - last_parts + std.order.min(comp, last_parts)
+                b.info[b.idx].lig = id << 5 | now & 0xF
+            }
+            next(mut b)
+        }
+        last_id = lig_id(b.info[b.idx])
+        last_parts = lig_parts(b.info[b.idx])
+        so_far += last_parts
+        b.idx += 1
+    }
+    if !mark_ligature && last_id != 0 {
+        for i in b.idx .. list.len(b.info) {
+            let comp = lig_comp(b.info[i])
+            if lig_id(b.info[i]) != last_id || comp == 0 {
+                break
+            }
+            let now = so_far - last_parts + std.order.min(comp, last_parts)
+            b.info[i].lig = id << 5 | now & 0xF
+        }
+    }
+}
+
+fn multiply(l: Layout, d: Bytes, mut b: Buffer, at: u64) -> bool {
+    let count = count_at(d, at)
+    if count == 1 {
+        swap_glyph(l, d, mut b, read(d, at + 2))
+        return true
+    }
+    if count == 0 {
+        // The text of a deleted glyph belongs to the one before it, or else to the next.
+        if out_len(b) == 0 && b.idx + 1 < list.len(b.info) {
+            merge(mut b, b.idx, b.idx + 2)
+        }
+        drop(mut b)
+        return true
+    }
+    if total_len(b) + count > b.limit {
+        b.budget = 0
+        return false
+    }
+    let g = b.info[b.idx]
+    let guess = if g.props & LIGATURE != 0 {
+        BASE
+    } else {
+        0
+    }
+    for i in 0 .. count {
+        if lig_id(g) == 0 {
+            b.info[b.idx].lig = int.narrow(i & 0xF)
+        }
+        let gid = read(d, at + 2 + i * 2)
+        take_class(l, d, mut b, gid, guess, false, true)
+        let mut part = b.info[b.idx]
+        part.gid = gid
+        insert(mut b, part)
+    }
+    b.idx += 1
+    true
+}
+
+fn apply_records(
+    mut p: Pass,
+    l: Layout,
+    d: Bytes,
+    mut b: Buffer,
+    end_at: u64,
+    records: u64,
+    record_count: u64,
+) {
+    // Everything is counted from the start of the output from here on.
+    let shift: i64 = int.narrow(out_len(b)) - int.narrow(b.idx)
+    let mut end: i64 = int.narrow(end_at) + shift
+    let mut at: List[i64] = list.new()
+    if record_count > 0 {
+        for m in p.matched {
+            list.push(mut at, int.narrow(m) + shift)
+        }
+    }
+    for r in 0 .. record_count {
+        let seq = count_at(d, records + r * 4)
+        let count = list.len(at)
+        let was = total_len(b)
+        if seq >= count || at[seq] >= int.narrow(was) {
+            continue
+        }
+        move_to(mut b, int.truncate(at[seq]))
+        if b.budget == 0 || p.depth == 0 {
+            break
+        }
+        b.budget -= 1
+        if !recurse(mut p, l, d, mut b, count_at(d, records + r * 4 + 2)) {
+            continue
+        }
+        let mut delta: i64 = int.narrow(total_len(b)) - int.narrow(was)
+        if delta == 0 {
+            continue
+        }
+        end += delta
+        if end < at[seq] {
+            delta += at[seq] - end
+            end = at[seq]
+        }
+        if delta > 0 {
+            let more: u64 = int.truncate(delta)
+            if more + count > MAX_CONTEXT {
+                break
+            }
+            for _ in 0 .. more {
+                list.push(mut at, 0)
+            }
+            let mut k = count
+            while k > seq + 1 {
+                k -= 1
+                at[k + more] = at[k] + delta
+            }
+            for j in seq + 1 .. seq + 1 + more {
+                at[j] = at[j - 1] + 1
+            }
+        } else {
+            let gone: u64 = std.order.min(int.truncate(0 - delta), count - seq - 1)
+            let less: i64 = int.narrow(gone)
+            for k in seq + 1 + gone .. count {
+                at[k - gone] = at[k] - less
+            }
+            for _ in 0 .. gone {
+                let _ = list.pop(mut at)
+            }
+        }
+    }
+    move_to(mut b, int.truncate(std.order.max(end, 0)))
+}
+
+// One rule of a contextual lookup: what comes before, the glyphs themselves and what follows.
+fn context(
+    mut p: Pass,
+    l: Layout,
+    d: Bytes,
+    mut b: Buffer,
+    how: Rule,
+    bases: (u64, u64, u64),
+    before: (u64, u64),
+    input: (u64, u64),
+    after: (u64, u64),
+    records: (u64, u64),
+) -> bool {
+    let (before_base, input_base, after_base) = bases
+    let (before_at, before_count) = before
+    let (input_at, input_count) = input
+    let (after_at, after_count) = after
+    let (records_at, record_count) = records
+    let Some((end, _)) = match_input(mut p, l, d, b, input_count, how, input_base, input_at) else {
+        return false
+    }
+    let back = out_len(b)
+    let syllable = start_syllable(p, b, back)
+    let mut at = back
+    for i in 0 .. before_count {
+        let value = read(d, before_at + i * 2)
+        let Some(
+            found,
+        ) = step_back(p, l, d, b, at, syllable, p.props, true, how, before_base, value) else {
+            return false
+        }
+        at = found
+    }
+    at = end - 1
+    let ahead = start_syllable(p, b, at)
+    for i in 0 .. after_count {
+        let value = read(d, after_at + i * 2)
+        let Some(found) = step_on(p, l, d, b, at, ahead, true, how, after_base, value) else {
+            return false
+        }
+        at = found
+    }
+    apply_records(mut p, l, d, mut b, end, records_at, record_count)
+    true
+}
+
+fn apply_context(mut p: Pass, l: Layout, d: Bytes, mut b: Buffer, at: u64) -> bool {
+    let gid = b.info[b.idx].gid
+    let format = read(d, at)
+    if format == 3 {
+        let count = count_at(d, at + 2)
+        if option.is_none(coverage(d, follow(d, at, at + 6), gid)) {
+            return false
+        }
+        return context(
+            mut p,
+            l,
+            d,
+            mut b,
+            Coverages,
+            (at, at, at),
+            (NOWHERE, 0),
+            (at + 8, count),
+            (NOWHERE, 0),
+            (at + 6 + count * 2, count_at(d, at + 4)),
+        )
+    }
+    let Some(index) = coverage(d, follow(d, at, at + 2), gid) else {
+        return false
+    }
+    let mut how = Glyphs
+    let mut classes = NOWHERE
+    let mut rules = NOWHERE
+    if format == 1 && index < count_at(d, at + 4) {
+        rules = follow(d, at, at + 6 + index * 2)
+    } else if format == 2 {
+        how = Classes
+        classes = follow(d, at, at + 4)
+        let class: u64 = int.widen(class_of(d, classes, gid))
+        if class < count_at(d, at + 6) {
+            rules = follow(d, at, at + 8 + class * 2)
+        }
+    }
+    for i in 0 .. count_at(d, rules) {
+        let rule = follow(d, rules, rules + 2 + i * 2)
+        let count = count_at(d, rule)
+        if count > 0
+            && context(
+                mut p,
+                l,
+                d,
+                mut b,
+                how,
+                (classes, classes, classes),
+                (NOWHERE, 0),
+                (rule + 4, count),
+                (NOWHERE, 0),
+                (rule + 2 + count * 2, count_at(d, rule + 2)),
+            ) {
+            return true
+        }
+    }
+    false
+}
+
+fn apply_chain(mut p: Pass, l: Layout, d: Bytes, mut b: Buffer, at: u64) -> bool {
+    let gid = b.info[b.idx].gid
+    let format = read(d, at)
+    if format == 3 {
+        let before = count_at(d, at + 2)
+        let input_at = at + 4 + before * 2
+        let count = count_at(d, input_at)
+        let after_at = input_at + 2 + count * 2
+        let after = count_at(d, after_at)
+        let records = after_at + 2 + after * 2
+        if option.is_none(coverage(d, follow(d, at, input_at + 2), gid)) {
+            return false
+        }
+        return context(
+            mut p,
+            l,
+            d,
+            mut b,
+            Coverages,
+            (at, at, at),
+            (at + 4, before),
+            (input_at + 4, count),
+            (after_at + 2, after),
+            (records + 2, count_at(d, records)),
+        )
+    }
+    let Some(index) = coverage(d, follow(d, at, at + 2), gid) else {
+        return false
+    }
+    let mut how = Glyphs
+    let mut bases = (NOWHERE, NOWHERE, NOWHERE)
+    let mut rules = NOWHERE
+    if format == 1 && index < count_at(d, at + 4) {
+        rules = follow(d, at, at + 6 + index * 2)
+    } else if format == 2 {
+        how = Classes
+        let input = follow(d, at, at + 6)
+        bases = (follow(d, at, at + 4), input, follow(d, at, at + 8))
+        let class: u64 = int.widen(class_of(d, input, gid))
+        if class < count_at(d, at + 10) {
+            rules = follow(d, at, at + 12 + class * 2)
+        }
+    }
+    for i in 0 .. count_at(d, rules) {
+        let rule = follow(d, rules, rules + 2 + i * 2)
+        let before = count_at(d, rule)
+        let input_at = rule + 2 + before * 2
+        let count = count_at(d, input_at)
+        if count == 0 {
+            continue
+        }
+        let after_at = input_at + count * 2
+        let after = count_at(d, after_at)
+        let records = after_at + 2 + after * 2
+        if context(
+            mut p,
+            l,
+            d,
+            mut b,
+            how,
+            bases,
+            (rule + 2, before),
+            (input_at + 2, count),
+            (after_at + 2, after),
+            (records + 2, count_at(d, records)),
+        ) {
+            return true
+        }
+    }
+    false
+}
+
+fn apply_reverse(p: Pass, l: Layout, d: Bytes, mut b: Buffer, at: u64) -> bool {
+    if p.depth != MAX_DEPTH {
+        return false
+    }
+    let Some(index) = coverage(d, follow(d, at, at + 2), b.info[b.idx].gid) else {
+        return false
+    }
+    let before = count_at(d, at + 4)
+    let after_at = at + 6 + before * 2
+    let after = count_at(d, after_at)
+    let glyphs = after_at + 2 + after * 2
+    if index >= count_at(d, glyphs) {
+        return false
+    }
+    let syllable = start_syllable(p, b, b.idx)
+    let mut from = b.idx
+    for i in 0 .. before {
+        let value = read(d, at + 6 + i * 2)
+        let Some(
+            found,
+        ) = step_back(p, l, d, b, from, syllable, p.props, true, Coverages, at, value) else {
+            return false
+        }
+        from = found
+    }
+    from = b.idx
+    for i in 0 .. after {
+        let value = read(d, after_at + 2 + i * 2)
+        let Some(found) = step_on(p, l, d, b, from, syllable, true, Coverages, at, value) else {
+            return false
+        }
+        from = found
+    }
+    let gid = read(d, glyphs + 2 + index * 2)
+    take_class(l, d, mut b, gid, 0, false, false)
+    b.info[b.idx].gid = gid
+    true
+}
+
+fn value_size(format: u32) -> u64 noalloc {
+    let mut size: u64 = 0
+    let mut bits = format & 0xFF
+    while bits != 0 {
+        size += int.widen((bits & 1) * 2)
+        bits >>= 1
+    }
+    size
+}
+
+// Moves a glyph by a value record. The advance of the first glyph of a kerning pair is the gap
+// before the second.
+fn move_by(
+    p: Pass,
+    d: Bytes,
+    mut b: Buffer,
+    at: u64,
+    format: u32,
+    i: u64,
+    pair: Option[u64],
+) noalloc {
+    let mut from = at
+    if format & 1 != 0 {
+        b.places[i].dx += read_signed(d, from)
+        from += 2
+    }
+    if format & 2 != 0 {
+        b.places[i].dy += read_signed(d, from)
+        from += 2
+    }
+    if format & 4 != 0 {
+        let v = read_signed(d, from)
+        match pair {
+            Some(j) => {
+                b.places[j].gap += v
+                if p.rtl {
+                    b.places[i].dx -= v
+                }
+            },
+            None => {
+                b.places[i].advance += v
+            },
+        }
+    }
+}
+
+// Where a subtable has the values of two glyphs, or 0.
+fn find_pair(d: Bytes, at: u64, gid: u32, second: u32) -> u64 noalloc {
+    let format = read(d, at)
+    let Some(index) = coverage(d, follow(d, at, at + 2), gid) else {
+        return 0
+    }
+    let size = value_size(read(d, at + 4)) + value_size(read(d, at + 6))
+    if format == 1 && index < count_at(d, at + 8) {
+        let set = follow(d, at, at + 10 + index * 2)
+        let mut lo: u64 = 0
+        let mut hi = count_at(d, set)
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            let rec = set + 2 + mid * (size + 2)
+            let g = read(d, rec)
+            if g == second {
+                return rec + 2
+            }
+            if g < second {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+    } else if format == 2 {
+        let class2: u64 = int.widen(class_of(d, follow(d, at, at + 10), second))
+        let class1: u64 = int.widen(class_of(d, follow(d, at, at + 8), gid))
+        let width = count_at(d, at + 14)
+        if class2 != 0 && class2 < width && class1 < count_at(d, at + 12) {
+            return at + 16 + (class1 * width + class2) * size
+        }
+    }
+    0
+}
+
+fn apply_pair(p: Pass, l: Layout, d: Bytes, mut b: Buffer, at: u64) -> bool {
+    let i = b.idx
+    let Some(j) = step_on(p, l, d, b, i, 0, false, AnyGlyph, 0, 0) else {
+        return false
+    }
+    let gid = b.info[i].gid
+    let second = b.info[j].gid
+    let left: u64 = int.widen(gid)
+    let right: u64 = int.widen(second)
+    let key = at << 32 | left << 16 | right
+    let slot = (left * 31 + right + at * 7) % PAIRS
+    if list.len(b.pairs) == 0 {
+        list.fill(mut b.pairs, PAIRS, Pair(key: 0, values: 0))
+    }
+    if b.pairs[slot].key != key {
+        b.pairs[slot] = Pair(key: key, values: find_pair(d, at, gid, second))
+    }
+    let values = b.pairs[slot].values
+    if values == 0 {
+        return false
+    }
+    let first_format = read(d, at + 4)
+    let second_format = read(d, at + 6)
+    move_by(p, d, mut b, values, first_format, i, Some(j))
+    b.idx = j
+    if second_format & 0xFF != 0 {
+        move_by(p, d, mut b, values + value_size(first_format), second_format, j, None)
+        b.idx = j + 1
+    }
+    true
+}
+
+fn unhook(mut places: List[Place], i: u64, parent: u64) noalloc {
+    let mut child = i
+    let mut link = places[i].chain
+    let mut dy = places[i].dy
+    if link == 0 || !places[i].cursive {
+        return
+    }
+    places[i].chain = 0
+    while true {
+        let j: u64 = int.truncate(int.narrow(child) + link)
+        if j == parent || j >= list.len(places) {
+            return
+        }
+        let next_link = places[j].chain
+        let next_dy = places[j].dy
+        let more = next_link != 0 && places[j].cursive
+        places[j].dy = 0 - dy
+        places[j].chain = 0 - link
+        places[j].cursive = true
+        if !more {
+            return
+        }
+        child = j
+        link = next_link
+        dy = next_dy
+    }
+}
+
+fn apply_cursive(p: Pass, l: Layout, d: Bytes, mut b: Buffer, at: u64) -> bool noalloc {
+    let j = b.idx
+    let marks = follow(d, at, at + 2)
+    let Some(this) = coverage(d, marks, b.info[j].gid) else {
+        return false
+    }
+    let entry = follow(d, at, at + 6 + this * 4)
+    if entry == NOWHERE {
+        return false
+    }
+    let Some(i) = step_back(p, l, d, b, j, 0, p.props, false, AnyGlyph, 0, 0) else {
+        return false
+    }
+    let Some(previous) = coverage(d, marks, b.info[i].gid) else {
+        return false
+    }
+    let exit = follow(d, at, at + 8 + previous * 4)
+    if exit == NOWHERE {
+        return false
+    }
+    let exit_x = read_signed(d, exit + 2)
+    let entry_x = read_signed(d, entry + 2)
+    if p.rtl {
+        let shift = exit_x + b.places[i].dx
+        b.places[i].advance -= shift
+        b.places[i].dx -= shift
+        b.places[j].advance = entry_x + b.places[j].dx
+    } else {
+        b.places[i].advance = exit_x + b.places[i].dx
+        let shift = entry_x + b.places[j].dx
+        b.places[j].advance -= shift
+        b.places[j].dx -= shift
+    }
+    let rise = read_signed(d, entry + 4) - read_signed(d, exit + 4)
+    let (child, parent, dy) = if p.props & RIGHT_TO_LEFT != 0 {
+        (i, j, rise)
+    } else {
+        (j, i, 0 - rise)
+    }
+    unhook(mut b.places, child, parent)
+    let link: i64 = int.narrow(parent) - int.narrow(child)
+    b.places[child].chain = link
+    b.places[child].cursive = true
+    b.places[child].dy = dy
+    if b.places[parent].chain == 0 - link {
+        b.places[parent].chain = 0
+        b.places[parent].dy = 0
+    }
+    b.idx += 1
+    true
+}
+
+fn attach(
+    d: Bytes,
+    mut b: Buffer,
+    marks: u64,
+    mark: u64,
+    table: u64,
+    row: u64,
+    width: u64,
+    to: u64,
+) -> bool noalloc {
+    if mark >= count_at(d, marks) || row >= count_at(d, table) {
+        return false
+    }
+    let class = count_at(d, marks + 2 + mark * 4)
+    if class >= width {
+        return false
+    }
+    let there = follow(d, table, table + 2 + (row * width + class) * 2)
+    if there == NOWHERE {
+        return false
+    }
+    let here = follow(d, marks, marks + 4 + mark * 4)
+    let i = b.idx
+    b.places[i].dx = read_signed(d, there + 2) - read_signed(d, here + 2)
+    b.places[i].dy = read_signed(d, there + 4) - read_signed(d, here + 4)
+    b.places[i].chain = int.narrow(to) - int.narrow(i)
+    b.places[i].cursive = false
+    b.idx += 1
+    true
+}
+
+// Whether a mark may sit on this glyph: of the several made from one, only on the first.
+fn takes_marks(b: Buffer, i: u64) -> bool noalloc {
+    let g = b.info[i]
+    if g.props & MULTIPLIED == 0 || lig_comp(g) == 0 || i == 0 {
+        return true
+    }
+    let prev = b.info[i - 1]
+    prev.props & MARK != 0
+        || prev.props & MULTIPLIED == 0
+        || lig_id(g) != lig_id(prev)
+        || lig_comp(g) != lig_comp(prev) + 1
+}
+
+fn apply_mark(
+    mut p: Pass,
+    l: Layout,
+    d: Bytes,
+    mut b: Buffer,
+    at: u64,
+    on_ligature: bool,
+) -> bool noalloc {
+    let g = b.info[b.idx]
+    let Some(mark) = coverage(d, follow(d, at, at + 2), g.gid) else {
+        return false
+    }
+    let bases = follow(d, at, at + 4)
+    if p.base_until > b.idx {
+        p.base_until = 0
+        p.base = None
+    }
+    let mut j = b.idx
+    while j > p.base_until {
+        j -= 1
+        if look(p, l, d, b.info[j], MARK, false, 0, AnyGlyph, 0, 0) == Seen
+            && (
+                on_ligature
+                    || takes_marks(b, j)
+                    || option.is_some(coverage(d, bases, b.info[j].gid))
+            ) {
+            p.base = Some(j)
+            break
+        }
+    }
+    p.base_until = b.idx
+    let Some(base) = p.base else {
+        return false
+    }
+    let Some(index) = coverage(d, bases, b.info[base].gid) else {
+        return false
+    }
+    let width = count_at(d, at + 6)
+    let marks = follow(d, at, at + 8)
+    let mut table = follow(d, at, at + 10)
+    let mut row = index
+    if on_ligature {
+        if index >= count_at(d, table) {
+            return false
+        }
+        table = follow(d, table, table + 2 + index * 2)
+        let parts = count_at(d, table)
+        if parts == 0 {
+            return false
+        }
+        let id = lig_id(b.info[base])
+        let comp: u64 = int.widen(lig_comp(g))
+        row = if id != 0 && id == lig_id(g) && comp > 0 {
+            std.order.min(parts, comp) - 1
+        } else {
+            parts - 1
+        }
+    }
+    attach(d, mut b, marks, mark, table, row, width, base)
+}
+
+fn apply_mark_to_mark(p: Pass, l: Layout, d: Bytes, mut b: Buffer, at: u64) -> bool noalloc {
+    let g = b.info[b.idx]
+    let Some(mark) = coverage(d, follow(d, at, at + 2), g.gid) else {
+        return false
+    }
+    let props = p.props & ~(BASE | LIGATURE | MARK)
+    let Some(j) = step_back(p, l, d, b, b.idx, 0, props, false, AnyGlyph, 0, 0) else {
+        return false
+    }
+    let other = b.info[j]
+    if other.props & MARK == 0 {
+        return false
+    }
+    let id = lig_id(g)
+    let other_id = lig_id(other)
+    let together = if id == other_id {
+        id == 0 || lig_comp(g) == lig_comp(other)
+    } else {
+        id > 0 && lig_comp(g) == 0 || other_id > 0 && lig_comp(other) == 0
+    }
+    if !together {
+        return false
+    }
+    let Some(row) = coverage(d, follow(d, at, at + 4), other.gid) else {
+        return false
+    }
+    attach(
+        d,
+        mut b,
+        follow(d, at, at + 8),
+        mark,
+        follow(d, at, at + 10),
+        row,
+        count_at(d, at + 6),
+        j,
+    )
+}
+
+fn substitute(mut p: Pass, l: Layout, d: Bytes, mut b: Buffer, kind: u32, at: u64) -> bool {
+    if kind == 5 {
+        return apply_context(mut p, l, d, mut b, at)
+    }
+    if kind == 6 {
+        return apply_chain(mut p, l, d, mut b, at)
+    }
+    if kind == 8 {
+        return apply_reverse(p, l, d, mut b, at)
+    }
+    let gid = b.info[b.idx].gid
+    let Some(index) = coverage(d, follow(d, at, at + 2), gid) else {
+        return false
+    }
+    if kind == 1 && read(d, at) == 1 {
+        swap_glyph(l, d, mut b, gid + read(d, at + 4) & 0xFFFF)
+        return true
+    }
+    if index >= count_at(d, at + 4) {
+        return false
+    }
+    if kind == 1 {
+        swap_glyph(l, d, mut b, read(d, at + 6 + index * 2))
+        return true
+    }
+    let set = follow(d, at, at + 6 + index * 2)
+    if kind == 2 {
+        return multiply(l, d, mut b, set)
+    }
+    if kind == 3 {
+        if count_at(d, set) == 0 {
+            return false
+        }
+        swap_glyph(l, d, mut b, read(d, set + 2))
+        return true
+    }
+    if kind == 4 {
+        for i in 0 .. count_at(d, set) {
+            let lig = follow(d, set, set + 2 + i * 2)
+            let count = count_at(d, lig + 2)
+            if count == 1 {
+                swap_glyph(l, d, mut b, read(d, lig))
+                return true
+            }
+            if let Some((end, parts)) = match_input(mut p, l, d, b, count, Glyphs, 0, lig + 4) {
+                if tied(b, p.matched) {
+                    ligate(l, d, mut b, p, end, read(d, lig), parts)
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+fn position(mut p: Pass, l: Layout, d: Bytes, mut b: Buffer, kind: u32, at: u64) -> bool {
+    if kind == 1 {
+        let Some(index) = coverage(d, follow(d, at, at + 2), b.info[b.idx].gid) else {
+            return false
+        }
+        let format = read(d, at + 4)
+        if read(d, at) == 1 {
+            move_by(p, d, mut b, at + 6, format, b.idx, None)
+        } else if index < count_at(d, at + 6) {
+            move_by(p, d, mut b, at + 8 + index * value_size(format), format, b.idx, None)
+        } else {
+            return false
+        }
+        b.idx += 1
+        return true
+    }
+    if kind == 2 {
+        return apply_pair(p, l, d, mut b, at)
+    }
+    if kind == 3 {
+        return apply_cursive(p, l, d, mut b, at)
+    }
+    if kind == 4 || kind == 5 {
+        return apply_mark(mut p, l, d, mut b, at, kind == 5)
+    }
+    if kind == 6 {
+        return apply_mark_to_mark(p, l, d, mut b, at)
+    }
+    if kind == 7 {
+        return apply_context(mut p, l, d, mut b, at)
+    }
+    if kind == 8 {
+        return apply_chain(mut p, l, d, mut b, at)
+    }
+    false
+}
+
+fn apply_lookup(mut p: Pass, l: Layout, d: Bytes, mut b: Buffer, index: u64) -> bool {
+    let lookup = if p.positions {
+        l.gpos.lookups[index]
+    } else {
+        l.gsub.lookups[index]
+    }
+    let gid = b.info[b.idx].gid
+    for i in lookup.first .. lookup.first + lookup.count {
+        let sub = if p.positions {
+            l.gpos.subtables[i]
+        } else {
+            l.gsub.subtables[i]
+        }
+        if !may_have(sub.digest, gid) {
+            continue
+        }
+        let applied = if p.positions {
+            position(mut p, l, d, mut b, lookup.kind, sub.at)
+        } else {
+            substitute(mut p, l, d, mut b, lookup.kind, sub.at)
+        }
+        if applied {
+            return true
+        }
+    }
+    false
+}
+
+fn recurse(mut p: Pass, l: Layout, d: Bytes, mut b: Buffer, index: u64) -> bool {
+    let count = if p.positions {
+        list.len(l.gpos.lookups)
+    } else {
+        list.len(l.gsub.lookups)
+    }
+    if index >= count || b.idx >= list.len(b.info) {
+        return false
+    }
+    let props = p.props
+    p.props = if p.positions {
+        l.gpos.lookups[index].props
+    } else {
+        l.gsub.lookups[index].props
+    }
+    p.depth -= 1
+    let applied = apply_lookup(mut p, l, d, mut b, index)
+    p.depth += 1
+    p.props = props
+    applied
+}
+
+// Applies one lookup to the whole buffer.
+pub fn apply(l: Layout, d: Bytes, mut b: Buffer, positions: bool, rtl: bool, step: Step) {
+    let lookup = if positions {
+        l.gpos.lookups[step.lookup]
+    } else {
+        l.gsub.lookups[step.lookup]
+    }
+    if list.len(b.info) == 0 || !overlap(lookup.digest, b.digest) {
+        return
+    }
+    let mut p = Pass(
+        positions: positions,
+        rtl: rtl,
+        props: lookup.props,
+        mask: step.mask,
+        zwj: step.zwj,
+        zwnj: step.zwnj,
+        syllables: step.syllables,
+        depth: MAX_DEPTH,
+        base: None,
+        base_until: 0,
+        matched: list.new(),
+    )
+    rewind(mut b)
+    if !positions && lookup.kind == 8 {
+        for i in 0 .. list.len(b.info) {
+            b.idx = list.len(b.info) - 1 - i
+            let g = b.info[b.idx]
+            if may_have(lookup.digest, g.gid)
+                && g.mask & step.mask != 0
+                && visible(l, d, g, lookup.props) {
+                let _ = apply_lookup(mut p, l, d, mut b, step.lookup)
+            }
+        }
+        b.idx = 0
+        return
+    }
+    while b.idx < list.len(b.info) {
+        let g = b.info[b.idx]
+        if !(
+            may_have(lookup.digest, g.gid)
+                && g.mask & step.mask != 0
+                && visible(l, d, g, lookup.props)
+                && apply_lookup(mut p, l, d, mut b, step.lookup)
+        ) {
+            next(mut b)
+        }
+    }
+    finish(mut b)
+}
+
+fn kern_value(d: Bytes, at: u64, left: u32, right: u32) -> i32 noalloc {
+    let format = read(d, at + 4) >> 8
+    if format == 0 {
+        let key = left << 16 | right
+        let mut lo: u64 = 0
+        let mut hi = count_at(d, at + 6)
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            let rec = at + 14 + mid * 6
+            let pair = read_long(d, rec)
+            if pair == key {
+                return read_signed(d, rec + 4)
+            }
+            if pair < key {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        return 0
+    }
+    if format == 2 {
+        let left_table = at + count_at(d, at + 8)
+        let right_table = at + count_at(d, at + 10)
+        let array = count_at(d, at + 12)
+        let l0 = read(d, left_table)
+        let r0 = read(d, right_table)
+        let row = if left >= l0 && left - l0 < read(d, left_table + 2) {
+            count_at(d, left_table + 4 + int.widen(left - l0) * 2)
+        } else {
+            return 0
+        }
+        let column = if right >= r0 && right - r0 < read(d, right_table + 2) {
+            count_at(d, right_table + 4 + int.widen(right - r0) * 2)
+        } else {
+            return 0
+        }
+        if row < array {
+            return 0
+        }
+        return read_signed(d, at + row + column)
+    }
+    0
+}
+
+// Applies the old kerning table, whose pairs name the glyph on the left first.
+pub fn apply_kern(l: Layout, d: Bytes, mut b: Buffer, rtl: bool, at: u64) noalloc {
+    if read(d, at) != 0 {
+        return
+    }
+    let mut sub = at + 4
+    for _ in 0 .. count_at(d, at + 2) {
+        let length = count_at(d, sub + 2)
+        // Horizontal, and neither a minimum nor across the line.
+        if read(d, sub + 4) & 7 == 1 {
+            let mut left: Option[u64] = None
+            for i in 0 .. list.len(b.info) {
+                let g = b.info[i]
+                if g.props & MARK != 0 || ignorable(g) {
+                    continue
+                }
+                if let Some(k) = left {
+                    let v = if rtl {
+                        kern_value(d, sub, g.gid, b.info[k].gid)
+                    } else {
+                        kern_value(d, sub, b.info[k].gid, g.gid)
+                    }
+                    b.places[i].gap += v
+                }
+                left = Some(i)
+            }
+        }
+        sub += length
+    }
+}
+
+pub fn zero_marks(mut b: Buffer, shift: bool) noalloc {
+    for i in 0 .. list.len(b.info) {
+        if b.info[i].props & MARK != 0 {
+            if shift {
+                b.places[i].dx -= b.places[i].advance
+            }
+            b.places[i].advance = 0
+        }
+    }
+}
+
+fn settle(mut places: List[Place], i: u64, rtl: bool, depth: u32) noalloc {
+    let link = places[i].chain
+    if link == 0 {
+        return
+    }
+    places[i].chain = 0
+    let j: u64 = int.truncate(int.narrow(i) + link)
+    if j >= list.len(places) || depth == 0 {
+        return
+    }
+    settle(mut places, j, rtl, depth - 1)
+    places[i].dy += places[j].dy
+    if places[i].cursive {
+        return
+    }
+    places[i].dx += places[j].dx
+    for k in j + 1 ..= i {
+        if rtl {
+            places[i].dx += places[k].advance + places[k].gap
+        } else {
+            places[i].dx -= places[k - 1].advance + places[k].gap
+        }
+    }
+}
+
+// Turns what each glyph is attached to into where it goes.
+pub fn settle_all(mut b: Buffer, rtl: bool) noalloc {
+    for i in 0 .. list.len(b.places) {
+        settle(mut b.places, i, rtl, MAX_DEPTH)
+    }
+}
+
+// Whether a lookup would change exactly these glyphs, without the context it asks for when
+// `alone`.
+pub fn would_apply(
+    l: Layout,
+    d: Bytes,
+    lookup: u64,
+    glyphs: Inline[u32, 3],
+    first: u64,
+    count: u64,
+    alone: bool,
+) -> bool noalloc {
+    let own = l.gsub.lookups[lookup]
+    let gid = glyphs[first]
+    if !may_have(own.digest, gid) {
+        return false
+    }
+    for i in own.first .. own.first + own.count {
+        if would_substitute(d, own.kind, l.gsub.subtables[i].at, glyphs, first, count, alone) {
+            return true
+        }
+    }
+    false
+}
+
+fn rest_fits(
+    d: Bytes,
+    how: Rule,
+    base: u64,
+    values: u64,
+    glyphs: Inline[u32, 3],
+    first: u64,
+    count: u64,
+) -> bool noalloc {
+    for i in 1 .. count {
+        if !fits(d, how, base, read(d, values + (i - 1) * 2), glyphs[first + i]) {
+            return false
+        }
+    }
+    true
+}
+
+fn would_substitute(
+    d: Bytes,
+    kind: u32,
+    at: u64,
+    glyphs: Inline[u32, 3],
+    first: u64,
+    count: u64,
+    alone: bool,
+) -> bool noalloc {
+    let gid = glyphs[first]
+    let format = read(d, at)
+    if (kind == 5 || kind == 6) && format == 3 {
+        let mut input_at = at + 2
+        let mut values = at + 8
+        if kind == 6 {
+            let before = count_at(d, at + 2)
+            input_at = at + 4 + before * 2
+            values = input_at + 4
+            let after = count_at(d, input_at + 2 + count_at(d, input_at) * 2)
+            if alone && before + after > 0 {
+                return false
+            }
+        }
+        return count_at(d, input_at) == count
+            && option.is_some(coverage(d, follow(d, at, values - 2), gid))
+            && rest_fits(d, Coverages, at, values, glyphs, first, count)
+    }
+    let Some(index) = coverage(d, follow(d, at, at + 2), gid) else {
+        return false
+    }
+    if kind == 1 || kind == 2 || kind == 3 {
+        return count == 1
+    }
+    if kind == 8 {
+        return count == 1 && (!alone || count_at(d, at + 4) == 0)
+    }
+    if kind == 4 {
+        if index >= count_at(d, at + 4) {
+            return false
+        }
+        let set = follow(d, at, at + 6 + index * 2)
+        for i in 0 .. count_at(d, set) {
+            let lig = follow(d, set, set + 2 + i * 2)
+            if count_at(d, lig + 2) == count
+                && rest_fits(d, Glyphs, 0, lig + 4, glyphs, first, count) {
+                return true
+            }
+        }
+        return false
+    }
+    if kind != 5 && kind != 6 {
+        return false
+    }
+    let chained: u64 = if kind == 6 {
+        4
+    } else {
+        0
+    }
+    let mut how = Glyphs
+    let mut classes = NOWHERE
+    let mut rules = NOWHERE
+    if format == 1 && index < count_at(d, at + 4) {
+        rules = follow(d, at, at + 6 + index * 2)
+    } else if format == 2 {
+        how = Classes
+        classes = follow(d, at, at + 4 + chained / 2)
+        let class: u64 = int.widen(class_of(d, classes, gid))
+        if class < count_at(d, at + 6 + chained) {
+            rules = follow(d, at, at + 8 + chained + class * 2)
+        }
+    }
+    for i in 0 .. count_at(d, rules) {
+        let rule = follow(d, rules, rules + 2 + i * 2)
+        let mut input_at = rule
+        let mut values = rule + 4
+        if kind == 6 {
+            let before = count_at(d, rule)
+            input_at = rule + 2 + before * 2
+            values = input_at + 2
+            let after = count_at(d, input_at + count_at(d, input_at) * 2)
+            if alone && before + after > 0 {
+                continue
+            }
+        }
+        if count_at(d, input_at) == count
+            && rest_fits(d, how, classes, values, glyphs, first, count) {
+            return true
+        }
+    }
+    false
+}

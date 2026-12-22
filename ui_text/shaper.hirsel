@@ -1,0 +1,986 @@
+// Turns a run of one font, script and direction into glyphs with places.
+//
+// The stages, their features and the joining, reordering and composing rules follow HarfBuzz
+// 8.3.0 (HarfBuzz-LICENSE.txt). Glyphs stay in the order the text is written.
+
+const ALL: u32 = 1
+
+const ISOL: u32 = 2
+
+const FINA: u32 = 4
+
+const FIN2: u32 = 8
+
+const FIN3: u32 = 16
+
+const MEDI: u32 = 32
+
+const MED2: u32 = 64
+
+const INIT: u32 = 128
+
+const UNMIRRORED: u32 = 256
+
+// The font lacks this space; its width is worked out from another glyph.
+const MADE_SPACE: u32 = 16
+
+const HYPHEN: u32 = 0x2010
+
+const NON_BREAKING_HYPHEN: u32 = 0x2011
+
+type Kind: key = Plain | Arabic | Joined | Hebrew | Thai | Indic
+
+// Whether a feature looks past the joiners between two glyphs: past both, past the non-joiner alone,
+// or past neither.
+type Joiners: key = Skipped | JoinerKept | Kept
+
+type Then: key = Nothing | Arrange | Rearrange
+
+type Stage {
+    end: u64,
+    then: Then,
+}
+
+// What a font does with a script in one direction.
+pub type Plan {
+    kind: Kind,
+    rtl: bool,
+    gsub: List[otl.Step],
+    stages: List[Stage],
+    gpos: List[otl.Step],
+    kern: Option[u64],
+    zero_marks: bool,
+    shift_marks: bool,
+    indic: Option[indic.Setup],
+}
+
+type Wanted {
+    tag: u32,
+    stage: u64,
+    step: otl.Step,
+}
+
+type Wishes {
+    wanted: List[Wanted],
+    stages: List[Then],
+}
+
+fn tag(a: char, b: char, c: char, d: char) -> u32 noalloc {
+    char.to_u32(a) << 24 | char.to_u32(b) << 16 | char.to_u32(c) << 8 | char.to_u32(d)
+}
+
+fn tag_of(s: String, at: u64) -> u32 noalloc {
+    let mut out: u32 = 0
+    let mut i = at
+    while i < at + 4 {
+        let Some((ch, next)) = string.next_scalar(s, i) else {
+            return out
+        }
+        out = out << 8 | char.to_u32(ch)
+        i = next
+    }
+    out
+}
+
+// Asks for features, four letters each and a space between them. The first wish for a feature
+// decides when it applies.
+fn want(mut w: Wishes, features: String, mask: u32, joiners: Joiners, syllables: bool) {
+    let stage = list.len(w.stages)
+    let mut at: u64 = 0
+    while at < string.byte_len(features) {
+        let name = tag_of(features, at)
+        at += 5
+        let mut known = false
+        for i in 0 .. list.len(w.wanted) {
+            if w.wanted[i].tag == name {
+                w.wanted[i].step.mask |= mask
+                known = true
+            }
+        }
+        if !known {
+            let step = otl.Step(
+                lookup: 0,
+                mask: mask,
+                zwj: joiners == Skipped,
+                zwnj: joiners != Kept,
+                syllables: syllables,
+            )
+            list.push(mut w.wanted, Wanted(tag: name, stage: stage, step: step))
+        }
+    }
+}
+
+fn pause(mut w: Wishes, then: Then) {
+    list.push(mut w.stages, then)
+}
+
+// A script's own table of features, or the font's default.
+fn choose_script(d: Bytes, t: otl.Table, script: u32) -> Option[(u64, u32)] noalloc {
+    let old = shapedata.SCRIPT_TAG[int.widen(script)]
+    let new = newer_tag(script)
+    let tags: Inline[
+        u32,
+        6,
+    ] = [
+        new,
+        old,
+        new & 0xFFFFFF00 | 0x33,
+        tag('D', 'F', 'L', 'T'),
+        tag('d', 'f', 'l', 't'),
+        tag('l', 'a', 't', 'n'),
+    ]
+    for i in 0u64 .. 6 {
+        if new == 0 && (i == 0 || i == 2) {
+            continue
+        }
+        if let Some(at) = otl.script_table(d, t, tags[i]) {
+            return Some((at, tags[i]))
+        }
+    }
+    None
+}
+
+fn newer_tag(script: u32) -> u32 noalloc {
+    if script < shapedata.SC_DEVANAGARI || script > shapedata.SC_MALAYALAM {
+        return 0
+    }
+    let tags = "dev2bng2gur2gjr2ory2tml2tel2knd2mlm2"
+    tag_of(tags, int.widen(script - shapedata.SC_DEVANAGARI) * 4)
+}
+
+fn is_joined(script: u32) -> bool noalloc {
+    let own = shapedata.SCRIPT_TAG[int.widen(script)]
+    own == tag('m', 'o', 'n', 'g')
+        || own == tag('n', 'k', 'o', ' ')
+        || own == tag('p', 'h', 'a', 'g')
+        || own == tag('m', 'a', 'n', 'd')
+        || own == tag('m', 'a', 'n', 'i')
+        || own == tag('p', 'h', 'l', 'p')
+        || own == tag('a', 'd', 'l', 'm')
+        || own == tag('r', 'o', 'h', 'g')
+        || own == tag('s', 'o', 'g', 'd')
+}
+
+fn kind_of(script: u32, chosen: u32) -> Kind noalloc {
+    if script == shapedata.SC_HEBREW {
+        return Hebrew
+    }
+    if script == shapedata.SC_THAI || script == shapedata.SC_LAO {
+        return Thai
+    }
+    // Lookups a font keeps under another script's name expect letters in the order they are written.
+    let borrowed = chosen == tag('D', 'F', 'L', 'T')
+        || chosen == tag('d', 'f', 'l', 't')
+        || chosen == tag('l', 'a', 't', 'n')
+    if script == shapedata.SC_ARABIC {
+        Arabic
+    } else if borrowed {
+        Plain
+    } else if script == shapedata.SC_SYRIAC {
+        Arabic
+    } else if is_joined(script) {
+        Joined
+    } else if script >= shapedata.SC_DEVANAGARI && script <= shapedata.SC_MALAYALAM {
+        Indic
+    } else {
+        Plain
+    }
+}
+
+pub fn plan_new(font: ttf.TtfFont, l: otl.Layout, script: u32, rtl: bool) -> Plan {
+    let d = view font.data
+    let mut gsub_script: Option[u64] = None
+    let mut gpos_script: Option[u64] = None
+    let mut gsub_tag: u32 = 0
+    let mut gpos_tag: u32 = 0
+    if let Some((at, chosen)) = choose_script(d, l.gsub, script) {
+        gsub_script = Some(at)
+        gsub_tag = chosen
+    }
+    if let Some((at, chosen)) = choose_script(d, l.gpos, script) {
+        gpos_script = Some(at)
+        gpos_tag = chosen
+    }
+    let kind = kind_of(script, gsub_tag)
+    let mut w = Wishes(wanted: list.new(), stages: list.new())
+    want(mut w, "rvrn", ALL, Skipped, false)
+    pause(mut w, Nothing)
+    if rtl {
+        want(mut w, "rtla", ALL, Skipped, false)
+        want(mut w, "rtlm", UNMIRRORED, Skipped, false)
+    } else {
+        want(mut w, "ltra ltrm", ALL, Skipped, false)
+    }
+    match kind {
+        Arabic => {
+            want(mut w, "ccmp locl", ALL, JoinerKept, false)
+            pause(mut w, Nothing)
+            let forms = "isol fina fin2 fin3 medi med2 init"
+            let masks: Inline[u32, 7] = [ISOL, FINA, FIN2, FIN3, MEDI, MED2, INIT]
+            for i in 0u64 .. 7 {
+                want(mut w, string.slice(forms, i * 5, i * 5 + 4), masks[i], JoinerKept, false)
+                pause(mut w, Nothing)
+            }
+            want(mut w, "rlig", ALL, JoinerKept, false)
+            if script == shapedata.SC_ARABIC {
+                pause(mut w, Nothing)
+            }
+            want(mut w, "calt", ALL, JoinerKept, false)
+            pause(mut w, Nothing)
+            want(mut w, "rclt liga clig mset", ALL, JoinerKept, false)
+        }
+        Joined => {
+            want(mut w, "locl ccmp nukt", ALL, Skipped, false)
+            want(mut w, "akhn", ALL, JoinerKept, false)
+            pause(mut w, Nothing)
+            want(mut w, "isol", ISOL, Skipped, false)
+            want(mut w, "init", INIT, Skipped, false)
+            want(mut w, "medi", MEDI, Skipped, false)
+            want(mut w, "fina", FINA, Skipped, false)
+            pause(mut w, Nothing)
+            want(mut w, "abvs blws haln pres psts", ALL, JoinerKept, false)
+        }
+        Indic => {
+            pause(mut w, Nothing)
+            want(mut w, "locl ccmp", ALL, Skipped, true)
+            pause(mut w, Arrange)
+            let forms = "nukt akhn rphf rkrf pref blwf abvf half pstf vatu cjct"
+            let masks: Inline[
+                u32,
+                11,
+            ] = [
+                ALL,
+                ALL,
+                indic.RPHF,
+                ALL,
+                indic.PREF,
+                indic.BLWF,
+                indic.ABVF,
+                indic.HALF,
+                indic.PSTF,
+                ALL,
+                ALL,
+            ]
+            for i in 0u64 .. 11 {
+                let last = i == 10
+                want(mut w, string.slice(forms, i * 5, i * 5 + 4), masks[i], Kept, true)
+                pause(
+                    mut w,
+                    if last {
+                        Rearrange
+                    } else {
+                        Nothing
+                    },
+                )
+            }
+            want(mut w, "init", indic.INIT, Kept, true)
+            want(mut w, "pres abvs blws psts haln", ALL, Kept, true)
+        }
+        Plain => {
+            if shapedata.SCRIPT_TAG[int.widen(script)] == tag('t', 'i', 'b', 't') {
+                want(mut w, "abvs blws haln pres psts", ALL, Skipped, false)
+            }
+        }
+        _ => {}
+    }
+    want(mut w, "abvm blwm ccmp locl", ALL, Skipped, false)
+    want(mut w, "mark mkmk", ALL, Kept, false)
+    want(mut w, "rlig calt clig curs dist kern", ALL, Skipped, false)
+    if kind != Indic {
+        want(mut w, "liga", ALL, Skipped, false)
+    }
+    want(mut w, "rclt", ALL, Skipped, false)
+    pause(mut w, Nothing)
+
+    let mut out = Plan(
+        kind: kind,
+        rtl: rtl,
+        gsub: list.new(),
+        stages: list.new(),
+        gpos: list.new(),
+        kern: None,
+        zero_marks: kind != Indic,
+        shift_marks: false,
+        indic: None,
+    )
+    let table = option.unwrap_or(gsub_script, otl.NOWHERE)
+    for stage in 0 .. list.len(w.stages) {
+        let from = list.len(out.gsub)
+        add_stage(d, l.gsub, table, w, stage, mut out.gsub, from)
+        // A stage with nothing to do and nothing after it is no stage.
+        if list.len(out.gsub) > from || w.stages[stage] != Nothing {
+            list.push(mut out.stages, Stage(end: list.len(out.gsub), then: w.stages[stage]))
+        }
+    }
+    let use_gpos = l.gpos.at != otl.NOWHERE
+        && (kind != Hebrew || gpos_tag == tag('h', 'e', 'b', 'r'))
+    let mut kerned = false
+    if use_gpos {
+        if let Some(at) = gpos_script {
+            for stage in 0 .. list.len(w.stages) {
+                add_stage(d, l.gpos, at, w, stage, mut out.gpos, 0)
+            }
+            kerned = option.is_some(otl.feature_index(d, l.gpos, at, tag('k', 'e', 'r', 'n')))
+        }
+    }
+    if !kerned {
+        out.kern = l.kern
+    }
+    out.shift_marks = !use_gpos && !rtl
+    if kind == Indic {
+        let virama = ttf.glyph_index(font, indic.virama_of(script))
+        out.indic = Some(indic.setup_new(d, l.gsub, table, script, gsub_tag & 0xFF != 0x32, virama))
+    }
+    out
+}
+
+fn add_stage(
+    d: Bytes,
+    t: otl.Table,
+    script: u64,
+    w: Wishes,
+    stage: u64,
+    mut out: List[otl.Step],
+    from: u64,
+) {
+    if let Some((index, name)) = otl.required_feature(d, t, script) {
+        let mut own: u64 = 0
+        for i in 0 .. list.len(w.wanted) {
+            if w.wanted[i].tag == name {
+                own = w.wanted[i].stage
+            }
+        }
+        if own == stage {
+            let step = otl.Step(lookup: 0, mask: ALL, zwj: true, zwnj: true, syllables: false)
+            otl.add_feature(d, t, index, step, mut out, from)
+        }
+    }
+    for i in 0 .. list.len(w.wanted) {
+        if w.wanted[i].stage == stage {
+            if let Some(index) = otl.feature_index(d, t, script, w.wanted[i].tag) {
+                otl.add_feature(d, t, index, w.wanted[i].step, mut out, from)
+            }
+        }
+    }
+}
+
+fn invisible(cp: u32) -> bool noalloc {
+    if cp < 0xAD {
+        return false
+    }
+    cp == 0xAD
+        || cp == 0x34F
+        || cp == 0x61C
+        || cp >= 0x17B4 && cp <= 0x17B5
+        || cp >= 0x180B && cp <= 0x180F
+        || cp >= 0x200B && cp <= 0x200F
+        || cp >= 0x202A && cp <= 0x202E
+        || cp >= 0x2060 && cp <= 0x206F
+        || cp >= 0xFE00 && cp <= 0xFE0F
+        || cp == 0xFEFF
+        || cp >= 0xFFF0 && cp <= 0xFFF8
+        || cp >= 0x1D173 && cp <= 0x1D17A
+        || cp >= 0xE0000 && cp <= 0xE0FFF
+}
+
+fn describe(mut g: otl.Info) noalloc {
+    let cp = g.cp
+    let mark = shapedata.mark(cp)
+    g.mark = mark >> 8
+    g.ccc = mark & 0xFF
+    g.flags = 0
+    if invisible(cp) {
+        g.flags = otl.IGNORABLE
+        if cp == 0x200C {
+            g.flags |= otl.ZWNJ
+        } else if cp == 0x200D {
+            g.flags |= otl.ZWJ
+        } else if cp == 0x34F
+            || cp >= 0x180B && cp <= 0x180F && cp != 0x180E
+            || cp >= 0xE0020 && cp <= 0xE007F {
+            g.flags |= otl.HIDDEN
+        }
+    }
+}
+
+// The share of an em each of the spaces from U+2000 takes, as a divisor; 0 for others.
+fn space_part(cp: u32) -> i32 noalloc {
+    match cp {
+        0x2000 => 2,
+        0x2001 => 1,
+        0x2002 => 2,
+        0x2003 => 1,
+        0x2004 => 3,
+        0x2005 => 4,
+        0x2006 => 6,
+        0x2009 => 5,
+        0x200A => 16,
+        0x3000 => 1,
+        _ => 0,
+    }
+}
+
+fn is_made_space(cp: u32) -> bool noalloc {
+    cp == 0xA0 || cp >= 0x2000 && cp <= 0x200A || cp == 0x202F || cp == 0x205F || cp == 0x3000
+}
+
+fn made_space(font: ttf.TtfFont, cp: u32, own: i32) -> i32 noalloc {
+    let em: i32 = int.narrow(font.metrics.units_per_em)
+    let part = space_part(cp)
+    if part != 0 {
+        return (em + part / 2) / part
+    }
+    if cp == 0x205F {
+        return em * 4 / 18
+    }
+    if cp == 0x202F {
+        return own / 2
+    }
+    if cp == 0x2007 || cp == 0x2008 {
+        let like: u32 = if cp == 0x2007 {
+            0x30
+        } else {
+            0x2E
+        }
+        let gid = ttf.glyph_index(font, like)
+        if gid != 0 {
+            return ttf.advance(font, gid)
+        }
+    }
+    own
+}
+
+fn splits(kind: Kind, cp: u32) -> Option[(u32, u32)] noalloc {
+    if kind == Indic && (cp == 0x931 || cp == 0x9DC || cp == 0x9DD || cp == 0xB94) {
+        return None
+    }
+    shapedata.decompose(cp)
+}
+
+fn joins(kind: Kind, a: u32, b: u32) -> Option[u32] noalloc {
+    if kind == Indic {
+        if shapedata.mark(a) >> 8 != 0 {
+            return None
+        }
+        if a == 0x9AF && b == 0x9BC {
+            return Some(0x9DF)
+        }
+    }
+    shapedata.compose(a, b)
+}
+
+// Whether a font can show a scalar, with a glyph of its own or in another way.
+pub fn covers(font: ttf.TtfFont, cp: u32) -> bool noalloc {
+    if ttf.glyph_index(font, cp) != 0 || invisible(cp) {
+        return true
+    }
+    if is_made_space(cp) {
+        return ttf.glyph_index(font, 0x20) != 0
+    }
+    if cp == NON_BREAKING_HYPHEN {
+        return ttf.glyph_index(font, HYPHEN) != 0
+    }
+    if let Some((a, b)) = shapedata.decompose(cp) {
+        return (b == 0 || ttf.glyph_index(font, b) != 0) && covers(font, a)
+    }
+    false
+}
+
+fn put(mut out: List[otl.Info], like: otl.Info, cp: u32, gid: u32) {
+    let mut g = like
+    if g.cp != cp {
+        g.cp = cp
+        describe(mut g)
+    }
+    g.gid = gid
+    list.push(mut out, g)
+}
+
+// Writes a scalar as the parts the font has glyphs for. `shortest` stops at the first split
+// that works.
+fn put_parts(
+    font: ttf.TtfFont,
+    kind: Kind,
+    shortest: bool,
+    like: otl.Info,
+    cp: u32,
+    mut out: List[otl.Info],
+) -> bool {
+    let Some((a, b)) = splits(kind, cp) else {
+        return false
+    }
+    let mut b_gid: u32 = 0
+    if b != 0 {
+        b_gid = ttf.glyph_index(font, b)
+        if b_gid == 0 {
+            return false
+        }
+    }
+    let a_gid = ttf.glyph_index(font, a)
+    if !(shortest && a_gid != 0) && put_parts(font, kind, shortest, like, a, mut out) {
+        if b != 0 {
+            put(mut out, like, b, b_gid)
+        }
+        return true
+    }
+    if a_gid == 0 {
+        return false
+    }
+    put(mut out, like, a, a_gid)
+    if b != 0 {
+        put(mut out, like, b, b_gid)
+    }
+    true
+}
+
+fn put_scalar(font: ttf.TtfFont, kind: Kind, shortest: bool, g: otl.Info, mut out: List[otl.Info]) {
+    let own = ttf.glyph_index(font, g.cp)
+    if shortest && own != 0 {
+        put(mut out, g, g.cp, own)
+        return
+    }
+    if put_parts(font, kind, shortest, g, g.cp, mut out) {
+        return
+    }
+    let mut gid = own
+    let mut made = g
+    if gid == 0 && is_made_space(g.cp) {
+        gid = ttf.glyph_index(font, 0x20)
+        made.flags |= MADE_SPACE
+    }
+    if gid == 0 && g.cp == NON_BREAKING_HYPHEN {
+        gid = ttf.glyph_index(font, HYPHEN)
+    }
+    put(mut out, made, g.cp, gid)
+}
+
+fn is_selector(cp: u32) -> bool noalloc {
+    cp >= 0xFE00 && cp <= 0xFE0F || cp >= 0xE0100 && cp <= 0xE01EF
+}
+
+fn ccc_of(cp: u32) -> u32 noalloc {
+    shapedata.mark(cp) & 0xFF
+}
+
+fn swap(mut info: List[otl.Info], i: u64, j: u64) noalloc {
+    let was = info[i]
+    info[i] = info[j]
+    info[j] = was
+}
+
+fn is_modifier_mark(cp: u32) -> bool noalloc {
+    cp == 0x654
+        || cp == 0x655
+        || cp == 0x658
+        || cp == 0x6DC
+        || cp == 0x6E3
+        || cp >= 0x6E7 && cp <= 0x6E8
+        || cp >= 0x8CA && cp <= 0x8CB
+        || cp >= 0x8CD && cp <= 0x8CF
+        || cp == 0x8D3
+        || cp == 0x8F3
+}
+
+// Marks that stand on the letter itself come before the vowels that share their side.
+fn arrange_arabic_marks(mut b: otl.Buffer, from: u64, end: u64) noalloc {
+    let mut start = from
+    let mut i = from
+    for class in [220u32, 230u32] {
+        while i < end && b.info[i].ccc < class {
+            i += 1
+        }
+        if i == end || b.info[i].ccc > class {
+            continue
+        }
+        let mut j = i
+        while j < end && b.info[j].ccc == class && is_modifier_mark(b.info[j].cp) {
+            j += 1
+        }
+        if i == j {
+            continue
+        }
+        otl.merge(mut b, start, j)
+        for k in i .. j {
+            let mut at = k
+            while at > start + (k - i) {
+                swap(mut b.info, at, at - 1)
+                at -= 1
+            }
+        }
+        let own: u32 = if class == 220 {
+            25
+        } else {
+            26
+        }
+        for k in start .. start + (j - i) {
+            b.info[k].ccc = own
+        }
+        start += j - i
+        i = j
+    }
+}
+
+fn arrange_hebrew_marks(mut b: otl.Buffer, from: u64, end: u64) noalloc {
+    for i in from + 2 .. end {
+        let c0 = b.info[i - 2].ccc
+        let c1 = b.info[i - 1].ccc
+        let c2 = b.info[i].ccc
+        if (c0 == 20 || c0 == 21) && (c1 == 22 || c1 == 23) && (c2 == 25 || c2 == 220) {
+            otl.merge(mut b, i - 1, i + 1)
+            swap(mut b.info, i - 1, i)
+            return
+        }
+    }
+}
+
+// Finds a glyph for every scalar: letters and marks are taken apart, the marks put in order and
+// what the font has whole is put together again.
+fn glyphs_of(font: ttf.TtfFont, kind: Kind, mut b: otl.Buffer) {
+    let n = list.len(b.info)
+    let mut simple = kind != Indic
+    if simple {
+        for i in 0 .. n {
+            let gid = ttf.glyph_index(font, b.info[i].cp)
+            b.info[i].gid = gid
+            simple = simple && gid != 0 && b.info[i].mark == 0
+        }
+    }
+    if simple {
+        return
+    }
+    let shortest = kind != Indic
+    let mut any_marks = false
+    list.clear(mut b.out)
+    let mut i: u64 = 0
+    while i < n {
+        let mut end = i + 1
+        while end < n && b.info[end].mark != 0 {
+            end += 1
+        }
+        let mut selected = false
+        for k in i .. end {
+            selected = selected || is_selector(b.info[k].cp)
+        }
+        for k in i .. end {
+            let g = b.info[k]
+            if selected {
+                put(mut b.out, g, g.cp, ttf.glyph_index(font, g.cp))
+            } else {
+                put_scalar(font, kind, shortest && end == i + 1, g, mut b.out)
+            }
+        }
+        any_marks = any_marks || end > i + 1
+        i = end
+    }
+    let first = replace(mut b.out, list.new())
+    b.out = replace(mut b.info, take first)
+    if !any_marks {
+        return
+    }
+
+    let count = list.len(b.info)
+    i = 0
+    while i < count {
+        if b.info[i].ccc == 0 {
+            i += 1
+            continue
+        }
+        let mut end = i + 1
+        while end < count && b.info[end].ccc != 0 {
+            end += 1
+        }
+        if end - i <= 32 {
+            for k in i + 1 .. end {
+                let mut at = k
+                while at > i && b.info[at - 1].ccc > b.info[at].ccc {
+                    at -= 1
+                    swap(mut b.info, at, at + 1)
+                }
+                if at < k {
+                    otl.merge(mut b, at, k + 1)
+                }
+            }
+            if kind == Arabic {
+                arrange_arabic_marks(mut b, i, end)
+            } else if kind == Hebrew {
+                arrange_hebrew_marks(mut b, i, end)
+            }
+        }
+        i = end
+    }
+    // A joiner that keeps two marks apart must be seen; one that changes nothing need not.
+    for k in 1 .. count {
+        if b.info[k].cp == 0x34F && k + 1 < count {
+            let after = b.info[k + 1].ccc
+            if after == 0 || b.info[k - 1].ccc <= after {
+                b.info[k].flags = b.info[k].flags & ~otl.HIDDEN
+            }
+        }
+    }
+
+    list.clear(mut b.out)
+    let mut starter: u64 = 0
+    for k in 0 .. count {
+        let g = b.info[k]
+        let made = list.len(b.out)
+        if made > 0 && g.mark != 0 && (starter == made - 1 || b.out[made - 1].ccc < g.ccc) {
+            if let Some(cp) = joins(kind, b.out[starter].cp, g.cp) {
+                let gid = ttf.glyph_index(font, cp)
+                if gid != 0 {
+                    let mut byte = std.order.min(b.out[starter].byte, g.byte)
+                    for x in starter .. made {
+                        b.out[x].byte = byte
+                    }
+                    b.out[starter].cp = cp
+                    describe(mut b.out[starter])
+                    b.out[starter].gid = gid
+                    continue
+                }
+            }
+        }
+        list.push(mut b.out, g)
+        if g.ccc == 0 {
+            starter = made
+        }
+    }
+    let whole = replace(mut b.out, list.new())
+    b.out = replace(mut b.info, take whole)
+}
+
+// Sara am is a ring over the letter and a vowel after it, and the ring goes under any tone mark.
+fn split_sara_am(mut b: otl.Buffer) {
+    let mut any = false
+    for i in 0 .. list.len(b.info) {
+        any = any || b.info[i].cp & ~0x80u32 == 0xE33
+    }
+    if !any {
+        return
+    }
+    list.clear(mut b.out)
+    for i in 0 .. list.len(b.info) {
+        let mut g = b.info[i]
+        if g.cp & ~0x80u32 != 0xE33 {
+            list.push(mut b.out, g)
+            continue
+        }
+        let own = g.cp
+        g.cp = own - 0xE33 + 0xE4D
+        describe(mut g)
+        g.mark = shapedata.MARK_NONSPACING
+        list.push(mut b.out, g)
+        let mut at = list.len(b.out) - 1
+        while at > 0 && is_above_base(b.out[at - 1].cp & ~0x80u32) {
+            b.out[at] = b.out[at - 1]
+            b.out[at].byte = std.order.min(b.out[at].byte, g.byte)
+            at -= 1
+        }
+        b.out[at] = g
+        g.cp = own - 1
+        describe(mut g)
+        list.push(mut b.out, g)
+    }
+    let done = replace(mut b.out, list.new())
+    b.out = replace(mut b.info, take done)
+}
+
+fn is_above_base(cp: u32) -> bool noalloc {
+    cp == 0xE31 || cp >= 0xE34 && cp <= 0xE37 || cp == 0xE3B || cp >= 0xE47 && cp <= 0xE4E
+}
+
+// Gives every letter of a paragraph the mask of the form its neighbours leave it.
+pub fn join(scalars: List[u32], mut masks: List[u32]) noalloc {
+    // Columns: no joining, left, right, both, Alaph, Dalath and Rish.
+    let table: Inline[
+        u32,
+        42,
+    ] = [
+        entry(0, 0, 0),
+        entry(0, ISOL, 2),
+        entry(0, ISOL, 1),
+        entry(0, ISOL, 2),
+        entry(0, ISOL, 1),
+        entry(0, ISOL, 6),
+        entry(0, 0, 0),
+        entry(0, ISOL, 2),
+        entry(0, ISOL, 1),
+        entry(0, ISOL, 2),
+        entry(0, FIN2, 5),
+        entry(0, ISOL, 6),
+        entry(0, 0, 0),
+        entry(0, ISOL, 2),
+        entry(INIT, FINA, 1),
+        entry(INIT, FINA, 3),
+        entry(INIT, FINA, 4),
+        entry(INIT, FINA, 6),
+        entry(0, 0, 0),
+        entry(0, ISOL, 2),
+        entry(MEDI, FINA, 1),
+        entry(MEDI, FINA, 3),
+        entry(MEDI, FINA, 4),
+        entry(MEDI, FINA, 6),
+        entry(0, 0, 0),
+        entry(0, ISOL, 2),
+        entry(MED2, ISOL, 1),
+        entry(MED2, ISOL, 2),
+        entry(MED2, FIN2, 5),
+        entry(MED2, ISOL, 6),
+        entry(0, 0, 0),
+        entry(0, ISOL, 2),
+        entry(ISOL, ISOL, 1),
+        entry(ISOL, ISOL, 2),
+        entry(ISOL, FIN2, 5),
+        entry(ISOL, ISOL, 6),
+        entry(0, 0, 0),
+        entry(0, ISOL, 2),
+        entry(0, ISOL, 1),
+        entry(0, ISOL, 2),
+        entry(0, FIN3, 5),
+        entry(0, ISOL, 6),
+    ]
+    let mut state: u32 = 0
+    let mut before: Option[u64] = None
+    for i in 0 .. list.len(scalars) {
+        let cp = scalars[i]
+        masks[i] = 0
+        let kind = if cp < 0x600 {
+            ucd.JT_NONE
+        } else {
+            ucd.joining(cp)
+        }
+        if kind == ucd.JT_TRANSPARENT {
+            continue
+        }
+        let column: u32 = if cp == 0x710 {
+            4
+        } else if cp == 0x715 || cp == 0x716 || cp == 0x72A || cp == 0x72F {
+            5
+        } else if kind == ucd.JT_LEFT {
+            1
+        } else if kind == ucd.JT_RIGHT {
+            2
+        } else if kind == ucd.JT_DUAL || kind == ucd.JT_CAUSE {
+            3
+        } else {
+            0
+        }
+        let at: u64 = int.widen(state * 6 + column)
+        let e = table[at]
+        if e >> 16 != 0 {
+            if let Some(j) = before {
+                masks[j] = e >> 16
+            }
+        }
+        masks[i] = e >> 8 & 0xFF
+        state = e & 0xFF
+        before = Some(i)
+    }
+    // A Mongolian variation selector takes the form of its letter.
+    for i in 1 .. list.len(scalars) {
+        let cp = scalars[i]
+        if cp >= 0x180B && cp <= 0x180D || cp == 0x180F {
+            masks[i] = masks[i - 1]
+        }
+    }
+}
+
+fn entry(before: u32, own: u32, next: u32) -> u32 noalloc {
+    before << 16 | own << 8 | next
+}
+
+// Shapes the scalars in `b.info`, whose masks come from `join`. Leaves each glyph's place in
+// `b.places`.
+pub fn shape(font: ttf.TtfFont, l: otl.Layout, plan: Plan, mut b: otl.Buffer) {
+    let d = view font.data
+    for i in 0 .. list.len(b.info) {
+        b.info[i].mask |= ALL
+        describe(mut b.info[i])
+        if plan.rtl {
+            let other = ucd.mirrored(b.info[i].cp)
+            if other != b.info[i].cp && ttf.glyph_index(font, other) != 0 {
+                b.info[i].cp = other
+            } else {
+                b.info[i].mask |= UNMIRRORED
+            }
+        }
+    }
+    if plan.kind == Thai {
+        split_sara_am(mut b)
+    } else if plan.kind == Indic {
+        indic.part_vowels(mut b)
+    }
+    glyphs_of(font, plan.kind, mut b)
+    if plan.kind == Indic {
+        indic.classify(mut b)
+    }
+    otl.begin(l, d, mut b)
+    if plan.kind == Indic {
+        indic.find_syllables(mut b)
+    }
+    let mut at: u64 = 0
+    for s in 0 .. list.len(plan.stages) {
+        let stage = plan.stages[s]
+        while at < stage.end {
+            otl.apply(l, d, mut b, false, plan.rtl, plan.gsub[at])
+            at += 1
+        }
+        if stage.then != Nothing {
+            if let Some(setup) = view plan.indic {
+                if stage.then == Arrange {
+                    indic.arrange(l, d, setup, ttf.glyph_index(font, 0x25CC), mut b)
+                } else {
+                    indic.rearrange(setup, mut b)
+                }
+            }
+        }
+    }
+    place(font, l, d, plan, mut b)
+}
+
+fn place(font: ttf.TtfFont, l: otl.Layout, d: Bytes, plan: Plan, mut b: otl.Buffer) {
+    list.clear(mut b.places)
+    for i in 0 .. list.len(b.info) {
+        let g = b.info[i]
+        let own = ttf.advance(font, g.gid)
+        let advance = if g.flags & MADE_SPACE != 0 {
+            made_space(font, g.cp, own)
+        } else {
+            own
+        }
+        list.push(
+            mut b.places,
+            otl.Place(advance: advance, gap: 0, dx: 0, dy: 0, chain: 0, cursive: false),
+        )
+    }
+    for i in 0 .. list.len(plan.gpos) {
+        otl.apply(l, d, mut b, true, plan.rtl, plan.gpos[i])
+    }
+    if let Some(at) = plan.kern {
+        otl.apply_kern(l, d, mut b, plan.rtl, at)
+    }
+    if plan.zero_marks {
+        otl.zero_marks(mut b, plan.shift_marks)
+    }
+    let mut hidden = false
+    for i in 0 .. list.len(b.info) {
+        if otl.ignorable(b.info[i]) {
+            hidden = true
+            b.places[i].advance = 0
+            b.places[i].dx = 0
+            b.places[i].dy = 0
+        }
+    }
+    otl.settle_all(mut b, plan.rtl)
+    if !hidden {
+        return
+    }
+    let mut kept: u64 = 0
+    for i in 0 .. list.len(b.info) {
+        if !otl.ignorable(b.info[i]) {
+            b.info[kept] = b.info[i]
+            b.places[kept] = b.places[i]
+            kept += 1
+        }
+    }
+    list.truncate(mut b.info, kept)
+    list.truncate(mut b.places, kept)
+}
