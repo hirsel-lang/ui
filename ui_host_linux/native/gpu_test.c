@@ -1,0 +1,399 @@
+// Frame lifetime of linux_gpu.c on a real Vulkan driver with no display: a headless surface stands
+// in for the Wayland one, and the driver's answers are replaced where a test wants a loss.
+// Every call also goes through the validation layer with synchronization checks, and anything it
+// reports is a failure. Needs VK_EXT_headless_surface (Mesa) and VK_LAYER_KHRONOS_validation:
+//
+//   cc -Wall -Wextra -Iui_host_linux/native/x86_64-unknown-linux-gnu -o out/gpu_test
+//      ui_host_linux/native/gpu_test.c -ldl
+//   out/gpu_test shaders
+//
+// from the repository root, after ui_host_linux/native/build.sh has written the headers.
+
+#define vkCreateInstance       test_create_instance
+#define vkGetInstanceProcAddr  test_instance_proc
+#define vkGetDeviceProcAddr    test_device_proc
+#include "linux_gpu.c"
+#undef vkCreateInstance
+#undef vkGetInstanceProcAddr
+#undef vkGetDeviceProcAddr
+
+#include <dlfcn.h>
+#include <stdio.h>
+
+static int failures;
+#define CHECK(cond) do { \
+    if (!(cond)) { failures++; fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #cond); } \
+} while (0)
+
+// ---- The driver, with faults ----
+
+typedef enum { AT_NONE, AT_ACQUIRE, AT_SUBMIT, AT_PRESENT } FaultPoint;
+static struct { FaultPoint at; VkResult result; uint32_t times; } fault;
+
+static VkBool32 faulted(FaultPoint at) {
+    if (fault.at != at || fault.times == 0u) return VK_FALSE;
+    fault.times--;
+    return VK_TRUE;
+}
+static void inject(FaultPoint at, VkResult result, uint32_t times) {
+    fault.at = at;
+    fault.result = result;
+    fault.times = times;
+}
+
+static VkResult (*real_create_instance)(const VkInstanceCreateInfo *, const void *, VkInstance *);
+static PFN_vkVoidFunction (*real_instance_proc)(VkInstance, const char *);
+static PFN_vkVoidFunction (*real_device_proc)(VkDevice, const char *);
+static PFN_vkAcquireNextImageKHR real_acquire;
+static PFN_vkQueueSubmit real_submit;
+static PFN_vkQueuePresentKHR real_present;
+static uint32_t presented;
+static uint64_t messenger_handle;
+
+static VkResult test_acquire(VkDevice d, VkSwapchainKHR s, uint64_t ns, VkSemaphore sem, VkFence f, uint32_t *i) {
+    return faulted(AT_ACQUIRE) ? fault.result : real_acquire(d, s, ns, sem, f, i);
+}
+static VkResult test_submit(VkQueue q, uint32_t n, const VkSubmitInfo *si, VkFence f) {
+    return faulted(AT_SUBMIT) ? fault.result : real_submit(q, n, si, f);
+}
+static VkResult test_present(VkQueue q, const VkPresentInfoKHR *pi) {
+    VkResult r = real_present(q, pi);
+    if (faulted(AT_PRESENT)) return fault.result;
+    if (r == VK_SUCCESS) presented++;
+    return r;
+}
+
+typedef struct {
+    uint32_t sType;
+    const void *pNext;
+    VkFlags flags, severity, types;
+    VkBool32 (*callback)(uint32_t, VkFlags, const void *, void *);
+    void *user;
+} MessengerInfo;
+typedef struct {
+    uint32_t sType;
+    const void *pNext;
+    uint32_t enabled_count;
+    const uint32_t *enabled;
+    uint32_t disabled_count;
+    const uint32_t *disabled;
+} ValidationFeatures;
+typedef struct {
+    uint32_t sType;
+    const void *pNext;
+    VkFlags flags;
+    const char *id;
+    int32_t number;
+    const char *message;
+} MessageData; // the head of VkDebugUtilsMessengerCallbackDataEXT
+
+static VkBool32 on_message(uint32_t severity, VkFlags types, const void *data, void *user) {
+    (void)severity; (void)types; (void)user;
+    failures++;
+    fprintf(stderr, "validation: %s\n", ((const MessageData *)data)->message);
+    return VK_FALSE;
+}
+
+VkResult test_create_instance(const VkInstanceCreateInfo *wanted, const void *alloc, VkInstance *out) {
+    static const uint32_t sync_validation = 4u;
+    static const char *layers[1] = { "VK_LAYER_KHRONOS_validation" };
+    static const char *exts[3] = { "VK_EXT_debug_utils", "VK_KHR_surface", "VK_EXT_headless_surface" };
+    ValidationFeatures features = { 1000247000u, NULL, 1u, &sync_validation, 0u, NULL };
+    // Warnings and errors, from validation.
+    MessengerInfo messenger = { 1000128004u, &features, 0u, 0x1100u, 0x2u, on_message, NULL };
+    VkInstanceCreateInfo ici = *wanted;
+    ici.pNext = &messenger;
+    ici.enabledLayerCount = 1u;
+    ici.ppEnabledLayerNames = layers;
+    ici.enabledExtensionCount = 3u;
+    ici.ppEnabledExtensionNames = exts;
+    VkResult r = real_create_instance(&ici, alloc, out);
+    if (r != VK_SUCCESS) return r;
+    VkResult (*create_messenger)(VkInstance, const MessengerInfo *, const void *, uint64_t *) =
+        (VkResult (*)(VkInstance, const MessengerInfo *, const void *, uint64_t *))
+            real_instance_proc(*out, "vkCreateDebugUtilsMessengerEXT");
+    messenger.pNext = NULL;
+    return create_messenger(*out, &messenger, NULL, &messenger_handle);
+}
+
+static void test_destroy_instance(VkInstance inst, const void *alloc) {
+    void (*destroy_messenger)(VkInstance, uint64_t, const void *) =
+        (void (*)(VkInstance, uint64_t, const void *))real_instance_proc(inst, "vkDestroyDebugUtilsMessengerEXT");
+    destroy_messenger(inst, messenger_handle, NULL);
+    ((void (*)(VkInstance, const void *))real_instance_proc(inst, "vkDestroyInstance"))(inst, alloc);
+}
+
+static VkResult test_create_surface(
+    VkInstance inst, const VkWaylandSurfaceCreateInfoKHR *info, const void *alloc, VkSurfaceKHR *out)
+{
+    (void)info;
+    struct { uint32_t sType; const void *pNext; VkFlags flags; } sci = { 1000256000u, NULL, 0u };
+    VkResult (*create)(VkInstance, const void *, const void *, VkSurfaceKHR *) =
+        (VkResult (*)(VkInstance, const void *, const void *, VkSurfaceKHR *))
+            real_instance_proc(inst, "vkCreateHeadlessSurfaceEXT");
+    return create(inst, &sci, alloc, out);
+}
+
+PFN_vkVoidFunction test_instance_proc(VkInstance inst, const char *name) {
+    if (strcmp(name, "vkDestroyInstance") == 0) return (PFN_vkVoidFunction)test_destroy_instance;
+    if (strcmp(name, "vkCreateWaylandSurfaceKHR") == 0) return (PFN_vkVoidFunction)test_create_surface;
+    return real_instance_proc(inst, name);
+}
+
+PFN_vkVoidFunction test_device_proc(VkDevice dev, const char *name) {
+    PFN_vkVoidFunction fn = real_device_proc(dev, name);
+    if (strcmp(name, "vkAcquireNextImageKHR") == 0) {
+        real_acquire = (PFN_vkAcquireNextImageKHR)fn;
+        return (PFN_vkVoidFunction)test_acquire;
+    }
+    if (strcmp(name, "vkQueueSubmit") == 0) {
+        real_submit = (PFN_vkQueueSubmit)fn;
+        return (PFN_vkVoidFunction)test_submit;
+    }
+    if (strcmp(name, "vkQueuePresentKHR") == 0) {
+        real_present = (PFN_vkQueuePresentKHR)fn;
+        return (PFN_vkVoidFunction)test_present;
+    }
+    return fn;
+}
+
+// ---- Scenes ----
+
+#define W 320u
+#define H 200u
+#define SCENE_MAX (4096u * INSTANCE_WORDS)
+
+static uint32_t rng_state = 1u;
+static uint32_t rnd(uint32_t below) {
+    rng_state = rng_state * 1664525u + 1013904223u;
+    return (rng_state >> 8) % below;
+}
+
+static uint32_t bits(float v) {
+    uint32_t b;
+    memcpy(&b, &v, sizeof(b));
+    return b;
+}
+
+// An opaque rectangle, laid out as `ui_core.scene` writes it.
+static void rect(uint32_t *w, float x, float y, float width, float height, float r, float g, float b) {
+    memset(w, 0, INSTANCE_BYTES);
+    w[0] = bits(x);
+    w[1] = bits(y);
+    w[2] = bits(width);
+    w[3] = bits(height);
+    w[8] = bits(r);
+    w[9] = bits(g);
+    w[10] = bits(b);
+    w[11] = bits(1.0f);
+    w[26] = bits((float)W);
+    w[27] = bits((float)H);
+}
+
+static void random_rect(uint32_t *w) {
+    rect(w, (float)rnd(W), (float)rnd(H), 1.0f + (float)rnd(60), 1.0f + (float)rnd(60),
+         (float)rnd(256) / 255.0f, (float)rnd(256) / 255.0f, (float)rnd(256) / 255.0f);
+}
+
+static uint8_t *read_file(const char *dir, const char *name, uint64_t *len) {
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/%s", dir, name);
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        fprintf(stderr, "cannot read %s\n", path);
+        exit(2);
+    }
+    fseek(f, 0, SEEK_END);
+    *len = (uint64_t)ftell(f);
+    rewind(f);
+    uint8_t *data = (uint8_t *)malloc(*len);
+    if (fread(data, 1, *len, f) != *len) exit(2);
+    fclose(f);
+    return data;
+}
+
+static uint8_t *vert, *frag;
+static uint64_t vert_len, frag_len;
+static uint32_t scene[SCENE_MAX];
+static uint32_t earlier[SCENE_MAX];
+static uint32_t store[1u << 20];
+
+static LinuxGpuState *open_renderer(void) {
+    LinuxGpuState *st = (LinuxGpuState *)hling_create(1u, 1u, vert, vert_len, frag, frag_len);
+    if (!st) {
+        fprintf(stderr, "no Vulkan 1.3 device with a headless surface\n");
+        exit(2);
+    }
+    hling_resize(st, W, H);
+    return st;
+}
+
+static int32_t show(LinuxGpuState *st, uint64_t len) {
+    return hling_submit_frame(st, scene, len, (float)W, (float)H, 1.0f, 0x102030ffu);
+}
+
+static VkBool32 holds(const FrameSlot *slot, const uint32_t *words, uint64_t len) {
+    return memcmp(slot->instances.mapped, words, (size_t)len * sizeof(uint32_t)) == 0;
+}
+
+// Whatever changes between frames, the buffer a frame is drawn from holds exactly its scene, and
+// the one the frame before it may still be reading is left alone.
+static void frames_in_flight_keep_their_scene(void) {
+    LinuxGpuState *st = open_renderer();
+    uint64_t len = 0, before_len = 0;
+    for (uint32_t frame = 0; frame < 300u; frame++) {
+        memcpy(earlier, scene, sizeof(earlier));
+        before_len = len;
+        uint32_t op = rnd(4);
+        uint64_t count = len / INSTANCE_WORDS;
+        if (op == 0u || count == 0u) {
+            uint64_t add = frame == 200u ? 2500u : 1u + rnd(40);
+            for (uint64_t i = 0; i < add && len < SCENE_MAX; i++, len += INSTANCE_WORDS) random_rect(scene + len);
+        } else if (op == 1u) {
+            len -= (uint64_t)rnd((uint32_t)count) * INSTANCE_WORDS;
+        } else if (op == 2u) {
+            uint64_t at = (uint64_t)rnd((uint32_t)count) * INSTANCE_WORDS;
+            memmove(scene + at, scene + at + INSTANCE_WORDS, (size_t)(len - at - INSTANCE_WORDS) * 4u);
+            len -= INSTANCE_WORDS;
+        } else {
+            random_rect(scene + (uint64_t)rnd((uint32_t)count) * INSTANCE_WORDS);
+        }
+        uint32_t slot = st->frame_slot;
+        CHECK(show(st, len) == HLING_SHOWN);
+        CHECK(holds(&st->slots[slot], scene, len));
+        if (frame > 0u) CHECK(holds(&st->slots[1u - slot], earlier, before_len));
+    }
+    hling_destroy(st);
+}
+
+// Work is proportional to what changed: a frame like the one before it sends nothing, and one
+// changed instance is sent once to each of the two copies.
+static void unchanged_instances_are_not_sent(void) {
+    LinuxGpuState *st = open_renderer();
+    uint64_t len = 1000u * INSTANCE_WORDS;
+    for (uint64_t at = 0; at < len; at += INSTANCE_WORDS) random_rect(scene + at);
+    for (uint32_t i = 0; i < 2u; i++) CHECK(show(st, len) == HLING_SHOWN);
+    uint64_t sent = hling_uploaded_bytes(st);
+    for (uint32_t i = 0; i < 4u; i++) CHECK(show(st, len) == HLING_SHOWN);
+    CHECK(hling_uploaded_bytes(st) == sent);
+    scene[500u * INSTANCE_WORDS] ^= 0x00400000u;
+    for (uint32_t i = 0; i < 4u; i++) CHECK(show(st, len) == HLING_SHOWN);
+    CHECK(hling_uploaded_bytes(st) == sent + 2u * 128u);
+    hling_destroy(st);
+}
+
+// The stores only grow: what is there is not sent again, also when the buffer has to be replaced.
+static void stores_send_what_was_added(void) {
+    LinuxGpuState *st = open_renderer();
+    uint64_t total = sizeof(store) / sizeof(store[0]);
+    for (uint64_t i = 0; i < total; i++) store[i] = (uint32_t)i * 2654435761u;
+    uint64_t len = 0;
+    while (len < total) {
+        uint64_t added = 1u + rnd(1u << 16);
+        if (len + added > total) added = total - len;
+        VkBool32 fits = (len + added) * 4u <= st->outlines.buf.capacity;
+        uint64_t sent = hling_uploaded_bytes(st);
+        len += added;
+        CHECK(hling_upload_outlines(st, store, len) == 0);
+        if (fits) CHECK(hling_uploaded_bytes(st) - sent == added * 4u);
+        CHECK(memcmp(st->outlines.buf.mapped, store, (size_t)len * 4u) == 0);
+        CHECK(show(st, INSTANCE_WORDS) == HLING_SHOWN);
+    }
+    hling_destroy(st);
+}
+
+static void picture(LinuxGpuState *st, uint64_t len, uint8_t *out) {
+    CHECK(hling_render_offscreen(st, scene, len, 1.0f, 0x102030ffu, out, W * H * 4u) == 0);
+}
+
+// After any loss the next frame or the one after it is shown, with everything in it.
+static void losses_end_in_a_whole_frame(void) {
+    static uint8_t want[W * H * 4u], got[W * H * 4u];
+    static const struct { FaultPoint at; VkResult result; } losses[] = {
+        { AT_ACQUIRE, VK_ERROR_OUT_OF_DATE_KHR },  { AT_PRESENT, VK_ERROR_OUT_OF_DATE_KHR },
+        { AT_ACQUIRE, VK_ERROR_SURFACE_LOST_KHR }, { AT_PRESENT, VK_ERROR_SURFACE_LOST_KHR },
+        { AT_ACQUIRE, VK_ERROR_DEVICE_LOST },      { AT_PRESENT, VK_ERROR_DEVICE_LOST },
+        { AT_SUBMIT, VK_ERROR_DEVICE_LOST },       { AT_ACQUIRE, VK_TIMEOUT },
+        { AT_PRESENT, VK_SUBOPTIMAL_KHR },
+    };
+    LinuxGpuState *st = open_renderer();
+    uint64_t len = 200u * INSTANCE_WORDS;
+    for (uint64_t at = 0; at < len; at += INSTANCE_WORDS) random_rect(scene + at);
+    CHECK(show(st, len) == HLING_SHOWN);
+    picture(st, len, want);
+    uint32_t colors = 0;
+    for (uint32_t i = 4u; i < sizeof(want); i += 4u) colors += memcmp(want + i, want + i - 4u, 4u) != 0;
+    CHECK(colors > 100u);
+
+    for (uint32_t i = 0; i < sizeof(losses) / sizeof(losses[0]); i++) {
+        uint32_t tries = 0;
+        inject(losses[i].at, losses[i].result, 1u);
+        int32_t rc;
+        do {
+            CHECK(hling_upload_outlines(st, store, 5000u) == 0);
+            CHECK(hling_upload_images(st, store + 5000u, 5000u) == 0);
+            uint32_t slot = st->frame_slot;
+            rc = show(st, len);
+            CHECK(rc != HLING_SHOWN || holds(&st->slots[slot], scene, len) || tries > 0u);
+        } while (rc == HLING_NOT_SHOWN && ++tries < 3u);
+        CHECK(fault.times == 0u);
+        CHECK(rc == HLING_SHOWN && tries <= 1u);
+        CHECK(memcmp(st->outlines.buf.mapped, store, 5000u * 4u) == 0);
+        CHECK(memcmp(st->images.buf.mapped, store + 5000u, 5000u * 4u) == 0);
+        for (uint32_t k = 0; k < 3u; k++) CHECK(show(st, len) == HLING_SHOWN);
+        picture(st, len, got);
+        CHECK(memcmp(want, got, sizeof(want)) == 0);
+    }
+
+    // A device that is lost every time ends in an error, not in a loop.
+    inject(AT_SUBMIT, VK_ERROR_DEVICE_LOST, 1000u);
+    uint32_t tries = 0;
+    int32_t rc;
+    while ((rc = show(st, len)) == HLING_NOT_SHOWN && tries < 100u) tries++;
+    CHECK(rc < 0);
+    inject(AT_NONE, VK_SUCCESS, 0u);
+    hling_destroy(st);
+}
+
+// Layers and blurs draw into targets both frames in flight share, and a resize replaces them.
+static void effects_survive_resizing(void) {
+    LinuxGpuState *st = open_renderer();
+    uint64_t len = 0;
+    for (uint32_t i = 0; i < 6u; i++, len += INSTANCE_WORDS) random_rect(scene + len);
+    static const uint32_t kinds[] = { KIND_BACKDROP_BLUR, KIND_LAYER, 0u, KIND_LAYER, 0u, KIND_BACKDROP_BLUR,
+                                      KIND_LAYER_END, 0u, KIND_LAYER_END, 0u };
+    for (uint32_t i = 0; i < sizeof(kinds) / sizeof(kinds[0]); i++, len += INSTANCE_WORDS) {
+        random_rect(scene + len);
+        scene[len + 17u] = kinds[i];
+        if (kinds[i]) scene[len + 18u] = bits(kinds[i] == KIND_LAYER ? 0.5f : 6.0f);
+    }
+    uint32_t before = presented;
+    for (uint32_t i = 0; i < 40u; i++) {
+        if (i % 7u == 6u) CHECK(hling_resize(st, 64u + rnd(400), 64u + rnd(300)) == 0);
+        CHECK(show(st, len) == HLING_SHOWN);
+    }
+    CHECK(presented - before == 40u);
+    hling_destroy(st);
+}
+
+int main(int argc, char **argv) {
+    const char *dir = argc > 1 ? argv[1] : "shaders";
+    void *lib = dlopen("libvulkan.so.1", RTLD_NOW);
+    if (!lib) {
+        fprintf(stderr, "%s\n", dlerror());
+        return 2;
+    }
+    *(void **)&real_create_instance = dlsym(lib, "vkCreateInstance");
+    *(void **)&real_instance_proc = dlsym(lib, "vkGetInstanceProcAddr");
+    *(void **)&real_device_proc = dlsym(lib, "vkGetDeviceProcAddr");
+    vert = read_file(dir, "uber.vert.spv", &vert_len);
+    frag = read_file(dir, "uber.frag.spv", &frag_len);
+
+    frames_in_flight_keep_their_scene();
+    unchanged_instances_are_not_sent();
+    stores_send_what_was_added();
+    losses_end_in_a_whole_frame();
+    effects_survive_resizing();
+    printf(failures ? "%d failures\n" : "gpu_test: ok\n", failures);
+    return failures ? 1 : 0;
+}

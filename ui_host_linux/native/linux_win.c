@@ -71,6 +71,7 @@ extern const struct wl_interface wl_data_offer_interface;
 extern struct wl_display *wl_display_connect(const char *name);
 extern void wl_display_disconnect(struct wl_display *display);
 extern int wl_display_get_fd(struct wl_display *display);
+extern int wl_display_get_error(struct wl_display *display);
 extern int wl_display_dispatch_pending(struct wl_display *display);
 extern int wl_display_flush(struct wl_display *display);
 extern int wl_display_roundtrip(struct wl_display *display);
@@ -243,6 +244,23 @@ static const struct wl_message wp_frac_events[] = {
 };
 static const struct wl_interface wp_fractional_scale_v1_iface = {
     "wp_fractional_scale_v1", 1, 1, wp_frac_requests, 1, wp_frac_events
+};
+
+static const struct wl_message wp_viewport_requests[] = {
+    { "destroy", "", xdg_types_none },
+    { "set_source", "ffff", xdg_types_none },
+    { "set_destination", "ii", xdg_types_none },
+};
+static const struct wl_interface wp_viewport_iface = {
+    "wp_viewport", 1, 3, wp_viewport_requests, 0, NULL
+};
+static const struct wl_interface *wp_viewporter_get_types[] = { &wp_viewport_iface, NULL };
+static const struct wl_message wp_viewporter_requests[] = {
+    { "destroy", "", xdg_types_none },
+    { "get_viewport", "no", wp_viewporter_get_types },
+};
+static const struct wl_interface wp_viewporter_iface = {
+    "wp_viewporter", 1, 2, wp_viewporter_requests, 0, NULL
 };
 
 // Static wp_cursor_shape_v1 protocol definitions (zero unprefixed globals).
@@ -425,6 +443,8 @@ typedef struct {
     struct wl_proxy *xdg_wm_base;
     struct wl_proxy *frac_mgr;
     struct wl_proxy *frac_scale;
+    struct wl_proxy *viewporter;
+    struct wl_proxy *viewport;
     struct wl_proxy *cursor_mgr;
     struct wl_proxy *cursor_dev;
     struct wl_proxy *data_mgr;
@@ -552,6 +572,14 @@ static void on_wm_ping(void *data, struct wl_proxy *wm, uint32_t serial) {
 }
 static void (*wm_base_listener[])(void) = { (void (*)(void))on_wm_ping };
 
+// The buffer holds scaled pixels, so the surface's logical size has to be said.
+static void fit_viewport(LinuxWinState *st) {
+    if (st->viewport) {
+        // wp_viewport.set_destination (opcode 2)
+        wl_proxy_marshal_flags(st->viewport, 2u, NULL, 1u, 0u, (int32_t)st->width, (int32_t)st->height);
+    }
+}
+
 static void emit_window_state(LinuxWinState *st);
 static void update_resize_edge(LinuxWinState *st);
 
@@ -565,6 +593,7 @@ static void on_xdg_surface_configure(void *data, struct wl_proxy *xs, uint32_t s
     {
         st->width = st->pending_w;
         st->height = st->pending_h;
+        fit_viewport(st);
         push_event(st, EV_RESIZE, st->width, st->height, 0, 0);
     }
     st->pending_w = 0u;
@@ -1200,6 +1229,8 @@ static void on_registry_global(void *data, struct wl_proxy *reg, uint32_t name, 
         if (st->xdg_wm_base) wl_proxy_add_listener(st->xdg_wm_base, wm_base_listener, st);
     } else if (strcmp(iface, "wp_fractional_scale_manager_v1") == 0 && !st->frac_mgr) {
         st->frac_mgr = wl_proxy_marshal_flags(reg, 0u, &wp_fractional_scale_manager_v1_iface, 1u, 0u, name, "wp_fractional_scale_manager_v1", 1u, NULL);
+    } else if (strcmp(iface, "wp_viewporter") == 0 && !st->viewporter) {
+        st->viewporter = wl_proxy_marshal_flags(reg, 0u, &wp_viewporter_iface, 1u, 0u, name, "wp_viewporter", 1u, NULL);
     } else if (strcmp(iface, "wp_cursor_shape_manager_v1") == 0 && !st->cursor_mgr) {
         st->cursor_mgr = wl_proxy_marshal_flags(reg, 0u, &wp_cursor_shape_manager_v1_iface, 1u, 0u, name, "wp_cursor_shape_manager_v1", 1u, NULL);
     } else if (strcmp(iface, "wl_data_device_manager") == 0 && !st->data_mgr) {
@@ -1221,13 +1252,15 @@ static void (*registry_listener[])(void) = {
     (void (*)(void))on_registry_remove,
 };
 
+// Ends the wait in hlinw_poll_events, which paces an app that is drawing. It is not an event: one
+// that asked for a redraw would have every window drawing for ever.
 static void on_frame_done(void *data, struct wl_proxy *cb, uint32_t time_ms) {
     LinuxWinState *st = (LinuxWinState *)data;
+    (void)time_ms;
     if (st->frame_cb == cb) {
         wl_proxy_destroy(cb);
         st->frame_cb = NULL;
     }
-    push_event(st, EV_FRAME_TICK, time_ms, 0, 0, 0);
 }
 static void (*frame_listener[])(void) = { (void (*)(void))on_frame_done };
 
@@ -1321,7 +1354,12 @@ void *hlinw_open(
         }
     }
 
-    if (st->frac_mgr) {
+    // Without a viewport a scaled buffer would make the window larger, so the scale stays 1.
+    if (st->frac_mgr && st->viewporter) {
+        // wp_viewporter.get_viewport (opcode 1)
+        st->viewport = wl_proxy_marshal_flags(
+            st->viewporter, 1u, &wp_viewport_iface, 1u, 0u, NULL, st->surface);
+        fit_viewport(st);
         st->frac_scale = wl_proxy_marshal_flags(
             st->frac_mgr, 1u, &wp_fractional_scale_v1_iface, 1u, 0u, NULL, st->surface);
         if (st->frac_scale) wl_proxy_add_listener(st->frac_scale, frac_scale_listener, st);
@@ -1369,6 +1407,8 @@ void hlinw_close(void *win) {
     if (st->deco) wl_proxy_destroy(st->deco);
     if (st->deco_mgr) wl_proxy_destroy(st->deco_mgr);
     if (st->frac_scale) wl_proxy_destroy(st->frac_scale);
+    if (st->viewport) wl_proxy_destroy(st->viewport);
+    if (st->viewporter) wl_proxy_destroy(st->viewporter);
     if (st->text_input) wl_proxy_destroy(st->text_input);
     if (st->ti_mgr) wl_proxy_destroy(st->ti_mgr);
     if (st->data_offer) wl_proxy_destroy(st->data_offer);
@@ -1402,8 +1442,15 @@ uint32_t hlinw_poll_events(void *win, uint32_t timeout_ms, uint32_t *ring_out_pt
     LinuxWinState *st = (LinuxWinState *)win;
     if (!st || !st->display) return 0u;
 
-    while (wl_display_prepare_read(st->display) != 0) {
+    while (!wl_display_get_error(st->display) && wl_display_prepare_read(st->display) != 0) {
         wl_display_dispatch_pending(st->display);
+    }
+    if (wl_display_get_error(st->display)) {
+        // The compositor is gone, and every window with it.
+        if (ring_out_len < EV_WORDS) return 0u;
+        memset(ring_out_ptr, 0, EV_WORDS * sizeof(uint32_t));
+        ring_out_ptr[0] = EV_CLOSE_REQ;
+        return 1u;
     }
     wl_display_flush(st->display);
 
