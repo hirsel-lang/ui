@@ -4280,6 +4280,35 @@ fn paint_glyph(
     }
 }
 
+// Draws the glyphs of a text input. Those that stand as they did when it was last drawn, at
+// record `content` of `sc`, are copied from there.
+fn paint_input_glyphs(
+    mut sc: scene.Scene,
+    mut fonts: ui_text.text.FontRegistry,
+    mut images: image.ImageStore,
+    mut was: drawn.DrawnText,
+    content: u32,
+    look: drawn.Look,
+    glyphs: List[ui_text.text.ShapedGlyph],
+    id: u32,
+) {
+    let (head, tail) = drawn.unchanged(was, look, glyphs)
+    let old = content + was.from
+    let start = scene.scene_instance_count(sc)
+    scene.scene_repeat(mut sc, old, drawn.records_before(was, head))
+    let mut fresh: List[drawn.DrawnGlyph] = list.new()
+    for i in head .. list.len(glyphs) - tail {
+        let g = glyphs[i]
+        list.push(mut fresh, drawn.drawn_glyph(g, scene.scene_instance_count(sc) - start))
+        paint_glyph(mut sc, mut fonts, look.scale, mut images, g, look.ox, look.oy, look.color, id)
+    }
+    let from = drawn.records_before(was, list.len(was.glyphs) - tail)
+    let to = scene.scene_instance_count(sc) - start
+    scene.scene_repeat(mut sc, old + from, was.count - from)
+    drawn.put_between(mut was, head, tail, fresh, to)
+    was.look = look
+}
+
 // A selection of more rows than this gives its room back.
 const KEPT_ROWS: u64 = 1024
 
@@ -4544,6 +4573,8 @@ fn paint_node_into_fragment[Msg](
             wr.y + st.pad.top + std.float.max_f32(0.0f32, (inner_h - lh) * 0.5)
         }
         let focused = t.flags[idx].focused
+        // Not kept unless its glyphs are drawn below: it says where they stand in the last fragment.
+        let last = map.remove(mut t.drawn_inputs, id)
 
         // What shows is the display text: while an input method composes, its text stands
         // in place of the selection and the caret is inside it.
@@ -4588,9 +4619,30 @@ fn paint_node_into_fragment[Msg](
             } else {
                 geom.color_scale_alpha(vis.text_color, eff_opacity)
             }
-            for g in lay.glyphs {
-                paint_glyph(mut t.fragments, mut fonts, scale, mut images, g, ox, oy, col, id)
+            let with = drawn.Look(
+                ox: ox,
+                oy: oy,
+                scale: scale,
+                color: col,
+                smoothing: fonts.smoothings,
+            )
+            let mut was = match last {
+                Some(take d) => take d,
+                None => drawn.nothing(with),
             }
+            let glyphs_at = scene.scene_instance_count(t.fragments) - content_start
+            paint_input_glyphs(
+                mut t.fragments,
+                mut fonts,
+                mut images,
+                mut was,
+                t.frag_ranges[idx].content_start,
+                with,
+                lay.glyphs,
+                id,
+            )
+            was.from = glyphs_at
+            map.insert(mut t.drawn_inputs, id, take was)
 
             // Diagnostic underlines use the same prepared lines as selection,
             // so wrapping, input padding and scroll offsets stay aligned.
@@ -5198,7 +5250,9 @@ fn compact_fragments[Msg](mut t: arena.RetainedTree[Msg]) noalloc {
         let idx: u64 = int.widen(t.fragments.words[at * scene.INSTANCE_WORDS + 31])
         let fr = t.frag_ranges[idx]
         let count = fr.pre_count + fr.content_count + fr.post_count
-        if !t.links[idx].alive || !fr.valid || fr.pre_start != from || count == 0 {
+        let kept = fr.valid
+            || t.links[idx].kind == KindTextInput && map.contains(t.drawn_inputs, int.narrow(idx))
+        if !t.links[idx].alive || !kept || fr.pre_start != from || count == 0 {
             from += 1
             continue
         }

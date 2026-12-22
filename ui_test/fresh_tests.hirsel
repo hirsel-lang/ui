@@ -569,3 +569,84 @@ fn scrolling_moves_what_is_read_and_typing_reads_one_field_again() -> Result[(),
 fn near(a: f32, b: f32) -> bool noalloc {
     float.lt(float.abs(a - b), 0.01f32)
 }
+
+const WRITTEN: String = "Juniper kestrel lumen and nimbus opal prism remain crisp at any rate. "
+
+fn letter(take text: String, ink: u64) -> ui_core.vnode.Element[Cmd] {
+    ui_core.vnode.col(
+        [W(260.0), H(130.0)],
+        [
+            ui_core.vnode.text_area(
+                part("letter"),
+                take text,
+                "",
+                [W(260.0), H(100.0), FontSize(8.0), TextColor(shade(ink))],
+                [],
+                None,
+            ),
+            ui_core.vnode.text_input(part("blank"), "", "", [W(100.0), H(20.0)], [], None),
+        ],
+    )
+}
+
+fn with_typed(count: u64) -> String {
+    let mut typed = ""
+    for _ in 0 .. count {
+        typed = "\(typed)m"
+    }
+    "\(WRITTEN)\(WRITTEN)\(WRITTEN)\(typed)\(WRITTEN)\(WRITTEN)\(WRITTEN)"
+}
+
+// Typing in the middle of a long text draws only what changed. What is left of earlier frames is
+// thrown away now and then, also while a field that drew nothing at all is there.
+@test
+fn a_long_text_typed_into_is_the_text_drawn_from_nothing() -> Result[(), ()] {
+    let mut typed: u64 = 0
+    let mut kept = root()
+    ui_core.root.set_view(mut kept, letter(with_typed(0), 0))
+    assert(ui_core.root.focus_key(mut kept, part("letter")))
+    for _ in 0 .. 3 * string.byte_len(WRITTEN) {
+        ui_core.root.handle_key_event(
+            mut kept,
+            KeyDown(codepoint: 0, key_code: ui_core.root.KEY_LEFT, mods: 0),
+        )
+    }
+    let mut thrown: u64 = 0
+    for step in 0u64 .. 90 {
+        let held = list.len(kept.tree.fragments.words)
+        if step % 7 == 6 {
+            typed -= 1
+            ui_core.root.handle_key_event(
+                mut kept,
+                KeyDown(codepoint: 0, key_code: ui_core.root.KEY_BACKSPACE, mods: 0),
+            )
+        } else {
+            typed += 1
+            ui_core.root.handle_key_event(mut kept, KeyDown(codepoint: 109, key_code: 0, mods: 0))
+        }
+        ui_core.root.redraw(mut kept)
+        if step % 10 == 9 {
+            for name in ["blank", "letter"] {
+                assert(ui_core.root.focus_key(mut kept, part(name)))
+                ui_core.root.redraw(mut kept)
+            }
+        }
+        let ink = step / 20
+        ui_core.root.set_view(mut kept, letter(with_typed(typed), ink))
+        ui_core.root.redraw(mut kept)
+        if list.len(kept.tree.fragments.words) < held {
+            thrown += 1
+        }
+        if step % 5 == 4 {
+            let mut anew = root()
+            ui_core.root.set_view(mut anew, letter(with_typed(typed), ink))
+            fresh.follow(kept, mut anew)
+            if let Some(d) = fresh.drift(mut kept, mut anew, 7.0, same_cmd) {
+                let how = fresh.describe(d)
+                fail("step \(step): \(how)")
+            }
+        }
+    }
+    assert(thrown > 1)
+    Ok(())
+}

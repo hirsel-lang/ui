@@ -1,0 +1,113 @@
+// What a text input last drew its glyphs from, so that the next time only those that changed are
+// drawn again: the records of the others are still in its last fragment.
+
+pub type DrawnGlyph {
+    font_id: u32,
+    glyph_id: u32,
+    x: f32,
+    y: f32,
+    dx: f32,
+    dy: f32,
+    size_px: f32,
+    // How many of the text's records stand before its own.
+    at: u32,
+}
+
+// What all the glyphs of a text are drawn with.
+pub type Look {
+    ox: f32,
+    oy: f32,
+    scale: f32,
+    color: geom.Color,
+    smoothing: u64,
+}
+
+pub type DrawnText {
+    look: Look,
+    // Where its records start in the content of the fragment, and how many they are.
+    from: u32,
+    count: u32,
+    glyphs: List[DrawnGlyph],
+}
+
+pub fn nothing(look: Look) -> DrawnText {
+    DrawnText(look: look, from: 0, count: 0, glyphs: list.new())
+}
+
+pub fn drawn_glyph(g: ui_text.text.ShapedGlyph, at: u32) -> DrawnGlyph noalloc {
+    DrawnGlyph(
+        font_id: g.font_id,
+        glyph_id: g.glyph_id,
+        x: g.x,
+        y: g.y,
+        dx: g.dx,
+        dy: g.dy,
+        size_px: g.size_px,
+        at: at,
+    )
+}
+
+fn look_eq(a: Look, b: Look) -> bool noalloc {
+    float.eq(a.ox, b.ox)
+        && float.eq(a.oy, b.oy)
+        && float.eq(a.scale, b.scale)
+        && arena.color_eq(a.color, b.color)
+        && a.smoothing == b.smoothing
+}
+
+// An emoji is a tile of the image store, which may have put it elsewhere since.
+fn same_glyph(was: DrawnGlyph, g: ui_text.text.ShapedGlyph) -> bool noalloc {
+    was.glyph_id == g.glyph_id
+        && was.font_id == g.font_id
+        && float.eq(was.x, g.x)
+        && float.eq(was.y, g.y)
+        && float.eq(was.dx, g.dx)
+        && float.eq(was.dy, g.dy)
+        && float.eq(was.size_px, g.size_px)
+        && g.font_id != ui_text.text.EMOJI_FONT_ID
+}
+
+// How many glyphs at the start and at the end of `glyphs` are drawn as they were.
+pub fn unchanged(
+    was: DrawnText,
+    look: Look,
+    glyphs: List[ui_text.text.ShapedGlyph],
+) -> (u64, u64) noalloc {
+    if !look_eq(was.look, look) {
+        return (0, 0)
+    }
+    let n = list.len(was.glyphs)
+    let m = list.len(glyphs)
+    let both = std.order.min(n, m)
+    let mut head: u64 = 0
+    while head < both && same_glyph(was.glyphs[head], glyphs[head]) {
+        head += 1
+    }
+    let mut tail: u64 = 0
+    while tail < both - head && same_glyph(was.glyphs[n - tail - 1], glyphs[m - tail - 1]) {
+        tail += 1
+    }
+    (head, tail)
+}
+
+// How many records stand before glyph `i`.
+pub fn records_before(d: DrawnText, i: u64) -> u32 noalloc {
+    if i < list.len(d.glyphs) {
+        d.glyphs[i].at
+    } else {
+        d.count
+    }
+}
+
+// Puts `fresh` between the first `head` and the last `tail` glyphs of `d`. The last ones' records
+// now start at `to`.
+pub fn put_between(mut d: DrawnText, head: u64, tail: u64, fresh: List[DrawnGlyph], to: u32) {
+    let end = list.len(d.glyphs) - tail
+    let from = records_before(d, end)
+    let behind = d.count - from
+    ui_text.text.replace_range(mut d.glyphs, head, end, fresh)
+    for i in head + list.len(fresh) .. list.len(d.glyphs) {
+        d.glyphs[i].at = d.glyphs[i].at - from + to
+    }
+    d.count = to + behind
+}
