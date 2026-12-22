@@ -86,6 +86,9 @@ export async function mountHirselApp({
   // (Ctrl+Alt+Shift+T) or for the last hitch (Ctrl+Alt+Shift+H) with the machine's exports, the
   // capture, which is empty without a frame to show, and whether it is a hitch.
   onCapture = null,
+  // The letters of the Ctrl/Cmd shortcuts the app wants and the browser has a use for, such as
+  // ['f'] for an app with its own find.
+  keys = [],
 }) {
   onStatus('Initializing GPU renderer...');
   const params = new URLSearchParams(window.location.search);
@@ -340,6 +343,7 @@ export async function mountHirselApp({
     });
   }
 
+  const taken = new Set(['a', 'c', 'x', 'y', 'z', ...keys]);
   window.addEventListener('keydown', (e) => {
     // Key code 229 is a key the input method took: Safari sends the one that ends a
     // composition after compositionend, with isComposing already false.
@@ -357,11 +361,11 @@ export async function mountHirselApp({
     if (cmd && e.key.toLowerCase() === 'v') return;
     const mapped = mapKey(e);
     if (!mapped) return;
-    // Prevent Tab/Backspace/Arrow/Space/Ctrl+R/Ctrl+F/Ctrl+A from triggering browser chrome.
+    // What a page would scroll, move the focus or edit with is the app's.
     if (
       mapped.kc === 8 || mapped.kc === 9 || mapped.kc === 27 || mapped.kc === 32 ||
       (mapped.kc >= 35 && mapped.kc <= 40) || mapped.kc === 127 ||
-      (cmd && ['a', 'c', 'f', 'r', 'x', 'y', 'z'].includes(e.key.toLowerCase()))
+      (cmd && taken.has(e.key.toLowerCase()))
     ) {
       e.preventDefault();
     }
