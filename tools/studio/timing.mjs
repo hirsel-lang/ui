@@ -48,6 +48,14 @@ export function readTrace(trace) {
     if (f.acquireStart) {
       stamps.splice(6,0,f.acquireStart);
       labels.splice(5,1,'Upload + sync','Get drawable');
+    } else if (f.paint && f.commit && !f.acquire) {
+      stamps.splice(6,1);
+      labels.splice(5,2,'Upload + encode');
+    }
+    // A machine without a clock takes its input, updates and paints in one step.
+    if (f.poll && f.paint && !f.dispatch && !f.update && !f.layout) {
+      stamps.splice(2,3);
+      labels.splice(1,4,'Step');
     }
     // Never invent a GPU interval, or count an unconfirmed display as complete.
     const gpuTimed = !!(f.commit && f.gpuStart >= f.commit && f.gpuEnd >= f.gpuStart &&

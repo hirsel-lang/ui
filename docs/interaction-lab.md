@@ -172,6 +172,28 @@ callbacks. `ui_host_linux/native/gpu_test.c` checks that each row keeps its
 own input, submission, GPU and display times through lost surfaces and devices.
 Neither measures the latency of a display.
 
+## What a page can and cannot time
+
+`ui_host_web/web/frame_trace.js` writes the same rows for a page. Pass
+`onCapture` to `mountHirselApp` to open it. The callback gets the capture when
+the user presses a shortcut and hands it to the app, as
+`examples/workbench_web` does. Time 0 is given as microseconds since 1970, so
+captures of two tabs line up in Perfetto as well as their clocks agree.
+
+Input times are `Event.timeStamp`, and moves that the browser merged into one
+event all count. The poll ends when the animation frame's callback starts. The
+machine has no clock, so columns 5 to 7 are 0 and the viewer shows one **Step**
+from there to the end of paint. Column 10 is when the renderer's calls have
+returned. There is no drawable to wait for, so columns 9 and 21 are 0.
+Column 22 is the shortest interval between consecutive animation frames of the
+last 250 ms. Column 41 is the memory of the machine, not of the browser.
+Browsers round all of these times.
+
+No browser tells a page when a frame was on screen, and neither WebGPU nor
+WebGL2 puts GPU times on the page's clock. GPU and display times are 0,
+every submitted frame has result 4, and no frame counts toward the latency
+percentiles. A hitch on the web is one the page itself took over 50 ms to submit.
+
 ## Presentation on macOS
 
 Standard uses display synchronization. An app can call

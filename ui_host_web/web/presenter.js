@@ -93,9 +93,10 @@ export async function createPresenter({ canvas, webGpu, webGl2, size, sleep = wa
   let renderer = null;
 
   function draw() {
-    if (!renderer || !scene.view) return;
+    if (!renderer || !scene.view) return false;
     const [w, h] = size();
     renderer.render(scene, w, h);
+    return true;
   }
 
   function adopt(next) {
@@ -143,9 +144,10 @@ export async function createPresenter({ canvas, webGpu, webGl2, size, sleep = wa
     get backend() {
       return renderer ? renderer.backend : 'Restoring the GPU';
     },
+    // Whether the browser has a new frame.
     present(frame) {
       scene.apply(frame);
-      if (frame.rendered) draw();
+      return frame.rendered && draw();
     },
   };
 }
