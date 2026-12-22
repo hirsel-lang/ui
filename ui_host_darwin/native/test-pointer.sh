@@ -8,7 +8,7 @@ esac
 root="$(cd "$(dirname "$0")/.." && pwd)"
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
-"${HIRSEL:-hirsel}" inspect "$root" --foreign-header local/ui_host_darwin@0/win_native > "$stage/hdarw_abi.h"
+"${HIRSEL:-hirsel}" inspect "$root" --foreign-header hirsel.ai/ui_host_darwin@0/win_native > "$stage/hdarw_abi.h"
 contents="$stage/Pointer Test.app/Contents"
 mkdir -p "$contents/MacOS"
 cat > "$contents/Info.plist" <<'PLIST'

@@ -11,14 +11,14 @@
 
 Pass both `--with-swift-services` and `--with-google-sign-in` if different apps use the two hosts. The Google host alone fetches dependencies with Swift Package Manager. All profiles need the packaged Apple Silicon Hirsel compiler. Swift profiles also need Xcode with a Swift 6 macOS 26 SDK. Build with `pyra build path/to/app`. Run the signed `.app`, since the executable depends on its bundled library.
 
-Use `apple` as the dependency alias for `local/ui_apple_darwin` with `authority: [Foreign]`. The [fixture manifest](../ui_apple_darwin/tests/test-services.sh) and [Hirsel consumer](../ui_apple_darwin/tests/consumer.hirsel) show the wiring, including handling unavailable services.
+Use `apple` as the dependency alias for `hirsel.ai/ui_apple_darwin` with `authority: [Foreign]`. The [fixture manifest](../ui_apple_darwin/tests/test-services.sh) and [Hirsel consumer](../ui_apple_darwin/tests/consumer.hirsel) show the wiring, including handling unavailable services.
 
 | Program grant | `main` parameter type |
 | --- | --- |
-| `Foreign("local/ui_apple_darwin@0/photos/DarwinPhotos")` | `Foreign[apple.photos.DarwinPhotos]` |
-| `Foreign("local/ui_apple_darwin@0/store/DarwinStore")` | `Foreign[apple.store.DarwinStore]` |
-| `Foreign("local/ui_apple_darwin@0/keychain/DarwinKeychain")` | `Foreign[apple.keychain.DarwinKeychain]` |
-| `Foreign("local/ui_apple_darwin@0/google/DarwinGoogleSignIn")` | `Foreign[apple.google.DarwinGoogleSignIn]` |
+| `Foreign("hirsel.ai/ui_apple_darwin@0/photos/DarwinPhotos")` | `Foreign[apple.photos.DarwinPhotos]` |
+| `Foreign("hirsel.ai/ui_apple_darwin@0/store/DarwinStore")` | `Foreign[apple.store.DarwinStore]` |
+| `Foreign("hirsel.ai/ui_apple_darwin@0/keychain/DarwinKeychain")` | `Foreign[apple.keychain.DarwinKeychain]` |
+| `Foreign("hirsel.ai/ui_apple_darwin@0/google/DarwinGoogleSignIn")` | `Foreign[apple.google.DarwinGoogleSignIn]` |
 
 Call the corresponding `install(cap, win, channel)` once, then use a fresh request id for each operation. A false result means the call could not start. Match `SigDesktop(PlatformReply(channel, id, result))` and pass `take result` to the decoder for that operation. `apple.service.complete` checks commands that return empty success. Closing the window or cancelling invalidates pending replies. A cancellation **cannot reverse a completed Keychain change, SDK sign-in or purchase**. Reconcile state when returning to the app.
 

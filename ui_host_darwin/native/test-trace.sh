@@ -11,7 +11,7 @@ trap 'rm -rf "$stage"' EXIT
 xcrun clang -Wall -Werror "$root/../hosts/frame_trace_test.c" -o "$stage/recorder-test"
 "$stage/recorder-test"
 for part in win gpu; do
-    "${HIRSEL:-hirsel}" inspect "$root" --foreign-header "local/ui_host_darwin@0/${part}_native" > "$stage/$part.h"
+    "${HIRSEL:-hirsel}" inspect "$root" --foreign-header "hirsel.ai/ui_host_darwin@0/${part}_native" > "$stage/$part.h"
 done
 lib="$root/native/aarch64-apple-darwin"
 xcrun clang -Wall -Werror -fobjc-arc -I"$stage" "$root/native/trace_test.m" \

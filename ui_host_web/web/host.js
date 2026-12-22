@@ -9,6 +9,7 @@ import { createPresenter } from './presenter.js';
 import { syncA11yDom } from './a11y_dom.js';
 import { createNotifier } from './notify.js';
 import { createFrameTrace } from './frame_trace.js';
+import { unwrapOutcome as unwrap, wireLimit } from './outcome.js';
 
 const LIMITS = { bytes: 60_000_000n, steps: 2_000_000_000n };
 const FONT_CHUNK_BYTES = 262_144;
@@ -66,11 +67,6 @@ function mapButton(domBtn) {
   return 2;
 }
 
-function unwrapOutcome(label, out) {
-  if (out && out.tag === 'Returned') return out.value;
-  throw new Error(`${label} failed: ${JSON.stringify(out)}`);
-}
-
 export async function mountHirselApp({
   canvas,
   a11yRoot,
@@ -103,7 +99,11 @@ export async function mountHirselApp({
   });
 
   onStatus(`Loading WASM (${presenter.backend})...`);
-  const binding = await sdkModule.load(await fetch(wasmUrl));
+  const response = await fetch(wasmUrl);
+  // The loader refuses bytes that are not the module it was made with, so it goes first.
+  const binding = await sdkModule.load(response.clone());
+  const limit = wireLimit(new Uint8Array(await response.arrayBuffer()));
+  const unwrapOutcome = (label, out) => unwrap(label, out, limit);
 
   function readSize() {
     const rect = canvas.getBoundingClientRect();
@@ -141,15 +141,16 @@ export async function mountHirselApp({
   }
 
   const trace = onCapture ? createFrameTrace() : null;
-  const queue = [];
+  const queue = [{ tag: 'EvWireLimit', value: limit }];
   let rafId = 0;
   let ticking = false;
   let consecutive = false;
   let wantsFrames = true;
   let lastStepMs = 0;
+  let stopped = false;
 
   function schedule() {
-    if (!rafId) {
+    if (!rafId && !stopped) {
       consecutive = ticking;
       rafId = requestAnimationFrame(tick);
     }
@@ -207,7 +208,17 @@ export async function mountHirselApp({
     trace?.begin(nowMs, consecutive);
     const batch = queue.splice(0, queue.length);
     const t0 = performance.now();
-    const frame = unwrapOutcome('step', web.step(batch, nowMs, LIMITS));
+    let frame;
+    try {
+      frame = unwrapOutcome('step', web.step(batch, nowMs, LIMITS));
+    } catch (error) {
+      // A retired machine took the app's state with it, so no later step can work.
+      if (machine.retired) {
+        stopped = true;
+        onStatus(`Stopped: ${error.message}`);
+      }
+      throw error;
+    }
     lastStepMs = performance.now() - t0;
     if (frame.rendered) {
       trace?.painted(

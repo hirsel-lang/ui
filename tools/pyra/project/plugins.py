@@ -64,7 +64,7 @@ def capability(name):
 
 def grant(cap):
     alias, module, suffix = cap
-    return f'Foreign("local/{ALIASES[alias]}@0/{module}/Darwin{suffix}")'
+    return f'Foreign("hirsel.ai/{ALIASES[alias]}@0/{module}/Darwin{suffix}")'
 
 
 def bindings(slug: str, title: str, plugins: list) -> dict:
@@ -80,7 +80,7 @@ def bindings(slug: str, title: str, plugins: list) -> dict:
     aliases.update({alias: ALIASES[alias] for alias, _, _ in caps.values()})
     for alias, pkg in aliases.items():
         auth = "Foreign, Random" if alias == "oauth" else "Foreign" if alias in ALIASES else ""
-        deps.append(f'        ("{alias}", Path(package: "local/{pkg}", major: 0, path: "../vendor/{pkg}", authority: [{auth}])),')
+        deps.append(f'        ("{alias}", Path(package: "hirsel.ai/{pkg}", major: 0, path: "../vendor/{pkg}", authority: [{auth}])),')
     grants = [f"            {grant(cap)}," for cap in caps.values()]
     types = {k: f"Foreign[{alias}.{module}.Darwin{suffix}]" for k, (alias, module, suffix) in caps.items()}
     if "login" in plugins:

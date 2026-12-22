@@ -19,20 +19,20 @@ mkdir -p "$OUT_DIR"
 [ -f "$OUT_DIR/libhirsel_linux_gpu.a" ] || printf '!<arch>\n' > "$OUT_DIR/libhirsel_linux_gpu.a"
 
 echo "== Generating FFI-3 ABI headers via hirsel inspect --foreign-header =="
-"$HIRSEL" inspect "$ROOT" --foreign-header local/ui_host_linux@0/win_native > "$OUT_DIR/hlinw_abi.h"
-"$HIRSEL" inspect "$ROOT" --foreign-header local/ui_host_linux@0/gpu_native > "$OUT_DIR/hling_abi.h"
+"$HIRSEL" inspect "$ROOT" --foreign-header hirsel.ai/ui_host_linux@0/win_native > "$OUT_DIR/hlinw_abi.h"
+"$HIRSEL" inspect "$ROOT" --foreign-header hirsel.ai/ui_host_linux@0/gpu_native > "$OUT_DIR/hling_abi.h"
 
-echo "== Embedding compiled post.{vert,frag}.spv for multi-pass BackdropBlur & KIND_LAYER =="
-python3 - "$ROOT/../shaders/post.vert.spv" "$ROOT/../shaders/post.frag.spv" "$OUT_DIR/post_spv_embedded.h" <<'PY'
+echo "== Embedding the compiled uber and post shaders =="
+python3 - "$ROOT/../shaders" "$OUT_DIR/shader_spv_embedded.h" <<'PY'
 import pathlib, struct, sys
-v_bytes = pathlib.Path(sys.argv[1]).read_bytes()
-f_bytes = pathlib.Path(sys.argv[2]).read_bytes()
 def fmt(name, data):
     words = struct.unpack(f"<{len(data)//4}I", data)
     body = ", ".join(f"0x{w:08x}u" for w in words)
     return f"static const uint32_t {name}[] = {{ {body} }};\n"
-out = "// Auto-generated from shaders/post.{vert,frag}.spv\n" + fmt("k_post_vert_spv", v_bytes) + fmt("k_post_frag_spv", f_bytes)
-pathlib.Path(sys.argv[3]).write_text(out)
+out = "// Auto-generated from shaders/*.spv\n"
+for name in ("uber.vert", "uber.frag", "post.vert", "post.frag"):
+    out += fmt(f"k_{name.replace('.', '_')}_spv", pathlib.Path(sys.argv[1], f"{name}.spv").read_bytes())
+pathlib.Path(sys.argv[2]).write_text(out)
 PY
 
 CFLAGS="-O2 -fPIC -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -fno-stack-protector -fno-asynchronous-unwind-tables -Wall -Wextra -I$OUT_DIR"

@@ -17,7 +17,7 @@ Every platform shares the same pure-Hirsel UI engine (`authority: []`), flat 128
 - **`ui_test`** (pure Hirsel, `authority: []`): Scalar CPU reference rasterizer over the exact `Instance` + `OutlineStore` + `ImageStore` buffers (including separable `KIND_BACKDROP_BLUR` and `KIND_LAYER` compositing), per-pixel `owners` provenance, RGBA8 PNG encoder, visual `diff_heatmap`, semantic `TestHarness` queries (`find_by_role`, `find_by_label`, `click_label`, `click_role`), virtual clock support, and `motion_gate` snap checks.
 - **`ui_host_linux`** (`FFI-3`/`FFI-5`/`FFI-7`): Wayland (`wl_compositor`, `wl_subcompositor`, `xdg_wm_base`, `wp_fractional_scale_manager_v1`, `wl_data_device` clipboard, `zwp_text_input_v3` IME, `wp_cursor_shape_v1`, `zxdg_decoration_manager_v1`) + XKB (key repeat, multi-click, edge resize and move for app-drawn title bars) + `eventfd` on `thread: Initial`, paired with multi-pass Vulkan 1.3 dynamic rendering (real GPU `BackdropBlur` + `KIND_LAYER` offscreen targets, live swapchain, and headless `render_offscreen_rgba` readback) + `eventfd` `wake_pump` on `thread: Any`. Colour scheme, contrast, accent and reduced motion come from the XDG Settings portal (`host.system_settings`), and the root follows reduced motion by itself.
 - **`ui_host_darwin`** pairs AppKit and `CADisplayLink` on the initial thread with Metal on the Any lane. [Write a macOS app](docs/macos-apps.md) with Hirsel controls, editors, tables, outlines and panes. The [desktop host](docs/macos.md) supplies windows, menus, pasteboard, drops and system settings. Use [specialized views](ui_widgets/media.hirsel) for MapKit, PDFKit, Quick Look, WebKit and AVKit. See the [Flutter comparison](docs/macos-parity.md) and [plugin guide](docs/macos-plugins.md) for coverage and limits.
-- **`ui_host_web`** (pure Hirsel, no FFI): the event and frame types a Wasm build exchanges with the browser (`protocol.hirsel`: pointer, wheel, key, paste and IME events in; instances, outlines and the accessibility tree out), and the browser side (`web/host.js`, with WebGPU and WebGL2 renderers and their WGSL shaders, `web/presenter.js`, which holds the whole scene from the changed instances each frame sends and gives it to a new renderer when the browser takes the device away, `web/a11y_dom.js`, the ARIA mirror of the accessibility tree, and `web/notify.js`, system notifications through the browser's `Notification`).
+- **`ui_host_web`** (pure Hirsel, no FFI): the event and frame types a Wasm build exchanges with the browser (`protocol.hirsel`: pointer, wheel, key, paste and IME events in; instances, outlines and the accessibility tree out), and the browser side (`web/host.js`, with WebGPU and WebGL2 renderers and their WGSL shaders, `web/presenter.js`, which holds the whole scene from the changed instances each frame sends and gives it to a new renderer when the browser takes the device away, `web/outcome.js`, which says why a step failed, `web/a11y_dom.js`, the ARIA mirror of the accessibility tree, and `web/notify.js`, system notifications through the browser's `Notification`).
 - **[Pyra](docs/macos-apps.md)** builds and signs macOS app bundles. The Hirsel executable reads `pyra.toml`, runs the compiler and assembles the app. A pinned Python companion provides `create`, `sync`, `doctor`, `preview` and `distribute`. Install with `./tools/pyra/install.sh` and reinstall after compiler or macOS updates. The default destination is `~/.local/bin`.
 - **`examples/workbench_app`**: Hirsel Studio, the host-independent app (`app.hirsel`): its view, messages and state, and the one `on_signal` function every host hands the root's signals to.
 - **`examples/workbench`**, **`examples/workbench_darwin`** & **`examples/workbench_web`**: the hosts' entry points for it on Linux (Wayland + Vulkan, or headless 2x HiDPI PNG output when there is no compositor), macOS (AppKit + Metal) and the browser (`./examples/workbench_web/build.sh` builds `dist/`; the shared static server below serves it on port 8787).
@@ -35,6 +35,50 @@ Every platform shares the same pure-Hirsel UI engine (`authority: []`), flat 128
 - **`examples/gpu_diff_darwin`**: The same scenes (`examples/gpu_scene`) through Metal: `ui_host_darwin.host.render_offscreen_rgba` renders offscreen and reads the pixels back for comparison with `ui_test.raster`. `hirsel build examples/gpu_diff_darwin -o target/gpu_diff_darwin && ./target/gpu_diff_darwin` writes `out/gpu_diff*_{cpu,gpu,heatmap}.png` and `out/gpu_diff*_status.txt`, and fails below 99% pixel parity in the golden scene or when any pixel of the edge scenes differs.
 - **`examples/grid_linux`**: The control grid of `examples/bench` in a window, with [every frame of a run recorded](docs/interaction-lab.md#record-a-whole-run).
 - **`examples/bench`**: Cross-platform pure-Hirsel stress benchmark suite measuring 576 cells of real controls, a tree with its large part kept, 10,000-row `virtual_list` scrolling, 1,000-glyph `RichText` shaping, scene building, and 120 Hz spring stepping.
+
+## Use it in your app
+
+Add the host you need from Git. It brings the rest of the UI with it:
+
+```bash
+hirsel add github:hirsel-lang/ui/ui_host_linux@COMMIT --allow Clock,Foreign  # Linux
+hirsel add github:hirsel-lang/ui/ui_host_web@COMMIT                          # web
+hirsel add github:hirsel-lang/ui/ui_host_darwin@COMMIT --allow Foreign       # macOS
+```
+
+Source can name only what its own package binds, so also bind each UI package your code mentions. The host's archive already holds them: take the package's root from the new `hirsel.lock` and add it with `hirsel add sha256:ROOT --as ui_core`. Bind them all before you write code that uses them, because `add` checks the package first. The manifest then has one fetch and any number of these:
+
+```hirsel
+("ui_host_linux", Published(
+    package: "hirsel.ai/ui_host_linux",
+    major: 0,
+    root: "sha256:...",
+    locator: Git(url: "https://github.com/hirsel-lang/ui", rev: "COMMIT", dir: Some("ui_host_linux")),
+    authority: [Clock, Foreign],
+)),
+("ui_core", Published(package: "hirsel.ai/ui_core", major: 0, root: "sha256:...", locator: Store, authority: [])),
+```
+
+- **Linux**: grant `Foreign("hirsel.ai/ui_host_linux@0/host/LinuxWin")` and `Foreign("hirsel.ai/ui_host_linux@0/host/LinuxGpu")`. Pass empty lists for the shaders of `open_window` to use the ones built into the host.
+- **Web**: `hirsel assets export . --from ui_host_web --output dist/ui` writes the page runtime to `dist/ui/ui_host_web/web`, with `host.js` and the shaders in it. Set `compute.wire_bytes`, below.
+- **macOS**: grant `Foreign("hirsel.ai/ui_host_darwin@0/host/DarwinWin")` and `Foreign("hirsel.ai/ui_host_darwin@0/host/DarwinGpu")`.
+
+### The web frame limit
+
+`wire_bytes` under `compute` in a web app's `hirsel.hdata` is the most bytes one frame may take, and Hirsel's default of 1 MiB is small for a full window. The first frame is the largest, because it carries every shape (128 bytes each), the outlines of every glyph on show, the pixels of every picture (4 bytes each) and the accessibility tree. Later frames carry changes. The first frames of the web examples:
+
+| Example | 1180 x 820 | 3840 x 2160 |
+| --- | --- | --- |
+| `card_field_web` | 72 KB, 70 shapes | 72 KB, 70 shapes |
+| `chat_web`, infinite history | 179 KB, 612 shapes | 457 KB, 2,673 shapes |
+| `chat_web` | 367 KB, 1,243 shapes | 545 KB, 2,029 shapes |
+| `workbench_web` | 463 KB, 1,599 shapes | 463 KB, 1,599 shapes |
+
+They set `wire_bytes: 4194304`, over seven times the largest. Allow more for large pictures or fonts with many glyphs: a 1024 x 1024 picture alone is 4 MiB. `memory_pages` (64 KiB each) has to hold a frame as well. A frame over the limit stops the page with its size, the limit and the setting to raise.
+
+### Boxes that let the pointer through
+
+A box takes the pointer over its whole area even when it paints nothing. `NoPointerSelf` leaves the pointer to the box's children, so a press, hover or wheel beside them reaches what is underneath, like `pointer-events: none` on a parent with `auto` on its children. It covers one box, so give it to each unpainted box in a nest. `NoPointer` turns off the box and everything in it.
 
 ## Chat examples
 
@@ -125,7 +169,7 @@ hirsel build --release -o out/workbench examples/workbench
 ./out/workbench
 ```
 
-For installed TrueType faces and colour emoji on macOS, grant `Foreign("local/ui_host_darwin@0/host/DarwinText")`.
+For installed TrueType faces and colour emoji on macOS, grant `Foreign("hirsel.ai/ui_host_darwin@0/host/DarwinText")`.
 Use `ui_host_darwin.host.register_font(text_cap, mut root.fonts, "Menlo-Regular")` for a named face
 or `register_ui_fonts` for regular, bold, italic and monospaced faces. Neither requires a directory grant.
 Call `ui_text.text.enable_emoji(mut root.fonts)` before laying out text.

@@ -24,6 +24,9 @@ pub type WebEvent: codec =
     | EvNotifyPermission(code: u32)
     // Whether the person asked for less movement: once at the start, then on each change.
     | EvReduceMotion(on: bool)
+    // The most bytes one frame may take (`compute.wire_bytes` in the app's hirsel.hdata), sent
+    // before anything else.
+    | EvWireLimit(bytes: u32)
 
 pub type WebPair: codec {
     key: String,
@@ -122,6 +125,8 @@ pub type WebHostState {
     notify_permission: u32,
     window_activate: bool,
     font_staging: Bytes,
+    // From `EvWireLimit`; 0 until the page has said.
+    wire_limit: u64,
 }
 
 pub fn host_new(width: f32, height: f32, scale: f32, take title: String) -> WebHostState {
@@ -162,6 +167,7 @@ pub fn host_new(width: f32, height: f32, scale: f32, take title: String) -> WebH
         notify_permission: PERMISSION_NONE,
         window_activate: false,
         font_staging: list.new(),
+        wire_limit: 0u64,
     )
 }
 
@@ -310,6 +316,10 @@ pub fn dispatch_event[Msg: plain](
             ui_core.root.set_reduce_motion(mut rr, on)
             true
         },
+        EvWireLimit(bytes: limit) => {
+            host.wire_limit = int.widen(limit)
+            true
+        },
     }
 }
 
@@ -423,6 +433,23 @@ fn put_run(mut runs: Bytes, start: u64, end: u64) {
     }
 }
 
+// Why `frame` cannot reach the page, or None when it can. The runtime refuses a frame over the
+// limit without its size, so the size is taken here.
+pub fn oversize(host: WebHostState, frame: WebFrame) -> Option[String] {
+    let codec: std.codec.Codec[WebFrame] = std.codec.of()
+    let size = match std.codec.encoded_len(codec, frame) {
+        Ok(n) => n,
+        Error(_) => return None,
+    }
+    if host.wire_limit == 0 || size <= host.wire_limit {
+        return None
+    }
+    Some(
+        "this frame is \(size) bytes and the limit is \(host.wire_limit): raise wire_bytes under compute in the app's hirsel.hdata",
+    )
+}
+
+// Fails with the reason when the frame is over the page's wire limit.
 pub fn build_frame[Msg](
     mut host: WebHostState,
     mut rr: ui_core.root.RenderRoot[Msg],
@@ -513,7 +540,7 @@ pub fn build_frame[Msg](
         view_calls: int.narrow(stats.view_calls),
         shaped_glyphs: int.narrow(rr.fonts.shaped - stats.shaped_before),
     )
-    WebFrame(
+    let frame = WebFrame(
         rendered: rendered,
         work: work,
         width: host.width,
@@ -550,4 +577,8 @@ pub fn build_frame[Msg](
         notify_permission: permission,
         window_activate: activate,
     )
+    if let Some(why) = oversize(host, frame) {
+        fail(why)
+    }
+    frame
 }

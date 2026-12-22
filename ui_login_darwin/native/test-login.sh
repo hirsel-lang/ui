@@ -6,8 +6,8 @@ mkdir -p target
 stage=$(mktemp -d "$root/target/login-test.XXXXXX")
 trap 'rm -rf "$stage"' EXIT
 compiler="${HIRSEL:-hirsel}"
-"$compiler" inspect ui_host_darwin --foreign-header local/ui_host_darwin@0/win_native > "$stage/hdarw_abi.h"
-"$compiler" inspect ui_login_darwin --foreign-header local/ui_login_darwin@0/login_native > "$stage/hdarl_abi.h"
+"$compiler" inspect ui_host_darwin --foreign-header hirsel.ai/ui_host_darwin@0/win_native > "$stage/hdarw_abi.h"
+"$compiler" inspect ui_login_darwin --foreign-header hirsel.ai/ui_login_darwin@0/login_native > "$stage/hdarl_abi.h"
 xcrun clang -Wall -Werror -fblocks -I"$stage" ui_login_darwin/native/test-login.m \
     ui_login_darwin/native/aarch64-apple-darwin/libhirsel_darwin_login.a \
     ui_host_darwin/native/aarch64-apple-darwin/libhirsel_darwin_{win,gpu}.a \
@@ -29,13 +29,13 @@ pkg_v1.Package(
     name: "local/login_test", version: "0.1.0", min_hirsel: "0.6.0", charge: WorkspaceCharge,
     sources: [("main.hirsel", "main")],
     dependencies: [
-        ("mac", Path(package: "local/ui_host_darwin", major: 0, path: "../ui_host_darwin", authority: [Foreign])),
-        ("web", Path(package: "local/ui_login_darwin", major: 0, path: "../ui_login_darwin", authority: [Foreign, Random])),
+        ("mac", Path(package: "hirsel.ai/ui_host_darwin", major: 0, path: "../ui_host_darwin", authority: [Foreign])),
+        ("web", Path(package: "hirsel.ai/ui_login_darwin", major: 0, path: "../ui_login_darwin", authority: [Foreign, Random])),
     ],
     program: Some(Program(grants: Some([
-        Foreign("local/ui_host_darwin@0/host/DarwinWin"),
-        Foreign("local/ui_host_darwin@0/host/DarwinGpu"),
-        Foreign("local/ui_login_darwin@0/login/DarwinWebAuthentication"),
+        Foreign("hirsel.ai/ui_host_darwin@0/host/DarwinWin"),
+        Foreign("hirsel.ai/ui_host_darwin@0/host/DarwinGpu"),
+        Foreign("hirsel.ai/ui_login_darwin@0/login/DarwinWebAuthentication"),
         Random,
     ]))),
 )

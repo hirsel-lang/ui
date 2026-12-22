@@ -17,7 +17,7 @@ for part in "${parts[@]}"; do
 done
 for part in "${parts[@]}"; do
     kind=$(echo "$part" | tr '[:lower:]' '[:upper:]')
-    "$HIRSEL" inspect "$ROOT" --foreign-header "local/ui_apple_darwin@0/${part}_native" >"$stage/happle_abi.h"
+    "$HIRSEL" inspect "$ROOT" --foreign-header "hirsel.ai/ui_apple_darwin@0/${part}_native" >"$stage/happle_abi.h"
     "$darwin_kit/darwin-cc" -std=c11 -O2 -Wall -Wextra -Wno-unterminated-string-initialization \
         -fPIC -fblocks -D"$kind" -I"$stage" -I"$HOST" \
         -c "$ROOT/native/darwin_apple.c" -o "$stage/$part.o"

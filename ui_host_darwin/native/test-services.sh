@@ -77,16 +77,16 @@ pkg_v1.Package(
         ])),
     ]),
     dependencies: [
-        ("mac", Path(package: "local/ui_host_darwin", major: 0, path: "../ui_host_darwin", authority: [Foreign])),
+        ("mac", Path(package: "hirsel.ai/ui_host_darwin", major: 0, path: "../ui_host_darwin", authority: [Foreign])),
     ],
     program: Some(Program(grants: Some([
         Foreign("local/probe@0/main/TestFixture"),
-        Foreign("local/ui_host_darwin@0/auth/DarwinAuthentication"),
-        Foreign("local/ui_host_darwin@0/preferences/DarwinPreferences"),
-        Foreign("local/ui_host_darwin@0/storage/DarwinStorage"),
-        Foreign("local/ui_host_darwin@0/document/DarwinBookmarks"),
-        Foreign("local/ui_host_darwin@0/document/DarwinDocuments"),
-        Foreign("local/ui_host_darwin@0/document/DarwinFolders"),
+        Foreign("hirsel.ai/ui_host_darwin@0/auth/DarwinAuthentication"),
+        Foreign("hirsel.ai/ui_host_darwin@0/preferences/DarwinPreferences"),
+        Foreign("hirsel.ai/ui_host_darwin@0/storage/DarwinStorage"),
+        Foreign("hirsel.ai/ui_host_darwin@0/document/DarwinBookmarks"),
+        Foreign("hirsel.ai/ui_host_darwin@0/document/DarwinDocuments"),
+        Foreign("hirsel.ai/ui_host_darwin@0/document/DarwinFolders"),
     ]))),
 )
 HDATA

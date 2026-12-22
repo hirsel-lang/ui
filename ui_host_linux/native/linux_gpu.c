@@ -21,7 +21,7 @@
 #include "../../native/instance_runs.h"
 #include "../../hosts/frame_trace.h"
 #include "hling_abi.h"
-#include "post_spv_embedded.h"
+#include "shader_spv_embedded.h"
 
 HIRSEL_ABI_TEXT
 
@@ -2475,8 +2475,11 @@ static void close_surface(LinuxGpuState *st) {
 // Exported FFI functions (`hling_` prefix)
 // ============================================================================
 
-static int keep_spirv(Spirv *out, const uint8_t *ptr, uint64_t len) {
-    if (len == 0u) return -1;
+static int keep_spirv(Spirv *out, const void *ptr, uint64_t len, const uint32_t *own, size_t own_len) {
+    if (len == 0u) {
+        ptr = own;
+        len = own_len;
+    }
     out->words = (uint32_t *)malloc((size_t)len);
     if (!out->words) return -1;
     memcpy(out->words, ptr, (size_t)len);
@@ -2498,8 +2501,9 @@ void hling_destroy(void *gpu) {
     free(st);
 }
 
-// Opens a device and builds every pipeline from the caller's SPIR-V, which is kept to build them
-// again after a lost device. Null when there is no device that can draw to the surface. A zero
+// Opens a device and builds every pipeline from the caller's SPIR-V, or the shaders in this
+// archive for the ones the caller leaves empty. They are kept to build the pipelines again after
+// a lost device. Null when there is no device that can draw to the surface. A zero
 // `wl_surface_ptr` makes a renderer for `hling_render_offscreen` only.
 void *hling_create(
     uint64_t wl_display_ptr, uint64_t wl_surface_ptr,
@@ -2512,8 +2516,8 @@ void *hling_create(
     st->wl_surface = wl_surface_ptr;
     st->width = 1u;
     st->height = 1u;
-    if (keep_spirv(&st->vert_spv, vert_spv_ptr, vert_spv_len) != 0
-        || keep_spirv(&st->frag_spv, frag_spv_ptr, frag_spv_len) != 0) {
+    if (keep_spirv(&st->vert_spv, vert_spv_ptr, vert_spv_len, k_uber_vert_spv, sizeof(k_uber_vert_spv)) != 0
+        || keep_spirv(&st->frag_spv, frag_spv_ptr, frag_spv_len, k_uber_frag_spv, sizeof(k_uber_frag_spv)) != 0) {
         hling_destroy(st);
         return NULL;
     }

@@ -32,7 +32,7 @@ Pyra assembles and signs the app in a staging directory. A missing resource, unr
 
 ## Choose the grants
 
-Use `mac` as a dependency alias for `local/ui_host_darwin` with `authority: [Foreign]`. The [example package](../examples/native_darwin/hirsel.hdata) and [entry point](../examples/native_darwin/main.hirsel) show the syntax. For each required row below, add `Foreign("local/ui_host_darwin@0/MODULE/TYPE")` to the program grants and a corresponding `Foreign[mac.MODULE.TYPE]` parameter to `main`. Keep the grants specific to your app.
+Use `mac` as a dependency alias for `hirsel.ai/ui_host_darwin` with `authority: [Foreign]`. The [example package](../examples/native_darwin/hirsel.hdata) and [entry point](../examples/native_darwin/main.hirsel) show the syntax. For each required row below, add `Foreign("hirsel.ai/ui_host_darwin@0/MODULE/TYPE")` to the program grants and a corresponding `Foreign[mac.MODULE.TYPE]` parameter to `main`. Keep the grants specific to your app.
 
 | Module and type | What it provides |
 | --- | --- |
@@ -171,7 +171,7 @@ Native producers should use [Metal-compatible buffers](https://developer.apple.c
 
 `auth.capabilities(cap)` checks [LocalAuthentication](https://developer.apple.com/documentation/localauthentication/lacontext) without prompting. Install a channel. After an explicit user action call `auth.authenticate(win, channel, id, DeviceOwner, reason)` with a localized reason. Decode the matching reply with `auth.outcome(result)`. Proceed only on `Authenticated`. Device owner, biometrics, companion and combined policies depend on hardware and enrollment. One prompt can be active at a time. The app receives an outcome. macOS retains the actual credentials.
 
-For account authorization, add [`ui_login_darwin`](../ui_login_darwin/login.hirsel) with `authority: [Foreign, Random]`, grant `Foreign("local/ui_login_darwin@0/login/DarwinWebAuthentication")` and `Random`. The [consumer fixture](../ui_login_darwin/native/test-login.sh) shows a minimal manifest and request.
+For account authorization, add [`ui_login_darwin`](../ui_login_darwin/login.hirsel) with `authority: [Foreign, Random]`, grant `Foreign("hirsel.ai/ui_login_darwin@0/login/DarwinWebAuthentication")` and `Random`. The [consumer fixture](../ui_login_darwin/native/test-login.sh) shows a minimal manifest and request.
 
 1. Choose a trusted HTTPS authorization endpoint, client id, scopes and pre-registered redirect. Use an app-specific reverse-domain scheme or a claimed HTTPS callback with the provider and Apple association configured. Use a distinct redirect per provider or require an issuer in `expected_issuer`.
 2. Install a login channel. On a user action, `login.authorize` creates state, a [PKCE S256](https://www.rfc-editor.org/rfc/rfc7636) verifier and a nonce for OpenID Connect, then starts [ASWebAuthenticationSession](https://developer.apple.com/documentation/authenticationservices/aswebauthenticationsession). Keep `Pending` private.

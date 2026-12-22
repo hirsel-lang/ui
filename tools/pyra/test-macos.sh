@@ -23,13 +23,13 @@ pkg_v1.Package(
     sources: [("main.hirsel", "main")],
     dependencies: [
         ("std", Toolchain(package: "std", major: 1, authority: [])),
-        ("ui_core", Path(package: "local/ui_core", major: 0, path: "../ui_core", authority: [])),
-        ("mac", Path(package: "local/ui_host_darwin", major: 0, path: "../ui_host_darwin", authority: [Foreign])),
+        ("ui_core", Path(package: "hirsel.ai/ui_core", major: 0, path: "../ui_core", authority: [])),
+        ("mac", Path(package: "hirsel.ai/ui_host_darwin", major: 0, path: "../ui_host_darwin", authority: [Foreign])),
     ],
     program: Some(Program(grants: Some([
-        Foreign("local/ui_host_darwin@0/host/DarwinWin"),
-        Foreign("local/ui_host_darwin@0/host/DarwinGpu"),
-        Foreign("local/ui_host_darwin@0/controls/DarwinControls"),
+        Foreign("hirsel.ai/ui_host_darwin@0/host/DarwinWin"),
+        Foreign("hirsel.ai/ui_host_darwin@0/host/DarwinGpu"),
+        Foreign("hirsel.ai/ui_host_darwin@0/controls/DarwinControls"),
     ]))),
     build: Some(Build(root_limit: Some(268435456))),
 )

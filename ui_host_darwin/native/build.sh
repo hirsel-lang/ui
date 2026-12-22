@@ -27,7 +27,7 @@ for part in "${parts[@]}"; do
     if [ "$part" = folder ]; then prefix=fo; fi
     if [ "$part" = viewer ]; then prefix="vi"; fi
     if [ "$part" = pdf ]; then prefix="pd"; fi
-    "$HIRSEL" inspect "$ROOT" --foreign-header "local/ui_host_darwin@0/${part}_native" > "$stage/hdar${prefix}_abi.h"
+    "$HIRSEL" inspect "$ROOT" --foreign-header "hirsel.ai/ui_host_darwin@0/${part}_native" > "$stage/hdar${prefix}_abi.h"
 done
 
 # Embed shaders/uber.metal so the GPU archive compiles it itself: no file or Xcode at run time.

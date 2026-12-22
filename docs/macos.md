@@ -33,17 +33,17 @@ The host already provides native notifications, accessibility elements, emoji ra
 
 ## Wiring a window
 
-Use the [example package](../examples/desktop_darwin/hirsel.hdata) for dependency and grant syntax. The snippets use its `mac` alias for `local/ui_host_darwin`. Apps using the dependency name `ui_host_darwin` can spell `mac.host` as `ui_host_darwin.host`.
+Use the [example package](../examples/desktop_darwin/hirsel.hdata) for dependency and grant syntax. The snippets use its `mac` alias for `hirsel.ai/ui_host_darwin`. Apps using the dependency name `ui_host_darwin` can spell `mac.host` as `ui_host_darwin.host`.
 
 | Grant under `program.grants` | Purpose |
 |---|---|
-| `Foreign("local/ui_host_darwin@0/host/DarwinWin")` | AppKit windows and services on the initial thread |
-| `Foreign("local/ui_host_darwin@0/host/DarwinGpu")` | Metal rendering and waking the pump |
-| `Foreign("local/ui_host_darwin@0/host/DarwinText")` | Optional installed font lookup and color emoji rasterization |
-| `Foreign("local/ui_host_darwin@0/document/DarwinDocuments")` | Optional I/O for Open and Save selections |
-| `Foreign("local/ui_host_darwin@0/document/DarwinFolders")` | Optional read-only access to user-selected folders |
-| `Foreign("local/ui_host_darwin@0/document/DarwinBookmarks")` | Optional access to remembered selections |
-| `Foreign("local/ui_host_darwin@0/preferences/DarwinPreferences")` | App-local settings and recent document metadata |
+| `Foreign("hirsel.ai/ui_host_darwin@0/host/DarwinWin")` | AppKit windows and services on the initial thread |
+| `Foreign("hirsel.ai/ui_host_darwin@0/host/DarwinGpu")` | Metal rendering and waking the pump |
+| `Foreign("hirsel.ai/ui_host_darwin@0/host/DarwinText")` | Optional installed font lookup and color emoji rasterization |
+| `Foreign("hirsel.ai/ui_host_darwin@0/document/DarwinDocuments")` | Optional I/O for Open and Save selections |
+| `Foreign("hirsel.ai/ui_host_darwin@0/document/DarwinFolders")` | Optional read-only access to user-selected folders |
+| `Foreign("hirsel.ai/ui_host_darwin@0/document/DarwinBookmarks")` | Optional access to remembered selections |
+| `Foreign("hirsel.ai/ui_host_darwin@0/preferences/DarwinPreferences")` | App-local settings and recent document metadata |
 
 Notes needs no directory grant. The types in [`ui_core.desktop`](../ui_core/desktop.hirsel) are pure values. No additional authority is required for shared view code or its tests.
 

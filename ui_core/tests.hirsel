@@ -2277,6 +2277,98 @@ fn a_no_pointer_node_lets_hover_and_presses_through_with_all_it_holds() -> Resul
     Ok(())
 }
 
+// The clicks since the last call: how many on `LiftHigh` and how many on `LiftLow`.
+fn lift_clicks(mut rr: root.RenderRoot[LiftMsg]) -> (u64, u64) {
+    let mut high: u64 = 0
+    let mut low: u64 = 0
+    for s in root.drain_signals(mut rr) {
+        match s {
+            SigAction(LiftHigh) => {
+                high += 1
+            },
+            SigAction(LiftLow) => {
+                low += 1
+            },
+            _ => {},
+        }
+    }
+    (high, low)
+}
+
+fn top_of(rr: root.RenderRoot[LiftMsg], key: u64) -> f32 {
+    option.unwrap(root.rect_of_key(rr, key)).y
+}
+
+@test
+fn a_box_with_no_pointer_of_its_own_leaves_its_children_theirs() -> Result[(), ()] {
+    let mut rr: root.RenderRoot[LiftMsg] = root.root_checked(200.0f32, 300.0f32, 1.0f32)
+    let k_page = vnode.key_str("nps_page")
+    let k_list = vnode.key_str("nps_list")
+    let k_long = vnode.key_str("nps_long")
+    let k_off = vnode.key_str("nps_off")
+    let k_low = vnode.key_str("nps_low")
+    // A scrolling page 150 high. In it a list at 0..100 that scrolls a clickable, and at 70..150 an
+    // unpainted box in another one: a disabled control at the left of 70..100, a button at 100..140.
+    let nothing: List[vnode.Element[LiftMsg]] = list.new()
+    let blank: List[vnode.Element[LiftMsg]] = list.new()
+    let list_view = vnode.scroll_free(
+        k_list,
+        [W(200.0), H(100.0)],
+        vnode.clickable(k_long, [W(200.0), H(300.0)], [], LiftHigh, []),
+    )
+    let line = vnode.row(
+        [W(200.0), H(30.0), NoPointerSelf],
+        [vnode.keyed_box(k_off, [W(50.0), H(30.0), BlockMouse, SemDisabled], take nothing)],
+    )
+    let low = vnode.clickable(k_low, [W(200.0), H(40.0)], [], LiftLow, [])
+    let over = vnode.col(
+        [W(200.0), H(80.0), Offset(x: 0.0, y: -30.0), NoPointerSelf],
+        [take line, take low],
+    )
+    let rest = vnode.box_v([W(200.0), H(200.0)], take blank)
+    root.set_view(
+        mut rr,
+        vnode.scroll_free(
+            k_page,
+            [W(200.0), H(150.0)],
+            vnode.col([W(200.0)], [take list_view, take over, take rest]),
+        ),
+    )
+    root.redraw(mut rr)
+    let _ = root.drain_signals(mut rr)
+
+    root.handle_pointer_event(mut rr, PointerMove(x: 100.0, y: 85.0))
+    assert(root.hover_within(rr, k_long) && !root.hover_within(rr, k_low))
+    press_at(mut rr, 100.0, 85.0, 0, 1)
+    assert(lift_clicks(mut rr) == (1, 0))
+    root.handle_pointer_event(mut rr, PointerMove(x: 100.0, y: 120.0))
+    assert(root.hover_within(rr, k_low) && !root.hover_within(rr, k_long))
+    press_at(mut rr, 100.0, 120.0, 0, 1)
+    assert(lift_clicks(mut rr) == (0, 1))
+    // The disabled control keeps what is under it from the pointer.
+    press_at(mut rr, 25.0, 85.0, 0, 1)
+    assert(lift_clicks(mut rr) == (0, 0) && !root.hover_within(rr, k_long))
+
+    // A wheel beside the controls is the list's, and one over the button is the page's.
+    root.handle_pointer_event(mut rr, PointerWheel(x: 100.0, y: 85.0, dx: 0.0, dy: -40.0))
+    root.redraw(mut rr)
+    assert(float.eq(top_of(rr, k_long), -40.0) && float.eq(top_of(rr, k_low), 100.0))
+    root.handle_pointer_event(mut rr, PointerWheel(x: 100.0, y: 120.0, dx: 0.0, dy: -20.0))
+    root.redraw(mut rr)
+    assert(float.eq(top_of(rr, k_long), -60.0) && float.eq(top_of(rr, k_low), 80.0))
+
+    // The same once the page has scrolled: 20 higher, and nothing below its edge.
+    press_at(mut rr, 100.0, 65.0, 0, 1)
+    assert(lift_clicks(mut rr) == (1, 0))
+    press_at(mut rr, 100.0, 85.0, 0, 1)
+    assert(lift_clicks(mut rr) == (0, 1))
+    root.handle_pointer_event(mut rr, PointerWheel(x: 100.0, y: 90.0, dx: 0.0, dy: 20.0))
+    root.redraw(mut rr)
+    press_at(mut rr, 100.0, 155.0, 0, 1)
+    assert(lift_clicks(mut rr) == (0, 0))
+    Ok(())
+}
+
 fn double_clicks(mut rr: root.RenderRoot[LiftMsg]) -> List[u64] {
     let mut keys: List[u64] = list.new()
     let sigs = root.drain_signals(mut rr)

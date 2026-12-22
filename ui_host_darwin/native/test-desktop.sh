@@ -29,7 +29,7 @@ for part in win gpu document folder auth video controls restore preferences imag
     if [ "$part" = folder ]; then prefix=fo; fi
     if [ "$part" = viewer ]; then prefix="vi"; fi
     if [ "$part" = pdf ]; then prefix="pd"; fi
-    "${HIRSEL:-hirsel}" inspect "$root" --foreign-header "local/ui_host_darwin@0/${part}_native" > "$stage/hdar${prefix}_abi.h"
+    "${HIRSEL:-hirsel}" inspect "$root" --foreign-header "hirsel.ai/ui_host_darwin@0/${part}_native" > "$stage/hdar${prefix}_abi.h"
     if [ "${1:-}" = --sanitize ]; then
         xcrun clang "${flags[@]}" -std=c11 -fblocks -Wno-unterminated-string-initialization \
             -I"$root/native" -c "$root/native/darwin_$part.c" -o "$stage/$part.o"
