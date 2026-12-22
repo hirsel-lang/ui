@@ -2,8 +2,8 @@
 // while another is dragged past it. A row with no spring is drawn at the place asked for; one
 // that has been aimed somewhere travels there, and is forgotten once it is back at rest.
 //
-// The owner aims the rows it shows after each change (`aim`), steps the set each frame while
-// `moving` (`step`), and reads `value` in its view.
+// The owner gives the set the time (`tick`) before it takes in what has happened, aims the
+// rows it shows after each change (`aim`), and reads `value` in its view.
 
 // Stiffness and damping of a step aside: there in about a quarter of a second, no bounce.
 pub const STIFFNESS: f32 = 420.0
@@ -12,15 +12,18 @@ pub const DAMPING: f32 = 40.0
 
 type Slot {
     key: u64,
-    sp: ui_core.machine.SpringState,
+    at: ui_core.motion.Motion,
 }
 
 pub type Springs {
     slots: List[Slot],
+    now: f64,
+    // Nothing travels: every row is where it was sent.
+    still: bool,
 }
 
 pub fn springs_new() -> Springs {
-    Springs(slots: list.new())
+    Springs(slots: list.new(), now: 0.0f64, still: false)
 }
 
 fn find(s: Springs, key: u64) -> Option[u64] noalloc {
@@ -35,32 +38,34 @@ fn find(s: Springs, key: u64) -> Option[u64] noalloc {
 // Sends the spring under `key` to `goal`. One not yet kept starts from rest (0), so aiming it
 // at rest keeps nothing.
 pub fn aim(mut s: Springs, key: u64, goal: f32) {
-    match find(s, key) {
-        Some(i) => {
-            let mut sp = s.slots[i].sp
-            ui_core.machine.spring_retarget(mut sp, goal)
-            s.slots[i].sp = sp
-        },
-        None => {
-            if float.gt(float.abs(goal), 0.0f32) {
-                let mut sp = ui_core.machine.spring_new(0.0, STIFFNESS, DAMPING)
-                ui_core.machine.spring_retarget(mut sp, goal)
-                list.push(mut s.slots, Slot(key: key, sp: sp))
-            }
-        },
+    if find(s, key) == None {
+        if !float.gt(float.abs(goal), 0.0f32) {
+            return
+        }
+        release(mut s, key, 0.0)
+    }
+    if let Some(i) = find(s, key) {
+        let now = s.now
+        ui_core.motion.aim(mut s.slots[i].at, goal, now)
+        if s.still {
+            ui_core.motion.land(mut s.slots[i].at)
+        }
     }
 }
 
 // Puts the spring under `key` at `at`, headed for rest: a dragged row let go where it was.
 pub fn release(mut s: Springs, key: u64, at: f32) {
-    let mut sp = ui_core.machine.spring_new(at, STIFFNESS, DAMPING)
-    ui_core.machine.spring_retarget(mut sp, 0.0)
+    let mut m = ui_core.motion.at_rest(at, STIFFNESS, DAMPING)
+    ui_core.motion.aim(mut m, 0.0, s.now)
+    if s.still {
+        ui_core.motion.land(mut m)
+    }
     match find(s, key) {
         Some(i) => {
-            s.slots[i].sp = sp
+            s.slots[i].at = m
         },
         None => {
-            list.push(mut s.slots, Slot(key: key, sp: sp))
+            list.push(mut s.slots, Slot(key: key, at: m))
         },
     }
 }
@@ -78,7 +83,7 @@ pub fn drop_key(mut s: Springs, key: u64) {
 // Where the row under `key` is drawn: its spring's place, or `asked` when it has none.
 pub fn value(s: Springs, key: u64, asked: f32) -> f32 noalloc {
     match find(s, key) {
-        Some(i) => s.slots[i].sp.value,
+        Some(i) => ui_core.motion.value(s.slots[i].at, s.now),
         None => asked,
     }
 }
@@ -86,7 +91,7 @@ pub fn value(s: Springs, key: u64, asked: f32) -> f32 noalloc {
 // A spring is still on its way: keep frames coming.
 pub fn moving(s: Springs) -> bool noalloc {
     for slot in s.slots {
-        if !ui_core.machine.spring_settled(slot.sp) {
+        if ui_core.motion.moving(slot.at, s.now) {
             return true
         }
     }
@@ -98,20 +103,24 @@ pub fn clear(mut s: Springs) {
     s.slots = list.new()
 }
 
-// Advances every spring by `dt` seconds and forgets those back at rest. True when any moved.
-pub fn step(mut s: Springs, dt: f32) -> bool {
-    let mut moved = false
+// Whether rows go straight to where they are sent. Those on their way are there at once.
+pub fn set_still(mut s: Springs, still: bool) {
+    if replace(mut s.still, still) != still && still {
+        for i in 0u64 .. list.len(s.slots) {
+            ui_core.motion.land(mut s.slots[i].at)
+        }
+    }
+}
+
+// It is `now`, in seconds. Forgets the springs back at rest. True when any had been moving.
+pub fn tick(mut s: Springs, now: f64) -> bool {
+    let moved = moving(s)
+    s.now = now
     let mut i: u64 = 0
     while i < list.len(s.slots) {
-        let mut sp = s.slots[i].sp
-        if ui_core.machine.spring_step(mut sp, dt) {
-            moved = true
-        }
-        s.slots[i].sp = sp
-        let home = ui_core.machine.spring_settled(sp) && float.lt(float.abs(sp.target), 0.001f32)
-        if home {
+        let at = s.slots[i].at
+        if !ui_core.motion.moving(at, now) && !float.gt(float.abs(at.target), 0.0f32) {
             let _ = list.remove(mut s.slots, i)
-            moved = true
         } else {
             i += 1
         }

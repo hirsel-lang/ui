@@ -158,6 +158,7 @@ pub type WorkbenchState {
     density_sel: ui_widgets.select.SelectState,
     modal: u32,
     run_progress: f32,
+    run_at: f64,
     // The editor panel beside the pipeline panel; the divider between them drags and takes keys.
     split: ui_widgets.split.Split,
     editor: ui_widgets.textarea.TextAreaState,
@@ -3154,23 +3155,23 @@ fn page_sync(mut rr: ui_core.root.RenderRoot[WorkbenchMsg], mut st: WorkbenchSta
     }
 }
 
-fn page_tick(mut st: WorkbenchState, dt_s: f32) -> bool {
+fn page_tick(mut st: WorkbenchState) -> bool {
     let now = st.now_s
     match nav.module_of(st.page) {
         ModStudio => false,
-        ModMenus => demo_menus.tick(mut st.pg_menus, now, dt_s),
-        ModControls => demo_controls.tick(mut st.pg_controls, now, dt_s),
-        ModInputs => demo_inputs.tick(mut st.pg_inputs, now, dt_s),
-        ModData => demo_data.tick(mut st.pg_data, now, dt_s),
-        ModViews => demo_views.tick(mut st.pg_views, now, dt_s),
-        ModFeedback => demo_feedback.tick(mut st.pg_feedback, now, dt_s),
-        ModLists => demo_lists.tick(mut st.pg_lists, now, dt_s),
-        ModContainers => demo_containers.tick(mut st.pg_containers, now, dt_s),
-        ModCharts => demo_charts.tick(mut st.pg_charts, now, dt_s),
-        ModEditor => demo_editor.tick(mut st.pg_editor, now, dt_s),
-        ModCodeEditor => demo_code_editor.tick(mut st.pg_code_editor, now, dt_s),
-        ModMarkdown => demo_markdown.tick(mut st.pg_markdown, now, dt_s),
-        ModShell => demo_shell.tick(mut st.pg_shell, now, dt_s),
+        ModMenus => demo_menus.tick(mut st.pg_menus, now),
+        ModControls => demo_controls.tick(mut st.pg_controls, now),
+        ModInputs => demo_inputs.tick(mut st.pg_inputs, now),
+        ModData => demo_data.tick(mut st.pg_data, now),
+        ModViews => demo_views.tick(mut st.pg_views, now),
+        ModFeedback => demo_feedback.tick(mut st.pg_feedback, now),
+        ModLists => demo_lists.tick(mut st.pg_lists, now),
+        ModContainers => demo_containers.tick(mut st.pg_containers, now),
+        ModCharts => demo_charts.tick(mut st.pg_charts, now),
+        ModEditor => demo_editor.tick(mut st.pg_editor, now),
+        ModCodeEditor => demo_code_editor.tick(mut st.pg_code_editor, now),
+        ModMarkdown => demo_markdown.tick(mut st.pg_markdown, now),
+        ModShell => demo_shell.tick(mut st.pg_shell, now),
     }
 }
 
@@ -3442,7 +3443,7 @@ pub fn handle_drag(
     }
     // A column handle of the metrics table, or the bar under it.
     if st.page == nav.PAGE_METRICS
-        && ui_widgets.table.on_drag(mut st.metrics_tbl, metrics_tbl_key(), d, now) {
+        && ui_widgets.table.on_drag(mut st.metrics_tbl, metrics_tbl_key(), d) {
         return true
     }
     if key == ui_core.vnode.key_str("split_divider") {
@@ -3897,8 +3898,8 @@ pub fn wants_frames(st: WorkbenchState) -> bool {
         || metrics_bars
 }
 
-// Tells the app the time on the host's monotonic clock, in seconds. Call it before handing
-// the app input or ticking it: toasts and type-ahead measure their pauses against it.
+// Tells the app the time on the host's monotonic clock, in seconds. Call it, then `tick`,
+// before handing the app what has happened by then.
 pub fn set_clock(mut st: WorkbenchState, now_s: f64) noalloc {
     st.now_s = now_s
 }
@@ -3932,21 +3933,28 @@ fn clear_toasts(mut st: WorkbenchState) {
     let _ = ui_widgets.toast.step(mut st.toasts, ToastDismissed(id: None), st.now_s)
 }
 
-// Advances time-based state by `dt_s` seconds. Returns true when the view must be rebuilt.
-pub fn tick(mut st: WorkbenchState, dt_s: f32) -> bool {
+// Brings what moves with time up to the clock. Returns true when the view must be rebuilt.
+pub fn tick(mut st: WorkbenchState) -> bool {
     let closed = ui_widgets.toast.step(mut st.toasts, ToastTick, st.now_s)
     // An empty clipboard answers nothing; one frame is as long as a paste is waited for.
     st.paste_pending = false
-    let side_moved = ui_widgets.shell_sidebar.tick(mut st.side, dt_s)
-    let shell_moved = ui_widgets.shell_page.tick(mut st.shell, st.now_s)
-    let paged = page_tick(mut st, dt_s)
     let now_s = st.now_s
+    let side_moved = ui_widgets.shell_sidebar.tick(mut st.side, now_s)
+    let shell_moved = ui_widgets.shell_page.tick(mut st.shell, now_s)
+    let columns = ui_widgets.table.tick(mut st.metrics_tbl, now_s)
+    let paged = page_tick(mut st)
     let tipped = ui_widgets.tooltip.tips_poll(mut st.tips, now_s)
     let ctx_moved = ui_widgets.menu.tick(st.ctx_model, mut st.ctx, now_s)
     if st.modal != MODAL_RUNNING {
-        return closed.changed || side_moved || shell_moved || paged || tipped || ctx_moved
+        return closed.changed
+            || side_moved
+            || shell_moved
+            || columns
+            || paged
+            || tipped
+            || ctx_moved
     }
-    st.run_progress += dt_s / 2.5
+    st.run_progress = float.narrow((now_s - st.run_at) / 2.5)
     if float.ge(st.run_progress, 1.0f32) {
         st.run_progress = 1.0
         st.modal = MODAL_DONE
@@ -4292,6 +4300,7 @@ pub fn apply_msg(mut st: WorkbenchState, msg: WorkbenchMsg) {
         ConfirmRun => {
             st.modal = MODAL_RUNNING;
             st.run_progress = 0.0
+            st.run_at = st.now_s
         },
         CloseModal => {
             if st.modal != MODAL_RUNNING {
@@ -4409,6 +4418,7 @@ pub fn initial_state() -> WorkbenchState {
         density_sel: ui_widgets.select.select_new(),
         modal: MODAL_NONE,
         run_progress: 0.0f32,
+        run_at: 0.0f64,
         split: ui_widgets.split.split_new(0.54, 260.0, 300.0, true),
         editor: take editor,
         editor_focused: false,
@@ -4843,6 +4853,7 @@ fn route(
     paste: String,
 ) {
     for _ in 0u64 .. 3 {
+        let _ = tick(mut st)
         let sigs = ui_core.root.drain_signals(mut rr)
         for take s in take sigs {
             match on_signal(mut rr, mut st, live, take s) {
@@ -4856,7 +4867,6 @@ fn route(
             }
         }
         settle(mut rr, mut st, fonts, live)
-        let _ = tick(mut st, 0.016)
     }
 }
 

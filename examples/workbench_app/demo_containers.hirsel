@@ -333,6 +333,8 @@ pub fn on_right_click(mut d: Demo, key: u64, x: f32, y: f32) -> bool {
 }
 
 pub fn sync[Msg](mut d: Demo, mut rr: ui_core.root.RenderRoot[Msg], now: f64) -> bool {
+    ui_widgets.rolling.set_still(mut d.rate, rr.reduce_motion)
+    ui_widgets.rolling.set_still(mut d.price, rr.reduce_motion)
     let focus = ui_core.root.focused_key(rr)
     if focus == d.focus_key {
         return false
@@ -341,8 +343,10 @@ pub fn sync[Msg](mut d: Demo, mut rr: ui_core.root.RenderRoot[Msg], now: f64) ->
     true
 }
 
-pub fn tick(mut d: Demo, now: f64, dt_s: f32) -> bool {
-    let mut changed = false
+pub fn tick(mut d: Demo, now: f64) -> bool {
+    let rate = ui_widgets.rolling.tick(mut d.rate, now)
+    let price = ui_widgets.rolling.tick(mut d.price, now)
+    let mut changed = rate || price
     if d.auto && float.ge(now - d.auto_at, AUTO_EVERY) {
         d.auto_at = now
         let step = scramble(d.count) % 900
@@ -356,12 +360,6 @@ pub fn tick(mut d: Demo, now: f64, dt_s: f32) -> bool {
                 step
             },
         )
-        changed = true
-    }
-    if ui_widgets.rolling.tick(mut d.rate, dt_s) {
-        changed = true
-    }
-    if ui_widgets.rolling.tick(mut d.price, dt_s) {
         changed = true
     }
     changed
@@ -758,8 +756,9 @@ const TEST_W: f32 = 1000.0
 const TEST_H: f32 = 600.0
 
 // A frame as a host runs it: signals to the demo, a tick, then the view and what layout found.
-fn frame(mut rr: ui_core.root.RenderRoot[DemoMsg], mut d: Demo, w: f32, h: f32, now: f64, dt: f32) {
+fn frame(mut rr: ui_core.root.RenderRoot[DemoMsg], mut d: Demo, w: f32, h: f32, now: f64) {
     let th = ui_widgets.theme.theme_dark()
+    let _ = tick(mut d, now)
     for _ in 0u64 .. 3 {
         let sigs = ui_core.root.drain_signals(mut rr)
         for take s in take sigs {
@@ -794,9 +793,6 @@ fn frame(mut rr: ui_core.root.RenderRoot[DemoMsg], mut d: Demo, w: f32, h: f32, 
         ui_core.root.set_view(mut rr, demo_view(th, d, PART_ALL, w, h))
         ui_core.root.redraw(mut rr)
         let _ = sync(mut d, mut rr, now)
-    }
-    if wants_frames(d, now) {
-        let _ = tick(mut d, now, dt)
     }
 }
 
@@ -843,7 +839,7 @@ fn has(rr: ui_core.root.RenderRoot[DemoMsg], role: ui_core.a11y.A11yRole, label:
 fn containers_sections_open_under_their_headers_and_the_stack_keeps_one_open() -> Result[(), ()] {
     let mut rr: ui_core.root.RenderRoot[DemoMsg] = ui_core.root.root_new(TEST_W, TEST_H, 1.0f32)
     let mut d = demo_new()
-    frame(mut rr, mut d, TEST_W, TEST_H, 0.0, 0.016)
+    frame(mut rr, mut d, TEST_W, TEST_H, 0.0)
     assert(
         shown(rr, ui_widgets.disclosure.content_key(disclosure_key(0)))
             && !shown(rr, ui_widgets.disclosure.content_key(disclosure_key(1))),
@@ -851,7 +847,7 @@ fn containers_sections_open_under_their_headers_and_the_stack_keeps_one_open() -
     click(mut rr, ui_widgets.disclosure.trigger_key(disclosure_key(1)))
     click(mut rr, ui_widgets.disclosure.trigger_key(disclosure_key(0)))
     click(mut rr, ui_widgets.disclosure.trigger_key(disclosure_key(2)))
-    frame(mut rr, mut d, TEST_W, TEST_H, 1.0, 0.016)
+    frame(mut rr, mut d, TEST_W, TEST_H, 1.0)
     assert(!d.open[0] && d.open[1])
     assert(
         !shown(rr, ui_widgets.disclosure.content_key(disclosure_key(0)))
@@ -860,10 +856,10 @@ fn containers_sections_open_under_their_headers_and_the_stack_keeps_one_open() -
 
     // Opening Network closes General; Billing is disabled.
     click(mut rr, ui_widgets.disclosure.section_key(accordion_key(), 1))
-    frame(mut rr, mut d, TEST_W, TEST_H, 2.0, 0.016)
+    frame(mut rr, mut d, TEST_W, TEST_H, 2.0)
     assert(!d.sections[0] && d.sections[1])
     click(mut rr, ui_widgets.disclosure.section_key(accordion_key(), 2))
-    frame(mut rr, mut d, TEST_W, TEST_H, 3.0, 0.016)
+    frame(mut rr, mut d, TEST_W, TEST_H, 3.0)
     assert(d.sections[1] && !d.sections[2])
     Ok(())
 }
@@ -872,17 +868,17 @@ fn containers_sections_open_under_their_headers_and_the_stack_keeps_one_open() -
 fn containers_cards_act_the_list_filters_and_ticks_and_the_counter_rolls() -> Result[(), ()] {
     let mut rr: ui_core.root.RenderRoot[DemoMsg] = ui_core.root.root_new(TEST_W, TEST_H, 1.0f32)
     let mut d = demo_new()
-    frame(mut rr, mut d, TEST_W, TEST_H, 0.0, 0.016)
+    frame(mut rr, mut d, TEST_W, TEST_H, 0.0)
     click(mut rr, act_key(0))
     click(mut rr, act_key(1))
-    frame(mut rr, mut d, TEST_W, TEST_H, 1.0, 0.016)
+    frame(mut rr, mut d, TEST_W, TEST_H, 1.0)
     assert(d.deploys == 1 && !d.notice && !shown(rr, card_key(1)) && shown(rr, card_key(0)))
 
     // A press on a row ticks it; the foot row adds one.
     assert(!d.groups[0].items[0].checked)
     click(mut rr, ui_widgets.grouped_list.item_key(list_key(), 1))
     click(mut rr, ui_widgets.grouped_list.add_key(list_key()))
-    frame(mut rr, mut d, TEST_W, TEST_H, 2.0, 0.016)
+    frame(mut rr, mut d, TEST_W, TEST_H, 2.0)
     assert(
         d.groups[0].items[0].checked && d.active == Some(1u32) && list.len(d.groups[1].items) == 4,
     )
@@ -890,11 +886,11 @@ fn containers_cards_act_the_list_filters_and_ticks_and_the_counter_rolls() -> Re
 
     // Typing "git" leaves the two Git rows; Down and Enter tick the second.
     assert(ui_core.root.focus_key(mut rr, ui_widgets.grouped_list.search_key(list_key())))
-    frame(mut rr, mut d, TEST_W, TEST_H, 3.0, 0.016)
+    frame(mut rr, mut d, TEST_W, TEST_H, 3.0)
     press_key(mut rr, 103, 71)
     press_key(mut rr, 105, 73)
     press_key(mut rr, 116, 84)
-    frame(mut rr, mut d, TEST_W, TEST_H, 3.1, 0.016)
+    frame(mut rr, mut d, TEST_W, TEST_H, 3.1)
     assert(d.query == "git" && d.active == Some(5u32))
     assert(
         !shown(rr, ui_widgets.grouped_list.item_key(list_key(), 1))
@@ -902,29 +898,29 @@ fn containers_cards_act_the_list_filters_and_ticks_and_the_counter_rolls() -> Re
     )
     press_key(mut rr, 0, ui_core.root.KEY_DOWN)
     press_key(mut rr, 0, ui_core.root.KEY_ENTER)
-    frame(mut rr, mut d, TEST_W, TEST_H, 3.2, 0.016)
+    frame(mut rr, mut d, TEST_W, TEST_H, 3.2)
     assert(d.active == Some(6u32) && d.groups[1].items[2].checked)
 
     // +137 rolls the counter to its new text over some frames; Live keeps it changing.
     assert(d.rate.text == "1,284 req/s" && d.price.text == "$16.05" && !wants_frames(d, 4.0))
     click(mut rr, bump_key(1))
-    frame(mut rr, mut d, TEST_W, TEST_H, 4.0, 0.016)
+    frame(mut rr, mut d, TEST_W, TEST_H, 4.0)
     assert(d.count == 1421 && d.rate.text == "1,421 req/s" && wants_frames(d, 4.0))
     let mut now: f64 = 4.0
     let mut frames: u64 = 0
     while wants_frames(d, now) && frames < 400 {
         now += 0.016
-        frame(mut rr, mut d, TEST_W, TEST_H, now, 0.016)
+        frame(mut rr, mut d, TEST_W, TEST_H, now)
         frames += 1
     }
     assert(frames > 10 && frames < 200)
     click(mut rr, bump_key(2))
     click(mut rr, bump_key(0))
     click(mut rr, auto_key())
-    frame(mut rr, mut d, TEST_W, TEST_H, 10.0, 0.016)
+    frame(mut rr, mut d, TEST_W, TEST_H, 10.0)
     assert(d.count == 1172 && d.auto)
-    frame(mut rr, mut d, TEST_W, TEST_H, 10.0 + AUTO_EVERY + 0.1, 0.016)
-    assert(d.count != 1172 && wants_frames(d, 12.0))
+    frame(mut rr, mut d, TEST_W, TEST_H, 10.0 + AUTO_EVERY + 0.1)
+    assert(d.count != 1172 && wants_frames(d, 10.0 + AUTO_EVERY + 0.1))
     Ok(())
 }
 
@@ -932,7 +928,7 @@ fn containers_cards_act_the_list_filters_and_ticks_and_the_counter_rolls() -> Re
 fn containers_demo_fits_a_small_pane_and_reads_cleanly() -> Result[(), ()] {
     let mut rr: ui_core.root.RenderRoot[DemoMsg] = ui_core.root.root_new(700.0f32, 420.0f32, 1.0f32)
     let mut d = demo_new()
-    frame(mut rr, mut d, 700.0, 420.0, 0.0, 0.016)
+    frame(mut rr, mut d, 700.0, 420.0, 0.0)
     let whole = rect_of(rr, ui_core.vnode.key_str("containers_demo"))
     assert(float.le(whole.w, 700.5f32) && float.le(whole.h, 420.5f32))
     let _ = ui_core.root.sync_a11y(mut rr)

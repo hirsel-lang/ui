@@ -527,11 +527,23 @@ fn a_grouped_list_filters_steps_past_disabled_rows_and_says_where_each_row_stand
 // Ticks at sixty frames a second until nothing moves; how many frames it took.
 fn roll_out(mut r: rolling.Rolling) -> u64 {
     let mut frames: u64 = 0
+    let mut now = r.now
     while rolling.animating(r) && frames < 600 {
-        let _ = rolling.tick(mut r, 0.016)
+        now += 0.016
+        let _ = rolling.tick(mut r, now)
         frames += 1
     }
     frames
+}
+
+fn alpha_of(r: rolling.Rolling, i: u64) -> f32 {
+    ui_core.motion.value(r.cells[i].alpha, r.now)
+}
+
+// `secs` more on its clock.
+fn roll_on(mut r: rolling.Rolling, secs: f64) {
+    let now = r.now + secs
+    let _ = rolling.tick(mut r, now)
 }
 
 fn digits_of(r: rolling.Rolling) -> String {
@@ -582,8 +594,9 @@ fn digits_roll_in_their_places_new_ones_fade_in_and_those_gone_close_up() -> Res
             && near(r.cells[2].wheel.target, 11.0),
     )
     assert(list.len(r.cells) == 6)
-    let _ = rolling.tick(mut r, 0.05)
-    assert(float.gt(r.cells[2].wheel.value, 8.0f32) && float.lt(r.cells[2].wheel.value, 11.0f32))
+    roll_on(mut r, 0.05)
+    let units = ui_core.motion.value(r.cells[2].wheel, r.now)
+    assert(float.gt(units, 8.0f32) && float.lt(units, 11.0f32))
     let frames = roll_out(mut r)
     // About half a second, and it ends on the text.
     assert(frames > 15 && frames < 120 && digits_of(r) == "131 ms")
@@ -599,23 +612,22 @@ fn digits_roll_in_their_places_new_ones_fade_in_and_those_gone_close_up() -> Res
     // the digits that stayed.
     assert(rolling.set_text(mut r, "1,204.5 ms"))
     assert(list.len(r.cells) == 10)
+    assert(near(alpha_of(r, 0), 0.0) && near(alpha_of(r, 1), 0.0) && near(alpha_of(r, 2), 0.0))
+    assert(near(alpha_of(r, 3), 1.0) && near(alpha_of(r, 4), 1.0))
     assert(
-        near(r.cells[0].alpha.value, 0.0)
-            && near(r.cells[1].alpha.value, 0.0)
-            && near(r.cells[2].alpha.value, 0.0),
+        float.gt(r.cells[0].alpha.since, r.cells[2].alpha.since)
+            && float.eq(r.cells[2].alpha.since, r.now),
     )
-    assert(near(r.cells[3].alpha.value, 1.0) && near(r.cells[4].alpha.value, 1.0))
-    assert(float.gt(r.cells[0].wait, r.cells[2].wait) && near(r.cells[2].wait, 0.0))
-    let _ = rolling.tick(mut r, 0.016)
-    assert(float.gt(r.cells[2].alpha.value, 0.0f32) && near(r.cells[0].alpha.value, 0.0))
+    roll_on(mut r, 0.016)
+    assert(float.gt(alpha_of(r, 2), 0.0f32) && near(alpha_of(r, 0), 0.0))
     let _ = roll_out(mut r)
-    assert(digits_of(r) == "1,204.5 ms" && near(r.cells[0].alpha.value, 1.0))
+    assert(digits_of(r) == "1,204.5 ms" && near(alpha_of(r, 0), 1.0))
 
     // A new text before the last has settled starts from where things are; a slower roll
     // takes longer.
     rolling.set_duration(mut r, 1.0)
     assert(rolling.set_text(mut r, "1,204.9 ms"))
-    let _ = rolling.tick(mut r, 0.1)
+    roll_on(mut r, 0.1)
     assert(rolling.set_text(mut r, "1,205.0 ms"))
     let slow = roll_out(mut r)
     assert(slow > frames && digits_of(r) == "1,205.0 ms")
@@ -639,7 +651,7 @@ fn rolling_text_reads_as_its_text_and_a_number_keeps_its_width_while_it_rolls() 
     assert(list.len(rr.a11y.nodes[lbl].children) == 0 && clean(rr))
 
     let _ = rolling.set_text(mut r, "57%")
-    let _ = rolling.tick(mut r, 0.08)
+    roll_on(mut r, 0.08)
     let mut mid: List[ui_core.vnode.Element[CMsg]] = list.with_capacity(1)
     list.push(mut mid, rolling.rolling_view(th, r, 20.0, th.text))
     show(mut rr, ui_core.vnode.keyed_box(ckey(), [Row], take mid))

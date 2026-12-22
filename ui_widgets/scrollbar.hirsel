@@ -254,11 +254,12 @@ pub type Bar {
     // The offset at the last follow, to tell a scroll from a still frame.
     seen_offset: f32,
     // How opaque it was at the last follow, 0 to 1, and how wide its thumb: what the view
-    // draws. They ease in; fading out is the pulse's own.
+    // draws.
     alpha: f32,
     width: f32,
-    // When it last followed.
-    at: f64,
+    // Coming up, and widening; fading out is the pulse's own.
+    up: ui_core.motion.Ramp,
+    wide: ui_core.motion.Ramp,
 }
 
 pub fn bar_new(overlay: bool, pitch: f32) -> Bar noalloc {
@@ -272,7 +273,8 @@ pub fn bar_new(overlay: bool, pitch: f32) -> Bar noalloc {
         seen_offset: 0.0f32,
         alpha: 0.0f32,
         width: THUMB,
-        at: 0.0f64,
+        up: ui_core.motion.ramp(0.0),
+        wide: ui_core.motion.ramp(THUMB),
     )
 }
 
@@ -407,22 +409,19 @@ pub fn follow(
         ReachAway
     }
     let held = pressed(bar) || reach != ReachAway
+    let from = std.float.min_f32(ui_core.motion.ramp_at(bar.up, now), vis_opacity(bar.vis, now))
     let was = vis_code(bar.vis)
     let was_wide = widened(bar)
     bar.vis = vis_follow(bar.vis, up, bar.overlay, scrolled, held, now)
     bar.reach = reach
-    let dt = if first {
-        1.0f32
-    } else {
-        std.float.clamp(float.narrow(now - bar.at), 0.0f32, 0.05f32)
-    }
-    bar.at = now
     let goal = vis_opacity(bar.vis, now)
-    let alpha = if float.gt(goal, bar.alpha) {
-        std.float.min_f32(goal, bar.alpha + dt / FADE_IN)
-    } else {
-        goal
+    if first || float.lt(goal, 1.0f32) {
+        bar.up = ui_core.motion.ramp(goal)
+    } else if float.lt(bar.up.to, 1.0f32) {
+        bar.up = ui_core.motion.ramp(from)
+        ui_core.motion.ramp_to(mut bar.up, 1.0, 1.0 / FADE_IN, now)
     }
+    let alpha = ui_core.motion.ramp_at(bar.up, now)
     let faded = float.gt(float.abs(alpha - bar.alpha), 0.001f32)
     bar.alpha = alpha
     let goal_w = if widened(bar) {
@@ -430,12 +429,12 @@ pub fn follow(
     } else {
         THUMB
     }
-    let reach_w = (THUMB_HOVER - THUMB) * dt / WIDEN
-    let width = if float.gt(goal_w, bar.width) {
-        std.float.min_f32(goal_w, bar.width + reach_w)
+    if first {
+        bar.wide = ui_core.motion.ramp(goal_w)
     } else {
-        std.float.max_f32(goal_w, bar.width - reach_w)
+        ui_core.motion.ramp_to(mut bar.wide, goal_w, (THUMB_HOVER - THUMB) / WIDEN, now)
     }
+    let width = ui_core.motion.ramp_at(bar.wide, now)
     let widened_now = float.gt(float.abs(width - bar.width), 0.001f32)
     bar.width = width
     was != vis_code(bar.vis) || was_wide != widened(bar) || scrolled || faded || widened_now

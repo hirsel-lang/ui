@@ -260,9 +260,10 @@ pub type Table {
     stick: bool,
     lift: HeadLift,
     // How far each column's header is from its place, on a spring.
-    shifts: List[ui_core.machine.SpringState],
-    moving: bool,
-    motion_at: f64,
+    shifts: List[ui_core.motion.Motion],
+    // The time as last told (`tick`, `sync`), and whether headers go straight to their places.
+    now: f64,
+    still: bool,
     mode: SelectMode,
     // The selected rows of a row selection, in order and apart.
     sel: List[Run],
@@ -292,7 +293,7 @@ fn make(take cols: List[Column], row_h: f32, variable: bool) -> Table {
     let mut sized: List[bool] = list.with_capacity(n)
     let mut order: List[u64] = list.with_capacity(n)
     let mut hidden: List[bool] = list.with_capacity(n)
-    let mut shifts: List[ui_core.machine.SpringState] = list.with_capacity(n)
+    let mut shifts: List[ui_core.motion.Motion] = list.with_capacity(n)
     let mut i: u64 = 0
     for c in cols {
         let w = std.float.clamp(c.width, c.min, c.max)
@@ -301,7 +302,7 @@ fn make(take cols: List[Column], row_h: f32, variable: bool) -> Table {
         list.push(mut sized, false)
         list.push(mut order, i)
         list.push(mut hidden, false)
-        list.push(mut shifts, ui_core.machine.spring_new(0.0, SPRING_K, SPRING_C))
+        list.push(mut shifts, ui_core.motion.at_rest(0.0, SPRING_K, SPRING_C))
         i += 1
     }
     let h = std.float.max_f32(row_h, 1.0f32)
@@ -345,8 +346,8 @@ fn make(take cols: List[Column], row_h: f32, variable: bool) -> Table {
         stick: false,
         lift: HeadIdle,
         shifts: take shifts,
-        moving: false,
-        motion_at: 0.0f64,
+        now: 0.0f64,
+        still: false,
         mode: PickOff,
         sel: list.new(),
         cursor: None,
@@ -965,6 +966,24 @@ pub fn carried(t: Table) -> Option[u64] noalloc {
     }
 }
 
+// Sends column `c`'s header to `shift` from its place.
+fn send(mut t: Table, c: u64, shift: f32) noalloc {
+    let now = t.now
+    ui_core.motion.aim(mut t.shifts[c], shift, now)
+    if t.still {
+        ui_core.motion.land(mut t.shifts[c])
+    }
+}
+
+// Column `c`'s header is `from` its place, and goes back there.
+fn send_home(mut t: Table, c: u64, from: ui_core.motion.Sample) noalloc {
+    let now = t.now
+    ui_core.motion.set_off(mut t.shifts[c], from, 0.0, now)
+    if t.still {
+        ui_core.motion.land(mut t.shifts[c])
+    }
+}
+
 // Sends the other headers of the group to where they make room for the carried one.
 fn make_room(mut t: Table, col: u64, travel: f32) {
     let from = match slot_of(t, col) {
@@ -986,17 +1005,15 @@ fn make_room(mut t: Table, col: u64, travel: f32) {
                 0.0f32
             }
             let c = t.shown[s]
-            ui_core.machine.spring_retarget(mut t.shifts[c], aside)
+            send(mut t, c, aside)
         }
     }
-    t.moving = true
 }
 
 fn settle_all(mut t: Table) {
     for c in 0u64 .. list.len(t.shifts) {
-        ui_core.machine.spring_retarget(mut t.shifts[c], 0.0)
+        send(mut t, c, 0.0)
     }
-    t.moving = true
 }
 
 // Moves column `col` to place `to` among the columns shown, within the frozen ones or within
@@ -1099,23 +1116,22 @@ fn head_released(mut t: Table, cancelled: bool) -> bool {
             }
             if cancelled {
                 // The header springs back from where it was let go.
-                t.shifts[col].value = travel
-                t.shifts[col].velocity = 0.0
                 settle_all(mut t)
+                send_home(mut t, col, ui_core.motion.Sample(value: travel, velocity: 0.0f32))
                 return true
             }
-            // Where each header is drawn now, to start its spring from there.
-            let mut was_at: List[f32] = list.with_capacity(list.len(t.shown))
+            // Where each header is drawn now, to set it off from there.
+            let mut was_at: List[ui_core.motion.Sample] = list.with_capacity(list.len(t.shown))
             for s in 0u64 .. list.len(t.shown) {
                 let c = t.shown[s]
+                let shift = if c == col {
+                    ui_core.motion.Sample(value: travel, velocity: 0.0f32)
+                } else {
+                    ui_core.motion.sample(t.shifts[c], t.now)
+                }
                 list.push(
                     mut was_at,
-                    t.xs[s]
-                        + if c == col {
-                            travel
-                        } else {
-                            t.shifts[c].value
-                        },
+                    ui_core.motion.Sample(value: t.xs[s] + shift.value, velocity: shift.velocity),
                 )
             }
             let mut before: List[u64] = list.with_capacity(list.len(t.shown))
@@ -1124,19 +1140,20 @@ fn head_released(mut t: Table, cancelled: bool) -> bool {
             }
             let to = target_slot(t, from, travel)
             let moved = move_column(mut t, col, to)
+            settle_all(mut t)
             for s in 0u64 .. list.len(before) {
                 let c = before[s]
                 match slot_of(t, c) {
                     Some(ns) => {
-                        t.shifts[c].value = was_at[s] - t.xs[ns]
-                        if c == col {
-                            t.shifts[c].velocity = 0.0
-                        }
+                        let from = ui_core.motion.Sample(
+                            value: was_at[s].value - t.xs[ns],
+                            velocity: was_at[s].velocity,
+                        )
+                        send_home(mut t, c, from)
                     },
                     None => {},
                 }
             }
-            settle_all(mut t)
             if moved {
                 t.event = TableMoved(col: col, to: to)
             }
@@ -1156,7 +1173,7 @@ fn head_shift(t: Table, col: u64) -> f32 noalloc {
         },
         _ => {},
     }
-    t.shifts[col].value
+    ui_core.motion.value(t.shifts[col], t.now)
 }
 
 // ============================================================================
@@ -1562,15 +1579,32 @@ pub fn overflows_y(t: Table) -> bool noalloc {
     float.gt(t.view_h, 0.0f32) && scrollbar.shows(vpos(t), t.view_h)
 }
 
+fn heads_moving(t: Table, now: f64) -> bool noalloc {
+    for m in t.shifts {
+        if ui_core.motion.moving(m, now) {
+            return true
+        }
+    }
+    false
+}
+
+// It is `now`, in seconds: call it before handing over what has happened by then. True when
+// headers were on their way, so the view must be rebuilt.
+pub fn tick(mut t: Table, now: f64) -> bool noalloc {
+    let was = replace(mut t.now, now)
+    heads_moving(t, was)
+}
+
 // A bar is fading or paging, or headers are on their way to their places: keep frames
 // coming and call `sync`.
 pub fn animating(t: Table, now: f64) -> bool noalloc {
-    t.moving || scrollbar.animating(t.vbar, now) || scrollbar.animating(t.hbar, now)
+    heads_moving(t, now) || scrollbar.animating(t.vbar, now) || scrollbar.animating(t.hbar, now)
 }
 
 // A drag step on one of the table's nodes: a column handle, a header, the rows or a scroll
 // bar. True when the view must be rebuilt (false too when the drag is not the table's).
-pub fn on_drag(mut t: Table, key: u64, d: ui_core.root.PointerDrag, now: f64) -> bool {
+pub fn on_drag(mut t: Table, key: u64, d: ui_core.root.PointerDrag) -> bool {
+    let now = t.now
     let jump = (d.mods & ui_core.root.MOD_ALT) != 0
     if d.key == hbar_key(key) {
         let at = hpos(t)
@@ -1878,16 +1912,13 @@ pub fn sync[Msg](mut t: Table, rr: ui_core.root.RenderRoot[Msg], key: u64, now: 
         t.hover_handle = hover_handle
         changed = true
     }
-    let dt: f32 = float.narrow(now - t.motion_at)
-    t.motion_at = now
-    if t.moving {
-        let mut busy = false
+    if tick(mut t, now) {
+        changed = true
+    }
+    if replace(mut t.still, rr.reduce_motion) != rr.reduce_motion && t.still {
         for c in 0u64 .. list.len(t.shifts) {
-            if ui_core.machine.spring_step(mut t.shifts[c], dt) {
-                busy = true
-            }
+            ui_core.motion.land(mut t.shifts[c])
         }
-        t.moving = busy
         changed = true
     }
     let sc = rr.tree.scrolls[idx]

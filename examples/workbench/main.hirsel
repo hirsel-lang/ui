@@ -257,6 +257,7 @@ fn settle_page(
         if step == 3 {
             workbench_app.app.set_clock(mut st, st.now_s + 0.5)
         }
+        let _ = workbench_app.app.tick(mut st)
         let shown = workbench_app.app.render(
             mut rr.tree.regions,
             st,
@@ -268,7 +269,6 @@ fn settle_page(
         ui_core.root.redraw(mut rr)
         workbench_app.app.snapshot(rr, st, mut live)
         let _ = workbench_app.app.sync_from_root(mut rr, mut st, live)
-        let _ = workbench_app.app.tick(mut st, 0.016)
         if slug == "sortable_board" && (step == 1 || step == 2) {
             // The press on the second card, then 70 points down: past the card below it.
             match ui_core.root.rect_of_key(rr, workbench_app.demo_lists.board_item_key(0, 1)) {
@@ -383,8 +383,7 @@ pub fn main(
 
     let mut dirty = true
     let mut animating = false
-    let mut prev_ns = host.mono_ns(clock)
-    let mut last_frame_ns = prev_ns
+    let mut last_frame_ns = host.mono_ns(clock)
 
     while !ui_host_linux.host.should_close(win) {
         let input = ui_host_linux.host.pump_into_root(
@@ -398,18 +397,11 @@ pub fn main(
         )
         let now_ns = host.mono_ns(clock)
         let now_ns_f: f64 = float.from_int(now_ns)
-        workbench_app.app.set_clock(mut st, now_ns_f / 1000000000.0)
-        let dt_ns = if now_ns > prev_ns {
-            now_ns - prev_ns
-        } else {
-            0u64
-        }
-        prev_ns = now_ns
-        let dt_f: f32 = float.from_int(dt_ns)
-        let dt_s = std.float.min_f32(dt_f / 1000000000.0, 0.05f32)
-
-        let mut changed = dirty
+        let now = now_ns_f / 1000000000.0
+        workbench_app.app.set_clock(mut st, now)
+        let mut changed = workbench_app.app.tick(mut st) || dirty
         dirty = false
+        let springs_moved = ui_core.root.tick_animations(mut sess.root, now)
         let sigs = ui_core.root.drain_signals(mut sess.root)
         for take s in take sigs {
             match workbench_app.app.on_signal(mut sess.root, mut st, live, take s) {
@@ -441,10 +433,6 @@ pub fn main(
         if workbench_app.app.sync_from_root(mut sess.root, mut st, live) {
             changed = true
         }
-        if animating && workbench_app.app.tick(mut st, dt_s) {
-            changed = true
-        }
-        let springs_moved = animating && ui_core.root.tick_animations(mut sess.root, dt_s)
 
         if changed || springs_moved {
             let anim = workbench_app.app.animate(mut sess.root, st)
@@ -499,9 +487,6 @@ pub fn main(
             || st.page == workbench_app.nav.PAGE_METRICS
         if want != animating {
             animating = want
-            if animating {
-                prev_ns = host.mono_ns(clock)
-            }
         }
         if animating {
             dirty = dirty || sess.meter.visible || st.page == workbench_app.nav.PAGE_METRICS

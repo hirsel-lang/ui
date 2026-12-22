@@ -1,0 +1,241 @@
+// Values that move, as curves over absolute time. A curve is set once, when its target
+// changes, and read at the time a frame shows: the same time gives the same value whatever
+// frames came before it. Times are seconds on one clock.
+
+// How far from its target a value may be when its curve is over.
+const NEAR: f64 = 0.001
+
+// Damping within this share of critical is critical.
+const CRITICAL: f64 = 1.0e-4
+
+// A value on a damped spring. A new target starts from the place and speed it has then.
+pub type Motion {
+    target: f32,
+    stiffness: f32,
+    damping: f32,
+    // The value less its target, and its speed, at `since`; before that it waits there.
+    away: f64,
+    speed: f64,
+    since: f64,
+    ends: f64,
+}
+
+pub type Sample {
+    value: f32,
+    // Units a second.
+    velocity: f32,
+}
+
+pub fn at_rest(value: f32, stiffness: f32, damping: f32) -> Motion noalloc {
+    Motion(
+        target: value,
+        stiffness: stiffness,
+        damping: damping,
+        away: 0.0f64,
+        speed: 0.0f64,
+        since: 0.0f64,
+        ends: 0.0f64,
+    )
+}
+
+// Sets off at `now` from `from.value` at `from.velocity` toward `target`.
+pub fn set_off(mut m: Motion, from: Sample, target: f32, now: f64) noalloc {
+    m.target = target
+    m.away = float.widen(from.value) - float.widen(target)
+    m.speed = float.widen(from.velocity)
+    m.since = now
+    m.ends = now + lasts(m)
+}
+
+// Heads for `target` from where it is at `now`. Nothing changes when it already does.
+pub fn aim(mut m: Motion, target: f32, now: f64) noalloc {
+    if float.to_bits32(m.target) != float.to_bits32(target) {
+        let here = sample(m, now)
+        set_off(mut m, here, target, now)
+    }
+}
+
+// Is at its target from now on.
+pub fn land(mut m: Motion) noalloc {
+    m.away = 0.0
+    m.speed = 0.0
+    m.ends = m.since
+}
+
+// Goes on to the same target as if on another spring.
+pub fn retune(mut m: Motion, stiffness: f32, damping: f32, now: f64) noalloc {
+    let here = sample(m, now)
+    let target = m.target
+    m.stiffness = stiffness
+    m.damping = damping
+    set_off(mut m, here, target, now)
+}
+
+pub fn moving(m: Motion, now: f64) -> bool noalloc {
+    float.lt(now, m.ends)
+}
+
+pub fn value(m: Motion, now: f64) -> f32 noalloc {
+    sample(m, now).value
+}
+
+// x'' = -stiffness x - damping x', for x the value less its target.
+pub fn sample(m: Motion, now: f64) -> Sample noalloc {
+    if float.ge(now, m.ends) {
+        return Sample(value: m.target, velocity: 0.0f32)
+    }
+    let t = if float.gt(now, m.since) {
+        now - m.since
+    } else {
+        0.0f64
+    }
+    let k: f64 = float.widen(m.stiffness)
+    let rate: f64 = float.widen(m.damping) / 2.0
+    let turn = k - rate * rate
+    let push = m.speed + rate * m.away
+    let mut x = 0.0f64
+    let mut v = 0.0f64
+    if float.le(float.abs(turn), CRITICAL * k) {
+        let e = std.float.exp(-rate * t)
+        x = (m.away + push * t) * e
+        v = (m.speed - rate * push * t) * e
+    } else if float.gt(turn, 0.0f64) {
+        let w = float.sqrt(turn)
+        let e = std.float.exp(-rate * t)
+        let (s, c) = std.float.sin_cos(w * t)
+        x = (m.away * c + push / w * s) * e
+        v = (m.speed * c - (rate * push / w + w * m.away) * s) * e
+    } else {
+        let w = float.sqrt(-turn)
+        // The slow root loses its digits as a difference when the spring is weak.
+        let slow = k / (rate + w)
+        let fast = rate + w
+        let a = (m.speed + fast * m.away) / (2.0 * w)
+        let b = m.away - a
+        let ea = a * std.float.exp(-slow * t)
+        let eb = b * std.float.exp(-fast * t)
+        x = ea + eb
+        v = -slow * ea - fast * eb
+    }
+    Sample(value: float.narrow(float.widen(m.target) + x), velocity: float.narrow(v))
+}
+
+// Seconds until the curve's envelope stays within `NEAR`.
+fn lasts(m: Motion) -> f64 noalloc {
+    let k: f64 = float.widen(m.stiffness)
+    let rate: f64 = float.widen(m.damping) / 2.0
+    let turn = k - rate * rate
+    let push = m.speed + rate * m.away
+    if float.le(float.abs(turn), CRITICAL * k) {
+        // t e^(-rate t) is at most e^(-rate t / 2) / rate, which gives a time that is long
+        // enough; each round after it is shorter and still long enough.
+        let mut t = 2.0 * until(float.abs(m.away) + float.abs(push) / rate, rate)
+        for _ in 0u32 .. 4 {
+            t = until(float.abs(m.away) + float.abs(push) * t, rate)
+        }
+        return t
+    }
+    if float.gt(turn, 0.0f64) {
+        let side = push / float.sqrt(turn)
+        return until(float.sqrt(m.away * m.away + side * side), rate)
+    }
+    let w = float.sqrt(-turn)
+    let a = (m.speed + (rate + w) * m.away) / (2.0 * w)
+    until(float.abs(a) + float.abs(m.away - a), k / (rate + w))
+}
+
+// When `size` e^(-rate t) comes down to `NEAR`.
+fn until(size: f64, rate: f64) -> f64 noalloc {
+    if float.gt(size, NEAR) {
+        std.float.ln(size / NEAR) / rate
+    } else {
+        0.0
+    }
+}
+
+// A value let go at a speed that friction takes: the shared curve of a thrown pan.
+pub type Coast {
+    from: f32,
+    speed: f32,
+    // The share of its speed it loses a second, as a rate.
+    friction: f32,
+    since: f64,
+    ends: f64,
+}
+
+// Let go at `from` with `speed`; it is over when no faster than `stop`.
+pub fn coast(from: f32, speed: f32, friction: f32, stop: f32, now: f64) -> Coast noalloc {
+    let over = float.widen(float.abs(speed)) / float.widen(stop)
+    Coast(
+        from: from,
+        speed: speed,
+        friction: friction,
+        since: now,
+        ends: if float.gt(over, 1.0f64) {
+            now + std.float.ln(over) / float.widen(friction)
+        } else {
+            now
+        },
+    )
+}
+
+pub fn coasting(c: Coast, now: f64) -> bool noalloc {
+    float.lt(now, c.ends)
+}
+
+pub fn coast_at(c: Coast, now: f64) -> f32 noalloc {
+    let till = if float.lt(now, c.ends) {
+        now
+    } else {
+        c.ends
+    }
+    if float.le(till, c.since) {
+        return c.from
+    }
+    let f: f64 = float.widen(c.friction)
+    let far = float.widen(c.speed) / f * (1.0 - std.float.exp(-f * (till - c.since)))
+    c.from + float.narrow(far)
+}
+
+// A value that goes to its target at an even pace.
+pub type Ramp {
+    from: f32,
+    to: f32,
+    since: f64,
+    // Units a second.
+    pace: f32,
+}
+
+pub fn ramp(at: f32) -> Ramp noalloc {
+    Ramp(from: at, to: at, since: 0.0f64, pace: 1.0f32)
+}
+
+pub fn ramp_at(r: Ramp, now: f64) -> f32 noalloc {
+    let gone: f32 = if float.gt(now, r.since) {
+        float.narrow((now - r.since) * float.widen(r.pace))
+    } else {
+        0.0
+    }
+    let left = r.to - r.from
+    if float.ge(gone, float.abs(left)) {
+        r.to
+    } else if float.gt(left, 0.0f32) {
+        r.from + gone
+    } else {
+        r.from - gone
+    }
+}
+
+pub fn ramping(r: Ramp, now: f64) -> bool noalloc {
+    float.to_bits32(ramp_at(r, now)) != float.to_bits32(r.to)
+}
+
+// Heads for `to` from where it is at `now`.
+pub fn ramp_to(mut r: Ramp, to: f32, pace: f32, now: f64) noalloc {
+    if float.to_bits32(to) != float.to_bits32(r.to) {
+        r.from = ramp_at(r, now)
+        r.to = to
+        r.since = now
+        r.pace = pace
+    }
+}

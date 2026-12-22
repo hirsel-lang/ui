@@ -212,15 +212,12 @@ pub type Sidebar {
     // The row a drag is on: its node's key and its place.
     drag_key: u64,
     drag_slot: Option[sortable.SortSlot],
-    drag_at: f64,
     // What the filter field holds, and the sections as they are without it: while it narrows
     // the list, `sections` holds only the rows it leaves.
     filter: String,
     unfiltered: List[SideSection],
-    // The list's overlay scroll bar, and the seconds `tick` has counted: the bar's fades are
-    // timed on that clock.
+    // The list's overlay scroll bar, on the clock of `shifts`.
     bar: scrollbar.Bar,
-    clock: f64,
 }
 
 pub fn sidebar_new(key: u64, take sections: List[SideSection]) -> Sidebar {
@@ -247,11 +244,9 @@ pub fn sidebar_new(key: u64, take sections: List[SideSection]) -> Sidebar {
         press_at: -1.0f64,
         drag_key: 0u64,
         drag_slot: None,
-        drag_at: 0.0f64,
         filter: string.new(),
         unfiltered: list.new(),
         bar: scrollbar.bar_new(true, 0.0f32),
-        clock: 0.0f64,
     )
 }
 
@@ -474,7 +469,11 @@ fn row_stretch(sb: Sidebar, at: sortable.SortSlot) -> Stretch noalloc {
 // sections themselves: nothing is read from the layout, so rows that are not built count.
 fn refresh_layout(mut sb: Sidebar) {
     let mut groups: List[sortable.SortGroup] = list.new()
-    let mut y = sb.view_y - sb.scroll + TOP_PAD
+    let scroll = match sb.scroll_want {
+        Some(y) => y,
+        None => sb.scroll,
+    }
+    let mut y = sb.view_y - scroll + TOP_PAD
     for si in 0u64 .. list.len(sb.sections) {
         let head = head_h(sb.sections[si])
         let gap = body_gap(sb.sections[si])
@@ -509,7 +508,7 @@ fn refresh_layout(mut sb: Sidebar) {
         .layout = sortable.SortLayout(
         groups: take groups,
         viewport: sortable.span(sb.view_y, sb.view_h),
-        scroll: sb.scroll,
+        scroll: scroll,
         max_scroll: sb.max_scroll,
     )
 }
@@ -997,7 +996,7 @@ pub fn dragged(mut sb: Sidebar, drag: ui_core.root.PointerDrag, now: f64) -> Sid
         let jump = (drag.mods & ui_core.root.MOD_ALT) != 0
         let pos = bar_pos(sb)
         let track = sb.view_h
-        let clock = sb.clock
+        let clock = sb.shifts.now
         match scrollbar.dragged(mut sb.bar, pos, track, drag.rel_y * track, jump, clock) {
             Some(y) => {
                 sb.scroll_want = Some(y)
@@ -1025,9 +1024,8 @@ pub fn dragged(mut sb: Sidebar, drag: ui_core.root.PointerDrag, now: f64) -> Sid
             None => return none(),
         }
         sb.drag_slot = Some(slot)
-        sb.drag_at = now
         refresh_layout(mut sb)
-        let fx = sortable.dragged(mut sb.sort, slot.group, slot.index, 0.0, 0.0, drag.y, 0.0)
+        let fx = sortable.dragged(mut sb.sort, slot.group, slot.index, 0.0, 0.0, drag.y)
         let _ = carry_out(mut sb, take fx)
         return SideResult(handled: true, event: event_of(take out))
     }
@@ -1035,10 +1033,8 @@ pub fn dragged(mut sb: Sidebar, drag: ui_core.root.PointerDrag, now: f64) -> Sid
         Some(s) => s,
         None => return did(SideNothing),
     }
-    let dt = std.float.clamp(float.narrow(now - sb.drag_at), 0.0f32, 0.05f32)
-    sb.drag_at = now
     refresh_layout(mut sb)
-    let fx = sortable.dragged(mut sb.sort, slot.group, slot.index, drag.dx, drag.dy, drag.y, dt)
+    let fx = sortable.dragged(mut sb.sort, slot.group, slot.index, drag.dx, drag.dy, drag.y)
     let out = carry_out(mut sb, take fx)
     SideResult(handled: out.handled, event: SideNothing)
 }
@@ -1285,6 +1281,7 @@ pub fn sync[Msg](mut sb: Sidebar, mut rr: ui_core.root.RenderRoot[Msg]) -> SideR
     }
     let idx: u64 = int.widen(node)
     let mut changed = false
+    springs.set_still(mut sb.shifts, rr.reduce_motion)
     let rect = rr.tree.window_rects[idx]
     if float.gt(float.abs(rect.w - sb.view_w), 0.5f32)
         || float.gt(float.abs(rect.h - sb.view_h), 0.5f32)
@@ -1322,7 +1319,7 @@ pub fn sync[Msg](mut sb: Sidebar, mut rr: ui_core.root.RenderRoot[Msg]) -> SideR
     // The bar shows on a scroll and with the pointer at its edge, and pages while its track is
     // held.
     let pos = bar_pos(sb)
-    let clock = sb.clock
+    let clock = sb.shifts.now
     let synced = scrollbar.sync(mut sb.bar, rr, bar_key(sb.key), pos, clock)
     if synced.changed {
         changed = true
@@ -1393,23 +1390,23 @@ pub fn sync[Msg](mut sb: Sidebar, mut rr: ui_core.root.RenderRoot[Msg]) -> SideR
     SideResult(handled: changed, event: take event)
 }
 
-// A frame passed, `dt` seconds after the last: the springs move, and a drag held near an
-// edge of the list goes on scrolling it. True when the view must be rebuilt.
-pub fn tick(mut sb: Sidebar, dt: f32) -> bool {
-    let mut changed = springs.step(mut sb.shifts, dt)
-    sb.clock += float.widen(dt)
-    if scrollbar.animating(sb.bar, sb.clock) {
+// It is `now`, in seconds: the springs move, and a drag held near an edge of the list goes on
+// scrolling it. Call it before handing over what has happened by then. True when the view
+// must be rebuilt.
+pub fn tick(mut sb: Sidebar, now: f64) -> bool {
+    let dt: f32 = float.narrow(std.float.max(now - sb.shifts.now, 0.0f64))
+    let mut changed = springs.tick(mut sb.shifts, now)
+    if scrollbar.animating(sb.bar, now) {
         // The pointer is where the last `sync` saw it.
         let near = sb.bar.reach != ReachAway
         let on_thumb = sb.bar.reach == ReachThumb
         let pos = bar_pos(sb)
         let track = sb.view_h
-        let clock = sb.clock
-        if let Some(y) = scrollbar.page_tick(mut sb.bar, pos, track, clock) {
+        if let Some(y) = scrollbar.page_tick(mut sb.bar, pos, track, now) {
             sb.scroll_want = Some(y)
             changed = true
         }
-        if scrollbar.follow(mut sb.bar, pos, track, near, on_thumb, clock) {
+        if scrollbar.follow(mut sb.bar, pos, track, near, on_thumb, now) {
             changed = true
         }
     }
@@ -1427,7 +1424,7 @@ pub fn tick(mut sb: Sidebar, dt: f32) -> bool {
 pub fn wants_frames(sb: Sidebar) -> bool noalloc {
     springs.moving(sb.shifts)
         || sortable.wants_ticks(sb.sort)
-        || scrollbar.animating(sb.bar, sb.clock)
+        || scrollbar.animating(sb.bar, sb.shifts.now)
 }
 
 // The list's place for its scroll bar, as of the last `sync`.

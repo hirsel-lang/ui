@@ -654,11 +654,24 @@ fn stage() -> zoom.Zoom {
 }
 
 fn settle_zoom(mut z: zoom.Zoom) {
+    let mut now = z.now
     let mut guard: u64 = 0
     while zoom.animating(z) && guard < 2000 {
-        let _ = zoom.tick(mut z, 0.016)
+        now += 0.016
+        let _ = zoom.tick(mut z, now)
         guard += 1
     }
+}
+
+// The stage's drag at `now`, as an app that tells it the time first.
+fn drag_zoom(mut z: zoom.Zoom, x: f32, y: f32, dx: f32, dy: f32, now: f64) -> bool {
+    let _ = zoom.tick(mut z, now)
+    zoom.dragged(mut z, x, y, dx, dy)
+}
+
+fn end_zoom_drag(mut z: zoom.Zoom, cancelled: bool, now: f64) -> bool {
+    let _ = zoom.tick(mut z, now)
+    zoom.drag_ended(mut z, cancelled)
 }
 
 @test
@@ -794,37 +807,37 @@ fn zoom_drag_pans_past_a_threshold_is_thrown_on_release_and_escape_puts_it_back(
     settle_zoom(mut z)
 
     // A press and a small wobble pan nothing.
-    assert(!zoom.dragged(mut z, 200.0, 150.0, 0.0, 0.0, 1.0))
-    assert(!zoom.dragged(mut z, 201.0, 151.0, 1.0, 1.0, 1.01))
+    assert(!drag_zoom(mut z, 200.0, 150.0, 0.0, 0.0, 1.0))
+    assert(!drag_zoom(mut z, 201.0, 151.0, 1.0, 1.0, 1.01))
     assert(!zoom.is_panning(z))
     // Past the threshold the held-back travel is taken up.
-    assert(zoom.dragged(mut z, 220.0, 160.0, 19.0, 9.0, 1.02))
+    assert(drag_zoom(mut z, 220.0, 160.0, 19.0, 9.0, 1.02))
     assert(zoom.is_panning(z) && near(z.goal.x, 20.0, 0.01) && near(z.goal.y, 10.0, 0.01))
-    assert(zoom.dragged(mut z, 250.0, 160.0, 30.0, 0.0, 1.03))
+    assert(drag_zoom(mut z, 250.0, 160.0, 30.0, 0.0, 1.03))
     // Escape puts the image back where the press found it.
-    assert(zoom.drag_ended(mut z, true, 1.04))
+    assert(end_zoom_drag(mut z, true, 1.04))
     assert(near(z.goal.x, 0.0, 0.01) && near(z.goal.y, 0.0, 0.01) && !zoom.animating(z))
 
     // A quick drag let go carries on and slows to a stop.
-    let _ = zoom.dragged(mut z, 200.0, 150.0, 0.0, 0.0, 2.0)
-    let _ = zoom.dragged(mut z, 230.0, 150.0, 30.0, 0.0, 2.016)
-    let _ = zoom.dragged(mut z, 260.0, 150.0, 30.0, 0.0, 2.032)
-    assert(zoom.drag_ended(mut z, false, 2.04))
+    let _ = drag_zoom(mut z, 200.0, 150.0, 0.0, 0.0, 2.0)
+    let _ = drag_zoom(mut z, 230.0, 150.0, 30.0, 0.0, 2.016)
+    let _ = drag_zoom(mut z, 260.0, 150.0, 30.0, 0.0, 2.032)
+    assert(end_zoom_drag(mut z, false, 2.04))
     let let_go = z.goal.x
     assert(zoom.animating(z))
     settle_zoom(mut z)
     assert(float.gt(z.goal.x, let_go + 20.0) && !zoom.animating(z))
 
     // A drag that rests before the release throws nothing.
-    let _ = zoom.dragged(mut z, 200.0, 150.0, 0.0, 0.0, 5.0)
-    let _ = zoom.dragged(mut z, 170.0, 150.0, -30.0, 0.0, 5.016)
-    assert(zoom.drag_ended(mut z, false, 6.0))
+    let _ = drag_zoom(mut z, 200.0, 150.0, 0.0, 0.0, 5.0)
+    let _ = drag_zoom(mut z, 170.0, 150.0, -30.0, 0.0, 5.016)
+    assert(end_zoom_drag(mut z, false, 6.0))
     assert(!zoom.animating(z))
 
     // A thrown pan stops at the image's edge.
-    let _ = zoom.dragged(mut z, 200.0, 150.0, 0.0, 0.0, 7.0)
-    let _ = zoom.dragged(mut z, 600.0, 150.0, 400.0, 0.0, 7.005)
-    let _ = zoom.drag_ended(mut z, false, 7.006)
+    let _ = drag_zoom(mut z, 200.0, 150.0, 0.0, 0.0, 7.0)
+    let _ = drag_zoom(mut z, 600.0, 150.0, 400.0, 0.0, 7.005)
+    let _ = end_zoom_drag(mut z, false, 7.006)
     settle_zoom(mut z)
     assert(near(zoom.image_rect(z).x, 0.0, 0.01))
     Ok(())
@@ -835,28 +848,28 @@ fn a_double_click_goes_to_actual_size_about_the_pointer_and_back_to_the_fit() ->
     let mut z = stage()
     let before = zoom.image_rect(z)
     let u = (300.0 - before.x) / before.w
-    assert(!zoom.dragged(mut z, 300.0, 100.0, 0.0, 0.0, 1.0))
-    assert(!zoom.drag_ended(mut z, false, 1.05))
-    assert(zoom.dragged(mut z, 300.0, 100.0, 0.0, 0.0, 1.2))
-    let _ = zoom.drag_ended(mut z, false, 1.25)
+    assert(!drag_zoom(mut z, 300.0, 100.0, 0.0, 0.0, 1.0))
+    assert(!end_zoom_drag(mut z, false, 1.05))
+    assert(drag_zoom(mut z, 300.0, 100.0, 0.0, 0.0, 1.2))
+    let _ = end_zoom_drag(mut z, false, 1.25)
     settle_zoom(mut z)
     assert(zoom.percent(z) == 100)
     let after = zoom.image_rect(z)
     assert(near(after.x + u * after.w, 300.0, 0.5))
 
     // Two more quick presses fit it again; slow or distant presses do nothing.
-    let _ = zoom.dragged(mut z, 300.0, 100.0, 0.0, 0.0, 3.0)
-    let _ = zoom.drag_ended(mut z, false, 3.05)
-    assert(zoom.dragged(mut z, 300.0, 100.0, 0.0, 0.0, 3.2))
-    let _ = zoom.drag_ended(mut z, false, 3.25)
+    let _ = drag_zoom(mut z, 300.0, 100.0, 0.0, 0.0, 3.0)
+    let _ = end_zoom_drag(mut z, false, 3.05)
+    assert(drag_zoom(mut z, 300.0, 100.0, 0.0, 0.0, 3.2))
+    let _ = end_zoom_drag(mut z, false, 3.25)
     settle_zoom(mut z)
     assert(!zoom.is_zoomed(z))
-    let _ = zoom.dragged(mut z, 300.0, 100.0, 0.0, 0.0, 5.0)
-    let _ = zoom.drag_ended(mut z, false, 5.05)
-    assert(!zoom.dragged(mut z, 300.0, 100.0, 0.0, 0.0, 5.9))
-    let _ = zoom.drag_ended(mut z, false, 5.95)
-    assert(!zoom.dragged(mut z, 340.0, 100.0, 0.0, 0.0, 6.0))
-    let _ = zoom.drag_ended(mut z, false, 6.05)
+    let _ = drag_zoom(mut z, 300.0, 100.0, 0.0, 0.0, 5.0)
+    let _ = end_zoom_drag(mut z, false, 5.05)
+    assert(!drag_zoom(mut z, 300.0, 100.0, 0.0, 0.0, 5.9))
+    let _ = end_zoom_drag(mut z, false, 5.95)
+    assert(!drag_zoom(mut z, 340.0, 100.0, 0.0, 0.0, 6.0))
+    let _ = end_zoom_drag(mut z, false, 6.05)
     assert(!zoom.is_zoomed(z) && !zoom.animating(z))
 
     // A small image whose actual size is close to the fit doubles instead.

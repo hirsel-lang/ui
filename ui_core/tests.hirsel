@@ -433,15 +433,85 @@ fn a11y_tree_syncs_roles_focus_and_clears_dirty() -> Result[(), ()] {
 fn render_root_spring_animation_schedules_and_settles() -> Result[(), ()] {
     let mut rr: root.RenderRoot[TestMsg] = root.root_new(200.0f32, 100.0f32, 1.0f32)
     let k = vnode.key_str("thumb_x")
+    let _ = root.tick_animations(mut rr, 5.0)
     let v0 = root.animate_spring(mut rr, k, 0.0f32, 16.0f32, 280.0f32, 28.0f32)
     assert(float.lt(float.abs(v0 - 0.0), 0.01f32))
     let mut frames: u64 = 0
-    while root.tick_animations(mut rr, 0.016f32) && frames < 120 {
+    let mut now = 5.016f64
+    while root.tick_animations(mut rr, now) && frames < 120 {
         frames += 1
+        now += 0.016
     }
     let v_end = root.animate_spring(mut rr, k, 0.0f32, 16.0f32, 280.0f32, 28.0f32)
     assert(frames > 5 && frames < 120)
-    assert(float.lt(float.abs(v_end - 16.0), 0.1f32))
+    assert(float.eq(v_end, 16.0f32))
+    // Asked for less movement, it is where it is sent at once.
+    root.set_reduce_motion(mut rr, true)
+    assert(float.eq(root.animate_spring(mut rr, k, 0.0f32, 90.0f32, 280.0f32, 28.0f32), 90.0f32))
+    Ok(())
+}
+
+// Where a spring sent to `goals[i]` at `i * 0.25` seconds is after each twentieth of a second,
+// by many small steps of x'' = -k x - c x'.
+fn stepped_spring(k: f64, c: f64, goals: List[f32]) -> List[f64] {
+    let steps: u64 = 20000
+    let h = 0.05f64 / float.from_int(steps)
+    let mut out: List[f64] = list.new()
+    let mut x = 0.0f64
+    let mut v = 0.0f64
+    for i in 0u64 .. 5 * list.len(goals) {
+        let goal: f64 = float.widen(goals[i / 5])
+        for _ in 0u64 .. steps {
+            // The midpoint rule: its error falls with the square of the step.
+            let mx = x + v * (h / 2.0)
+            let mv = v - (k * (x - goal) + c * v) * (h / 2.0)
+            x += mv * h
+            v -= (k * (mx - goal) + c * mv) * h
+        }
+        list.push(mut out, x)
+    }
+    out
+}
+
+@test
+fn springs_retargeted_in_flight_keep_to_the_equation_at_any_frame_rate() -> Result[(), ()] {
+    let goals: List[f32] = [100.0, 100.0, -40.0, 30.0]
+    // Bouncing, critical, just off critical on both sides, and heavy.
+    for (
+        k,
+        c,
+    ) in [
+        (280.0f32, 14.0f32),
+        (400.0f32, 40.0f32),
+        (400.0f32, 39.9f32),
+        (400.0f32, 40.1f32),
+        (120.0f32, 60.0f32),
+    ] {
+        let want = stepped_spring(float.widen(k), float.widen(c), goals)
+        // Frames a second; at 0 there are none between.
+        for rate in [60.0f64, 120.0f64, 20.0f64, 0.0f64] {
+            let mut m = motion.at_rest(0.0, k, c)
+            let mut next: u64 = 0
+            for i in 0u64 .. list.len(want) {
+                let from: f64 = float.from_int(i) * 0.05
+                if i % 5 == 0 {
+                    motion.aim(mut m, goals[next], from)
+                    next += 1
+                }
+                // Frames between the two times look, and change nothing.
+                let mut t = from
+                let mut n: u64 = 0
+                while float.gt(rate, 0.0f64) && float.lt(t, from + 0.05) {
+                    let _ = motion.sample(m, t)
+                    motion.aim(mut m, goals[next - 1], t)
+                    n += 1
+                    t = from + float.from_int(n) / rate
+                }
+                let got: f64 = float.widen(motion.value(m, from + 0.05))
+                assert(float.lt(float.abs(got - want[i]), 0.01f64))
+            }
+        }
+    }
     Ok(())
 }
 

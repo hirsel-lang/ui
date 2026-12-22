@@ -3,8 +3,8 @@
 // digits and characters that are new fade in a moment apart, and those that are gone fade
 // out and close up.
 //
-// The app keeps a `Rolling`, gives it new text (`set_text`), and calls `tick` every frame
-// while `animating`. `rolling_view` draws it; assistive technology reads the text itself.
+// The app keeps a `Rolling`, tells it the time (`tick`) before it gives it new text
+// (`set_text`) and on every frame while `animating`. `rolling_view` draws it; assistive technology reads the text itself.
 //
 // Ported from anomalyco/rune (MIT, Copyright (c) 2026 Anomaly):
 // crates/rune-kit/src/containers/rolling_text.rs, rolling_text/tokens.rs (numbers and digit
@@ -25,12 +25,10 @@ pub type Cell {
     // What a cell that is not a digit shows.
     text: String,
     // Where the wheel is: a whole number shows the digit that is its remainder by ten.
-    wheel: ui_core.machine.SpringState,
+    wheel: ui_core.motion.Motion,
     // 0 unseen, 1 shown.
-    alpha: ui_core.machine.SpringState,
+    alpha: ui_core.motion.Motion,
     leaving: bool,
-    // Seconds before a new cell starts to show.
-    wait: f32,
 }
 
 pub type Rolling {
@@ -39,6 +37,10 @@ pub type Rolling {
     stiffness: f32,
     damping: f32,
     moving: bool,
+    // The time shown, in seconds.
+    now: f64,
+    // Digits change without rolling.
+    still: bool,
 }
 
 // A token of a text: a digit of number `number` at `place` (units 0, tens 1, the first
@@ -254,31 +256,33 @@ fn whole_of(v: f32) -> i64 noalloc {
     }
 }
 
-fn spring_at(r: Rolling, v: f32) -> ui_core.machine.SpringState noalloc {
-    ui_core.machine.spring_new(v, r.stiffness, r.damping)
-}
-
+// A cell for `tok`, shown already or starting to show `wait` seconds from now.
 fn fresh(r: Rolling, tok: Token, shown: bool, wait: f32, way: i32) -> Cell {
     let face: f32 = float.from_int(tok.value)
-    // A digit that comes in rolls its last step into place.
-    let from = if shown || !tok.digit {
-        face
-    } else if way < 0 {
-        face + 1.0
-    } else {
-        face - 1.0
+    let mut wheel = ui_core.motion.at_rest(face, r.stiffness, r.damping)
+    let mut alpha = ui_core.motion.at_rest(1.0, r.stiffness, r.damping)
+    if !shown {
+        // A digit that comes in rolls its last step into place.
+        if tok.digit {
+            let from = if way < 0 {
+                face + 1.0
+            } else {
+                face - 1.0
+            }
+            ui_core.motion.set_off(
+                mut wheel,
+                ui_core.motion.Sample(value: from, velocity: 0.0f32),
+                face,
+                r.now,
+            )
+        }
+        ui_core.motion.set_off(
+            mut alpha,
+            ui_core.motion.Sample(value: 0.0f32, velocity: 0.0f32),
+            1.0,
+            r.now + float.widen(wait),
+        )
     }
-    let mut wheel = spring_at(r, from)
-    ui_core.machine.spring_retarget(mut wheel, face)
-    let mut alpha = spring_at(
-        r,
-        if shown {
-            1.0
-        } else {
-            0.0
-        },
-    )
-    ui_core.machine.spring_retarget(mut alpha, 1.0)
     Cell(
         id: tok.id,
         digit: tok.digit,
@@ -286,7 +290,6 @@ fn fresh(r: Rolling, tok: Token, shown: bool, wait: f32, way: i32) -> Cell {
         wheel: wheel,
         alpha: alpha,
         leaving: false,
-        wait: wait,
     )
 }
 
@@ -300,6 +303,8 @@ pub fn rolling_new(take text: String) -> Rolling {
         stiffness: rate * rate,
         damping: 2.0 * rate,
         moving: false,
+        now: 0.0f64,
+        still: false,
     )
     let (tokens, _, _) = split(text)
     let mut cells: List[Cell] = list.with_capacity(list.len(tokens))
@@ -316,11 +321,25 @@ pub fn set_duration(mut r: Rolling, seconds: f32) {
     let rate = 5.0f32 / std.float.max_f32(seconds, 0.05f32)
     r.stiffness = rate * rate
     r.damping = 2.0 * rate
+    let now = r.now
     for i in 0u64 .. list.len(r.cells) {
-        r.cells[i].wheel.stiffness = r.stiffness
-        r.cells[i].wheel.damping = r.damping
-        r.cells[i].alpha.stiffness = r.stiffness
-        r.cells[i].alpha.damping = r.damping
+        ui_core.motion.retune(mut r.cells[i].wheel, r.stiffness, r.damping, now)
+        ui_core.motion.retune(mut r.cells[i].alpha, r.stiffness, r.damping, now)
+    }
+}
+
+// Whether digits change without rolling. Those on their way are there at once.
+pub fn set_still(mut r: Rolling, still: bool) {
+    r.still = still
+    if still {
+        settle(mut r)
+    }
+}
+
+fn settle(mut r: Rolling) {
+    for i in 0u64 .. list.len(r.cells) {
+        ui_core.motion.land(mut r.cells[i].wheel)
+        ui_core.motion.land(mut r.cells[i].alpha)
     }
 }
 
@@ -334,6 +353,7 @@ pub fn set_text(mut r: Rolling, take text: String) -> bool {
     if text == r.text {
         return false
     }
+    let now = r.now
     let (tokens, wholes, fracs) = split(text)
     let (_, old_wholes, old_fracs) = split(r.text)
     let mut old: List[Option[Cell]] = list.with_capacity(list.len(r.cells))
@@ -372,7 +392,7 @@ pub fn set_text(mut r: Rolling, take text: String) -> bool {
                     if let Some(take gone) = replace(mut old[k], None) {
                         let mut g = take gone
                         g.leaving = true
-                        ui_core.machine.spring_retarget(mut g.alpha, 0.0)
+                        ui_core.motion.aim(mut g.alpha, 0.0, now)
                         list.push(mut cells, take g)
                         list.push(mut kept, false)
                     }
@@ -381,11 +401,11 @@ pub fn set_text(mut r: Rolling, take text: String) -> bool {
                 if let Some(take same) = replace(mut old[j], None) {
                     let mut c = take same
                     c.leaving = false
-                    ui_core.machine.spring_retarget(mut c.alpha, 1.0)
+                    ui_core.motion.aim(mut c.alpha, 1.0, now)
                     if tok.digit {
                         let to = roll_target(whole_of(c.wheel.target), int.widen(tok.value), way)
                         let goal: f32 = float.from_int(to)
-                        ui_core.machine.spring_retarget(mut c.wheel, goal)
+                        ui_core.motion.aim(mut c.wheel, goal, now)
                     }
                     list.push(mut cells, take c)
                     list.push(mut kept, true)
@@ -401,7 +421,7 @@ pub fn set_text(mut r: Rolling, take text: String) -> bool {
         if let Some(take gone) = replace(mut old[k], None) {
             let mut g = take gone
             g.leaving = true
-            ui_core.machine.spring_retarget(mut g.alpha, 0.0)
+            ui_core.motion.aim(mut g.alpha, 0.0, now)
             list.push(mut cells, take g)
             list.push(mut kept, false)
         }
@@ -433,51 +453,45 @@ pub fn set_text(mut r: Rolling, take text: String) -> bool {
                 }
                 rank = near - 1
             }
-            let steps: f32 = float.from_int(rank)
-            cells[i].wait = steps * CASCADE
+            let steps: f64 = float.from_int(rank)
+            let wait = steps * float.widen(CASCADE)
+            cells[i].alpha.since += wait
+            cells[i].alpha.ends += wait
         }
     }
     r.cells = take cells
     r.text = take text
     r.moving = true
+    if r.still {
+        settle(mut r)
+    }
     true
 }
 
-// Moves everything on by `dt` seconds. True while something is still moving.
-pub fn tick(mut r: Rolling, dt: f32) -> bool {
+fn unseen(c: Cell, now: f64) -> bool noalloc {
+    c.leaving && float.lt(ui_core.motion.value(c.alpha, now), 0.02f32)
+}
+
+// It is `now`, in seconds. True when something had been moving.
+pub fn tick(mut r: Rolling, now: f64) -> bool {
+    r.now = now
     if !r.moving {
         return false
     }
     let mut busy = false
-    let mut gone = false
-    for i in 0u64 .. list.len(r.cells) {
-        if float.gt(r.cells[i].wait, 0.0f32) {
-            r.cells[i].wait = r.cells[i].wait - dt
-            busy = true
-        } else {
-            if ui_core.machine.spring_step(mut r.cells[i].alpha, dt) {
+    let mut was = replace(mut r.cells, list.new())
+    let mut kept: List[Cell] = list.with_capacity(list.len(was))
+    for take c in take was {
+        if !unseen(c, now) {
+            if ui_core.motion.moving(c.wheel, now) || ui_core.motion.moving(c.alpha, now) {
                 busy = true
             }
-        }
-        if ui_core.machine.spring_step(mut r.cells[i].wheel, dt) {
-            busy = true
-        }
-        if r.cells[i].leaving && float.lt(r.cells[i].alpha.value, 0.02f32) {
-            gone = true
+            list.push(mut kept, take c)
         }
     }
-    if gone {
-        let mut was = replace(mut r.cells, list.new())
-        let mut kept: List[Cell] = list.with_capacity(list.len(was))
-        for take c in take was {
-            if !(c.leaving && float.lt(c.alpha.value, 0.02f32)) {
-                list.push(mut kept, take c)
-            }
-        }
-        r.cells = take kept
-    }
+    r.cells = take kept
     r.moving = busy
-    busy
+    true
 }
 
 fn face_of(position: i64) -> String {
@@ -499,7 +513,7 @@ pub fn shown_digit(r: Rolling, i: u64) -> Option[u32] {
     if i >= list.len(r.cells) || !r.cells[i].digit {
         return None
     }
-    let p = whole_of(r.cells[i].wheel.value)
+    let p = whole_of(ui_core.motion.value(r.cells[i].wheel, r.now))
     let d = if p >= 0 {
         p % 10
     } else {
@@ -551,10 +565,11 @@ pub fn rolling_view[Msg](
     let digit_w = float.ceil(size * 0.62)
     let mut kids: List[ui_core.vnode.Element[Msg]] = list.with_capacity(list.len(r.cells))
     for c in r.cells {
-        let alpha = std.float.clamp(c.alpha.value, 0.0f32, 1.0f32)
+        let alpha = std.float.clamp(ui_core.motion.value(c.alpha, r.now), 0.0f32, 1.0f32)
         if c.digit {
-            let base = float.floor(c.wheel.value)
-            let part = c.wheel.value - base
+            let turned = ui_core.motion.value(c.wheel, r.now)
+            let base = float.floor(turned)
+            let part = turned - base
             let at = whole_of(base)
             let mut faces: List[ui_core.vnode.Element[Msg]] = list.with_capacity(2)
             for step in 0i64 .. 2 {

@@ -104,6 +104,10 @@ pub fn main(
     let mut sess: ui_core.app.AppSession[
         workbench.app.WorkbenchMsg,
     ] = ui_core.app.session_new(1040.0, 640.0, ui_host_darwin.host.scale_factor(win))
+    ui_core.root.set_reduce_motion(
+        mut sess.root,
+        ui_host_darwin.host.system_settings(win).reduce_motion,
+    )
     // Ctrl+R runs the suite from anywhere in the Workbench focus scope.
     ui_core.root.bind_key(
         mut sess.root,
@@ -128,12 +132,10 @@ pub fn main(
     workbench.app.snapshot(sess.root, st, mut live)
 
     // Carried across iterations: whether the next pass must rebuild the view, whether the loop
-    // is in its animating (ticking) mode, when the previous pass started, and when the last
-    // frame was presented.
+    // is in its animating (ticking) mode, and when the last frame was presented.
     let mut dirty = true
     let mut animating = false
-    let mut prev_ns = host.mono_ns(clock)
-    let mut last_frame_ns = prev_ns
+    let mut last_frame_ns = host.mono_ns(clock)
     ui_host_darwin.host.set_frame_ticks(win, false)
 
     while !ui_host_darwin.host.should_close(win) {
@@ -168,20 +170,11 @@ pub fn main(
         ui_host_darwin.host.trace_dispatch(win)
         let now_ns = host.mono_ns(clock)
         let now_ns_f: f64 = float.from_int(now_ns)
-        workbench.app.set_clock(mut st, now_ns_f / 1000000000.0)
-        let dt_ns = if now_ns > prev_ns {
-            now_ns - prev_ns
-        } else {
-            0u64
-        }
-        prev_ns = now_ns
-        let dt_f: f32 = float.from_int(dt_ns)
-        // Springs and the progress bar advance by real time, capped so a long idle wait does
-        // not turn into one huge step.
-        let dt_s = std.float.min_f32(dt_f / 1000000000.0, 0.05f32)
-
-        let mut changed = dirty
+        let now = now_ns_f / 1000000000.0
+        workbench.app.set_clock(mut st, now)
+        let mut changed = workbench.app.tick(mut st) || dirty
         dirty = false
+        let springs_moved = ui_core.root.tick_animations(mut sess.root, now)
         if capture || hitch {
             let rows = if hitch {
                 ui_host_darwin.host.hitch_snapshot(win)
@@ -212,10 +205,6 @@ pub fn main(
         if route(mut win, mut sess, mut st, live, mut springs_active) {
             changed = true
         }
-        if animating && workbench.app.tick(mut st, dt_s) {
-            changed = true
-        }
-        let springs_moved = animating && ui_core.root.tick_animations(mut sess.root, dt_s)
 
         ui_host_darwin.host.trace_update(win)
         if changed || springs_moved {
@@ -263,10 +252,6 @@ pub fn main(
         if want != animating {
             animating = want
             ui_host_darwin.host.set_frame_ticks(win, animating)
-            // Time spent asleep is not animation time.
-            if animating {
-                prev_ns = host.mono_ns(clock)
-            }
         }
         if animating {
             dirty = dirty || sess.meter.visible || st.page == workbench.nav.PAGE_METRICS

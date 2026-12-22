@@ -341,9 +341,15 @@ export async function mountHirselApp({
   });
   ro.observe(canvas);
 
+  const calm = window.matchMedia('(prefers-reduced-motion: reduce)');
+  const reportMotion = () => pushEvent({ tag: 'EvReduceMotion', value: calm.matches });
+  calm.addEventListener('change', reportMotion);
+  reportMotion();
+
   window.addEventListener('beforeunload', () => {
     if (rafId) cancelAnimationFrame(rafId);
     ro.disconnect();
+    calm.removeEventListener('change', reportMotion);
     if (!machine.retired) machine.close();
   });
 

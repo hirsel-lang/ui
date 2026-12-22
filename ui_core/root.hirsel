@@ -165,7 +165,7 @@ pub const MOD_META: u32 = 8
 
 pub type SpringTrack {
     key: u64,
-    spring: machine.SpringState,
+    at: motion.Motion,
 }
 
 pub type Hitbox {
@@ -221,6 +221,10 @@ pub type RenderRoot[Msg] {
     images: image.ImageStore,
     a11y: a11y.A11yTree,
     springs: List[SpringTrack],
+    // The time the next frame shows, in seconds: what every curve is read and set off at.
+    now: f64,
+    // The person asked for less movement: what would travel is at its place at once.
+    reduce_motion: bool,
     scene: scene.Scene,
     transition: Option[Transition],
     // Drawn under the whole view when set (`set_card_field`).
@@ -356,6 +360,8 @@ pub fn root_new[Msg](width: f32, height: f32, scale_factor: f32) -> RenderRoot[M
         images: image.store_new(),
         a11y: a11y.tree_new(),
         springs: take springs,
+        now: 0.0f64,
+        reduce_motion: false,
         scene: scene.scene_new(geom.rect(0.0, 0.0, width, height)),
         transition: None,
         card_field: None,
@@ -411,8 +417,8 @@ pub fn root_new[Msg](width: f32, height: f32, scale_factor: f32) -> RenderRoot[M
     )
 }
 
-// Declarative spring animation tracker keyed by node/property key.
-// Emits SigRequestAnimFrame whenever a spring is actively converging toward `target`.
+// Where the spring under `key` is at the root's time, on its way to `target`; the first call
+// sets it off from `initial`. Asks for another frame while it moves.
 pub fn animate_spring[Msg](
     mut rr: RenderRoot[Msg],
     key: u64,
@@ -421,57 +427,64 @@ pub fn animate_spring[Msg](
     stiffness: f32,
     damping: f32,
 ) -> f32 {
-    let n = list.len(rr.springs)
-    for i in 0 .. n {
+    let now = rr.now
+    let mut at = list.len(rr.springs)
+    for i in 0 .. list.len(rr.springs) {
         if rr.springs[i].key == key {
-            let mut sp = rr.springs[i].spring
-            if float.to_bits32(sp.target) != float.to_bits32(target) {
-                machine.spring_retarget(mut sp, target)
-            }
-            rr.springs[i].spring = sp
-            if !machine.spring_settled(sp) {
-                list.push(mut rr.signals, SigRequestAnimFrame)
-            }
-            return sp.value
+            at = i
+            break
         }
     }
-    let mut sp = machine.spring_new(initial, stiffness, damping)
-    if float.to_bits32(initial) != float.to_bits32(target) {
-        machine.spring_retarget(mut sp, target)
+    if at == list.len(rr.springs) {
+        list.push(
+            mut rr.springs,
+            SpringTrack(key: key, at: motion.at_rest(initial, stiffness, damping)),
+        )
+    }
+    motion.aim(mut rr.springs[at].at, target, now)
+    if rr.reduce_motion {
+        motion.land(mut rr.springs[at].at)
+    }
+    if motion.moving(rr.springs[at].at, now) {
         list.push(mut rr.signals, SigRequestAnimFrame)
     }
-    let val = sp.value
-    list.push(mut rr.springs, SpringTrack(key: key, spring: sp))
-    val
+    motion.value(rr.springs[at].at, now)
 }
 
-// Advances all active springs by `dt_s` seconds (deterministic under `provide.clock`).
-// Returns true if any spring moved and schedules another frame while active.
-pub fn tick_animations[Msg](mut rr: RenderRoot[Msg], dt_s: f32) -> bool {
-    let mut any_active = false
-    let mut any_moved = false
-    let n = list.len(rr.springs)
-    for i in 0 .. n {
-        let mut sp = rr.springs[i].spring
-        if !machine.spring_settled(sp) {
-            let prev = sp.value
-            let still = machine.spring_step(mut sp, dt_s)
-            rr.springs[i].spring = sp
-            if float.to_bits32(prev) != float.to_bits32(sp.value) {
-                any_moved = true
-            }
-            if still {
-                any_active = true
-            }
+// The next frame shows at `now`, in seconds. Call it before handing the root what has
+// happened by then. True when a spring moved since the last time, and the view must be built
+// again; asks for another frame while one still does.
+pub fn tick_animations[Msg](mut rr: RenderRoot[Msg], now: f64) -> bool {
+    let mut moved = false
+    let mut moving = false
+    for track in rr.springs {
+        if motion.moving(track.at, rr.now) {
+            moved = true
+        }
+        if motion.moving(track.at, now) {
+            moving = true
         }
     }
-    if any_active {
+    rr.now = now
+    if moving {
         list.push(mut rr.signals, SigRequestAnimFrame)
     }
-    if any_moved {
+    if moved {
         rr.needs_redraw = true
     }
-    any_moved
+    moved
+}
+
+// Whether the person asked for less movement (`desktop.Settings.reduce_motion`). What is on
+// its way when it is turned on is at its place from then on.
+pub fn set_reduce_motion[Msg](mut rr: RenderRoot[Msg], on: bool) {
+    if replace(mut rr.reduce_motion, on) == on || !on {
+        return
+    }
+    for i in 0 .. list.len(rr.springs) {
+        motion.land(mut rr.springs[i].at)
+    }
+    rr.needs_redraw = true
 }
 
 // Brings the accessibility tree up to date with the view. False when it already was.

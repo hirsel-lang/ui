@@ -8,11 +8,12 @@
 // the fit. The buttons and keys (+, -, 0 for the fit, 1 for actual size, arrows to pan) ease
 // to where they are going; wheel, pinch and drag follow the hand at once.
 //
-// The app keeps a `Zoom`, tells it the stage's size (`measure`), hands it the stage's drag
-// (`dragged`, `drag_ended`), wheel (`wheel`) and keys (`key_pressed`), steps it each frame
-// while `animating` (`tick`), and shows it with `zoom_view`.
+// The app keeps a `Zoom`, gives it the time (`tick`) before it hands over what has happened by
+// then, tells it the stage's size (`measure`), hands it the stage's drag (`dragged`,
+// `drag_ended`), wheel (`wheel`) and keys (`key_pressed`), keeps frames coming while
+// `animating`, and shows it with `zoom_view`.
 //
-// The zoom-about-a-point and clamp rules, the stage's limits and the eased spring are ported
+// The zoom-about-a-point and clamp rules and the stage's limits are ported
 // from anomalyco/rune (MIT, Copyright (c) 2026 Anomaly): crates/rune-kit/src/image_zoom/
 // math.rs, stage.rs, gesture.rs and glide.rs.
 
@@ -30,8 +31,10 @@ const DOUBLE_CLICK_S: f64 = 0.4
 
 const DOUBLE_CLICK_PX: f32 = 5.0
 
-// Seconds an eased zoom takes.
-const GLIDE_S: f32 = 0.3
+// The spring an eased zoom is on: critically damped, there in about 0.3 seconds.
+const GLIDE_K: f32 = 438.65
+
+const GLIDE_C: f32 = 41.88
 
 // How fast a thrown pan loses speed, per second, and the speed it stops at.
 const FLING_FRICTION: f32 = 5.0
@@ -48,39 +51,14 @@ pub type ZoomAt {
     y: f32,
 }
 
-// A value easing to a target, critically damped.
-type Spring {
-    value: f32,
-    target: f32,
-    velocity: f32,
+fn at_rest(v: f32) -> ui_core.motion.Motion noalloc {
+    ui_core.motion.at_rest(v, GLIDE_K, GLIDE_C)
 }
 
-fn spring_at(v: f32) -> Spring noalloc {
-    Spring(value: v, target: v, velocity: 0.0f32)
-}
-
-fn spring_resting(s: Spring) -> bool noalloc {
-    float.lt(float.abs(s.value - s.target), 0.005f32) && float.lt(float.abs(s.velocity), 0.02f32)
-}
-
-fn spring_step(mut s: Spring, dt: f32) noalloc {
-    let x0 = s.value - s.target
-    let v0 = s.velocity
-    let t = std.float.clamp(dt, 0.0f32, 0.1f32)
-    if !float.gt(t, 0.0f32) {
-        return
-    }
-    let w = 6.2831855 / GLIDE_S
-    let e = std.float.exp_f32(-w * t)
-    let d = e * (1.0f32 + w * t) * x0 + e * t * v0
-    let velocity = -e * w * w * t * x0 + e * (1.0f32 - w * t) * v0
-    if float.lt(float.abs(d), 0.005f32) && float.lt(float.abs(velocity), 0.02f32) {
-        s.value = s.target
-        s.velocity = 0.0
-        return
-    }
-    s.value = s.target + d
-    s.velocity = velocity
+// A pan let go while moving.
+type Throw {
+    x: ui_core.motion.Coast,
+    y: ui_core.motion.Coast,
 }
 
 pub type ZoomGesture: key =
@@ -96,11 +74,16 @@ pub type Zoom {
     stage_h: f32,
     // Points per image pixel at zoom 1.
     fit: f32,
-    // Where the view is going, and the springs that show it getting there.
+    // The time as last told, and whether the view goes straight to where it is sent.
+    now: f64,
+    still: bool,
+    // Where the view is going, and the springs that show it getting there. A thrown pan takes
+    // both with it.
     goal: ZoomAt,
-    scale: Spring,
-    x: Spring,
-    y: Spring,
+    scale: ui_core.motion.Motion,
+    x: ui_core.motion.Motion,
+    y: ui_core.motion.Motion,
+    thrown: Option[Throw],
     gesture: ZoomGesture,
     // The pan at the press, which a cancelled drag goes back to, and how far the press has travelled.
     press_x: f32,
@@ -111,11 +94,10 @@ pub type Zoom {
     last_press_s: f64,
     last_press_at_x: f32,
     last_press_at_y: f32,
-    // The pan's speed in points per second, measured while dragging and spent after release.
+    // The pan's speed in points per second, measured while dragging.
     vel_x: f32,
     vel_y: f32,
     last_move_s: f64,
-    flinging: bool,
 }
 
 pub fn zoom_new(natural_w: f32, natural_h: f32) -> Zoom noalloc {
@@ -125,10 +107,13 @@ pub fn zoom_new(natural_w: f32, natural_h: f32) -> Zoom noalloc {
         stage_w: 0.0f32,
         stage_h: 0.0f32,
         fit: 1.0f32,
+        now: 0.0f64,
+        still: false,
         goal: ZoomAt(scale: 1.0f32, x: 0.0f32, y: 0.0f32),
-        scale: spring_at(1.0),
-        x: spring_at(0.0),
-        y: spring_at(0.0),
+        scale: at_rest(1.0),
+        x: at_rest(0.0),
+        y: at_rest(0.0),
+        thrown: None,
         gesture: ZoomIdle,
         press_x: 0.0f32,
         press_y: 0.0f32,
@@ -140,7 +125,6 @@ pub fn zoom_new(natural_w: f32, natural_h: f32) -> Zoom noalloc {
         vel_x: 0.0f32,
         vel_y: 0.0f32,
         last_move_s: 0.0f64,
-        flinging: false,
     )
 }
 
@@ -217,14 +201,19 @@ fn scaled_about(z: Zoom, from: ZoomAt, scale: f32, ax: f32, ay: f32) -> ZoomAt n
 
 // What is on screen now.
 pub fn shown(z: Zoom) -> ZoomAt noalloc {
-    ZoomAt(scale: z.scale.value, x: z.x.value, y: z.y.value)
+    ZoomAt(
+        scale: ui_core.motion.value(z.scale, z.now),
+        x: ui_core.motion.value(z.x, z.now),
+        y: ui_core.motion.value(z.y, z.now),
+    )
 }
 
 // The image's box in the stage, as it shows now.
 pub fn image_rect(z: Zoom) -> ui_core.geom.Rect noalloc {
-    let w = z.natural_w * z.fit * z.scale.value
-    let h = z.natural_h * z.fit * z.scale.value
-    ui_core.geom.rect((z.stage_w - w) / 2.0 + z.x.value, (z.stage_h - h) / 2.0 + z.y.value, w, h)
+    let at = shown(z)
+    let w = z.natural_w * z.fit * at.scale
+    let h = z.natural_h * z.fit * at.scale
+    ui_core.geom.rect((z.stage_w - w) / 2.0 + at.x, (z.stage_h - h) / 2.0 + at.y, w, h)
 }
 
 // The image's size on screen as a percentage of its own pixels.
@@ -244,27 +233,34 @@ pub fn is_panning(z: Zoom) -> bool noalloc {
     z.gesture == ZoomPressed(moved: true)
 }
 
-// The view is still moving: an eased zoom or a thrown pan. The app keeps frames coming and
-// calls `tick`.
+// The view is still moving: an eased zoom or a thrown pan. The app keeps frames coming.
 pub fn animating(z: Zoom) -> bool noalloc {
-    z.flinging || !(spring_resting(z.scale) && spring_resting(z.x) && spring_resting(z.y))
+    option.is_some(z.thrown)
+        || ui_core.motion.moving(z.scale, z.now)
+        || ui_core.motion.moving(z.x, z.now)
+        || ui_core.motion.moving(z.y, z.now)
 }
 
 // Goes to `at` at once.
 fn snap(mut z: Zoom, at: ZoomAt) noalloc {
     z.goal = at
-    z.scale = spring_at(at.scale)
-    z.x = spring_at(at.x)
-    z.y = spring_at(at.y)
+    z.scale = at_rest(at.scale)
+    z.x = at_rest(at.x)
+    z.y = at_rest(at.y)
 }
 
 // Eases to `at`, keeping the speed an ease already under way has.
 fn glide(mut z: Zoom, at: ZoomAt) noalloc {
+    z.thrown = None
+    if z.still {
+        snap(mut z, at);
+        return
+    }
     z.goal = at
-    z.scale.target = at.scale
-    z.x.target = at.x
-    z.y.target = at.y
-    z.flinging = false
+    let now = z.now
+    ui_core.motion.aim(mut z.scale, at.scale, now)
+    ui_core.motion.aim(mut z.x, at.x, now)
+    ui_core.motion.aim(mut z.y, at.y, now)
 }
 
 // The stage is `stage_w` by `stage_h` points. Refits the image and keeps the view inside its
@@ -338,7 +334,7 @@ pub fn wheel(mut z: Zoom, x: f32, y: f32, dx: f32, dy: f32, mods: u32) -> bool n
             x - z.stage_w / 2.0,
             y - z.stage_h / 2.0,
         )
-        z.flinging = false
+        z.thrown = None
         snap(mut z, next)
     } else {
         if !is_zoomed(z) {
@@ -347,7 +343,7 @@ pub fn wheel(mut z: Zoom, x: f32, y: f32, dx: f32, dy: f32, mods: u32) -> bool n
         if std.float.is_nan_f32(dx) || std.float.is_nan_f32(dy) {
             return false
         }
-        z.flinging = false
+        z.thrown = None
         let to = clamped(z, ZoomAt(scale: z.goal.scale, x: z.goal.x + dx, y: z.goal.y + dy))
         snap(mut z, to)
     }
@@ -375,13 +371,14 @@ pub fn wheel_wanted(z: Zoom, dx: f32, dy: f32, mods: u32) -> bool noalloc {
 }
 
 // One step of the stage's drag: the press (the first step after `drag_ended`) at (`x`, `y`)
-// of the stage, or the pointer's travel (`dx`, `dy`) since the last step. `now` is the clock
-// in seconds. Returns true when the view changed.
-pub fn dragged(mut z: Zoom, x: f32, y: f32, dx: f32, dy: f32, now: f64) -> bool noalloc {
+// of the stage, or the pointer's travel (`dx`, `dy`) since the last step. Returns true when
+// the view changed.
+pub fn dragged(mut z: Zoom, x: f32, y: f32, dx: f32, dy: f32) -> bool noalloc {
+    let now = z.now
     match z.gesture {
         ZoomIdle => {
             z.gesture = ZoomPressed(moved: false)
-            z.flinging = false
+            z.thrown = None
             z.press_x = z.goal.x
             z.press_y = z.goal.y
             z.travel_x = 0.0
@@ -450,9 +447,15 @@ pub fn dragged(mut z: Zoom, x: f32, y: f32, dx: f32, dy: f32, now: f64) -> bool 
     }
 }
 
-// The drag ended at `now`. A pan let go while moving carries on (`tick`); a cancelled one
-// goes back to where it started. Returns true when the view changed or will move.
-pub fn drag_ended(mut z: Zoom, cancelled: bool, now: f64) -> bool noalloc {
+// One axis of a pan thrown at `speed` in all: both axes stop when the pan does.
+fn throw_axis(from: f32, along: f32, speed: f32, now: f64) -> ui_core.motion.Coast noalloc {
+    let stop = FLING_STOP * float.abs(along) / speed
+    ui_core.motion.coast(from, along, FLING_FRICTION, stop, now)
+}
+
+// The drag ended. A pan let go while moving carries on; a cancelled one goes back to where it
+// started. Returns true when the view changed or will move.
+pub fn drag_ended(mut z: Zoom, cancelled: bool) -> bool noalloc {
     let was = z.gesture
     z.gesture = ZoomIdle
     match was {
@@ -466,9 +469,14 @@ pub fn drag_ended(mut z: Zoom, cancelled: bool, now: f64) -> bool noalloc {
                 return true
             }
             // A pointer that rested before the release throws nothing.
-            let fresh = float.lt(now - z.last_move_s, 0.1f64)
-            if fresh && float.gt(std.float.hypot_f32(z.vel_x, z.vel_y), FLING_STOP * 4.0) {
-                z.flinging = true
+            let fresh = float.lt(z.now - z.last_move_s, 0.1f64)
+            let speed = std.float.hypot_f32(z.vel_x, z.vel_y)
+            if fresh && !z.still && float.gt(speed, FLING_STOP * 4.0) {
+                z
+                    .thrown = Some(Throw(
+                    x: throw_axis(z.goal.x, z.vel_x, speed, z.now),
+                    y: throw_axis(z.goal.y, z.vel_y, speed, z.now),
+                ))
             }
             true
         },
@@ -522,36 +530,35 @@ pub fn key_pressed(mut z: Zoom, codepoint: u32, key_code: u32, mods: u32) -> boo
     true
 }
 
-// Steps the eased zoom and a thrown pan by `dt_s` seconds. Returns true while either moves.
-pub fn tick(mut z: Zoom, dt_s: f32) -> bool noalloc {
-    if z.flinging {
-        let dt = std.float.clamp(dt_s, 0.0f32, 0.1f32)
-        let want_x = z.goal.x + z.vel_x * dt
-        let want_y = z.goal.y + z.vel_y * dt
-        let next = clamped(z, ZoomAt(scale: z.goal.scale, x: want_x, y: want_y))
-        // An axis that ran into its limit stops there.
-        if float.gt(float.abs(next.x - want_x), 0.0001f32) {
-            z.vel_x = 0.0
+// It is `now`, in seconds. Returns true when the view had been moving.
+pub fn tick(mut z: Zoom, now: f64) -> bool noalloc {
+    let moved = animating(z)
+    z.now = now
+    if let Some(t) = z.thrown {
+        let want = ZoomAt(
+            scale: z.goal.scale,
+            x: ui_core.motion.coast_at(t.x, now),
+            y: ui_core.motion.coast_at(t.y, now),
+        )
+        let at = clamped(z, want)
+        // It is over when each axis has run out or come to its limit.
+        let x_on = ui_core.motion.coasting(t.x, now) && float.eq(at.x, want.x)
+        let y_on = ui_core.motion.coasting(t.y, now) && float.eq(at.y, want.y)
+        snap(mut z, at)
+        if !x_on && !y_on {
+            z.thrown = None
         }
-        if float.gt(float.abs(next.y - want_y), 0.0001f32) {
-            z.vel_y = 0.0
-        }
-        snap(mut z, next)
-        let slow = std.float.exp_f32(-FLING_FRICTION * dt)
-        z.vel_x *= slow
-        z.vel_y *= slow
-        if float.lt(std.float.hypot_f32(z.vel_x, z.vel_y), FLING_STOP) {
-            z.flinging = false
-        }
-        return true
     }
-    if spring_resting(z.scale) && spring_resting(z.x) && spring_resting(z.y) {
-        return false
+    moved
+}
+
+// Whether the view goes straight to where it is sent. One on its way is there at once.
+pub fn set_still(mut z: Zoom, still: bool) noalloc {
+    if replace(mut z.still, still) != still && still {
+        z.thrown = None
+        let to = z.goal
+        snap(mut z, to)
     }
-    spring_step(mut z.scale, dt_s)
-    spring_step(mut z.x, dt_s)
-    spring_step(mut z.y, dt_s)
-    true
 }
 
 // Key of the node that takes keyboard focus for the stage with `key`: compare it with
