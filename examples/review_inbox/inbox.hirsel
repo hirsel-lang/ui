@@ -1,0 +1,696 @@
+// A review inbox that other people change while it is read: a long list of reviews in
+// sections, and the open review with its lines, a reply and an approval.
+//
+// Nothing is kept for a review but what happened to it. The rest is worked out from its number
+// and revision, so a list of 100,000 costs what is on screen.
+
+pub const ROW_ESTIMATE: f32 = 92.0
+
+const SECTION: u64 = 50
+
+// Names of rows that are not reviews: a section's header, and the space under the last review
+// that keeps it clear of the toolbar.
+const HEAD: u64 = 0x10000000000
+
+const FOOT: u64 = 0x20000000000
+
+const LIST_W: f32 = 440.0
+
+const COMPACT_W: f32 = 700.0
+
+const TOP_H: f32 = 44.0
+
+const HEAD_H: f32 = 28.0
+
+const FOOT_H: f32 = 64.0
+
+const REPLY_H: f32 = 96.0
+
+// Updates that may wait for the next frame before the service has to hold the rest.
+const WAITING: u64 = 256
+
+pub type Fonts: codec {
+    regular: u32,
+    bold: u32,
+    mono: u32,
+}
+
+// What other people do.
+pub type Update: key =
+    Arrived(id: u64)
+    | Revised(id: u64, revision: u64)
+    // Someone answered: the review goes to the top.
+    | Answered(id: u64)
+    | Withdrawn(id: u64)
+
+pub type Msg: key =
+    OpenReview(id: u64)
+    | CloseReview
+    | Approve(id: u64, revision: u64)
+    | SendReply(id: u64)
+    | ShowNewest
+
+// What the user did that others get to see. Each happens once.
+pub type Effect: key = Approved(id: u64, revision: u64) | Replied(id: u64, text: String)
+
+type Facts {
+    revision: u64,
+    // The revision the user approved.
+    approved: Option[u64],
+}
+
+type Draft {
+    text: String,
+    // The last change of the field that `text` contains.
+    seen: Option[u64],
+}
+
+pub type State {
+    rows: ui_widgets.vrows.Rows,
+    // What each row shows: a review's number, or a name from HEAD or FOOT.
+    names: List[u64],
+    changed: Map[u64, Facts],
+    drafts: Map[u64, Draft],
+    open: Option[u64],
+    bar: ui_widgets.scrollbar.Bar,
+    feed: ui_core.feed.Feed[Update],
+    effects: List[Effect],
+    fonts: Fonts,
+}
+
+pub fn init(count: u64, fonts: Fonts) -> State {
+    let mut names: List[u64] = list.with_capacity(count + count / SECTION + 2)
+    let mut headers: List[u64] = list.new()
+    for i in 0 .. count {
+        if i % SECTION == 0 {
+            list.push(mut headers, list.len(names))
+            list.push(mut names, HEAD + i / SECTION)
+        }
+        list.push(mut names, i + 1)
+    }
+    list.push(mut names, FOOT)
+    let mut rows = ui_widgets.vrows.rows_new(list.len(names), ROW_ESTIMATE, 8)
+    for i in headers {
+        ui_widgets.vrows.estimate_height(mut rows, i, HEAD_H)
+    }
+    ui_widgets.vrows.set_headers(mut rows, headers)
+    State(
+        rows: take rows,
+        names: take names,
+        changed: map.new(),
+        drafts: map.new(),
+        open: None,
+        bar: ui_widgets.scrollbar.bar_new(true, 0.0),
+        feed: ui_core.feed.feed_new(WAITING, 1),
+        effects: list.new(),
+        fonts: fonts,
+    )
+}
+
+// ============================================================================
+// What a review says
+// ============================================================================
+
+fn word(n: u64) -> String {
+    match n % 16 {
+        0 => "scroll",
+        1 => "anchor",
+        2 => "cache",
+        3 => "retry",
+        4 => "the parser",
+        5 => "a timeout",
+        6 => "layout",
+        7 => "the queue",
+        8 => "keeps",
+        9 => "drops",
+        10 => "before",
+        11 => "after",
+        12 => "every",
+        13 => "stale",
+        14 => "request",
+        _ => "window",
+    }
+}
+
+fn mix(a: u64, b: u64) -> u64 noalloc {
+    let x = int.wrapping_mul(a + 1, 0x9E3779B97F4A7C15u64)
+        ^ int.wrapping_mul(b + 1, 0xC2B2AE3D27D4EB4Fu64)
+    int.wrapping_mul(x ^ (x >> 29), 0x94D049BB133111EBu64) >> 24
+}
+
+fn title_of(id: u64) -> String {
+    "#\(id) \(word(mix(id, 1))) \(word(mix(id, 2))) \(word(mix(id, 3)))"
+}
+
+fn person(id: u64) -> String {
+    match mix(id, 9) % 5 {
+        0 => "Ada",
+        1 => "Grace",
+        2 => "Edsger",
+        3 => "Barbara",
+        _ => "Tony",
+    }
+}
+
+fn summary_words(id: u64, revision: u64) -> u64 noalloc {
+    5 + mix(id, 100 + revision) % 40
+}
+
+// The words of the summary; the ones that match the search stand on a highlight.
+fn summary(st: State, id: u64, revision: u64) -> List[ui_core.vnode.RichSpan] {
+    let mut out: List[ui_core.vnode.RichSpan] = list.new()
+    let mut run: String = ""
+    for i in 0 .. summary_words(id, revision) {
+        let w = word(mix(id * 64 + i, revision))
+        if w == "cache" {
+            list.push(
+                mut out,
+                ui_core.vnode.span(replace(mut run, ""), st.fonts.regular, 13.0, muted(), false),
+            )
+            list.push(
+                mut out,
+                ui_core.vnode.span_on(
+                    take w,
+                    st.fonts.regular,
+                    13.0,
+                    ink(),
+                    ui_core.geom.hex(0x6B5A1E),
+                ),
+            )
+        } else {
+            string.push(mut run, w)
+        }
+        string.push(mut run, " ")
+    }
+    list.push(mut out, ui_core.vnode.span(take run, st.fonts.regular, 13.0, muted(), false))
+    out
+}
+
+fn code_line(id: u64, revision: u64, i: u64) -> String {
+    "\(i + 1)  let \(word(mix(id, i) % 4)) = \(word(mix(revision, i) % 4))(\(mix(id * 7 + i, revision) % 1000))"
+}
+
+fn facts(st: State, id: u64) -> Facts {
+    match map.get(st.changed, id) {
+        Some(f) => f,
+        None => Facts(revision: 1, approved: None),
+    }
+}
+
+// ============================================================================
+// Changes
+// ============================================================================
+
+fn place(st: State, name: u64) -> Option[u64] noalloc {
+    for i in 0 .. list.len(st.names) {
+        if st.names[i] == name {
+            return Some(i)
+        }
+    }
+    None
+}
+
+// Below the first header.
+const NEWEST: u64 = 1
+
+pub fn apply(mut st: State, u: Update) {
+    match u {
+        Arrived(id) => {
+            if option.is_none(place(st, id)) {
+                list.insert(mut st.names, NEWEST, id)
+                ui_widgets.vrows.insert_rows(mut st.rows, NEWEST, 1)
+            }
+        },
+        Revised(id, revision) => {
+            let was = facts(st, id)
+            if revision > was.revision {
+                map.put(mut st.changed, id, Facts(revision: revision, approved: was.approved))
+                if let Some(i) = place(st, id) {
+                    ui_widgets.vrows.expect_height(mut st.rows, i, ROW_ESTIMATE)
+                }
+            }
+        },
+        Answered(id) => {
+            if let Some(i) = place(st, id) {
+                let was = clone(st.names)
+                let _ = list.remove(mut st.names, i)
+                list.insert(mut st.names, NEWEST, id)
+                ui_widgets.vrows.set_rows(mut st.rows, was, st.names, HoldView)
+            }
+        },
+        Withdrawn(id) => {
+            if let Some(i) = place(st, id) {
+                let _ = list.remove(mut st.names, i)
+                ui_widgets.vrows.remove_rows(mut st.rows, i, 1)
+            }
+            if st.open == Some(id) {
+                st.open = None
+            }
+        },
+    }
+}
+
+pub fn update(mut st: State, msg: Msg) {
+    match msg {
+        OpenReview(id) => {
+            st.open = Some(id)
+        },
+        CloseReview => {
+            st.open = None
+        },
+        // The control has checked the revision it showed. The state may have moved on since.
+        Approve(id, revision) => {
+            let f = facts(st, id)
+            if f.revision == revision
+                && f.approved != Some(revision)
+                && option.is_some(place(st, id)) {
+                map.put(mut st.changed, id, Facts(revision: revision, approved: Some(revision)))
+                list.push(mut st.effects, Approved(id: id, revision: revision))
+            }
+        },
+        SendReply(id) => {
+            let (reply, seen) = draft(st, id)
+            if reply != "" {
+                list.push(mut st.effects, Replied(id: id, text: take reply))
+                map.put(mut st.drafts, id, Draft(text: "", seen: seen))
+            }
+        },
+        ShowNewest => ui_widgets.vrows.scroll_to_row(mut st.rows, 0, AlignRowStart),
+    }
+}
+
+// The reply field now holds `text`.
+pub fn typed(mut st: State, take text: String, revision: u64) {
+    if let Some(id) = st.open {
+        map.put(mut st.drafts, id, Draft(text: take text, seen: Some(revision)))
+    }
+}
+
+// The reply being written to review `id`, and the last change of the field that it contains.
+pub fn draft(st: State, id: u64) -> (String, Option[u64]) {
+    match map.get(st.drafts, id) {
+        Some(d) => (string.from(d.text), d.seen),
+        None => ("", None),
+    }
+}
+
+fn bar_at(st: State) -> ui_widgets.scrollbar.ScrollPos noalloc {
+    ui_widgets.scrollbar.scroll_pos(
+        st.rows.viewport,
+        ui_widgets.vrows.total_height(st.rows),
+        ui_widgets.vrows.scroll_y(st.rows),
+    )
+}
+
+// The pointer holds the scroll bar `along` pixels down its track.
+pub fn drag_bar(mut st: State, along: f32, jump: bool, now: f64) {
+    let at = bar_at(st)
+    if let Some(y) = ui_widgets.scrollbar.dragged(mut st.bar, at, at.viewport, along, jump, now) {
+        ui_widgets.vrows.scrolled_to(mut st.rows, y)
+    }
+}
+
+// Reads the last layout and scroll. True when the view must be built again.
+pub fn sync(mut st: State, mut rr: ui_core.root.RenderRoot[Msg], now: f64) -> bool {
+    let mut changed = ui_widgets.vrows.sync(mut st.rows, rr, list_key())
+    let at = bar_at(st)
+    let bar = ui_widgets.scrollbar.sync(mut st.bar, mut rr, bar_key(), at, now)
+    if let Some(y) = bar.scroll_to {
+        ui_widgets.vrows.scrolled_to(mut st.rows, y)
+        changed = true
+    }
+    changed || bar.changed
+}
+
+// Something in the app changes with nothing else happening.
+pub fn moving(st: State, now: f64) -> bool noalloc {
+    ui_widgets.scrollbar.animating(st.bar, now)
+}
+
+// ============================================================================
+// The view
+// ============================================================================
+
+pub fn list_key() -> u64 noalloc {
+    ui_core.vnode.key_str("inbox_list")
+}
+
+pub fn bar_key() -> u64 noalloc {
+    ui_core.vnode.key_str("inbox_bar")
+}
+
+pub fn reply_key() -> u64 noalloc {
+    ui_core.vnode.key_str("inbox_reply")
+}
+
+pub fn send_key() -> u64 noalloc {
+    ui_core.vnode.key_str("inbox_send")
+}
+
+pub fn newest_key() -> u64 noalloc {
+    ui_core.vnode.key_str("inbox_newest")
+}
+
+pub fn open_key(id: u64) -> u64 noalloc {
+    ui_core.vnode.key_indexed("inbox_open", id)
+}
+
+pub fn approve_key(id: u64) -> u64 noalloc {
+    ui_core.vnode.key_indexed("inbox_approve", id)
+}
+
+pub fn background() -> ui_core.geom.Color noalloc {
+    ui_core.geom.hex(0x15171E)
+}
+
+fn raised() -> ui_core.geom.Color noalloc {
+    ui_core.geom.hex(0x20232D)
+}
+
+fn line() -> ui_core.geom.Color noalloc {
+    ui_core.geom.hex(0x2E3240)
+}
+
+fn ink() -> ui_core.geom.Color noalloc {
+    ui_core.geom.hex(0xE4E6EE)
+}
+
+fn muted() -> ui_core.geom.Color noalloc {
+    ui_core.geom.hex(0xA0A6B8)
+}
+
+fn accent() -> ui_core.geom.Color noalloc {
+    ui_core.geom.hex(0x3E63DD)
+}
+
+fn text(
+    take s: String,
+    font: u32,
+    size: f32,
+    color: ui_core.geom.Color,
+) -> ui_core.vnode.Element[Msg] {
+    ui_core.vnode.text_v(take s, [FontId(font), FontSize(size), TextColor(color)])
+}
+
+fn button(
+    key: u64,
+    take label: String,
+    font: u32,
+    revision: u64,
+    take msg: Option[Msg],
+) -> ui_core.vnode.Element[Msg] {
+    let on = option.is_some(msg)
+    ui_core.vnode.pressable(
+        key,
+        [
+            PadXY(x: 10.0, y: 4.0),
+            Radius(6.0),
+            Bg(
+                if on {
+                    accent()
+                } else {
+                    line()
+                },
+            ),
+            SemRevision(revision),
+        ],
+        [Bg(ui_core.geom.hex(0x5472E4))],
+        [Bg(ui_core.geom.hex(0x3451B2))],
+        take msg,
+        [text(take label, font, 12.0, ink())],
+    )
+}
+
+fn approval(key: u64, st: State, id: u64) -> ui_core.vnode.Element[Msg] {
+    let f = facts(st, id)
+    if f.approved == Some(f.revision) {
+        button(key, "Approved", st.fonts.regular, f.revision, None)
+    } else {
+        button(
+            key,
+            "Approve",
+            st.fonts.regular,
+            f.revision,
+            Some(Approve(id: id, revision: f.revision)),
+        )
+    }
+}
+
+fn header(st: State, name: u64) -> ui_core.vnode.Element[Msg] {
+    ui_core.vnode.row(
+        [H(HEAD_H), PadXY(x: 16.0, y: 0.0), AlignItems(AlignCenter), Bg(raised())],
+        [text("Section \(name - HEAD + 1)", st.fonts.bold, 12.0, muted())],
+    )
+}
+
+fn review_row(st: State, id: u64) -> ui_core.vnode.Element[Msg] {
+    let f = facts(st, id)
+    let open = st.open == Some(id)
+    let top: ui_core.vnode.Element[Msg] = text(title_of(id), st.fonts.bold, 14.0, ink())
+    let foot: ui_core.vnode.Element[
+        Msg,
+    ] = ui_core.vnode.row(
+        [AlignItems(AlignCenter), JustifyContent(JustifyBetween)],
+        [
+            text("\(person(id)) · revision \(f.revision)", st.fonts.regular, 12.0, muted()),
+            approval(approve_key(id), st, id),
+        ],
+    )
+    ui_core.vnode.clickable(
+        open_key(id),
+        [
+            PadXY(x: 16.0, y: 10.0),
+            Gap(6.0),
+            FocusRingInset,
+            SemSelected(open),
+            Bg(
+                if open {
+                    ui_core.geom.hex(0x283156)
+                } else {
+                    background()
+                },
+            ),
+        ],
+        [Bg(raised())],
+        OpenReview(id: id),
+        [take top, ui_core.vnode.rich_text(summary(st, id, f.revision), []), take foot],
+    )
+}
+
+fn list_pane(
+    mut held: ui_core.reuse.Regions,
+    st: State,
+    w: f32,
+    h: f32,
+) -> ui_core.vnode.Element[Msg] {
+    let list_h = std.float.max_f32(0.0, h - TOP_H)
+    let mut rows: List[ui_core.vnode.Element[Msg]] = list.new()
+    for i in ui_widgets.vrows.built(ui_widgets.vrows.window(st.rows)) {
+        let name = st.names[i]
+        if name == FOOT {
+            let none: List[ui_core.vnode.Element[Msg]] = list.new()
+            list.push(mut rows, ui_core.vnode.box_v([H(FOOT_H)], take none))
+            continue
+        }
+        let f = facts(st, name)
+        let shown = ui_core
+            .reuse
+            .of((name, f.revision, f.approved == Some(f.revision), st.open == Some(name), st.fonts))
+        let row: ui_core.vnode.Element[
+            Msg,
+        ] = ui_core.reuse.keep(
+            mut held,
+            ui_core.vnode.key_indexed("inbox_row", name),
+            take shown,
+            fn(mut held: ui_core.reuse.Regions) -> ui_core.vnode.Element[Msg] {
+                if name >= HEAD {
+                    header(st, name)
+                } else {
+                    review_row(st, name)
+                }
+            },
+        )
+        list.push(mut rows, take row)
+    }
+    let toolbar: ui_core.vnode.Element[
+        Msg,
+    ] = ui_core.vnode.overlay(
+        ui_core.vnode.key_str("inbox_toolbar"),
+        ui_core.vnode.spec_inline(AnchorBottomCenter, AnchorBottomCenter, 0.0, -12.0),
+        [],
+        ui_core.vnode.row(
+            [
+                PadXY(x: 12.0, y: 8.0),
+                Gap(12.0),
+                AlignItems(AlignCenter),
+                Radius(12.0),
+                BackdropBlur(10.0),
+                Bg(ui_core.geom.rgba_u8(0x2A, 0x2E, 0x3C, 0xB0)),
+                Border(width: 1.0, color: line()),
+            ],
+            [
+                text("Matches for cache", st.fonts.regular, 12.0, ink()),
+                button(newest_key(), "Newest", st.fonts.regular, 0, Some(ShowNewest)),
+            ],
+        ),
+    )
+    let at = bar_at(st)
+    let bar: ui_core.vnode.Element[
+        Msg,
+    ] = ui_core.vnode.overlay(
+        ui_core.vnode.key_str("inbox_bar_place"),
+        ui_core.vnode.spec_inline(AnchorTopRight, AnchorTopRight, 0.0, 0.0),
+        [SemHidden],
+        ui_widgets.scrollbar.scrollbar_v(
+            ui_widgets.theme.theme_dark(),
+            bar_key(),
+            list_key(),
+            st.bar,
+            at,
+            at.viewport,
+        ),
+    )
+    ui_core.vnode.col(
+        [W(w), H(h)],
+        [
+            ui_core.vnode.row(
+                [H(TOP_H), PadXY(x: 16.0, y: 0.0), AlignItems(AlignCenter)],
+                [text("Reviews", st.fonts.bold, 16.0, ink())],
+            ),
+            ui_core.vnode.box_v(
+                [W(w), H(list_h)],
+                [
+                    ui_widgets.vrows.rows_view(
+                        list_key(),
+                        [W(w), H(list_h)],
+                        st.rows,
+                        "Reviews",
+                        take rows,
+                    ),
+                    take bar,
+                    take toolbar,
+                ],
+            ),
+        ],
+    )
+}
+
+fn detail_pane(st: State, id: u64, compact: bool, w: f32, h: f32) -> ui_core.vnode.Element[Msg] {
+    let f = facts(st, id)
+    let mut top: List[ui_core.vnode.Element[Msg]] = list.new()
+    if compact {
+        list.push(
+            mut top,
+            button(
+                ui_core.vnode.key_str("inbox_back"),
+                "Back",
+                st.fonts.regular,
+                0,
+                Some(CloseReview),
+            ),
+        )
+    }
+    list.push(
+        mut top,
+        ui_core.vnode.box_v(
+            [WGrow(1.0), SemRole(RoleHeading), SemLevel(1u32)],
+            [text("\(title_of(id)), revision \(f.revision)", st.fonts.bold, 16.0, ink())],
+        ),
+    )
+    list.push(mut top, approval(ui_core.vnode.key_str("inbox_approve_open"), st, id))
+    let mut lines: List[ui_core.vnode.Element[Msg]] = list.new()
+    for i in 0u64 .. 12 + mix(id, 5) % 30 {
+        list.push(mut lines, text(code_line(id, f.revision, i), st.fonts.mono, 13.0, muted()))
+    }
+    let (reply, seen) = draft(st, id)
+    let can_send = reply != ""
+    let field: ui_core.vnode.Element[
+        Msg,
+    ] = ui_core.vnode.edits_document(
+        ui_core.vnode.text_area(
+            reply_key(),
+            take reply,
+            "Reply",
+            [
+                H(REPLY_H),
+                PadXY(x: 10.0, y: 8.0),
+                Radius(8.0),
+                Bg(raised()),
+                Border(width: 1.0, color: line()),
+                FontId(st.fonts.regular),
+                FontSize(14.0),
+                TextColor(ink()),
+            ],
+            [Border(width: 1.0, color: accent())],
+            Some(SendReply(id: id)),
+        ),
+        id,
+        seen,
+    )
+    ui_core.vnode.col(
+        [W(w), H(h), Pad(16.0), Gap(12.0)],
+        [
+            ui_core.vnode.row([Gap(12.0), AlignItems(AlignCenter)], take top),
+            ui_core.vnode.scroll_free(
+                ui_core.vnode.key_indexed("inbox_lines", id),
+                [HGrow(1.0), MinH(0.0)],
+                ui_core.vnode.col([Gap(4.0)], take lines),
+            ),
+            take field,
+            ui_core.vnode.row(
+                [],
+                [
+                    button(
+                        send_key(),
+                        "Send",
+                        st.fonts.regular,
+                        id,
+                        if can_send {
+                            Some(SendReply(id: id))
+                        } else {
+                            None
+                        },
+                    ),
+                ],
+            ),
+        ],
+    )
+}
+
+// The window `w` by `h`: the list beside the open review, or one of them where there is no
+// room for both.
+pub fn render(
+    mut held: ui_core.reuse.Regions,
+    st: State,
+    w: f32,
+    h: f32,
+) -> ui_core.vnode.Element[Msg] {
+    let compact = float.lt(w, COMPACT_W)
+    let mut panes: List[ui_core.vnode.Element[Msg]] = list.new()
+    match st.open {
+        Some(id) => {
+            if compact {
+                list.push(mut panes, detail_pane(st, id, true, w, h))
+            } else {
+                list.push(mut panes, list_pane(mut held, st, LIST_W, h))
+                list.push(mut panes, detail_pane(st, id, false, w - LIST_W, h))
+            }
+        },
+        None => {
+            list.push(
+                mut panes,
+                list_pane(
+                    mut held,
+                    st,
+                    if compact {
+                        w
+                    } else {
+                        LIST_W
+                    },
+                    h,
+                ),
+            )
+        },
+    }
+    ui_core.vnode.row([W(w), H(h), Bg(background())], take panes)
+}

@@ -1,0 +1,159 @@
+// The acceptance workload, headless: one script at 60 Hz, at 120 Hz and at 60 Hz with one
+// frame 50 ms late, side by side.
+
+fn fonts() -> inbox.Fonts noalloc {
+    inbox.Fonts(regular: 0, bold: 0, mono: 0)
+}
+
+fn same(a: inbox.Msg, b: inbox.Msg) -> bool {
+    a == b
+}
+
+fn lane(count: u64) -> replay.Lane {
+    replay.lane_new(count, fonts(), replay.blank_session())
+}
+
+fn no_faults(l: replay.Lane, name: String) {
+    for f in l.faults {
+        fail("\(name) \(f)")
+    }
+}
+
+// The same state built from nothing.
+fn agrees_with_fresh(mut l: replay.Lane, at: f64) {
+    let w = l.sess.root.viewport.w
+    let h = l.sess.root.viewport.h
+    let mut anew: ui_core.root.RenderRoot[inbox.Msg] = ui_core.root.root_new(w, h, 1.0)
+    ui_core.root.tick(mut anew, l.sess.root.now)
+    let shown = inbox.render(mut anew.tree.regions, l.st, w, h)
+    ui_core.root.set_view(mut anew, take shown)
+    ui_test.fresh.follow(l.sess.root, mut anew)
+    if let Some(d) = ui_test.fresh.drift(mut l.sess.root, mut anew, 23.0, same) {
+        let how = ui_test.fresh.describe(d)
+        fail("fresh at \(at): \(how)")
+    }
+}
+
+fn moved_alike(a: replay.Lane, b: replay.Lane, name: String, at: f64) {
+    let ya = ui_widgets.vrows.scroll_y(a.st.rows)
+    let yb = ui_widgets.vrows.scroll_y(b.st.rows)
+    if float.gt(float.abs(ya - yb), 0.01f32) {
+        fail("\(name) at \(at): scrolled to \(ya) and \(yb)")
+    }
+}
+
+fn agree(mut a: replay.Lane, mut b: replay.Lane, name: String, at: f64) {
+    if let Some(d) = ui_test.fresh.drift(mut a.sess.root, mut b.sess.root, 23.0, same) {
+        let how = ui_test.fresh.describe(d)
+        fail("\(name) at \(at): \(how)")
+    }
+}
+
+fn step(mut l: replay.Lane, cues: List[replay.Cue], at: f64) {
+    let was_asleep = replay.asleep(l)
+    let waiting = l.cue < list.len(cues) && float.le(cues[l.cue].at, at)
+    let mut work = replay.frame(mut l, cues, at)
+    replay.inspect(mut l, mut work)
+    // A frame without a new view lays nothing out and shapes nothing, wherever it scrolled.
+    if work.views == 0 && !waiting && (work.layout_nodes > 0 || work.shaped > 0) {
+        fail("at \(at): \(work.layout_nodes) nodes laid out and \(work.shaped) glyphs for no view")
+    }
+    if was_asleep && !waiting && work.drawn {
+        fail("at \(at): a frame with nothing to show")
+    }
+    if float.gt(at, 0.1) && float.lt(at, replay.IDLE_UNTIL) && !replay.asleep(l) {
+        fail("at \(at): not idle")
+    }
+}
+
+// Frames at 60 Hz that are compared in full: at rest, on both sides of each page, in the throw,
+// after the late frame, and through the composition in the wide window and the narrow one.
+fn compared() -> List[u64] {
+    [
+        6,
+        63,
+        100,
+        121,
+        140,
+        186,
+        195,
+        213,
+        228,
+        244,
+        304,
+        318,
+        367,
+        373,
+        376,
+        380,
+        389,
+        398,
+        404,
+        410,
+        422,
+        435,
+        448,
+        464,
+        475,
+        490,
+        560,
+    ]
+}
+
+fn workload(count: u64) {
+    let cues = replay.script()
+    let full = compared()
+    let mut slow = lane(count)
+    let mut fast = lane(count)
+    let mut late = lane(count)
+    let mut n: u64 = 0
+    let mut at: f64 = 0.0
+    while float.lt(at, replay.ENDS) {
+        let ticks: f64 = float.from_int(n)
+        at = ticks / 60.0
+        if n > 0 {
+            step(mut fast, cues, at - 1.0 / 120.0)
+        }
+        step(mut fast, cues, at)
+        step(mut slow, cues, at)
+        let missed = float.gt(at, replay.GAP_ENDS - replay.GAP + 0.001)
+            && float.lt(at, replay.GAP_ENDS - 0.001)
+        if !missed {
+            step(mut late, cues, at)
+        }
+        moved_alike(slow, fast, "120 Hz", at)
+        if !missed {
+            moved_alike(slow, late, "late frame", at)
+        }
+        if list.contains(full, n) {
+            agree(mut slow, mut fast, "120 Hz", at)
+            agree(mut slow, mut late, "late frame", at)
+            // A held press keeps the hover off other controls, and a view built from nothing
+            // has none.
+            if slow.sess.root.captured_node == ui_core.arena.NONE_NODE {
+                agrees_with_fresh(mut slow, at)
+            }
+        }
+        n += 1
+    }
+    no_faults(slow, "60 Hz")
+    no_faults(fast, "120 Hz")
+    no_faults(late, "late frame")
+    let happened: List[
+        inbox.Effect,
+    ] = [
+        Approved(id: replay.ARRIVED + 1, revision: 1),
+        Approved(id: 1, revision: 3),
+        Replied(id: 2, text: "日本語!"),
+    ]
+    for l in [slow, fast, late] {
+        assert(l.cue == list.len(cues))
+        assert(l.st.effects == happened)
+    }
+}
+
+@test
+fn the_inbox_of_a_thousand_is_the_same_at_every_frame_rate() -> Result[(), ()] {
+    workload(1000)
+    Ok(())
+}

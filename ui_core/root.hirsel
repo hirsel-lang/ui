@@ -602,6 +602,7 @@ pub fn set_viewport[Msg](mut rr: RenderRoot[Msg], width: f32, height: f32, scale
         || !float.eq(height, rr.viewport.h)
         || !float.eq(scale_factor, rr.scale_factor) {
         rr.transition = None
+        rr.view_due = true
     }
     rr.viewport = geom.size(width, height)
     rr.scale_factor = scale_factor
@@ -969,13 +970,23 @@ fn thumb_shift[Msg](t: arena.RetainedTree[Msg], id: u32) -> (f32, f32) noalloc {
     }
 }
 
+// How far a scroll view moves its content.
+fn scroll_shift[Msg](t: arena.RetainedTree[Msg], idx: u64, scale: f32) -> (f32, f32) noalloc {
+    let sc = t.scrolls[idx]
+    (-geom.snap_px(sc.offset_x, scale), -geom.snap_px(sc.offset_y, scale))
+}
+
 // Compose pass: recomputes window_rects, clipped BVH bounding_boxes, and collects hitboxes
 // WITHOUT marking dirty_paint (so scrolling/transform animation skips widget repaint!).
+// A scroll and an `Offset` move by whole device pixels, whatever fraction their value has:
+// what was painted before the move is then what would be painted after it, text included.
 fn compose_pass[Msg](
     mut t: arena.RetainedTree[Msg],
     mut hitboxes: List[Hitbox],
     // Top-layer overlays met on the way: composed afterwards, above everything else.
     mut deferred: List[u32],
+    // Device pixels in one of the view's.
+    scale: f32,
     id: u32,
     parent_ox: f32,
     parent_oy: f32,
@@ -1001,8 +1012,8 @@ fn compose_pass[Msg](
         (0.0f32, 0.0f32)
     }
     let wr = geom.rect(
-        parent_ox + lr.x + st.offset_x + slid_x,
-        parent_oy + lr.y + st.offset_y + slid_y,
+        parent_ox + lr.x + geom.snap_px(st.offset_x, scale) + slid_x,
+        parent_oy + lr.y + geom.snap_px(st.offset_y, scale) + slid_y,
         lr.w,
         lr.h,
     )
@@ -1049,7 +1060,7 @@ fn compose_pass[Msg](
             t.scrolls[idx].offset_x = std.float.clamp(t.scrolls[idx].offset_x, 0.0f32, max_x)
             t.scrolls[idx].offset_y = std.float.clamp(t.scrolls[idx].offset_y, 0.0f32, max_y)
         }
-        (-t.scrolls[idx].offset_x, -t.scrolls[idx].offset_y)
+        scroll_shift(t, idx, scale)
     } else {
         (0.0f32, 0.0f32)
     }
@@ -1075,6 +1086,7 @@ fn compose_pass[Msg](
                 mut t,
                 mut hitboxes,
                 mut deferred,
+                scale,
                 ch,
                 wr.x + scroll_dx,
                 wr.y + scroll_dy,
@@ -1096,6 +1108,7 @@ fn compose_pass[Msg](
             mut t,
             mut hitboxes,
             mut deferred,
+            scale,
             sticky,
             wr.x + scroll_dx,
             oy + sticky_shift(t, sticky, next, oy, child_port),
@@ -1156,7 +1169,7 @@ fn compose_top_layers[Msg](
             let pidx: u64 = int.widen(rr.tree.links[idx].parent)
             let pr = rr.tree.window_rects[pidx]
             let (sx, sy) = if rr.tree.links[pidx].kind == KindScroll {
-                (-rr.tree.scrolls[pidx].offset_x, -rr.tree.scrolls[pidx].offset_y)
+                scroll_shift(rr.tree, pidx, rr.scale_factor)
             } else {
                 (0.0f32, 0.0f32)
             }
@@ -1168,6 +1181,7 @@ fn compose_top_layers[Msg](
                 mut rr.tree,
                 mut rr.hitboxes,
                 mut rest,
+                rr.scale_factor,
                 id,
                 pr.x + sx,
                 pr.y + sy,
@@ -1218,6 +1232,7 @@ fn compose_top_layers[Msg](
                 mut rr.tree,
                 mut rr.hitboxes,
                 mut rest,
+                rr.scale_factor,
                 id,
                 placed.x - lr.x,
                 placed.y - lr.y,
@@ -1591,6 +1606,7 @@ pub fn run_rewrite_passes[Msg](mut rr: RenderRoot[Msg]) {
                 mut rr.tree,
                 mut rr.hitboxes,
                 mut deferred,
+                rr.scale_factor,
                 root_id,
                 0.0f32,
                 0.0f32,
@@ -1990,7 +2006,12 @@ pub fn rest_rect_of_key[Msg](rr: RenderRoot[Msg], key: u64) -> Option[geom.Rect]
     let idx: u64 = int.widen(id)
     let r = rr.tree.window_rects[idx]
     let st = rr.tree.styles[idx]
-    Some(geom.rect(r.x - st.offset_x, r.y - st.offset_y, r.w, r.h))
+    Some(geom.rect(
+        r.x - geom.snap_px(st.offset_x, rr.scale_factor),
+        r.y - geom.snap_px(st.offset_y, rr.scale_factor),
+        r.w,
+        r.h,
+    ))
 }
 
 // The text a rich text node shows: its spans one after the other.

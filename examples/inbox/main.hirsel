@@ -1,0 +1,260 @@
+// The review inbox on Linux.
+//
+//   inbox [ROWS]          a window, with that many reviews (1,000 without a number)
+//   inbox replay [ROWS]   the recorded script without a window: what its frames cost
+//
+// Every line the replay prints is `name key=value ...`; times are microseconds of this thread
+// from taking the input to a finished scene, without the GPU.
+
+fn load_font_or[Msg](
+    mut rr: ui_core.root.RenderRoot[Msg],
+    fonts_root: Dir,
+    path: String,
+    other: u32,
+) -> u32 waits {
+    let mut raw: Bytes = list.new()
+    match std.file.read(fonts_root, mut raw, path) {
+        Ok(()) => match ui_text.text.register_ttf(mut rr.fonts, take raw) {
+            Ok(id) => id,
+            Error(_) => other,
+        },
+        Error(_) => other,
+    }
+}
+
+fn load_fonts[Msg](
+    mut rr: ui_core.root.RenderRoot[Msg],
+    fonts_root: Dir,
+) -> review_inbox.inbox.Fonts waits {
+    let regular = load_font_or(mut rr, fonts_root, "liberation/LiberationSans-Regular.ttf", 0)
+    let bold = load_font_or(mut rr, fonts_root, "liberation/LiberationSans-Bold.ttf", regular)
+    let mono = load_font_or(mut rr, fonts_root, "liberation/LiberationMono-Regular.ttf", regular)
+    if mono != regular {
+        ui_text.text.register_fallback(mut rr.fonts, mono)
+    }
+    review_inbox.inbox.Fonts(regular: regular, bold: bold, mono: mono)
+}
+
+fn new_session(scale: f32) -> ui_core.app.AppSession[review_inbox.inbox.Msg] {
+    ui_core.app.session_new(review_inbox.run.WIDE_W, review_inbox.run.WIDE_H, scale)
+}
+
+// ---- the window ------------------------------------------------------------------------------
+
+fn run_window(
+    mut win: ui_host_linux.host.LinuxWindow,
+    clock: Clock,
+    fonts_root: Dir,
+    rows: u64,
+) -> Result[(), ui_host_linux.host.HostError] waits {
+    let mut sess = new_session(ui_host_linux.host.scale_factor(win))
+    let fonts = load_fonts(mut sess.root, fonts_root)
+    let mut st = review_inbox.inbox.init(rows, fonts)
+    let mut dirty = true
+    let mut moving = false
+    while !ui_host_linux.host.should_close(win) {
+        let wait = ui_core.app.wait_ms(sess, moving, dirty)
+        ui_host_linux.host.pump_into_root(mut win, mut sess.root, clock, wait)
+        let mut rest: List[ui_core.root.RenderRootSignal[review_inbox.inbox.Msg]] = list.new()
+        let turn = review_inbox.run.turn(mut sess, mut st, dirty, mut rest)
+        for take s in take rest {
+            match take s {
+                SigKeyAction(aid) => {
+                    let _ = ui_core.app.handle_builtin_key_action(mut sess, aid)
+                },
+                other => {
+                    ui_host_linux.host.handle_host_signal(mut win, mut sess.root, other)
+                },
+            }
+        }
+        if ui_host_linux.host.present_root(
+            mut win,
+            mut sess.root,
+            review_inbox.inbox.background(),
+        )? {
+            let _ = ui_core.app.record_presented_frame(mut sess, host.mono_ns(clock))
+        }
+        moving = turn.moving || sess.meter.visible
+        dirty = moving
+    }
+    Ok(())
+}
+
+// ---- the replay ------------------------------------------------------------------------------
+
+fn emit(out: Stdout, take line: String) waits {
+    let mut l = take line
+    string.push(mut l, "\n")
+    let _ = stdout.write(out, l)
+}
+
+// The least value that `p` hundredths of them do not exceed, of values in order.
+fn percentile(sorted: List[u64], p: u64) -> u64 noalloc {
+    let n = list.len(sorted)
+    if n == 0 {
+        0
+    } else {
+        sorted[std.order.max((p * n + 99) / 100, 1) - 1]
+    }
+}
+
+// The frames of one kind.
+type Kind {
+    us: List[u64],
+    views: u64,
+    layout_nodes: u64,
+    shaped: u64,
+    // Most scene records one of the frames changed, and all the frames together.
+    sent_most: u64,
+    sent: u64,
+}
+
+fn kind_new() -> Kind {
+    Kind(us: list.new(), views: 0, layout_nodes: 0, shaped: 0, sent_most: 0, sent: 0)
+}
+
+fn count(mut k: Kind, us: u64, w: review_inbox.replay.Work) {
+    list.push(mut k.us, us)
+    k.views += w.views
+    k.layout_nodes += w.layout_nodes
+    k.shaped += w.shaped
+    k.sent += w.sent
+    k.sent_most = std.order.max(k.sent_most, w.sent)
+}
+
+fn report(out: Stdout, name: String, k: Kind) waits {
+    let mut us = clone(k.us)
+    std.list.sort(
+        mut us,
+        fn(a: u64, b: u64) -> Order {
+            std.order.compare(a, b)
+        },
+    )
+    let n = list.len(us)
+    emit(
+        out, "\(name) frames=\(n) p50_us=\(percentile(us, 50)) p95_us=\(percentile(us, 95)) p99_us=\(percentile(us, 99)) max_us=\(percentile(us, 100)) views=\(k.views) layout_nodes=\(k.layout_nodes) shaped=\(k.shaped) records_sent=\(k.sent) records_sent_most=\(k.sent_most)",
+    )
+}
+
+// Plays the script at `hz` frames a second, one of them late. False when a frame showed
+// something wrong.
+fn replay_at(clock: Clock, out: Stdout, fonts_root: Dir, rows: u64, hz: u64) -> bool waits {
+    let mut sess = new_session(2.0)
+    let fonts = load_fonts(mut sess.root, fonts_root)
+    let cues = review_inbox.replay.script()
+    let t0 = host.mono_ns(clock)
+    let mut l = review_inbox.replay.lane_new(rows, fonts, take sess)
+    let made_us = (host.mono_ns(clock) - t0) / 1000
+    let mut resting = kind_new()
+    let mut moved = kind_new()
+    let mut built = kind_new()
+    let mut late = kind_new()
+    let mut first = kind_new()
+    let mut records: u64 = 0
+    let mut n: u64 = 0
+    loop {
+        let ticks: f64 = float.from_int(n)
+        let at = ticks / float.from_int(hz)
+        if float.gt(at, review_inbox.replay.ENDS) {
+            break
+        }
+        n += 1
+        if float.gt(at, review_inbox.replay.GAP_ENDS - review_inbox.replay.GAP + 0.001)
+            && float.lt(at, review_inbox.replay.GAP_ENDS - 0.001) {
+            continue
+        }
+        let t = host.mono_ns(clock)
+        let mut work = review_inbox.replay.frame(mut l, cues, at)
+        let us = (host.mono_ns(clock) - t) / 1000
+        review_inbox.replay.inspect(mut l, mut work)
+        records = std.order.max(records, work.records)
+        if n == 1 {
+            count(mut first, us, work)
+        } else if float.lt(float.abs(at - review_inbox.replay.GAP_ENDS), 0.001) {
+            count(mut late, us, work)
+        } else if !work.drawn {
+            count(mut resting, us, work)
+        } else if work.views == 0 {
+            count(mut moved, us, work)
+        } else {
+            count(mut built, us, work)
+        }
+    }
+    emit(out, "inbox.\(hz)hz rows=\(rows) made_us=\(made_us) records_most=\(records)")
+    report(out, "inbox.\(hz)hz.first", first)
+    report(out, "inbox.\(hz)hz.at_rest", resting)
+    report(out, "inbox.\(hz)hz.moved_only", moved)
+    report(out, "inbox.\(hz)hz.view_built", built)
+    report(out, "inbox.\(hz)hz.late", late)
+    for f in l.faults {
+        emit(out, "inbox.\(hz)hz.fault \(f)")
+    }
+    list.len(l.faults) == 0
+}
+
+pub type Failed: key = HostFailed | ReplayWrong | BadArguments
+
+fn whole(v: f32) -> u32 noalloc {
+    let n: Result[u32, FloatError] = float.to_int(float.round(v))
+    result.unwrap_or(n, 1)
+}
+
+pub fn main(
+    argv: Args,
+    win_cap: Foreign[ui_host_linux.host.LinuxWin],
+    gpu_cap: Foreign[ui_host_linux.host.LinuxGpu],
+    clock: Clock,
+    out: Stdout,
+    fonts_root: Dir,
+    shaders_dir: Dir,
+) -> Result[(), Failed] waits {
+    let mut rows: u64 = 1000
+    let mut replayed = false
+    for i in 0 .. args.len(argv) {
+        let Some(word) = args.get(argv, i) else {
+            break
+        }
+        if word == "replay" {
+            replayed = true
+        } else {
+            match std.int.parse_uint(word, 10u32) {
+                Ok(n) => {
+                    rows = n
+                },
+                Error(_) => return Error(BadArguments),
+            }
+        }
+    }
+    if replayed {
+        let at_60 = replay_at(clock, out, fonts_root, rows, 60)
+        let at_120 = replay_at(clock, out, fonts_root, rows, 120)
+        return if at_60 && at_120 {
+            Ok(())
+        } else {
+            Error(ReplayWrong)
+        }
+    }
+    let mut vert_spv: Bytes = list.new()
+    let mut frag_spv: Bytes = list.new()
+    let _ = std.file.read(shaders_dir, mut vert_spv, "uber.vert.spv")
+    let _ = std.file.read(shaders_dir, mut frag_spv, "uber.frag.spv")
+    let opened = ui_host_linux.host.open_window(
+        win_cap,
+        gpu_cap,
+        "Reviews",
+        whole(review_inbox.run.WIDE_W),
+        whole(review_inbox.run.WIDE_H),
+        vert_spv,
+        frag_spv,
+    )
+    let mut win = match opened {
+        Ok(take w) => take w,
+        Error(_) => return Error(HostFailed),
+    }
+    let ran = run_window(mut win, clock, fonts_root, rows)
+    ui_host_linux.host.close_window(take win)
+    match ran {
+        Ok(()) => Ok(()),
+        Error(_) => Error(HostFailed),
+    }
+}

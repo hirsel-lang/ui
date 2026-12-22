@@ -1,0 +1,74 @@
+// One turn of the inbox, the same for every host and for the replay.
+
+pub const WIDE_W: f32 = 1100.0
+
+pub const WIDE_H: f32 = 720.0
+
+pub type Turn: key {
+    // Views built.
+    views: u64,
+    // The next turn will differ with nothing else happening.
+    moving: bool,
+}
+
+// A view pass can change what the next one shows, as rows are measured. Passes repeat at the
+// same time until one changes nothing, so what is drawn is at rest. This many at most.
+const PASSES: u64 = 4
+
+// Takes in what the root and the service have for the app, at the root's own time, and builds
+// the view if any of it asks for one (`due`: the host does). Signals that are not the app's go
+// to `rest`.
+pub fn turn(
+    mut sess: ui_core.app.AppSession[inbox.Msg],
+    mut st: inbox.State,
+    due: bool,
+    mut rest: List[ui_core.root.RenderRootSignal[inbox.Msg]],
+) -> Turn {
+    let now = sess.root.now
+    let mut changed = due || sess.root.view_due
+    for take s in ui_core.root.drain_signals(mut sess.root) {
+        match take s {
+            SigAction(m) => {
+                inbox.update(mut st, m)
+                changed = true
+            },
+            SigTextChanged(key, value: take value, revision) => {
+                if key == inbox.reply_key() {
+                    inbox.typed(mut st, take value, revision)
+                    changed = true
+                }
+            },
+            SigPointerDrag(d) => {
+                if d.key == inbox.bar_key() {
+                    let jump = d.mods & ui_core.root.MOD_ALT != 0
+                    inbox.drag_bar(mut st, d.rel_y * st.rows.viewport, jump, now)
+                    changed = true
+                }
+            },
+            other => list.push(mut rest, take other),
+        }
+    }
+    for u in ui_core.feed.drain(mut st.feed) {
+        inbox.apply(mut st, u)
+        changed = true
+    }
+    if ui_core.app.take_meter_dirty(mut sess) {
+        changed = true
+    }
+    let w = sess.root.viewport.w
+    let h = sess.root.viewport.h
+    let mut views: u64 = 0
+    while views < PASSES {
+        if inbox.sync(mut st, mut sess.root, now) {
+            changed = true
+        }
+        if !changed {
+            break
+        }
+        let shown = inbox.render(mut sess.root.tree.regions, st, w, h)
+        ui_core.app.set_view(mut sess, st.fonts.mono, take shown)
+        views += 1
+        changed = false
+    }
+    Turn(views: views, moving: inbox.moving(st, now))
+}

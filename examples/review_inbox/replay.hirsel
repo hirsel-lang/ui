@@ -1,0 +1,343 @@
+// The inbox under recorded input: the same timed events for every frame rate, so what is on
+// screen at a time cannot depend on the frames in between.
+
+pub type Step =
+    Pointer(ui_core.root.PointerEvent)
+    // The primary button goes down, or up, in the middle of the control with `key`.
+    | PressOn(key: u64)
+    | ReleaseOn(key: u64)
+    // It goes up where it went down.
+    | ReleaseHere
+    | Key(ui_core.root.KeyEvent)
+    | Ime(ui_text.text.ImeEvent)
+    | Size(w: f32, h: f32)
+    // Assistive technology reads the control with `key`, and later asks for what it read.
+    | Aim(key: u64)
+    | ActOnAim
+    | FromService(number: u64, update: inbox.Update)
+
+pub type Cue {
+    at: f64,
+    step: Step,
+}
+
+// What one frame cost.
+pub type Work: key {
+    views: u64,
+    layout_nodes: u64,
+    shaped: u64,
+    drawn: bool,
+    // Records of the scene that differ from the last frame's: what goes to the GPU. All of it.
+    sent: u64,
+    records: u64,
+}
+
+pub type Lane {
+    sess: ui_core.app.AppSession[inbox.Msg],
+    st: inbox.State,
+    // The next cue.
+    cue: u64,
+    down: ui_core.geom.Point,
+    aim: Option[ui_core.root.ActionTarget],
+    sent: List[u32],
+    // The next turn will differ with nothing else happening.
+    moving: bool,
+    faults: List[String],
+}
+
+pub fn lane_new(
+    count: u64,
+    fonts: inbox.Fonts,
+    take sess: ui_core.app.AppSession[inbox.Msg],
+) -> Lane {
+    Lane(
+        sess: take sess,
+        st: inbox.init(count, fonts),
+        cue: 0,
+        down: ui_core.geom.pt(0.0, 0.0),
+        aim: None,
+        sent: list.new(),
+        moving: true,
+        faults: list.new(),
+    )
+}
+
+pub fn blank_session() -> ui_core.app.AppSession[inbox.Msg] {
+    ui_core.app.session_new(run.WIDE_W, run.WIDE_H, 1.0)
+}
+
+// Nothing asks for another frame.
+pub fn asleep(l: Lane) -> bool noalloc {
+    !l.moving && !ui_core.root.in_motion(l.sess.root) && !ui_core.root.wants_frame(l.sess.root)
+}
+
+fn fault(mut l: Lane, take what: String) {
+    list.push(mut l.faults, "at \(l.sess.root.now): \(what)")
+}
+
+fn button(mut l: Lane, p: ui_core.geom.Point, down: bool) {
+    if down {
+        l.down = p
+        ui_core.root.handle_pointer_event(mut l.sess.root, PointerMove(x: p.x, y: p.y))
+        ui_core.root.handle_pointer_event(
+            mut l.sess.root,
+            PointerDown(x: p.x, y: p.y, button: 0, mods: 0, clicks: 1),
+        )
+    } else {
+        ui_core.root.handle_pointer_event(mut l.sess.root, PointerMove(x: p.x, y: p.y))
+        ui_core.root.handle_pointer_event(
+            mut l.sess.root,
+            PointerUp(x: p.x, y: p.y, button: 0, mods: 0),
+        )
+    }
+}
+
+fn within(l: Lane, node: u32, key: u64) -> bool noalloc {
+    let mut at = node
+    while at != ui_core.arena.NONE_NODE {
+        let link = l.sess.root.tree.links[int.widen(at)]
+        if link.key == key {
+            return true
+        }
+        at = link.parent
+    }
+    false
+}
+
+fn button_on(mut l: Lane, key: u64, down: bool) {
+    let Some(r) = ui_core.root.rect_of_key(l.sess.root, key) else {
+        fault(mut l, "no control \(key)")
+        return
+    }
+    let p = ui_core.geom.pt(r.x + r.w * 0.5, r.y + r.h * 0.5)
+    if !within(l, ui_core.root.node_at(l.sess.root, p), key) {
+        fault(mut l, "control \(key) is covered")
+    }
+    button(mut l, p, down)
+}
+
+fn play(mut l: Lane, step: Step) {
+    match step {
+        Pointer(ev) => ui_core.root.handle_pointer_event(mut l.sess.root, ev),
+        PressOn(key) => button_on(mut l, key, true),
+        ReleaseOn(key) => button_on(mut l, key, false),
+        ReleaseHere => {
+            let p = l.down
+            button(mut l, p, false)
+        },
+        Key(ev) => ui_core.root.handle_key_event(mut l.sess.root, ev),
+        Ime(ev) => ui_core.root.handle_ime_event(mut l.sess.root, clone(ev)),
+        Size(w, h) => ui_core.root.set_viewport(mut l.sess.root, w, h, l.sess.root.scale_factor),
+        Aim(key) => {
+            let node = ui_core.root.node_of_key(l.sess.root, key)
+            if node == ui_core.arena.NONE_NODE {
+                fault(mut l, "no control \(key)")
+            }
+            l.aim = Some(ui_core.root.target_of(l.sess.root, node))
+        },
+        ActOnAim => {
+            if let Some(target) = l.aim {
+                let _ = ui_core.root.handle_accessible_action(
+                    mut l.sess.root,
+                    target,
+                    ui_core.root.ACCESSIBLE_PRESS,
+                )
+            }
+        },
+        FromService(number, update) => {
+            let _ = ui_core.feed.offer(mut l.st.feed, number, update)
+        },
+    }
+}
+
+// The rows at the top, middle and bottom of the list are rows, and the ones the list says.
+fn look_for_blanks(mut l: Lane) {
+    let Some(port) = ui_core.root.rect_of_key(l.sess.root, inbox.list_key()) else {
+        return
+    }
+    let count = ui_widgets.vrows.row_count(l.st.rows)
+    for share in [0.0f32, 0.25, 0.5, 0.75, 1.0] {
+        let below = 1.0 + (port.h - 2.0) * share
+        // Rows are shown on whole pixels, up to half of one from where the list has them.
+        let y = ui_widgets.vrows.scroll_y(l.st.rows) + below
+        let i = ui_widgets.vrows.row_at(l.st.rows, y - 0.5).index
+        let j = ui_widgets.vrows.row_at(l.st.rows, y + 0.5).index
+        let node = ui_core.root.node_at(l.sess.root, ui_core.geom.pt(port.x + 4.0, port.y + below))
+        let mut found = false
+        for row in [i, j, option.unwrap_or(ui_widgets.vrows.header_at(l.st.rows), count)] {
+            if row < count {
+                let id = ui_widgets.vrows.row_id(l.st.rows, row)
+                found = found || within(l, node, ui_widgets.vrows.row_key(inbox.list_key(), id))
+            }
+        }
+        if !found {
+            fault(mut l, "no row \(i) at \(below)")
+        }
+    }
+}
+
+// Records of `words` that differ from `sent`, which becomes a copy of them.
+fn changed_records(mut sent: List[u32], words: List[u32]) -> u64 {
+    let size = ui_core.scene.INSTANCE_WORDS
+    let mut n: u64 = 0
+    let mut at: u64 = 0
+    while at < list.len(words) {
+        let end = at + size
+        if end > list.len(sent) {
+            n += 1
+        } else {
+            for i in at .. end {
+                if sent[i] != words[i] {
+                    n += 1
+                    break
+                }
+            }
+        }
+        at = end
+    }
+    list.clear(mut sent)
+    list.append(mut sent, words)
+    n
+}
+
+// The frame at `at`: the cues up to then, each at its own time, then what the host does.
+pub fn frame(mut l: Lane, cues: List[Cue], at: f64) -> Work {
+    ui_core.root.reset_stats(mut l.sess.root)
+    let shaped = l.sess.root.fonts.shaped
+    while l.cue < list.len(cues) && float.le(cues[l.cue].at, at) {
+        let c = l.cue
+        l.cue += 1
+        ui_core.root.tick(mut l.sess.root, cues[c].at)
+        play(mut l, cues[c].step)
+    }
+    ui_core.root.tick(mut l.sess.root, at)
+    let mut rest: List[ui_core.root.RenderRootSignal[inbox.Msg]] = list.new()
+    let first = list.len(l.sent) == 0
+    let turn = run.turn(mut l.sess, mut l.st, first, mut rest)
+    l.moving = turn.moving
+    let drawn = ui_core.root.wants_frame(l.sess.root)
+    if drawn {
+        ui_core.root.redraw(mut l.sess.root)
+    }
+    Work(
+        views: turn.views,
+        layout_nodes: l.sess.root.stats.layout_nodes,
+        shaped: l.sess.root.fonts.shaped - shaped,
+        drawn: drawn,
+        sent: 0,
+        records: 0,
+    )
+}
+
+// Checks the frame just drawn and counts what of it is new. Apart from `frame`, which a host
+// times.
+pub fn inspect(mut l: Lane, mut work: Work) {
+    if work.drawn {
+        look_for_blanks(mut l)
+        work.sent = changed_records(mut l.sent, l.sess.root.scene.words)
+        work.records = list.len(l.sess.root.scene.words) / ui_core.scene.INSTANCE_WORDS
+    }
+}
+
+pub const ARRIVED: u64 = 900001
+
+fn wheel(at: f64, dy: f32) -> Cue noalloc {
+    Cue(at: at, step: Pointer(PointerWheel(x: 200.0, y: 300.0, dx: 0.0, dy: dy)))
+}
+
+fn cue(mut out: List[Cue], at: f64, take step: Step) {
+    list.push(mut out, Cue(at: at, step: take step))
+}
+
+fn typed(mut out: List[Cue], at: f64, codepoint: u32) {
+    cue(mut out, at, Key(KeyDown(codepoint: codepoint, key_code: 0, mods: 0)))
+}
+
+fn pressed(mut out: List[Cue], at: f64, key_code: u32, mods: u32) {
+    cue(mut out, at, Key(KeyDown(codepoint: 0, key_code: key_code, mods: mods)))
+}
+
+// Nothing happens before this time.
+pub const IDLE_UNTIL: f64 = 1.0
+
+// The frame before this time is late: nothing is drawn for 50 ms, in the middle of a throw.
+pub const GAP_ENDS: f64 = 3.55
+
+pub const GAP: f64 = 0.05
+
+pub const ENDS: f64 = 9.5
+
+// What happens, in order of time.
+pub fn script() -> List[Cue] {
+    let mut out: List[Cue] = list.new()
+    // A short turn of the wheel, over rows that are there, and a long one.
+    for k in 0u64 .. 12 {
+        let n: f64 = float.from_int(k)
+        list.push(mut out, wheel(IDLE_UNTIL + n / 90.0, -3.0))
+    }
+    for k in 0u64 .. 60 {
+        let n: f64 = float.from_int(k)
+        list.push(mut out, wheel(1.5 + n / 75.0, -24.0))
+        // Other people work on what is above.
+        if k == 20 {
+            cue(mut out, 1.77, FromService(number: 1, update: Arrived(id: ARRIVED)))
+        }
+        if k == 30 {
+            cue(mut out, 1.9, FromService(number: 2, update: Revised(id: 1, revision: 2)))
+        }
+        if k == 40 {
+            cue(mut out, 2.04, FromService(number: 3, update: Withdrawn(id: 3)))
+            cue(mut out, 2.04, FromService(number: 3, update: Withdrawn(id: 3)))
+        }
+    }
+    cue(mut out, 3.0, Pointer(PointerFling(x: 200.0, y: 300.0, vx: 0.0, vy: -1500.0)))
+    // One that is too early waits at the service, which sends it again at 6.35.
+    cue(mut out, 3.1, FromService(number: 5, update: Revised(id: 2, revision: 2)))
+    cue(mut out, 3.2, FromService(number: 4, update: Arrived(id: ARRIVED + 1)))
+    cue(mut out, 5.0, PressOn(key: inbox.newest_key()))
+    cue(mut out, 5.05, ReleaseHere)
+    cue(mut out, 5.2, PressOn(key: inbox.open_key(2)))
+    cue(mut out, 5.25, ReleaseHere)
+    // A reply is composed while the window becomes narrow and the review changes.
+    cue(mut out, 6.0, PressOn(key: inbox.reply_key()))
+    cue(mut out, 6.05, ReleaseHere)
+    cue(mut out, 6.1, Ime(ImePreedit(text: "に", cursor_start: 3, cursor_end: 3)))
+    cue(mut out, 6.2, Ime(ImePreedit(text: "にほん", cursor_start: 9, cursor_end: 9)))
+    cue(mut out, 6.25, Size(w: 420.0, h: 720.0))
+    cue(mut out, 6.3, Ime(ImePreedit(text: "日本", cursor_start: 6, cursor_end: 6)))
+    cue(mut out, 6.35, FromService(number: 5, update: Revised(id: 2, revision: 2)))
+    cue(mut out, 6.4, Ime(ImeCommit(text: "日本語")))
+    // A move of the caret ends the undo step.
+    pressed(mut out, 6.42, ui_core.root.KEY_LEFT, 0)
+    pressed(mut out, 6.44, ui_core.root.KEY_RIGHT, 0)
+    typed(mut out, 6.5, 32)
+    typed(mut out, 6.52, 111)
+    typed(mut out, 6.54, 107)
+    cue(mut out, 6.6, Size(w: run.WIDE_W, h: run.WIDE_H))
+    pressed(mut out, 6.7, ui_core.root.KEY_Z, ui_core.root.MOD_CTRL)
+    typed(mut out, 6.8, 33)
+    // The list moves under a press. Let go on the control, wherever it went, it counts.
+    cue(mut out, 7.0, PressOn(key: inbox.approve_key(ARRIVED + 1)))
+    cue(mut out, 7.02, FromService(number: 6, update: Answered(id: 30)))
+    cue(mut out, 7.06, ReleaseOn(key: inbox.approve_key(ARRIVED + 1)))
+    // Let go on what came to be there, it does not.
+    cue(mut out, 7.2, PressOn(key: inbox.approve_key(ARRIVED)))
+    cue(mut out, 7.22, FromService(number: 7, update: Answered(id: 31)))
+    cue(mut out, 7.26, ReleaseHere)
+    // Nor when the review is another by then.
+    cue(mut out, 7.4, PressOn(key: inbox.approve_key(ARRIVED)))
+    cue(mut out, 7.42, FromService(number: 8, update: Revised(id: ARRIVED, revision: 2)))
+    cue(mut out, 7.46, ReleaseOn(key: inbox.approve_key(ARRIVED)))
+    // The same for a slow assistive action.
+    cue(mut out, 7.6, Aim(key: inbox.approve_key(1)))
+    cue(mut out, 7.62, FromService(number: 9, update: Revised(id: 1, revision: 3)))
+    cue(mut out, 7.7, ActOnAim)
+    cue(mut out, 7.8, Aim(key: inbox.approve_key(1)))
+    cue(mut out, 7.82, FromService(number: 10, update: Answered(id: 32)))
+    cue(mut out, 7.9, ActOnAim)
+    cue(mut out, 8.0, PressOn(key: inbox.send_key()))
+    cue(mut out, 8.05, ReleaseHere)
+    cue(mut out, 8.2, PressOn(key: inbox.send_key()))
+    cue(mut out, 8.25, ReleaseHere)
+    out
+}
