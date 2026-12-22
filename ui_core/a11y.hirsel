@@ -1,8 +1,9 @@
-// The accessibility tree: what assistive technology is told the window holds. Rebuilt from the
-// retained tree whenever a node's `dirty_a11y` bit is set, focus moved or a listed node is no
-// longer where the tree says it is, and handed to the
-// hosts as a flat wire (pack_wire). Views say what their nodes are with the `Sem*` style ops
-// and `vnode.named` / `vnode.described`; anything unmarked is worked out from the node.
+// The accessibility tree: what assistive technology is told the window holds, kept from one
+// sync to the next. A node whose `dirty_a11y` bit is set has only the listed node it belongs to
+// built again, with what is inside it; a node that layout or scrolling moved gets its new place
+// and nothing else. Hosts get it as a flat wire (pack_wire). Views say what their nodes are with
+// the `Sem*` style ops and `vnode.named` / `vnode.described`; anything unmarked is worked out
+// from the node.
 
 pub type A11yRole: key =
     RoleWindow
@@ -65,6 +66,11 @@ pub type A11yNode {
     // Which occupant of the slot `node_id` this is: an action is for it, not for a later one.
     incarnation: u32,
     children: List[u32],
+    // How many listed nodes it is inside of, and whether the nearest is read as one thing.
+    depth: u32,
+    in_leaf: bool,
+    // The tree's `content_count` when anything about it but its place last changed.
+    version: u64,
 }
 
 pub fn target(n: A11yNode) -> root.ActionTarget noalloc {
@@ -79,19 +85,41 @@ pub type A11yTree {
     focused_id: u32,
     // The retained tree's focused node the last sync saw.
     source_focused: u32,
+    // What `focused_id` is without a `SemActive` item.
+    key_focus: u32,
+    // In pre-order.
     nodes: List[A11yNode],
+    // By node of the retained tree: where in `nodes` it is listed, or NONE_NODE.
+    places: List[u32],
+    // How many syncs changed something, how many of them changed more than places, and how
+    // many nodes they built in all.
     update_count: u64,
+    content_count: u64,
+    built: u64,
 }
 
 pub fn tree_new() -> A11yTree noalloc {
-    let nodes: List[A11yNode] = list.new()
     A11yTree(
         root_id: arena.NONE_NODE,
         focused_id: arena.NONE_NODE,
         source_focused: arena.NONE_NODE,
-        nodes: take nodes,
-        update_count: 0u64,
+        key_focus: arena.NONE_NODE,
+        nodes: list.new(),
+        places: list.new(),
+        update_count: 0,
+        content_count: 0,
+        built: 0,
     )
+}
+
+// Where the node `id` of the retained tree is listed.
+pub fn place_of(a11y: A11yTree, id: u32) -> Option[u64] noalloc {
+    let idx: u64 = int.widen(id)
+    if idx >= list.len(a11y.places) || a11y.places[idx] == arena.NONE_NODE {
+        None
+    } else {
+        Some(int.widen(a11y.places[idx]))
+    }
 }
 
 // A control read as one thing: its name is the text inside it, and that text is not listed
@@ -213,18 +241,69 @@ type Build {
     // group): the next node listed inside it takes the focus.
     pending_focus: bool,
     focused_out: u32,
-    active_out: u32,
+    version: u64,
+}
+
+// How a node stands in the accessibility tree.
+type Listing: key =
+// Neither it nor anything inside it is there.
+    Unlisted
+    // Only what is inside it is, in its place.
+    | Through
+    | Listed(A11yRole)
+
+// Left out: hidden subtrees, text and pictures inside a leaf control (they are its name),
+// pictures and empty text with nothing to say, and groups without a name, whose children are
+// listed in their place. `SemRole(RoleGroup)` on a node that would otherwise be something (an
+// overlay used only for placement) makes it such a group.
+fn listing[Msg](t: arena.RetainedTree[Msg], id: u32, in_leaf: bool) -> Listing {
+    let idx: u64 = int.widen(id)
+    if !t.links[idx].alive || t.flags[idx].stashed || t.sems[idx].hidden {
+        return Unlisted
+    }
+    if id == t.root {
+        return Listed(RoleWindow)
+    }
+    let role = if t.sems[idx].has_role {
+        t.sems[idx].role
+    } else {
+        derived_role(t, id)
+    }
+    let named = string.byte_len(t.labels[idx]) > 0 || string.byte_len(t.values[idx]) > 0
+    let kind = t.links[idx].kind
+    let is_text = kind == KindText || kind == KindRichText
+    if role == RoleLabel && (is_text && in_leaf || string.byte_len(label_of(t, id, role)) == 0) {
+        return Unlisted
+    }
+    if role == RoleImage && (in_leaf || !named) {
+        return Unlisted
+    }
+    if role == RoleGroup && !named {
+        return Through
+    }
+    Listed(role)
+}
+
+fn label_of[Msg](t: arena.RetainedTree[Msg], id: u32, role: A11yRole) -> String {
+    let idx: u64 = int.widen(id)
+    let kind = t.links[idx].kind
+    if string.byte_len(t.labels[idx]) > 0 {
+        string.from(t.labels[idx])
+    } else if kind == KindText || kind == KindRichText || role_is_leaf(role) {
+        text_of(t, id)
+    } else if kind == KindTextInput {
+        string.from(t.placeholders[idx])
+    } else {
+        string.new()
+    }
 }
 
 // Lists `id` and what is inside it, in pre-order, adding the ids listed directly under the
-// nearest listed ancestor to `siblings`. Left out: hidden subtrees, text and pictures inside a
-// leaf control (they are its name), pictures and empty text with nothing to say, and groups
-// without a name, whose children are listed in their place. `SemRole(RoleGroup)` on a node
-// that would otherwise be something (an overlay used only for placement) makes it such a group.
+// nearest listed ancestor to `siblings`.
 fn build_subtree[Msg](
     t: arena.RetainedTree[Msg],
     id: u32,
-    is_root: bool,
+    depth: u32,
     in_leaf: bool,
     mut b: Build,
     mut siblings: List[u32],
@@ -233,61 +312,31 @@ fn build_subtree[Msg](
         return
     }
     let idx: u64 = int.widen(id)
-    if !t.links[idx].alive || t.flags[idx].stashed {
-        return
+    let role = match listing(t, id, in_leaf) {
+        Unlisted => {
+            return
+        },
+        Through => {
+            let had_pending = b.pending_focus
+            let holds_focus = id == b.source_focused
+            if holds_focus {
+                b.pending_focus = true
+            }
+            let mut ch0 = t.links[idx].first_child
+            while ch0 != arena.NONE_NODE {
+                build_subtree(t, ch0, depth, in_leaf, mut b, mut siblings)
+                ch0 = t.links[int.widen(ch0)].next_sibling
+            }
+            if holds_focus {
+                b.pending_focus = had_pending
+            }
+            return
+        },
+        Listed(role) => role,
     }
     let sem = t.sems[idx]
-    if sem.hidden {
-        return
-    }
     let kind = t.links[idx].kind
-    let role = if is_root {
-        RoleWindow
-    } else if sem.has_role {
-        sem.role
-    } else {
-        derived_role(t, id)
-    }
-    let leaf = role_is_leaf(role)
-    let named = string.byte_len(t.labels[idx]) > 0 || string.byte_len(t.values[idx]) > 0
-
-    let is_text = kind == KindText || kind == KindRichText
-    if role == RoleLabel && is_text && in_leaf {
-        return
-    }
-    if role == RoleImage && (in_leaf || !named) {
-        return
-    }
-    let label = if string.byte_len(t.labels[idx]) > 0 {
-        string.from(t.labels[idx])
-    } else if is_text || leaf {
-        text_of(t, id)
-    } else if kind == KindTextInput {
-        string.from(t.placeholders[idx])
-    } else {
-        string.new()
-    }
-    if role == RoleLabel && string.byte_len(label) == 0 {
-        return
-    }
-
-    if role == RoleGroup && !named && !is_root {
-        // Not listed: its children stand in its place.
-        let had_pending = b.pending_focus
-        let holds_focus = id == b.source_focused
-        if holds_focus {
-            b.pending_focus = true
-        }
-        let mut ch0 = t.links[idx].first_child
-        while ch0 != arena.NONE_NODE {
-            build_subtree(t, ch0, false, in_leaf, mut b, mut siblings)
-            ch0 = t.links[int.widen(ch0)].next_sibling
-        }
-        if holds_focus {
-            b.pending_focus = had_pending
-        }
-        return
-    }
+    let label = label_of(t, id, role)
 
     let (val, sel_a, sel_f) = if kind == KindTextInput {
         match t.edits[idx] {
@@ -297,14 +346,10 @@ fn build_subtree[Msg](
     } else {
         (string.from(t.values[idx]), 0u64, 0u64)
     }
-    let focused = id == b.source_focused || b.pending_focus
-    b.pending_focus = false
-    if focused {
+    if id == b.source_focused || b.pending_focus {
         b.focused_out = id
     }
-    if sem.active {
-        b.active_out = id
-    }
+    b.pending_focus = false
     let clickable = match t.clicks[idx] {
         Some(_) => true,
         None => false,
@@ -319,7 +364,7 @@ fn build_subtree[Msg](
             bounds: t.window_rects[idx],
             label: take label,
             value: take val,
-            focused: focused,
+            focused: false,
             disabled: t.flags[idx].disabled || sem.disabled,
             clickable: clickable,
             multiline: t.styles[idx].multiline,
@@ -328,6 +373,9 @@ fn build_subtree[Msg](
             sel_focus: sel_f,
             incarnation: t.links[idx].generation,
             children: take no_kids,
+            depth: depth,
+            in_leaf: in_leaf,
+            version: b.version,
         ),
     )
     list.push(mut siblings, id)
@@ -335,7 +383,7 @@ fn build_subtree[Msg](
     let mut kids: List[u32] = list.new()
     let mut ch = t.links[idx].first_child
     while ch != arena.NONE_NODE {
-        build_subtree(t, ch, false, leaf, mut b, mut kids)
+        build_subtree(t, ch, depth + 1, role_is_leaf(role), mut b, mut kids)
         ch = t.links[int.widen(ch)].next_sibling
     }
     b.nodes[at].children = take kids
@@ -348,6 +396,46 @@ fn rect_same(a: geom.Rect, b: geom.Rect) -> bool noalloc {
         && float.to_bits32(a.h) == float.to_bits32(b.h)
 }
 
+// The listed node to build again because something about the node `id` changed; None when `id`
+// is not to be read. The nearest one at or above it will do, unless a control further up is
+// named by the text inside it.
+fn boundary[Msg](t: arena.RetainedTree[Msg], a11y: A11yTree, id: u32) -> Option[u32] {
+    let mut top: Option[u32] = None
+    let mut cur = id
+    while cur != arena.NONE_NODE {
+        let idx: u64 = int.widen(cur)
+        if cur != id && (t.flags[idx].stashed || t.sems[idx].hidden) {
+            return None
+        }
+        if let Some(at) = place_of(a11y, cur) {
+            if a11y.nodes[at].incarnation == t.links[idx].generation {
+                let role = a11y.nodes[at].role
+                if option.is_none(top) {
+                    let stands = cur != id
+                        || (
+                            match listing(t, id, a11y.nodes[at].in_leaf) {
+                                Listed(_) => true,
+                                _ => false,
+                            }
+                        )
+                    if stands {
+                        top = Some(cur)
+                    }
+                } else if role_is_leaf(role) && string.byte_len(t.labels[idx]) == 0 {
+                    top = Some(cur)
+                }
+            }
+        }
+        if cur == t.root {
+            return top
+        }
+        cur = t.links[idx].parent
+    }
+    // Not in the tree: content of a region that waits for its new place.
+    None
+}
+
+// Brings `a11y` up to date with the retained tree. False when nothing changed.
 pub fn sync_from_tree[Msg](
     mut t: arena.RetainedTree[Msg],
     focused_id: u32,
@@ -357,60 +445,197 @@ pub fn sync_from_tree[Msg](
         return false
     }
     let n = list.len(t.links)
-    let mut any_dirty = a11y.root_id != t.root || a11y.source_focused != focused_id
-    if !any_dirty {
-        for i in 0 .. n {
-            if t.links[i].alive && std.bitset.get(t.dirty_a11y, i) {
-                any_dirty = true
-                break
+    let whole = a11y.root_id != t.root
+        || a11y.nodes[0].incarnation != t.links[int.widen(t.root)].generation
+    let mut again: List[u32] = list.new()
+    if !whole && a11y.source_focused != focused_id {
+        for id in [a11y.source_focused, focused_id] {
+            if id != arena.NONE_NODE && t.links[int.widen(id)].alive {
+                arena.mark_dirty_a11y(mut t, id)
             }
         }
-    }
-    if !any_dirty {
-        // Layout or scrolling moved a listed node: nothing about it changed but where it is.
-        for node in a11y.nodes {
-            let at: u64 = int.widen(node.node_id)
-            if at >= n || !rect_same(t.window_rects[at], node.bounds) {
-                any_dirty = true
-                break
-            }
-        }
-    }
-    if !any_dirty {
-        return false
     }
     for i in 0 .. n {
-        std.bitset.clear(mut t.dirty_a11y, i)
+        if std.bitset.get(t.dirty_a11y, i) {
+            std.bitset.clear(mut t.dirty_a11y, i)
+            if !whole && t.links[i].alive {
+                if let Some(top) = boundary(t, a11y, int.narrow(i)) {
+                    list.push(mut again, top)
+                }
+            }
+        }
     }
+    let rebuilt = whole || list.len(again) > 0 || a11y.source_focused != focused_id
+    if rebuilt {
+        a11y.content_count += 1
+        rebuild(t, focused_id, mut a11y, whole, again)
+    }
+    let mut moved = false
+    for i in 0 .. list.len(a11y.nodes) {
+        let at: u64 = int.widen(a11y.nodes[i].node_id)
+        if !rect_same(t.window_rects[at], a11y.nodes[i].bounds) {
+            a11y.nodes[i].bounds = t.window_rects[at]
+            moved = true
+        }
+    }
+    if !rebuilt && !moved {
+        return false
+    }
+    a11y.update_count += 1
+    true
+}
 
-    let nodes: List[A11yNode] = list.new()
+// What is listed from `at` on, `count` nodes long, and what is to be there.
+type Piece {
+    at: u64,
+    count: u64,
+    nodes: List[A11yNode],
+}
+
+fn end_of(a11y: A11yTree, at: u64) -> u64 noalloc {
+    let mut end = at + 1
+    while end < list.len(a11y.nodes) && a11y.nodes[end].depth > a11y.nodes[at].depth {
+        end += 1
+    }
+    end
+}
+
+// Builds all of it again, or the nodes in `again` with what is inside them.
+fn rebuild[Msg](
+    t: arena.RetainedTree[Msg],
+    focused_id: u32,
+    mut a11y: A11yTree,
+    whole: bool,
+    again: List[u32],
+) {
     let mut b = Build(
-        nodes: take nodes,
+        nodes: list.new(),
         source_focused: focused_id,
         pending_focus: false,
         focused_out: arena.NONE_NODE,
-        active_out: arena.NONE_NODE,
+        version: a11y.content_count,
     )
     let mut top: List[u32] = list.new()
-    build_subtree(t, t.root, true, false, mut b, mut top)
-    if b.active_out != arena.NONE_NODE {
-        let active = b.active_out
-        for i in 0u64 .. list.len(b.nodes) {
-            b.nodes[i].focused = b.nodes[i].node_id == active
+    // A node that takes the focus of one around it still does while that one has it.
+    let mut key_focus = if !whole && a11y.source_focused == focused_id {
+        a11y.key_focus
+    } else {
+        arena.NONE_NODE
+    }
+    if whole {
+        for n in a11y.nodes {
+            a11y.places[int.widen(n.node_id)] = arena.NONE_NODE
         }
+        build_subtree(t, t.root, 0, false, mut b, mut top)
+        a11y.nodes = replace(mut b.nodes, list.new())
+        a11y.built += list.len(a11y.nodes)
+    } else {
+        let mut tops: List[u64] = list.new()
+        for id in again {
+            if let Some(at) = place_of(a11y, id) {
+                list.push(mut tops, at)
+            }
+        }
+        std.list.sort(
+            mut tops,
+            fn(a: u64, b: u64) -> Order {
+                if a < b {
+                    Less
+                } else if a > b {
+                    Greater
+                } else {
+                    Equal
+                }
+            },
+        )
+        let mut pieces: List[Piece] = list.new()
+        let mut done: u64 = 0
+        let mut fits = true
+        let had_focus = key_focus
+        for at in tops {
+            if at < done {
+                continue
+            }
+            done = end_of(a11y, at)
+            if let Some(f) = place_of(a11y, had_focus) {
+                if f >= at && f < done {
+                    key_focus = arena.NONE_NODE
+                }
+            }
+            let id = a11y.nodes[at].node_id
+            b.pending_focus = id == had_focus
+            build_subtree(t, id, a11y.nodes[at].depth, a11y.nodes[at].in_leaf, mut b, mut top)
+            b.pending_focus = false
+            let built = replace(mut b.nodes, list.new())
+            a11y.built += list.len(built)
+            fits = fits && list.len(built) == done - at
+            list.push(mut pieces, Piece(at: at, count: done - at, nodes: take built))
+        }
+        for p in pieces {
+            for i in p.at .. p.at + p.count {
+                a11y.places[int.widen(a11y.nodes[i].node_id)] = arena.NONE_NODE
+            }
+        }
+        if fits {
+            for take p in take pieces {
+                let Piece(at, nodes: take nodes, ..) = take p
+                let mut i = at
+                for take n in take nodes {
+                    a11y.nodes[i] = take n
+                    i += 1
+                }
+            }
+        } else {
+            splice(mut a11y, take pieces)
+        }
+    }
+    while list.len(a11y.places) < list.len(t.links) {
+        list.push(mut a11y.places, arena.NONE_NODE)
     }
     a11y.root_id = t.root
     a11y.source_focused = focused_id
-    let resolved = if b.active_out != arena.NONE_NODE {
-        b.active_out
-    } else {
+    a11y.key_focus = if b.focused_out != arena.NONE_NODE {
         b.focused_out
+    } else {
+        key_focus
     }
-    a11y.focused_id = resolved
-    let Build(nodes: take built, ..) = take b
-    a11y.nodes = take built
-    a11y.update_count += 1
-    true
+    a11y.focused_id = a11y.key_focus
+    for i in 0 .. list.len(a11y.nodes) {
+        a11y.places[int.widen(a11y.nodes[i].node_id)] = int.narrow(i)
+        if a11y.nodes[i].sem.active {
+            a11y.focused_id = a11y.nodes[i].node_id
+        }
+    }
+    for i in 0 .. list.len(a11y.nodes) {
+        let focused = a11y.nodes[i].node_id == a11y.focused_id
+        if a11y.nodes[i].focused != focused {
+            a11y.nodes[i].focused = focused
+            a11y.nodes[i].version = a11y.content_count
+        }
+    }
+}
+
+fn splice(mut a11y: A11yTree, take pieces: List[Piece]) {
+    let mut rest = replace(mut a11y.nodes, list.new())
+    let mut out: List[A11yNode] = list.with_capacity(list.len(rest) + 16)
+    let mut at: u64 = 0
+    let mut next: u64 = 0
+    for take n in take rest {
+        if next < list.len(pieces) && at == pieces[next].at {
+            for take m in replace(mut pieces[next].nodes, list.new()) {
+                list.push(mut out, take m)
+            }
+        }
+        if next < list.len(pieces) && at >= pieces[next].at {
+            if at + 1 == pieces[next].at + pieces[next].count {
+                next += 1
+            }
+        } else {
+            list.push(mut out, take n)
+        }
+        at += 1
+    }
+    a11y.nodes = take out
 }
 
 // A container assistive technology lists by name: one without a name reads as "list" or

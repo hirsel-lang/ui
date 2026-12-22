@@ -649,3 +649,204 @@ fn accessible_text_is_counted_in_characters() -> Result[(), ()] {
     assert(value == "néx")
     Ok(())
 }
+
+// ---- what clients keep --------------------------------------------------------------------
+
+// What a client that asked once and has listened since holds of one object.
+type Kept {
+    name: String,
+    text: String,
+    focused: bool,
+    checked: bool,
+    children: List[String],
+}
+
+type Listing {
+    // Row keys, each with how often its name changed.
+    rows: List[(u64, u64)],
+    text: String,
+    checked: bool,
+    framed: bool,
+}
+
+fn listing_view(l: Listing) -> ui_core.vnode.Element[AccessMsg] {
+    let mut rows: List[ui_core.vnode.Element[AccessMsg]] = list.new()
+    for (key, said) in l.rows {
+        list.push(
+            mut rows,
+            ui_core.vnode.button(
+                ui_core.vnode.key_indexed("row", key), "Row \(key) \(said)",
+                [SemRole(RoleCheckbox), SemChecked(l.checked && key % 2 == 0)],
+                [],
+                Pressed,
+            ),
+        )
+    }
+    let field: ui_core.vnode.Element[
+        AccessMsg,
+    ] = ui_core.vnode.text_input(ui_core.vnode.key_str("f"), string.from(l.text), "", [], [], None)
+    let all: List[
+        ui_core.vnode.Element[AccessMsg],
+    ] = [ui_core.vnode.col([SemRole(RoleList)], take rows), take field]
+    if l.framed {
+        ui_core.vnode.keyed_box(7, [Col, W(200.0), H(400.0)], take all)
+    } else {
+        ui_core.vnode.col([W(200.0), H(400.0)], take all)
+    }
+}
+
+fn node_name(n: ui_core.a11y.A11yNode) -> String {
+    "/org/a11y/atspi/accessible/\(n.node_id)_\(n.incarnation)"
+}
+
+fn ask_all(tree: ui_core.a11y.A11yTree, n: ui_core.a11y.A11yNode) -> Kept {
+    let mut children: List[String] = list.new()
+    for c in n.children {
+        for k in tree.nodes {
+            if k.node_id == c {
+                list.push(mut children, node_name(k))
+            }
+        }
+    }
+    Kept(
+        name: string.from(n.label),
+        text: string.from(n.value),
+        focused: n.focused,
+        checked: ui_core.a11y.node_flags(n) & ui_core.a11y.A11Y_FLAG_CHECKED != 0,
+        children: take children,
+    )
+}
+
+fn hear(mut known: Map[String, Kept], m: dbus.Message) {
+    let mut r = dbus.reader()
+    let detail = dbus.get_str(m.body, mut r)
+    let a: u64 = int.widen(dbus.get_u32(m.body, mut r))
+    let count: u64 = int.widen(dbus.get_u32(m.body, mut r))
+    let sig = dbus.get_sig(m.body, mut r)
+    if detail == "defunct" {
+        assert(option.is_some(map.remove(mut known, m.path)))
+        return
+    }
+    let Some(take kept) = map.remove(mut known, m.path) else {
+        return
+    }
+    let mut now = take kept
+    if m.member == "StateChanged" && detail == "focused" {
+        now.focused = a == 1
+    } else if m.member == "StateChanged" && detail == "checked" {
+        now.checked = a == 1
+    } else if m.member == "PropertyChange" && detail == "accessible-name" {
+        now.name = dbus.get_str(m.body, mut r)
+    } else if m.member == "TextChanged" {
+        let piece = dbus.get_str(m.body, mut r)
+        if detail == "insert" {
+            now
+                .text = "\(string.slice(now.text, 0, a))\(piece)\(string.slice(now.text, a, string.byte_len(now.text)))"
+        } else {
+            assert(string.slice(now.text, a, a + count) == piece)
+            now
+                .text = "\(string.slice(now.text, 0, a))\(string.slice(now.text, a + count, string.byte_len(now.text)))"
+        }
+    } else if m.member == "ChildrenChanged" {
+        assert(sig == "(so)")
+        r.at = (r.at + 7) / 8 * 8
+        let _ = dbus.get_str(m.body, mut r)
+        let child = dbus.get_str(m.body, mut r)
+        if detail == "remove" {
+            assert(std.list.remove(mut now.children, a) == child)
+        } else {
+            std.list.insert(mut now.children, a, take child)
+        }
+    }
+    map.insert(mut known, string.from(m.path), take now)
+}
+
+@test
+fn a_client_that_only_listens_holds_what_it_would_be_told_anew() -> Result[(), ()] {
+    let words = ["", "a", "ab", "xab", "xb", "axxb"]
+    for seed in 1u64 .. 9 {
+        let mut dice = seed * 7919
+        let mut s = access_joined()
+        let mut l = Listing(
+            rows: [(1, 0), (2, 0), (3, 0)],
+            text: "ab",
+            checked: false,
+            framed: false,
+        )
+        let mut rr: ui_core.root.RenderRoot[AccessMsg] = ui_core.root.root_new(200.0, 400.0, 1.0)
+        let mut known: Map[String, Kept] = map.new()
+        let mut next_key: u64 = 4
+        for _ in 0u64 .. 40 {
+            dice = int.wrapping_add(
+                int.wrapping_mul(dice, 6364136223846793005u64),
+                1442695040888963407u64,
+            )
+            let roll = dice >> 33
+            let at = roll / 8 % (list.len(l.rows) + 1)
+            match roll % 8 {
+                0 => {
+                    std.list.insert(mut l.rows, at, (next_key, 0))
+                    next_key += 1
+                },
+                1 | 2 => {
+                    if at < list.len(l.rows) {
+                        let _ = std.list.remove(mut l.rows, at)
+                        // Another may take its slot in the same frame.
+                        if roll % 16 < 8 {
+                            std.list.insert(mut l.rows, at, (next_key, 0))
+                            next_key += 1
+                        }
+                    }
+                },
+                3 => {
+                    if at < list.len(l.rows) {
+                        let row = std.list.remove(mut l.rows, at)
+                        list.push(mut l.rows, row)
+                    }
+                },
+                4 => {
+                    if at < list.len(l.rows) {
+                        let (key, said) = l.rows[at]
+                        l.rows[at] = (key, said + 1)
+                    }
+                },
+                5 => {
+                    l.text = string.from(words[roll / 8 % 6])
+                },
+                6 => {
+                    l.checked = !l.checked
+                },
+                _ => {
+                    ui_core.root.handle_key_event(
+                        mut rr,
+                        KeyDown(codepoint: 0, key_code: ui_core.root.KEY_TAB, mods: 0),
+                    )
+                    if roll / 8 % 4 == 0 {
+                        l.framed = !l.framed
+                    }
+                },
+            }
+            ui_core.root.set_view(mut rr, listing_view(l))
+            ui_core.root.redraw(mut rr)
+            let _ = ui_core.root.sync_a11y(mut rr)
+            atspi.publish(mut s, rr.a11y)
+            for m in access_written(mut s) {
+                hear(mut known, m)
+            }
+            for n in rr.a11y.nodes {
+                let anew = ask_all(rr.a11y, n)
+                match map.get(known, node_name(n)) {
+                    Some(kept) => {
+                        assert(kept.name == anew.name && kept.text == anew.text)
+                        assert(kept.focused == anew.focused && kept.checked == anew.checked)
+                        assert(kept.children == anew.children)
+                    },
+                    None => {},
+                }
+                map.insert(mut known, node_name(n), take anew)
+            }
+            assert(map.len(known) == list.len(rr.a11y.nodes))
+        }
+    }
+    Ok(())
+}

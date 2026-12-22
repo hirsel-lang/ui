@@ -88,6 +88,7 @@ Measured with `hirsel build --release -o out/bench examples/bench && ./out/bench
 | Scene of 2,000 instances | 1.2 ms |
 | 50 concurrent springs x 240 frames at 120 Hz | 0.69 ms total (2.9 us/frame) |
 | 100,000 rows of differing height | 10-14 ms to make, 15 us for 100 in and out at the top, under 1 us for one row or a new width |
+| Semantics of 1,200 buttons | 1.6 ms to build, 0.06 ms after a scroll, 0.13 ms after one changed |
 
 ## Commands
 

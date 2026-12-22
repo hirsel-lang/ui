@@ -216,6 +216,62 @@ fn bench_rows(clk: Clock) -> (u64, u64, u64, u64) {
     ((t1 - t0) / 1000, (t3 - t2) / 20000, (t4 - t3) / 20000, (t5 - t4) / 20000)
 }
 
+// What is read of 1,200 buttons in a scroll view: all of it for the first time, after a scroll,
+// and after one of them says something else.
+fn semantics_view(said: u64) -> ui_core.vnode.Element[BenchMsg] {
+    let mut rows: List[ui_core.vnode.Element[BenchMsg]] = list.with_capacity(1200)
+    for i in 0u64 .. 1200 {
+        list.push(
+            mut rows,
+            ui_core.vnode.clickable(
+                ui_core.vnode.key_indexed("read", i),
+                [H(24.0)],
+                [],
+                Tick(i),
+                [
+                    ui_core.vnode.text_v(
+                        "Row \(i) \(if i == 7 { said } else { 0 })",
+                        [FontSize(12.0)],
+                    ),
+                ],
+            ),
+        )
+    }
+    ui_core.vnode.scroll_free(
+        ui_core.vnode.key_str("read"),
+        [W(400.0), H(420.0)],
+        ui_core.vnode.col([], take rows),
+    )
+}
+
+fn bench_semantics(clk: Clock) -> (u64, u64, u64) {
+    let mut rr: ui_core.root.RenderRoot[
+        BenchMsg,
+    ] = ui_core.root.root_new(400.0f32, 420.0f32, 1.0f32)
+    rr.verify_cache_purity = false
+    ui_core.root.set_view(mut rr, semantics_view(0))
+    ui_core.root.redraw(mut rr)
+    let t0 = host.mono_ns(clk)
+    let _ = ui_core.root.sync_a11y(mut rr)
+    let whole = host.mono_ns(clk) - t0
+    let port = ui_core.root.node_of_key(rr, ui_core.vnode.key_str("read"))
+    let mut scrolled: u64 = 0
+    let mut said: u64 = 0
+    for i in 1u64 .. 21 {
+        ui_core.root.set_scroll(mut rr, port, 0.0, float.from_int(i * 10))
+        ui_core.root.redraw(mut rr)
+        let t1 = host.mono_ns(clk)
+        let _ = ui_core.root.sync_a11y(mut rr)
+        scrolled += host.mono_ns(clk) - t1
+        ui_core.root.set_view(mut rr, semantics_view(i))
+        ui_core.root.redraw(mut rr)
+        let t2 = host.mono_ns(clk)
+        let _ = ui_core.root.sync_a11y(mut rr)
+        said += host.mono_ns(clk) - t2
+    }
+    (whole / 1000, scrolled / 20000, said / 20000)
+}
+
 pub fn main(clk: Clock, out_dir: Dir) -> Result[(), ()] waits {
     let (init_us, inc_us, kept) = bench_tree_diff(clk)
     let (vlist_us, peak_alive) = bench_virtual_list_scroll(clk)
@@ -223,6 +279,7 @@ pub fn main(clk: Clock, out_dir: Dir) -> Result[(), ()] waits {
     let (scene_us, springs_us, inst_n) = bench_scene_and_springs(clk)
 
     let (rows_new_us, rows_batch_us, rows_one_us, rows_width_us) = bench_rows(clk)
+    let (read_us, read_scroll_us, read_one_us) = bench_semantics(clk)
 
     let mut report = "hirsel-ui benchmark report (release)\n"
     string.push(
@@ -237,6 +294,10 @@ pub fn main(clk: Clock, out_dir: Dir) -> Result[(), ()] waits {
     )
     string.push(
         mut report, "5. 100,000 rows: made in \(rows_new_us) us | 100 in and out at the top: \(rows_batch_us) us | one in at the top: \(rows_one_us) us | new width: \(rows_width_us) us\n",
+    )
+
+    string.push(
+        mut report, "6. Semantics of 1,200 buttons: \(read_us) us | after a scroll: \(read_scroll_us) us | after one changed: \(read_one_us) us\n",
     )
 
     match std.file.write(out_dir, "bench_report.txt", string.as_bytes(report)) {

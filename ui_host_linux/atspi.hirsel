@@ -123,7 +123,7 @@ type Told {
     value: String,
     now: f32,
     caret: u32,
-    children: List[u32],
+    children: List[u64],
 }
 
 pub type Session {
@@ -146,7 +146,9 @@ pub type Session {
     // The number the registry gave this app.
     app_id: u32,
     told: Map[u64, Told],
-    told_update: u64,
+    told_root: u64,
+    // The tree's `content_count` then; 0 before clients were told anything.
+    told_content: u64,
 }
 
 pub fn new(app_name: String) -> Session {
@@ -167,7 +169,8 @@ pub fn new(app_name: String) -> Session {
         desktop_path: string.from(NULL_PATH),
         app_id: 0,
         told: map.new(),
-        told_update: 0,
+        told_root: 0,
+        told_content: 0,
     )
 }
 
@@ -393,8 +396,12 @@ pub fn feed(mut s: Session, data: Bytes, n: u64) -> List[dbus.Message] {
 
 type Object: key = App | Listed(u64) | Unknown
 
+fn path_of(id: u64) -> String {
+    "\(NODE_PREFIX)\(id & 0xffffffff)_\(id >> 32u64)"
+}
+
 fn node_path(n: ui_core.a11y.A11yNode) -> String {
-    "\(NODE_PREFIX)\(n.node_id)_\(n.incarnation)"
+    path_of(id_of(n))
 }
 
 fn id_of(n: ui_core.a11y.A11yNode) -> u64 noalloc {
@@ -403,22 +410,21 @@ fn id_of(n: ui_core.a11y.A11yNode) -> u64 noalloc {
     (hi << 32u64) | lo
 }
 
-fn index_of(tree: ui_core.a11y.A11yTree, node: u32) -> Option[u64] noalloc {
-    for i in 0u64 .. list.len(tree.nodes) {
-        if tree.nodes[i].node_id == node {
-            return Some(i)
-        }
-    }
-    None
-}
-
 fn object_at(tree: ui_core.a11y.A11yTree, path: String) -> Object {
     if path == ROOT_PATH {
         return App
     }
-    for i in 0u64 .. list.len(tree.nodes) {
-        if node_path(tree.nodes[i]) == path {
-            return Listed(i)
+    if let Some(name) = string.strip_prefix(path, NODE_PREFIX) {
+        if let Some((slot, _)) = std.string.split_once(name, "_") {
+            if let Ok(id) = std.int.parse_uint(slot, 10) {
+                if id < list.len(tree.places) {
+                    if let Some(i) = ui_core.a11y.place_of(tree, int.narrow(id)) {
+                        if node_path(tree.nodes[i]) == path {
+                            return Listed(i)
+                        }
+                    }
+                }
+            }
         }
     }
     Unknown
@@ -912,7 +918,7 @@ fn answer_accessible(
             s,
             tree,
             if r.ok && i < list.len(kids) {
-                index_of(tree, kids[i])
+                ui_core.a11y.place_of(tree, kids[i])
             } else {
                 None
             },
@@ -922,7 +928,7 @@ fn answer_accessible(
     if what == "GetChildren" {
         let all = dbus.begin_array(mut out, 8)
         for kid in children_of(tree, at) {
-            put_node(mut out, s, tree, index_of(tree, kid))
+            put_node(mut out, s, tree, ui_core.a11y.place_of(tree, kid))
         }
         dbus.end_array(mut out, all)
         return Gives("a(so)", take out)
@@ -1350,18 +1356,8 @@ fn told_states() -> List[(u32, String)] {
     ]
 }
 
-fn child_path(tree: ui_core.a11y.A11yTree, old: Map[u32, u32], node: u32) -> String {
-    match map.get(old, node) {
-        Some(inc) => "\(NODE_PREFIX)\(node)_\(inc)",
-        None => match index_of(tree, node) {
-            Some(i) => node_path(tree.nodes[i]),
-            None => NULL_PATH,
-        },
-    }
-}
-
 // Where two lists stop agreeing from the front, and how much agrees at the back.
-fn changed_middle(a: List[u32], b: List[u32]) -> (u64, u64) noalloc {
+fn changed_middle(a: List[u64], b: List[u64]) -> (u64, u64) noalloc {
     let short = std.order.min(list.len(a), list.len(b))
     let mut front: u64 = 0
     while front < short && a[front] == b[front] {
@@ -1411,106 +1407,116 @@ fn tell_value(mut s: Session, path: String, old: String, new: String) {
     }
 }
 
-// Signals what the last sync changed. The first tree a client sees is told by its focus alone.
+fn told_of(tree: ui_core.a11y.A11yTree, n: ui_core.a11y.A11yNode) -> Told {
+    let mut children: List[u64] = list.new()
+    for c in n.children {
+        if let Some(at) = ui_core.a11y.place_of(tree, c) {
+            list.push(mut children, id_of(tree.nodes[at]))
+        }
+    }
+    Told(
+        states: states_of(n),
+        label: string.from(n.label),
+        value: string.from(n.value),
+        now: n.sem.val_now,
+        caret: chars_before(n.value, n.sel_focus),
+        children: take children,
+    )
+}
+
+fn tell_changes(mut s: Session, n: ui_core.a11y.A11yNode, was: Told, is: Told) {
+    let path = node_path(n)
+    if was.label != is.label {
+        tell_text(mut s, path, "PropertyChange", "accessible-name", 0, 0, is.label)
+    }
+    if n.role == RoleTextInput {
+        if was.value != is.value {
+            tell_value(mut s, path, was.value, is.value)
+        }
+        if was.caret != is.caret {
+            tell_number(mut s, path, EVENT_OBJECT, "TextCaretMoved", "", is.caret, 0)
+        }
+    }
+    if n.sem.has_range && !float.eq(was.now, is.now) {
+        tell_number(mut s, path, EVENT_OBJECT, "PropertyChange", "accessible-value", 0, 0)
+    }
+    for (state, name) in told_states() {
+        let bit = 1u64 << int.widen(state)
+        if (was.states ^ is.states) & bit != 0 {
+            let on: u32 = if is.states & bit != 0 {
+                1
+            } else {
+                0
+            }
+            tell_number(mut s, path, EVENT_OBJECT, "StateChanged", name, on, 0)
+        }
+    }
+    let (front, back) = changed_middle(was.children, is.children)
+    // From the back, so that each place is right for a client that has done those before it.
+    let mut c = list.len(was.children) - back
+    while c > front {
+        c -= 1
+        tell_child(mut s, path, "remove", c, path_of(was.children[c]))
+    }
+    for c in front .. list.len(is.children) - back {
+        tell_child(mut s, path, "add", c, path_of(is.children[c]))
+    }
+}
+
+// Signals what changed since the last call. Where things are is not signalled: clients ask.
+// The first tree a client sees is told by its focus alone.
 pub fn publish(mut s: Session, tree: ui_core.a11y.A11yTree) {
-    if s.phase != Ready || s.told_update == tree.update_count {
+    if s.phase != Ready || s.told_content == tree.content_count || list.len(tree.nodes) == 0 {
         return
     }
-    let first = s.told_update == 0
-    s.told_update = tree.update_count
-    let old = replace(mut s.told, map.new())
-    let mut incarnations: Map[u32, u32] = map.new()
-    for (id, _) in old {
-        map.insert(mut incarnations, int.narrow(id & 0xffffffff), int.narrow(id >> 32u64))
+    let since = s.told_content
+    s.told_content = tree.content_count
+    let root = id_of(tree.nodes[0])
+    let had_root = replace(mut s.told_root, root)
+    if since == 0 {
+        tell_number(mut s, path_of(root), EVENT_WINDOW, "Activate", "", 0, 0)
+    } else if had_root != root {
+        tell_child(mut s, ROOT_PATH, "remove", 0, path_of(had_root))
+        tell_child(mut s, ROOT_PATH, "add", 0, path_of(root))
     }
-    let mut next: Map[u64, Told] = map.new()
-    if first && list.len(tree.nodes) > 0 {
-        tell_number(mut s, node_path(tree.nodes[0]), EVENT_WINDOW, "Activate", "", 0, 0)
-    }
+    let mut told = replace(mut s.told, map.new())
     for n in tree.nodes {
-        let id = id_of(n)
-        let path = node_path(n)
-        let states = states_of(n)
-        let caret = chars_before(n.value, n.sel_focus)
-        match map.get(old, id) {
-            Some(was) => {
-                if was.label != n.label {
-                    tell_text(mut s, path, "PropertyChange", "accessible-name", 0, 0, n.label)
-                }
-                if n.role == RoleTextInput {
-                    if was.value != n.value {
-                        tell_value(mut s, path, was.value, n.value)
-                    }
-                    if was.caret != caret {
-                        tell_number(mut s, path, EVENT_OBJECT, "TextCaretMoved", "", caret, 0)
-                    }
-                }
-                if n.sem.has_range && !float.eq(was.now, n.sem.val_now) {
-                    tell_number(
-                        mut s,
-                        path,
-                        EVENT_OBJECT,
-                        "PropertyChange",
-                        "accessible-value",
-                        0,
-                        0,
-                    )
-                }
-                for (state, name) in told_states() {
-                    let bit = 1u64 << int.widen(state)
-                    if (was.states ^ states) & bit != 0 {
+        if n.version > since {
+            let is = told_of(tree, n)
+            match map.remove(mut told, id_of(n)) {
+                Some(was) => {
+                    tell_changes(mut s, n, was, is)
+                },
+                None => {
+                    if n.focused {
                         tell_number(
                             mut s,
-                            path,
+                            node_path(n),
                             EVENT_OBJECT,
                             "StateChanged",
-                            name,
-                            if states & bit != 0 {
-                                1
-                            } else {
-                                0
-                            },
+                            "focused",
+                            1,
                             0,
                         )
                     }
-                }
-                let (front, back) = changed_middle(was.children, n.children)
-                for c in front .. list.len(was.children) - back {
-                    let child = child_path(tree, incarnations, was.children[c])
-                    tell_child(mut s, path, "remove", c, child)
-                }
-                for c in front .. list.len(n.children) - back {
-                    if let Some(k) = index_of(tree, n.children[c]) {
-                        tell_child(mut s, path, "add", c, node_path(tree.nodes[k]))
-                    }
-                }
-            },
-            None => {
-                if n.focused {
-                    tell_number(mut s, path, EVENT_OBJECT, "StateChanged", "focused", 1, 0)
-                }
-            },
-        }
-        map.insert(
-            mut next,
-            id,
-            Told(
-                states: states,
-                label: string.from(n.label),
-                value: string.from(n.value),
-                now: n.sem.val_now,
-                caret: caret,
-                children: clone(n.children),
-            ),
-        )
-    }
-    for (id, _) in old {
-        if option.is_none(map.get(next, id)) {
-            let node: u32 = int.narrow(id & 0xffffffff)
-            let incarnation: u32 = int.narrow(id >> 32u64)
-            let path = "\(NODE_PREFIX)\(node)_\(incarnation)"
-            tell_number(mut s, path, EVENT_OBJECT, "StateChanged", "defunct", 1, 0)
+                },
+            }
+            map.insert(mut told, id_of(n), take is)
         }
     }
-    s.told = take next
+    let mut gone: List[u64] = list.new()
+    for (id, _) in told {
+        let stands = match ui_core.a11y.place_of(tree, int.narrow(id & 0xffffffff)) {
+            Some(at) => id_of(tree.nodes[at]) == id,
+            None => false,
+        }
+        if !stands {
+            list.push(mut gone, id)
+        }
+    }
+    for id in gone {
+        let _ = map.remove(mut told, id)
+        tell_number(mut s, path_of(id), EVENT_OBJECT, "StateChanged", "defunct", 1, 0)
+    }
+    s.told = take told
 }

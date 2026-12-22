@@ -10,10 +10,10 @@ fn same_cmd(a: Cmd, b: Cmd) -> bool {
 
 // Every field a step can change, each a small number.
 type Look {
-    knobs: Inline[u64, 16],
+    knobs: Inline[u64, 22],
 }
 
-const KNOBS: u64 = 16
+const KNOBS: u64 = 22
 
 fn shade(n: u64) -> ui_core.geom.Color {
     let hues: List[u32] = [0x313244, 0x89B4FA, 0xF38BA8, 0xA6E3A1]
@@ -30,9 +30,14 @@ fn part(name: String) -> u64 {
 
 fn page(l: Look) -> ui_core.vnode.Element[Cmd] {
     let k = l.knobs
-    let label: ui_core.vnode.Element[
-        Cmd,
-    ] = ui_core.vnode.text_v("Run", [FontSize(12.0), TextColor(shade(k[1] + 1))])
+    let label: ui_core.vnode.Element[Cmd] = ui_core.vnode.text_v(
+        "Run",
+        if k[16] == 0 {
+            [FontSize(12.0), TextColor(shade(k[1] + 1))]
+        } else {
+            [FontSize(12.0), TextColor(shade(k[1] + 1)), SemHidden]
+        },
+    )
     // A control whose looks and command come and go.
     let base: List[ui_core.style.StyleOp] = [W(90.0), H(24.0), Bg(shade(k[0])), Radius(4.0)]
     let control: ui_core.vnode.Element[Cmd] = match k[2] {
@@ -70,6 +75,14 @@ fn page(l: Look) -> ui_core.vnode.Element[Cmd] {
         [Border(width: 2.0, color: shade(k[9]))],
         None,
     )
+    // What is around the field: nothing, what focus stops at, or a group with a name.
+    let around: ui_core.vnode.Element[Cmd] = match k[17] {
+        0 => take input,
+        1 => ui_core.vnode.focusable(part("stop"), 0, 0, take input),
+        _ => ui_core.vnode.named(
+            ui_core.vnode.keyed_box(part("group"), [Col], [take input]), "Find \(k[18])",
+        ),
+    }
     let mut rows: List[ui_core.vnode.Element[Cmd]] = list.new()
     for s in 0u64 .. 3 {
         list.push(
@@ -83,14 +96,22 @@ fn page(l: Look) -> ui_core.vnode.Element[Cmd] {
             ),
         )
         for i in 0u64 .. 2 + k[12] {
+            let mut looks: List[ui_core.style.StyleOp] = [H(18.0), Bg(shade(i))]
+            if i == k[19] {
+                list.push(mut looks, SemRole(RoleOption))
+                list.push(mut looks, SemSelected(k[20] == 1))
+                if s == 1 && k[20] == 2 {
+                    list.push(mut looks, SemActive)
+                }
+            }
             list.push(
                 mut rows,
                 ui_core.vnode.clickable(
                     ui_core.vnode.key_indexed("row", s * 10 + i),
-                    [H(18.0), Bg(shade(i))],
+                    looks,
                     [Bg(shade(i + 1))],
                     Press(200 + s * 10 + i),
-                    [ui_core.vnode.text_v("Row \(i)", [FontSize(11.0)])],
+                    [ui_core.vnode.text_v("Row \(i) \(k[18])", [FontSize(11.0)])],
                 ),
             )
         }
@@ -104,6 +125,19 @@ fn page(l: Look) -> ui_core.vnode.Element[Cmd] {
             Border(width: px(k[14]) * 2.0, color: shade(3)),
         ],
         ui_core.vnode.col([AlignItems(AlignStretch)], take rows),
+    )
+    // Placed by its parent or above everything, which is also what it is read as.
+    let mut place = ui_core.vnode.spec_inline(AnchorBottomRight, AnchorTopRight, 0.0, px(k[21]))
+    if k[21] == 2 {
+        place.layer = LayerTop
+    }
+    let badge: ui_core.vnode.Element[
+        Cmd,
+    ] = ui_core.vnode.overlay(
+        part("badge"),
+        place,
+        [],
+        ui_core.vnode.text_v("New", [FontSize(9.0)]),
     )
     ui_core.vnode.row(
         [W(260.0), H(130.0), Pad(6.0), Gap(6.0)],
@@ -119,7 +153,8 @@ fn page(l: Look) -> ui_core.vnode.Element[Cmd] {
                         ],
                         take words,
                     ),
-                    take input,
+                    take around,
+                    take badge,
                 ],
             ),
             take port,
@@ -138,7 +173,7 @@ fn root() -> ui_core.root.RenderRoot[Cmd] {
 
 fn changed_views_match(from: u64, steps: u64) {
     let mut seed = from
-    let mut look = Look(knobs: [0u64; 16])
+    let mut look = Look(knobs: [0u64; 22])
     let mut kept = root()
     ui_core.root.set_view(mut kept, page(look))
     for step in 0 .. steps {
@@ -324,4 +359,88 @@ fn regions_that_move_nest_and_repeat_are_the_view_built_from_nothing() -> Result
     }
     assert(kept > 0)
     Ok(())
+}
+
+const LINES: u64 = 200
+
+fn inbox() -> ui_core.vnode.Element[Cmd] {
+    let mut side: List[ui_core.vnode.Element[Cmd]] = list.new()
+    for i in 0u64 .. 50 {
+        list.push(
+            mut side,
+            ui_core.vnode.clickable(
+                ui_core.vnode.key_indexed("folder", i),
+                [H(20.0)],
+                [],
+                Press(i),
+                [ui_core.vnode.text_v("Folder \(i)", [FontSize(11.0)])],
+            ),
+        )
+    }
+    let field: ui_core.vnode.Element[
+        Cmd,
+    ] = ui_core.vnode.text_input(part("find"), "", "Search", [H(22.0)], [], None)
+    list.push(mut side, take field)
+    let mut rows: List[ui_core.vnode.Element[Cmd]] = list.new()
+    for i in 0 .. LINES {
+        list.push(
+            mut rows,
+            ui_core.vnode.clickable(
+                ui_core.vnode.key_indexed("line", i),
+                [H(24.0)],
+                [],
+                Press(100 + i),
+                [ui_core.vnode.text_v("Line \(i)", [FontSize(11.0)])],
+            ),
+        )
+    }
+    ui_core.vnode.row(
+        [W(260.0), H(130.0)],
+        [
+            ui_core.vnode.col([W(100.0)], take side),
+            ui_core.vnode.scroll_free(
+                part("lines"),
+                [W(160.0), H(130.0)],
+                ui_core.vnode.col([], take rows),
+            ),
+        ],
+    )
+}
+
+// Scrolling builds no accessible node and says no content changed; typing builds the field.
+@test
+fn scrolling_moves_what_is_read_and_typing_reads_one_field_again() -> Result[(), ()] {
+    let mut rr = root()
+    ui_core.root.set_view(mut rr, inbox())
+    let _ = ui_core.root.sync_a11y(mut rr)
+    let port = ui_core.root.node_of_key(rr, part("lines"))
+    let line = ui_core.root.node_of_key(rr, ui_core.vnode.key_indexed("line", 7))
+    let folder = ui_core.root.node_of_key(rr, ui_core.vnode.key_indexed("folder", 7))
+    let line_at = option.unwrap(ui_core.a11y.place_of(rr.a11y, line))
+    let folder_at = option.unwrap(ui_core.a11y.place_of(rr.a11y, folder))
+    let (
+        was_line,
+        was_folder,
+    ) = (rr.a11y.nodes[line_at].bounds.y, rr.a11y.nodes[folder_at].bounds.y)
+    let (built, content) = (rr.a11y.built, rr.a11y.content_count)
+    ui_core.root.set_scroll(mut rr, port, 0.0, 10.0)
+    ui_core.root.redraw(mut rr)
+    assert(ui_core.root.sync_a11y(mut rr))
+    assert(rr.a11y.built == built && rr.a11y.content_count == content)
+    assert(near(rr.a11y.nodes[line_at].bounds.y, was_line - 10.0))
+    assert(near(rr.a11y.nodes[folder_at].bounds.y, was_folder))
+
+    let field = ui_core.root.node_of_key(rr, part("find"))
+    ui_core.root.set_focus(mut rr, field)
+    let _ = ui_core.root.sync_a11y(mut rr)
+    let before = rr.a11y.built
+    ui_core.root.handle_key_event(mut rr, KeyDown(codepoint: 113, key_code: 0, mods: 0))
+    assert(ui_core.root.sync_a11y(mut rr))
+    let field_at = option.unwrap(ui_core.a11y.place_of(rr.a11y, field))
+    assert(rr.a11y.nodes[field_at].value == "q" && rr.a11y.built == before + 1)
+    Ok(())
+}
+
+fn near(a: f32, b: f32) -> bool noalloc {
+    float.lt(float.abs(a - b), 0.01f32)
 }
