@@ -11,7 +11,7 @@ tools/ci/macos.sh --require-metal --with-google
 
 The first command detects Metal. The second requires a working GPU and fetches the [pinned Google dependencies](../ui_apple_darwin/host/google/Package.resolved). `--without-metal` forces the headless path. Set `HIRSEL_VISUAL_RESULTS` to an output directory to keep the example renders. By default all stages use temporary paths.
 
-The [macOS CI job](../.github/workflows/ci.yml) runs on an [Apple Silicon macos-26 runner](https://docs.github.com/en/actions/reference/runners/github-hosted-runners). It installs the compiler seed [bootstrap-ccd1dfb6](https://github.com/hirsel-lang/hirsel/releases/tag/bootstrap-ccd1dfb6) for Apple Silicon, uses the project lock and runs the same [local script](../tools/ci/macos.sh). On a macOS 27.3 virtual machine with Metal, every stage passes with that seed, including the Google services. No physical Mac has run them with it.
+The [macOS CI job](../.github/workflows/ci.yml) runs on an [Apple Silicon macos-26 runner](https://docs.github.com/en/actions/reference/runners/github-hosted-runners). It installs the compiler seed [bootstrap-f6e2ac89](https://github.com/hirsel-lang/hirsel/releases/tag/bootstrap-f6e2ac89) for Apple Silicon, uses the project lock and runs the same [local script](../tools/ci/macos.sh). On a macOS 27.3 virtual machine with Metal, every stage passes with the earlier seed bootstrap-ccd1dfb6, including the Google services. No physical Mac has run them.
 
 | Check | Coverage |
 | --- | --- |

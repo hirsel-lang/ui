@@ -46,7 +46,7 @@ A box takes the pointer over its whole area even when it paints nothing. `NoPoin
 
 ## Which compiler to use
 
-Every package here needs Hirsel 0.6.0, whose toolchain is written in Hirsel and which has no release yet. Hirsel 0.5.2-pre refuses them. Until 0.6.0 is out, use the compiler seed CI pins, [bootstrap-ccd1dfb6](https://github.com/hirsel-lang/hirsel/releases/tag/bootstrap-ccd1dfb6). The macOS packages need it or a later one, because earlier seeds cannot read their `bundle` rows. Unpack the seed, put its directory first on `PATH` and export `HIRSEL="$(command -v hirsel)"` for the build scripts. What was seen to work with it on 2026-12-22:
+Every package here needs Hirsel 0.6.0, whose toolchain is written in Hirsel and which has no release yet. Hirsel 0.5.2-pre refuses them. Until 0.6.0 is out, use the compiler seed CI pins, [bootstrap-f6e2ac89](https://github.com/hirsel-lang/hirsel/releases/tag/bootstrap-f6e2ac89). The macOS packages need it or a later one, because earlier seeds cannot read their `bundle` rows. Unpack the seed, put its directory first on `PATH` and export `HIRSEL="$(command -v hirsel)"` for the build scripts. What was seen to work with the earlier bootstrap-ccd1dfb6 on 2026-12-22:
 
 | Target | State |
 | --- | --- |
