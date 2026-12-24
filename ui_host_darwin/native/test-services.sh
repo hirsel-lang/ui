@@ -89,7 +89,6 @@ pkg_v1.Package(
 )
 HDATA
 echo 'pub fn seed(cap: Foreign[main.TestFixture]) -> u32 waits' >"$stage/probe/fixture.hirsel"
-printf '!<arch>\n' >"$stage/probe/libprobe.a"
 (
     cd "$stage"
     HIRSEL="${HIRSEL:-hirsel}"

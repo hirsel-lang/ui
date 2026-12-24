@@ -40,7 +40,6 @@ pkg_v1.Package(
 )
 HDATA
 echo 'pub fn register(cap: Foreign[main.Probe]) -> u32' >probe/fixture.hirsel
-printf '!<arch>\n' >probe/libprobe.a
 reject_binding() {
     if "$generator" "$@" >invalid.log 2>&1; then
         echo "Expected binding failure for $*" >&2

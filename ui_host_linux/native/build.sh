@@ -14,9 +14,6 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TRIPLE="${1:-x86_64-unknown-linux-gnu}"
 OUT_DIR="$ROOT/native/$TRIPLE"
 mkdir -p "$OUT_DIR"
-# Ensure archive paths exist for initial bootstrap before hirsel inspect --foreign-header.
-[ -f "$OUT_DIR/libhirsel_linux_win.a" ] || printf '!<arch>\n' > "$OUT_DIR/libhirsel_linux_win.a"
-[ -f "$OUT_DIR/libhirsel_linux_gpu.a" ] || printf '!<arch>\n' > "$OUT_DIR/libhirsel_linux_gpu.a"
 
 echo "== Generating FFI-3 ABI headers via hirsel inspect --foreign-header =="
 "$HIRSEL" inspect "$ROOT" --foreign-header hirsel.ai/ui_host_linux@0/win_native > "$OUT_DIR/hlinw_abi.h"

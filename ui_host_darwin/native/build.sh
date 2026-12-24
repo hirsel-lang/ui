@@ -15,12 +15,6 @@ mkdir -p "$OUT_DIR"
 
 parts=(win storage images restore controls video html maps viewer pdf print external auth bundle preferences text gpu document folder foundation)
 
-# Ensure archive paths exist for initial bootstrap before hirsel inspect --foreign-header.
-for part in "${parts[@]}"; do
-    file="$OUT_DIR/libhirsel_darwin_$part.a"
-    [ -f "$file" ] || printf '!<arch>\n' > "$file"
-done
-
 echo "== Generating FFI-3 ABI headers via hirsel inspect --foreign-header =="
 for part in "${parts[@]}"; do
     prefix="${part:0:1}"

@@ -12,10 +12,6 @@ out="$ROOT/native/aarch64-apple-darwin"
 mkdir -p "$out"
 parts=(store keychain google photos camera microphone audio screen location bluetooth contacts contact_exchange calendar spotlight icloud hotkeys registration resolver)
 for part in "${parts[@]}"; do
-    lib="$out/libhirsel_darwin_$part.a"
-    [ -f "$lib" ] || printf '!<arch>\n' >"$lib"
-done
-for part in "${parts[@]}"; do
     kind=$(echo "$part" | tr '[:lower:]' '[:upper:]')
     "$HIRSEL" inspect "$ROOT" --foreign-header "hirsel.ai/ui_apple_darwin@0/${part}_native" >"$stage/happle_abi.h"
     darwin_cc -std=c11 -O2 -Wall -Wextra -Wno-unterminated-string-initialization \
