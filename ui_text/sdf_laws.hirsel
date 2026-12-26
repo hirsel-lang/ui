@@ -176,3 +176,56 @@ fn sdf_pair_deltas_match_full_latin_shaping() -> Result[(), ()] {
     assert(next == list.len(pairs) && next > 0)
     Ok(())
 }
+
+@test
+fn sdf_vertical_envelope_matches_every_row() -> Result[(), ()] {
+    let width = 17u64
+    let height = 13u64
+    for step in [1u64, 2u64, 3u64, 4u64, 8u64] {
+        let mut distances: List[i32] = list.new()
+        for row in 0 .. height * step {
+            for x in 0 .. width {
+                let run = row / (1 + x % 5)
+                let dx: i32 = int.narrow(1 + (run * (x + 3) + x * x) % (width * step))
+                list.push(
+                    mut distances,
+                    if (run / (1 + x * x)) % 2 == x % 2 {
+                        dx
+                    } else {
+                        -dx
+                    },
+                )
+            }
+        }
+        for spread in [1i32, 3i32, 6i32, 12i32, 31i32] {
+            let pixels = sdf.distance_bytes(distances, width, height, step, spread)
+            let scale: f64 = float.from_int(spread * int.narrow(step))
+            for y in 0 .. height {
+                let center = y * step + step / 2
+                for x in 0 .. width {
+                    let inside = distances[center * width + x] > 0
+                    let mut best = int.I32_MAX
+                    for row in 0 .. height * step {
+                        let dy: i32 = int.narrow(row) - int.narrow(center)
+                        let d = distances[row * width + x]
+                        let dx = if (d > 0) == inside {
+                            d
+                        } else {
+                            0
+                        }
+                        best = std.order.min(best, dx * dx + dy * dy)
+                    }
+                    let offset: f64 = float.sqrt(float.from_int(best)) / scale
+                    let value = if inside {
+                        0.5 + offset
+                    } else {
+                        0.5 - offset
+                    }
+                    let byte: i32 = result.unwrap(float.to_int(float.round_even(255.0 * value)))
+                    assert(int.widen(pixels[y * width + x]) == std.order.clamp(byte, 0, 255))
+                }
+            }
+        }
+    }
+    Ok(())
+}

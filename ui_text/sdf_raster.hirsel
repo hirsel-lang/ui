@@ -131,39 +131,103 @@ fn scan(
     take distances
 }
 
-fn distance_bytes(distances: List[i32], width: u64, height: u64, step: u64, spread: i32) -> Bytes {
+type Parabola {
+    row: i32,
+    cost: i32,
+    start: i32,
+}
+
+fn add_site(mut sites: List[Parabola], row: i32, cost: i32) {
+    let mut start = 0i32
+    while list.len(sites) > 0 {
+        let last = sites[list.len(sites) - 1]
+        let rise = row * row + cost - (last.row * last.row + last.cost)
+        if rise > 0 {
+            start = rise / (2 * (row - last.row)) + 1
+            if start > last.start {
+                break
+            }
+        }
+        let _ = list.pop(mut sites)
+        start = 0
+    }
+    list.push(mut sites, Parabola(row: row, cost: cost, start: start))
+}
+
+pkg fn distance_bytes(
+    distances: List[i32],
+    width: u64,
+    height: u64,
+    step: u64,
+    spread: i32,
+) -> Bytes {
     let mut pixels: Bytes = list.with_capacity(width * height)
+    list.fill(mut pixels, width * height, 0)
     let range = spread * int.narrow(step)
-    let radius: u64 = int.narrow((range + 1) / 2)
+    let radius = (range + 1) / 2
     let scale: f64 = float.from_int(range)
-    for y in 0 .. height {
-        let center = y * step + step / 2
-        let low = int.saturating_sub(center, radius)
-        let high = std.order.min(height * step, center + radius + 1)
-        for x in 0 .. width {
-            let d = distances[center * width + x]
-            let mut best = d * d
-            for row in low .. high {
-                let dy: i32 = int.narrow(row) - int.narrow(center)
-                if dy * dy >= best {
-                    continue
+    let rows = height * step
+    let mut sites: List[Parabola] = list.with_capacity(rows)
+    for x in 0 .. width {
+        let mut first = 0u64
+        let mut center = step / 2
+        let mut at = x
+        while first < rows {
+            let inside = distances[first * width + x] > 0
+            list.clear(mut sites)
+            let mut end = first
+            while end < rows {
+                let dx = distances[end * width + x]
+                if (dx > 0) != inside {
+                    break
                 }
-                let dx = distances[row * width + x]
-                let horizontal = if (dx > 0) == (d > 0) {
-                    dx * dx
+                let from = end
+                end += 1
+                while end < rows && distances[end * width + x] == dx {
+                    end += 1
+                }
+                // Outside a constant run only its endpoints can win. Inside,
+                // the sample's own horizontal distance covers the whole run.
+                if int.abs(dx) < radius {
+                    add_site(mut sites, int.narrow(from), dx * dx)
+                    if end > from + 1 {
+                        add_site(mut sites, int.narrow(end - 1), dx * dx)
+                    }
+                }
+            }
+            let mut k = 0u64
+            while center < end {
+                let d = distances[center * width + x]
+                let mut best = d * d
+                // The nearest opposite-sign row on each side has zero horizontal cost.
+                if first > 0 {
+                    let dy: i32 = int.narrow(center - first + 1)
+                    best = std.order.min(best, dy * dy)
+                }
+                if end < rows {
+                    let dy: i32 = int.narrow(end - center)
+                    best = std.order.min(best, dy * dy)
+                }
+                if list.len(sites) > 0 {
+                    let y: i32 = int.narrow(center)
+                    while k + 1 < list.len(sites) && sites[k + 1].start <= y {
+                        k += 1
+                    }
+                    let dy = y - sites[k].row
+                    best = std.order.min(best, sites[k].cost + dy * dy)
+                }
+                let distance: f64 = float.sqrt(float.from_int(best)) / scale
+                let value = if inside {
+                    0.5 + distance
                 } else {
-                    0
+                    0.5 - distance
                 }
-                best = std.order.min(best, dy * dy + horizontal)
+                let clamped = std.float.min(1.0, std.float.max(0.0, value))
+                pixels[at] = result.unwrap(float.to_int(float.round_even(clamped * 255.0)))
+                center += step
+                at += width
             }
-            let distance: f64 = float.sqrt(float.from_int(best)) / scale
-            let value = if d > 0 {
-                0.5 + distance
-            } else {
-                0.5 - distance
-            }
-            let clamped = std.float.min(1.0, std.float.max(0.0, value))
-            list.push(mut pixels, result.unwrap(float.to_int(float.round_even(clamped * 255.0))))
+            first = end
         }
     }
     take pixels
