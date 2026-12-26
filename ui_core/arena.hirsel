@@ -1218,7 +1218,9 @@ fn set_sem[Msg](
 // MeasurementCaches, scroll state, and cached paint fragments whenever unchanged!
 pub fn reconcile_root[Msg](mut t: RetainedTree[Msg], take v: vnode.Element[Msg]) {
     let old_root = t.root
-    let next_root = reconcile_node(mut t, old_root, NONE_NODE, take v)
+    let kind = view_kind(v)
+    let key = view_key(v)
+    let next_root = reconcile_node(mut t, old_root, NONE_NODE, kind, key, take v)
     t.root = next_root
     let moved = replace(mut t.regions.moving, list.new())
     for m in moved {
@@ -1233,11 +1235,10 @@ fn reconcile_node[Msg](
     mut t: RetainedTree[Msg],
     existing: u32,
     parent: u32,
+    want_kind: NodeKind,
+    want_key: u64,
     take v: vnode.Element[Msg],
 ) -> u32 {
-    let want_kind = view_kind(v)
-    let want_key = view_key(v)
-
     let id = if existing != NONE_NODE {
         let eidx: u64 = int.widen(existing)
         if t.links[eidx].alive && t.links[eidx].kind == want_kind && t.links[eidx].key == want_key {
@@ -1280,7 +1281,9 @@ fn reconcile_node[Msg](
                 0
             }
             t.clicks[idx] = take oc
-            reconcile_children(mut t, id, take kids)
+            if t.links[idx].first_child != NONE_NODE || list.len(kids) != 0 {
+                reconcile_children(mut t, id, take kids)
+            }
         },
         TextNode(key: _, content: take content, style: rs) => {
             set_sem(mut t, id, rs.sem, string.new(), string.new())
@@ -1496,6 +1499,24 @@ fn reconcile_node[Msg](
     id
 }
 
+// A predecessor is enough to find and unlink a keyed sibling. Duplicate keys
+// need the original first-match order, so leave those lists on the scan path.
+fn index_siblings[Msg](t: RetainedTree[Msg], head: u32, mut before: Map[u64, u32]) -> bool {
+    let mut prev = NONE_NODE
+    let mut id = head
+    let mut keyed = 0u64
+    while id != NONE_NODE {
+        let link = t.links[int.widen(id)]
+        if link.key != 0 {
+            map.insert(mut before, link.key, prev)
+            keyed += 1
+        }
+        prev = id
+        id = link.next_sibling
+    }
+    map.len(before) == keyed
+}
+
 fn reconcile_children[Msg](
     mut t: RetainedTree[Msg],
     parent: u32,
@@ -1512,6 +1533,10 @@ fn reconcile_children[Msg](
     // Key zero consumes the next unkeyed sibling in order. An unkeyed overlay has
     // no place among them and follows the key of what it holds. Never reuse a
     // node twice, even if a view contains duplicate keys.
+    let mut remaining = t.links[pidx].child_count
+    let mut before: Map[u64, u32] = map.new()
+    let mut indexed = false
+    let mut tried = false
     t.links[pidx].first_child = NONE_NODE
     t.links[pidx].child_count = 0
 
@@ -1520,17 +1545,47 @@ fn reconcile_children[Msg](
         let kind = view_kind(kv)
         let mut existing = cur
         let mut prev = NONE_NODE
-        while existing != NONE_NODE
-            && (
-                t.links[int.widen(existing)].key != key
-                    || key == 0 && !same_place(t, existing, kind, kv)
-            ) {
-            prev = existing
-            existing = t.links[int.widen(existing)].next_sibling
+        if key != 0 && cur != NONE_NODE && t.links[int.widen(cur)].key != key {
+            if !tried && remaining > 16 {
+                if first_of_key(t, key) == NONE_NODE {
+                    // A fresh key (in particular, a prepend) cannot match any sibling.
+                    existing = NONE_NODE
+                } else {
+                    tried = true
+                    map.reserve(mut before, int.widen(remaining))
+                    indexed = index_siblings(t, cur, mut before)
+                }
+            }
+        }
+        if indexed && key != 0 {
+            if let Some(pred) = map.remove(mut before, key) {
+                prev = pred
+                if prev != NONE_NODE {
+                    existing = t.links[int.widen(prev)].next_sibling
+                }
+            } else {
+                existing = NONE_NODE
+            }
+        } else {
+            while existing != NONE_NODE
+                && (
+                    t.links[int.widen(existing)].key != key
+                        || key == 0 && !same_place(t, existing, kind, kv)
+                ) {
+                prev = existing
+                existing = t.links[int.widen(existing)].next_sibling
+            }
         }
         if existing != NONE_NODE {
             let idx: u64 = int.widen(existing)
             let next = t.links[idx].next_sibling
+            remaining -= 1
+            if indexed && next != NONE_NODE {
+                let next_key = t.links[int.widen(next)].key
+                if next_key != 0 {
+                    map.insert(mut before, next_key, prev)
+                }
+            }
             t.links[idx].next_sibling = NONE_NODE
             if prev == NONE_NODE {
                 cur = next
@@ -1547,7 +1602,7 @@ fn reconcile_children[Msg](
 
         // We already know the tail. A frame with unchanged keys needs only
         // one pass over the siblings and no temporary collection.
-        let cid = reconcile_node(mut t, existing, parent, take kv)
+        let cid = reconcile_node(mut t, existing, parent, kind, key, take kv)
         if tail == NONE_NODE {
             t.links[pidx].first_child = cid
         } else {

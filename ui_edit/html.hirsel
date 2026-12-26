@@ -83,87 +83,106 @@ fn close_tag(mut out: String, m: model.Mark) {
     }
 }
 
-// Bytes `a..b`, which hold no pill, with the tags of the marks over each stretch.
-fn marks_into(mut out: String, ed: edit.TextEdit, a: u64, b: u64) {
-    if a >= b {
-        return
-    }
+// Ranges are normalised by start. The pill cursor looks ahead to the end of the
+// line independently of the marks being emitted, including marks across lines.
+type Sweep {
+    next: u64,
+    pill: u64,
+    active: List[u64],
+}
+
+fn marks_into(mut out: String, ed: edit.TextEdit, mut sweep: Sweep, a: u64, b: u64) {
     let mut at = a
     while at < b {
-        // The stretch from `at` to where the set of marks next changes.
         let mut stop = b
-        let mut over: List[u64] = list.new()
-        for i in 0u64 .. list.len(ed.marks) {
+        let mut kept = 0u64
+        for i in 0 .. list.len(sweep.active) {
+            let k = sweep.active[i]
+            let end = ed.marks[k].end
+            if end > at {
+                sweep.active[kept] = k
+                kept += 1
+                stop = std.order.min(stop, end)
+            }
+        }
+        list.truncate(mut sweep.active, kept)
+        while sweep.next < list.len(ed.marks) {
+            let i = sweep.next
             let m = ed.marks[i]
-            if model.is_pill(m.mark) {
+            if model.is_pill(m.mark) || m.end <= at {
+                sweep.next += 1
                 continue
             }
-            if m.start <= at && m.end > at {
-                if m.end < stop {
-                    stop = m.end
-                }
-                // Kept in nesting order.
-                let mut j = list.len(over)
-                list.push(mut over, i)
-                while j > 0 && mark_order(ed.marks[over[j - 1]].mark) > mark_order(m.mark) {
-                    over[j] = over[j - 1]
-                    over[j - 1] = i
-                    j -= 1
-                }
-            } else if m.start > at && m.start < stop {
-                stop = m.start
+            if m.start > at {
+                stop = std.order.min(stop, m.start)
+                break
             }
+            sweep.next += 1
+            stop = std.order.min(stop, m.end)
+            // Stable nesting order, including equal-start colours and links.
+            let mut j = list.len(sweep.active)
+            list.push(mut sweep.active, i)
+            while j > 0 && mark_order(ed.marks[sweep.active[j - 1]].mark) > mark_order(m.mark) {
+                sweep.active[j] = sweep.active[j - 1]
+                j -= 1
+            }
+            sweep.active[j] = i
         }
-        for k in 0u64 .. list.len(over) {
-            open_tag(mut out, ed.marks[over[k]].mark)
+        for k in 0u64 .. list.len(sweep.active) {
+            open_tag(mut out, ed.marks[sweep.active[k]].mark)
         }
         escape_into(mut out, string.slice(ed.text, at, stop))
-        let mut k = list.len(over)
+        let mut k = list.len(sweep.active)
         while k > 0 {
             k -= 1
-            close_tag(mut out, ed.marks[over[k]].mark)
+            close_tag(mut out, ed.marks[sweep.active[k]].mark)
         }
         at = stop
     }
 }
 
 // Bytes `a..b` of one line: pills as their own spans, the rest with its marks.
-fn inline_into(mut out: String, ed: edit.TextEdit, a: u64, b: u64) {
+fn inline_into(mut out: String, ed: edit.TextEdit, mut sweep: Sweep, a: u64, b: u64) {
     let mut at = a
-    for m in ed.marks {
+    while sweep.pill < list.len(ed.marks) {
+        let m = ed.marks[sweep.pill]
+        if m.start >= b {
+            break
+        }
+        sweep.pill += 1
         if m.start < at || m.end > b {
             continue
         }
         match m.mark {
             MkPill(id) => {
-                marks_into(mut out, ed, at, m.start)
+                marks_into(mut out, ed, mut sweep, at, m.start)
                 string.push(mut out, "<span data-pill=\"")
                 escape_into(mut out, id)
                 string.push(mut out, "\">")
-                marks_into(mut out, ed, m.start, m.end)
+                marks_into(mut out, ed, mut sweep, m.start, m.end)
                 string.push(mut out, "</span>")
                 at = m.end
             },
             _ => {},
         }
     }
-    marks_into(mut out, ed, at, b)
+    marks_into(mut out, ed, mut sweep, at, b)
 }
 
 // One block element from line `line` on: the line and the soft-broken lines after it.
 // Returns the line after the block.
-fn block_into(mut out: String, ed: edit.TextEdit, line: u64, tag: String) -> u64 {
+fn block_into(mut out: String, ed: edit.TextEdit, mut sweep: Sweep, line: u64, tag: String) -> u64 {
     let block = edit.block_of(ed, line)
     string.push(mut out, "<")
     string.push(mut out, tag)
     string.push(mut out, ">")
-    inline_into(mut out, ed, edit.line_start(ed, line), edit.line_end(ed, line))
+    inline_into(mut out, ed, mut sweep, edit.line_start(ed, line), edit.line_end(ed, line))
     let mut next = line + 1
     while next < edit.line_count(ed)
         && edit.line_is_soft(ed, next)
         && edit.block_of(ed, next) == block {
         string.push(mut out, "<br>")
-        inline_into(mut out, ed, edit.line_start(ed, next), edit.line_end(ed, next))
+        inline_into(mut out, ed, mut sweep, edit.line_start(ed, next), edit.line_end(ed, next))
         next += 1
     }
     string.push(mut out, "</")
@@ -199,6 +218,7 @@ pub fn to_html(ed: edit.TextEdit) -> String {
     if string.byte_len(ed.text) == 0 && list.len(ed.lines) == 0 {
         return out
     }
+    let mut sweep = Sweep(next: 0, pill: 0, active: list.new())
     let count = edit.line_count(ed)
     let mut line: u64 = 0
     while line < count {
@@ -225,13 +245,13 @@ pub fn to_html(ed: edit.TextEdit) -> String {
                 line += 1
             },
             BlkQuote => {
-                line = block_into(mut out, ed, line, "blockquote")
+                line = block_into(mut out, ed, mut sweep, line, "blockquote")
             },
             BlkHeading(level) => {
-                line = block_into(mut out, ed, line, heading_tag(level))
+                line = block_into(mut out, ed, mut sweep, line, heading_tag(level))
             },
             BlkParagraph => {
-                line = block_into(mut out, ed, line, "p")
+                line = block_into(mut out, ed, mut sweep, line, "p")
             },
             _ => {
                 // A run of list items: true entries of `open` are numbered lists.
@@ -267,7 +287,7 @@ pub fn to_html(ed: edit.TextEdit) -> String {
                         )
                         list.push(mut open, kind)
                     }
-                    line = block_into(mut out, ed, line, "li")
+                    line = block_into(mut out, ed, mut sweep, line, "li")
                 }
                 while list.len(open) > 0 {
                     close_list(mut out, mut open)

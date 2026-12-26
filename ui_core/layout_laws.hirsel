@@ -1,0 +1,160 @@
+// Compare with exhaustively shaping the prefixes from the right. A layout
+// with zero advances exercises the case where the width estimate overshoots.
+@test
+fn fitted_labels_choose_the_last_whole_cluster_that_fits() -> Result[(), ()] {
+    let mut fonts = ui_text.text.registry_new()
+    let vis = style.visual_default()
+    for s in ["abcdefghi", "éa🇨🇦👩‍💻öabcd", "abcde\nxy"] {
+        for w in [1.0f32, 12.0f32, 26.0f32, 41.0f32, 62.0f32, 400.0f32] {
+            for overshoot in [false, true] {
+                let mut full = ui_text.text.layout_text(
+                    mut fonts,
+                    s,
+                    vis.font_id,
+                    vis.font_size,
+                    0,
+                    None,
+                )
+                let fits = float.le(full.width, w) && list.len(full.lines) <= 1
+                if overshoot {
+                    for i in 0 .. list.len(full.glyphs) {
+                        full.glyphs[i].advance = 0.0f32
+                    }
+                }
+                let actual = fit_label(mut fonts, s, vis, w, take full)
+                let mut cut = option.unwrap_or(std.string.find(s, 0, "\n"), string.byte_len(s))
+                let mut shown = string.from(s)
+                if !fits {
+                    while true {
+                        shown = string.from(string.slice(s, 0, cut))
+                        string.push(mut shown, "…")
+                        let line = ui_text.text.layout_text(
+                            mut fonts,
+                            shown,
+                            vis.font_id,
+                            vis.font_size,
+                            0,
+                            None,
+                        )
+                        if float.le(line.width, w) {
+                            break
+                        }
+                        if cut == 0 {
+                            shown = string.new()
+                            break
+                        }
+                        cut = ui_text.grapheme.prev_boundary(s, cut)
+                    }
+                }
+                let want = ui_text.text.layout_text(
+                    mut fonts,
+                    shown,
+                    vis.font_id,
+                    vis.font_size,
+                    0,
+                    None,
+                )
+                assert(float.eq(actual.width, want.width))
+                assert(list.len(actual.glyphs) == list.len(want.glyphs))
+                for i in 0 .. list.len(want.glyphs) {
+                    assert(actual.glyphs[i].byte_index == want.glyphs[i].byte_index)
+                    assert(actual.glyphs[i].glyph_id == want.glyphs[i].glyph_id)
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn keyed_row(keys: List[u64]) -> vnode.Element[u32] {
+    let mut kids: List[vnode.Element[u32]] = list.new()
+    for k in keys {
+        list.push(mut kids, vnode.keyed_box(k, [], []))
+    }
+    vnode.row([], take kids)
+}
+
+@test
+fn reorders_and_prepends_keep_first_unmatched_sibling_identity() -> Result[(), ()] {
+    for size in [16u64, 17u64, 65u64] {
+        for duplicate in [false, true] {
+            let mut t: arena.RetainedTree[u32] = arena.tree_new()
+            let mut keys: List[u64] = list.new()
+            for i in 0 .. size {
+                list.push(
+                    mut keys,
+                    if duplicate && i == 5 {
+                        2
+                    } else {
+                        i + 1
+                    },
+                )
+            }
+            list.push(mut keys, 0)
+            arena.reconcile_root(mut t, keyed_row(keys))
+            let mut ids: List[u32] = list.new()
+            let mut id = t.links[int.widen(t.root)].first_child
+            while id != arena.NONE_NODE {
+                list.push(mut ids, id)
+                id = t.links[int.widen(id)].next_sibling
+            }
+            let mut order: List[u64] = [size + 1, size, 0u64]
+            for i in 1 .. size {
+                list.push(mut order, keys[size - i - 1])
+            }
+            list.push(mut order, size)
+            arena.reconcile_root(mut t, keyed_row(order))
+            id = t.links[int.widen(t.root)].first_child
+            for key in order {
+                assert(id != arena.NONE_NODE && t.links[int.widen(id)].key == key)
+                let mut want = arena.NONE_NODE
+                for i in 0 .. list.len(keys) {
+                    if keys[i] == key && ids[i] != arena.NONE_NODE {
+                        want = ids[i]
+                        ids[i] = arena.NONE_NODE
+                        break
+                    }
+                }
+                if want == arena.NONE_NODE {
+                    assert(int.widen(id) > list.len(keys))
+                } else {
+                    assert(id == want)
+                }
+                id = t.links[int.widen(id)].next_sibling
+            }
+            assert(id == arena.NONE_NODE)
+            assert(int.widen(t.links[int.widen(t.root)].child_count) == list.len(order))
+        }
+    }
+    Ok(())
+}
+
+@test
+fn sparse_rich_labels_keep_spacing_and_drop_empty_names() -> Result[(), ()] {
+    let mut t: arena.RetainedTree[u32] = arena.tree_new()
+    let mut a = a11y.tree_new()
+    for word in ["title", "", "changed"] {
+        let mut kids: List[vnode.Element[u32]] = list.new()
+        for i in 0u64 .. 130 {
+            list.push(mut kids, vnode.keyed_box(i + 1, [], []))
+        }
+        let ink = geom.hex(0)
+        let mut spans: List[
+            vnode.RichSpan,
+        ] = [
+            vnode.span("", 0, 14.0, ink, false),
+            vnode.span(string.from(word), 0, 14.0, ink, false),
+            vnode.span(string.from(word), 0, 14.0, ink, false),
+        ]
+        list.push(mut kids, vnode.rich_text_keyed(200, take spans, []))
+        arena.reconcile_root(mut t, vnode.row([], take kids))
+        assert(a11y.sync_from_tree(mut t, arena.NONE_NODE, mut a))
+        assert(!a11y.sync_from_tree(mut t, arena.NONE_NODE, mut a))
+        if word == "" {
+            assert(list.len(a.nodes) == 1)
+        } else {
+            assert(list.len(a.nodes) == 2 && a.nodes[1].label == "\(word)\(word)")
+        }
+    }
+    Ok(())
+}

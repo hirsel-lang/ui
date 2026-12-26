@@ -18,6 +18,63 @@ fn key(mut ed: edit.TextEdit, code: u32, mods: u32) -> keys.KeyOutcome {
     keys.handle_key(mut ed, 0, code, mods)
 }
 
+// Independent per-byte oracle: change the tag set wherever either range
+// changes, including when a line or pill splits an otherwise continuous run.
+@test
+fn html_sweeps_crossing_marks_across_lines_and_pills() -> Result[(), ()] {
+    let mut ed = edit.new_rich("ab&d\nefgh")
+    for start in 0u64 .. 9 {
+        for end in start + 1 ..= 9 {
+            ed
+                .marks = model
+                .normalise([
+                model.MarkRange(start: 2, end: 7, mark: MkItalic),
+                model.MarkRange(start: start, end: end, mark: MkBold),
+                model.MarkRange(start: 6, end: 7, mark: MkPill(id: "x")),
+            ])
+            let mut want = string.new()
+            for a in [0u64, 5u64] {
+                string.push(mut want, "<p>")
+                for i in a .. a + 4 {
+                    let bold = start <= i && i < end
+                    let italic = 2 <= i && i < 7
+                    if i == 6 {
+                        string.push(mut want, "<span data-pill=\"x\">")
+                    }
+                    if i == a || i == start || i == end || i == 2 || i == 6 || i == 7 {
+                        if bold {
+                            string.push(mut want, "<strong>")
+                        }
+                        if italic {
+                            string.push(mut want, "<em>")
+                        }
+                    }
+                    if i == 2 {
+                        string.push(mut want, "&amp;")
+                    } else {
+                        string.push(mut want, string.slice(ed.text, i, i + 1))
+                    }
+                    let j = i + 1
+                    if j == a + 4 || j == start || j == end || j == 2 || j == 6 || j == 7 {
+                        if italic {
+                            string.push(mut want, "</em>")
+                        }
+                        if bold {
+                            string.push(mut want, "</strong>")
+                        }
+                    }
+                    if i == 6 {
+                        string.push(mut want, "</span>")
+                    }
+                }
+                string.push(mut want, "</p>")
+            }
+            assert(html.to_html(ed) == want)
+        }
+    }
+    Ok(())
+}
+
 @test
 fn marks_normalise_joins_touching_equal_marks() -> Result[(), ()] {
     let xs: List[

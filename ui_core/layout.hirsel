@@ -776,42 +776,71 @@ fn fit_label(
         return take none
     }
     let mut cut = option.unwrap_or(std.string.find(text, 0, "\n"), string.byte_len(text))
-    // Width by byte, not by glyph: the glyphs stand in the order they show.
-    let mut advance: List[f32] = list.new()
-    list.fill(mut advance, cut, 0.0f32)
-    for g in full.glyphs {
-        if g.byte_index < cut {
-            advance[g.byte_index] += g.advance
-        }
-    }
+    // Glyphs are in logical byte order, even for bidi text. Sum glyphs of
+    // one cluster before adding to used, preserving the f32 rounding order.
     let mut used = mark.width
-    for at in 0 .. cut {
-        used += advance[at]
+    let mut i = 0u64
+    while i < list.len(full.glyphs) {
+        let at = full.glyphs[i].byte_index
+        if at >= cut {
+            break
+        }
+        let mut advance = 0.0f32
+        while i < list.len(full.glyphs) && full.glyphs[i].byte_index == at {
+            advance += full.glyphs[i].advance
+            i += 1
+        }
+        used += advance
         if float.gt(used, w) {
             cut = ui_text.grapheme.floor_boundary(text, at)
             break
         }
     }
-    // Shaping a different last pair can change kerning right at the edge.
-    while cut > 0 {
-        let mut shown = string.from(string.slice(text, 0, cut))
-        string.push(mut shown, "…")
-        let mut line = ui_text.text.layout_text(
-            mut fonts,
-            shown,
-            vis.font_id,
-            vis.font_size,
-            0,
-            None,
-        )
-        if float.le(line.width, w) {
-            line.limit = w
-            return take line
-        }
-        cut = ui_text.grapheme.prev_boundary(text, cut)
-    }
     mark.limit = w
+    if cut == 0 {
+        return take mark
+    }
+    let line = marked_prefix(mut fonts, text, vis, w, cut)
+    if float.le(line.width, w) {
+        return take line
+    }
+
+    // Only collect offsets when the estimate missed. With the built-in
+    // face widths are monotone. Contextual substitutions and pair positioning
+    // can narrow a longer prefix, so inspect those from the right.
+    let starts = ui_text.grapheme.starts_before(text, cut)
+    let monotone = vis.font_id == 0 && !fonts.emoji_enabled
+    let mut lo = 1u64
+    let mut hi = list.len(starts)
+    while lo < hi {
+        let mid = if monotone {
+            lo + (hi - lo) / 2
+        } else {
+            hi - 1
+        }
+        let trial = marked_prefix(mut fonts, text, vis, w, starts[mid])
+        if float.le(trial.width, w) {
+            mark = take trial
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
     take mark
+}
+
+fn marked_prefix(
+    mut fonts: ui_text.text.FontRegistry,
+    text: String,
+    vis: style.VisualStyle,
+    w: f32,
+    cut: u64,
+) -> ui_text.text.TextLayout {
+    let mut shown = string.from(string.slice(text, 0, cut))
+    string.push(mut shown, "…")
+    let mut line = ui_text.text.layout_text(mut fonts, shown, vis.font_id, vis.font_size, 0, None)
+    line.limit = w
+    take line
 }
 
 // Performs top-down final layout and physical-pixel placement, clearing `dirty_layout`/`needs_layout`.

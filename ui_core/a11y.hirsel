@@ -175,15 +175,13 @@ fn collect_text[Msg](t: arena.RetainedTree[Msg], id: u32, mut out: List[u8]) {
         return
     }
     if kind == KindRichText {
-        let mut joined: List[u8] = list.new()
+        let mut separate = list.len(out) > 0
         for sp in t.rich_spans[idx] {
-            list.append(mut joined, string.as_bytes(sp.text))
-        }
-        if list.len(joined) > 0 {
-            if list.len(out) > 0 {
+            if separate && string.byte_len(sp.text) > 0 {
                 list.push(mut out, 32u8)
+                separate = false
             }
-            list.append(mut out, joined)
+            list.append(mut out, string.as_bytes(sp.text))
         }
         return
     }
@@ -252,6 +250,27 @@ type Listing: key =
     | Through
     | Listed(A11yRole)
 
+// A RoleLabel is not a leaf control. Test whether it has a name without
+// materialising it, including on the incremental boundary walk.
+fn label_present[Msg](t: arena.RetainedTree[Msg], idx: u64) -> bool noalloc {
+    if string.byte_len(t.labels[idx]) > 0 {
+        return true
+    }
+    match t.links[idx].kind {
+        KindText => string.byte_len(t.texts[idx]) > 0,
+        KindTextInput => string.byte_len(t.placeholders[idx]) > 0,
+        KindRichText => {
+            for sp in t.rich_spans[idx] {
+                if string.byte_len(sp.text) > 0 {
+                    return true
+                }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
 // Left out: hidden subtrees, text and pictures inside a leaf control (they are its name),
 // pictures and empty text with nothing to say, and groups without a name, whose children are
 // listed in their place. `SemRole(RoleGroup)` on a node that would otherwise be something (an
@@ -272,7 +291,7 @@ fn listing[Msg](t: arena.RetainedTree[Msg], id: u32, in_leaf: bool) -> Listing {
     let named = string.byte_len(t.labels[idx]) > 0 || string.byte_len(t.values[idx]) > 0
     let kind = t.links[idx].kind
     let is_text = kind == KindText || kind == KindRichText
-    if role == RoleLabel && (is_text && in_leaf || string.byte_len(label_of(t, id, role)) == 0) {
+    if role == RoleLabel && (is_text && in_leaf || !label_present(t, idx)) {
         return Unlisted
     }
     if role == RoleImage && (in_leaf || !named) {
@@ -455,14 +474,21 @@ pub fn sync_from_tree[Msg](
             }
         }
     }
-    for i in 0 .. n {
-        if std.bitset.get(t.dirty_a11y, i) {
+    if whole {
+        std.bitset.clear_all(mut t.dirty_a11y)
+    } else {
+        let mut from = 0u64
+        while from < n {
+            let Some(i) = std.bitset.next_set(t.dirty_a11y, from) else {
+                break
+            }
             std.bitset.clear(mut t.dirty_a11y, i)
-            if !whole && t.links[i].alive {
+            if t.links[i].alive {
                 if let Some(top) = boundary(t, a11y, int.narrow(i)) {
                     list.push(mut again, top)
                 }
             }
+            from = i + 1
         }
     }
     let rebuilt = whole || list.len(again) > 0 || a11y.source_focused != focused_id

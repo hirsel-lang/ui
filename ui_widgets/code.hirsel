@@ -1538,57 +1538,72 @@ fn is_name(c: u8) -> bool noalloc {
     is_name_start(c) || is_digit(c)
 }
 
-fn word_is(raw: Bytes, a: u64, b: u64, w: String) -> bool noalloc {
-    let wb = string.as_bytes(w)
-    if list.len(wb) != b - a {
-        return false
+// A bucket holds words with the same initial and length hash. Slots 0..64
+// are heads, followed by one link per keyword and then per type. Zero ends
+// a chain. Build in reverse so a keyword still wins over a type.
+fn initial(c: u8, nocase: bool) -> u8 noalloc {
+    if nocase && c >= b'A' && c <= b'Z' {
+        c + 32
+    } else {
+        c
     }
-    for i in 0 .. b - a {
-        if raw[a + i] != wb[i] {
-            return false
-        }
-    }
-    true
 }
 
-fn word_in(raw: Bytes, a: u64, b: u64, words: List[String]) -> bool noalloc {
-    for w in words {
-        if word_is(raw, a, b, w) {
-            return true
-        }
-    }
-    false
+fn bucket(c: u8, len: u64) -> u64 noalloc {
+    (int.widen(c) ^ ((len & 63) * 13)) & 63
 }
 
-// Where the string that opens with `quote` at `at` ends: after its closing quote, at the
-// end of the line for one that may not cross it, or at the end of the text.
-// Whether `raw[a..b]` is `w` in any case; `w` is lower case.
-fn word_is_nocase(raw: Bytes, a: u64, b: u64, w: String) -> bool noalloc {
-    let wr = string.as_bytes(w)
-    if list.len(wr) != b - a {
-        return false
+fn word_table(sp: Spec) -> List[u64] {
+    let count = list.len(sp.keywords)
+    let mut i = count + list.len(sp.types)
+    if i == 0 {
+        return list.new()
     }
-    for i in 0 .. b - a {
-        let c = raw[a + i]
-        let low = if c >= b'A' && c <= b'Z' {
-            c + 32
+    let mut table = std.list.filled(64 + i, 0u64)
+    while i > 0 {
+        i -= 1
+        let w = if i < count {
+            sp.keywords[i]
         } else {
-            c
+            sp.types[i - count]
         }
-        if low != wr[i] {
-            return false
-        }
+        let slot = bucket(string.as_bytes(w)[0], string.byte_len(w))
+        table[64 + i] = table[slot]
+        table[slot] = 64 + i
     }
-    true
+    take table
 }
 
-fn word_in_nocase(raw: Bytes, a: u64, b: u64, words: List[String]) -> bool noalloc {
-    for w in words {
-        if word_is_nocase(raw, a, b, w) {
-            return true
-        }
+fn word_class(raw: Bytes, a: u64, b: u64, sp: Spec, table: List[u64]) -> TokenClass noalloc {
+    if list.len(table) == 0 {
+        return TokPlain
     }
-    false
+    let count = list.len(sp.keywords)
+    let mut link = table[bucket(initial(raw[a], sp.nocase), b - a)]
+    while link != 0 {
+        let i = link - 64
+        let w = if i < count {
+            sp.keywords[i]
+        } else {
+            sp.types[i - count]
+        }
+        let wb = string.as_bytes(w)
+        if list.len(wb) == b - a {
+            let mut j = 0u64
+            while j < b - a && initial(raw[a + j], sp.nocase) == wb[j] {
+                j += 1
+            }
+            if j == b - a {
+                return if i < count {
+                    TokKeyword
+                } else {
+                    TokType
+                }
+            }
+        }
+        link = table[link]
+    }
+    TokPlain
 }
 
 fn string_end(raw: Bytes, at: u64, quote: u8, multiline: bool) -> u64 noalloc {
@@ -1647,7 +1662,7 @@ type Cut {
 }
 
 // The token that starts at `at`, which is not white space.
-fn next_cut(raw: Bytes, at: u64, sp: Spec) -> Cut {
+fn next_cut(raw: Bytes, at: u64, sp: Spec, table: List[u64]) -> Cut {
     let n = list.len(raw)
     let c = raw[at]
     let c1: u8 = if at + 1 < n {
@@ -1814,19 +1829,9 @@ fn next_cut(raw: Bytes, at: u64, sp: Spec) -> Cut {
                 return Cut(class: TokType, end: k)
             }
         }
-        if sp.nocase {
-            if word_in_nocase(raw, at, i, sp.keywords) {
-                return Cut(class: TokKeyword, end: i)
-            }
-            if word_in_nocase(raw, at, i, sp.types) {
-                return Cut(class: TokType, end: i)
-            }
-        }
-        if word_in(raw, at, i, sp.keywords) {
-            return Cut(class: TokKeyword, end: i)
-        }
-        if word_in(raw, at, i, sp.types) {
-            return Cut(class: TokType, end: i)
+        let class = word_class(raw, at, i, sp, table)
+        if class != TokPlain {
+            return Cut(class: class, end: i)
         }
         if sp.calls {
             // A name that is called, or a Rust macro: `name!(`.
@@ -1868,6 +1873,7 @@ fn push_number(mut s: String, n: u64, digits: u64) {
 // break is dropped: it would draw an empty last line.
 pub fn highlight(lang: String, src: String) -> Code {
     let sp = spec_of(lang)
+    let table = word_table(sp)
     let raw = string.as_bytes(src)
     let mut n = list.len(raw)
     if n > 0 && raw[n - 1] == 0x0A {
@@ -1923,7 +1929,7 @@ pub fn highlight(lang: String, src: String) -> Code {
                 end += 1
             }
         } else if coloured {
-            let cut = next_cut(raw, at, sp)
+            let cut = next_cut(raw, at, sp, table)
             end = if cut.end > n {
                 n
             } else {
@@ -2020,12 +2026,14 @@ pub type LineSpan {
 // A language's lexer, made once and used for every line.
 pub type Lexer {
     sp: Spec,
+    table: List[u64],
     coloured: bool,
 }
 
 // The lexer for `lang`, by the names `highlight` knows.
 pub fn lexer(lang: String) -> Lexer {
     let sp = spec_of(lang)
+    let table = word_table(sp)
     let coloured = list.len(sp.keywords) > 0
         || sp.slash_comments
         || sp.hash_comments
@@ -2035,7 +2043,7 @@ pub fn lexer(lang: String) -> Lexer {
         || sp.tags
         || sp.name_keys
         || sp.patch_lines
-    Lexer(sp: take sp, coloured: coloured)
+    Lexer(sp: take sp, table: take table, coloured: coloured)
 }
 
 // What starts a comment that runs to the end of its line in the lexer's language; empty
@@ -2302,7 +2310,7 @@ pub fn lex_line(lx: Lexer, line: String, state: LineState, mut out: List[LineSpa
                 },
             }
         }
-        let cut = next_cut(raw, at, lx.sp)
+        let cut = next_cut(raw, at, lx.sp, lx.table)
         let end = if cut.end > n {
             n
         } else {
