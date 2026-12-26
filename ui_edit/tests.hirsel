@@ -362,11 +362,90 @@ fn a_group_is_one_undo_step_and_nests() -> Result[(), ()] {
 @test
 fn history_is_bounded() -> Result[(), ()] {
     let mut ed = edit.new("")
-    for _i in 0u64 .. edit.UNDO_DEPTH + 20 {
-        let _ = edit.paste(mut ed, "x")
+    let total = 2 * edit.UNDO_DEPTH + 17
+    for i in 0u64 .. total {
+        assert(edit.paste(
+            mut ed,
+            if i % 2 == 0 {
+                "x"
+            } else {
+                "\n"
+            },
+        ))
     }
     assert(list.len(ed.undo) == edit.UNDO_DEPTH)
-    edit.close_run(mut ed)
+    for i in 0u64 .. edit.UNDO_DEPTH {
+        let slot = edit.undo_index(ed, i)
+        assert(ed.undo[slot].changes[0].at == total - edit.UNDO_DEPTH + i)
+    }
+    let final_text = string.from(ed.text)
+    for i in 0u64 .. edit.UNDO_DEPTH {
+        assert(edit.undo(mut ed) && ed.text == string.slice(final_text, 0, total - i - 1))
+        assert(ed.focus == total - i - 1 && edit.line_count(ed) == ed.focus / 2 + 1)
+    }
+    assert(!edit.undo(mut ed) && list.len(ed.redo) == edit.UNDO_DEPTH)
+    for i in 0u64 .. edit.UNDO_DEPTH {
+        let end = total - edit.UNDO_DEPTH + i + 1
+        assert(edit.redo(mut ed) && ed.text == string.slice(final_text, 0, end))
+    }
+    assert(edit.paste(mut ed, "a") && edit.undo(mut ed))
+    assert(edit.insert_text(mut ed, "b") && edit.insert_text(mut ed, "c"))
+    assert(!edit.redo(mut ed) && edit.undo(mut ed) && ed.text == final_text)
+    assert(edit.paste(mut ed, "x") && edit.paste(mut ed, "y"))
+    edit.set_text(mut ed, "")
+    assert(
+        !edit.can_undo(ed) && edit.insert_text(mut ed, "z") && edit.undo(mut ed) && ed.text == "",
+    )
+    Ok(())
+}
+
+@test
+fn coalesced_edits_keep_independent_rich_snapshots() -> Result[(), ()] {
+    let mut ed = edit.new_rich("ab")
+    ed.marks = [model.MarkRange(mark: MkLink(url: "old"), start: 0, end: 2)]
+    ed.lines = [model.LineAttr(block: BlkQuote, soft: false)]
+    assert(edit.insert_text(mut ed, "c"))
+    assert(edit.replace_marked(mut ed, 0, 3, "d", [MkLink(url: "new")], EkText))
+    assert(edit.insert_text(mut ed, "e"))
+    assert(list.len(ed.undo) == 1 && ed.undo[0].marks_after[0].end == 2)
+    assert(ed.undo[0].marks_after[0].mark == MkLink(url: "new"))
+    assert(edit.undo(mut ed) && ed.text == "ab" && ed.marks[0].mark == MkLink(url: "old"))
+    assert(edit.redo(mut ed) && ed.text == "de" && ed.marks[0].mark == MkLink(url: "new"))
+    assert(ed.marks[0].end == 2 && ed.lines[0].block == BlkQuote)
+    assert(edit.backspace(mut ed) && edit.backspace(mut ed) && list.is_empty(ed.marks))
+    assert(edit.undo(mut ed) && ed.text == "de" && ed.marks[0].end == 2)
+    assert(edit.redo(mut ed) && ed.text == "" && list.is_empty(ed.marks))
+    Ok(())
+}
+
+@test
+fn grouped_replacements_keep_line_offsets_and_blocks_through_replay() -> Result[(), ()] {
+    let mut ed = edit.new_rich("a\nb\nc\nd\n")
+    ed
+        .lines = [
+        model.LineAttr(block: BlkHeading(level: 2), soft: false),
+        model.LineAttr(block: BlkQuote, soft: true),
+        model.LineAttr(block: BlkParagraph, soft: false),
+        model.LineAttr(block: BlkCode, soft: false),
+        model.LineAttr(block: BlkQuote, soft: true),
+    ]
+    edit.group_begin(mut ed)
+    assert(edit.replace_range(mut ed, 2, 6, "", EkOther))
+    assert(ed.lines[1].block == BlkCode && ed.lines[2].soft)
+    assert(edit.replace_range(mut ed, 2, 4, "é\n", EkOther))
+    assert(ed.lines[2].block == BlkCode && !ed.lines[2].soft)
+    assert(edit.replace_range(mut ed, 0, 1, "x\ny\nz", EkOther))
+    edit.group_end(mut ed)
+    for _i in 0u64 .. 3 {
+        assert(ed.text == "x\ny\nz\né\n" && ed.line_starts == [0u64, 2, 4, 6, 9])
+        assert(
+            list.len(ed.lines) == 5 && ed.lines[3].block == BlkCode && ed.lines[4].block == BlkCode,
+        )
+        assert(
+            edit.undo(mut ed) && ed.text == "a\nb\nc\nd\n" && ed.line_starts == [0u64, 2, 4, 6, 8],
+        )
+        assert(ed.lines[1].soft && ed.lines[4].soft && edit.redo(mut ed))
+    }
     Ok(())
 }
 

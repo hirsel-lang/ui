@@ -84,6 +84,7 @@ pub type TextEdit {
     composition: Option[Composition],
     undo: List[Step],
     redo: List[Step],
+    undo_head: u64,
     run: Run,
     // Depth of open `group_begin` calls, and whether the group has made its step.
     group: u64,
@@ -139,6 +140,7 @@ pub fn new(take text: String) -> TextEdit {
         composition: None,
         undo: list.new(),
         redo: list.new(),
+        undo_head: 0,
         run: RunClosed,
         group: 0,
         group_step: false,
@@ -318,6 +320,14 @@ pub fn group_end(mut ed: TextEdit) noalloc {
     }
 }
 
+pub fn undo_index(ed: TextEdit, i: u64) -> u64 noalloc {
+    if i < list.len(ed.undo) {
+        (ed.undo_head + i) % UNDO_DEPTH
+    } else {
+        i
+    }
+}
+
 fn push_step(mut ed: TextEdit) {
     let step = Step(
         changes: list.new(),
@@ -330,9 +340,12 @@ fn push_step(mut ed: TextEdit) {
         anchor_after: ed.anchor,
         focus_after: ed.focus,
     )
-    list.push(mut ed.undo, take step)
-    if list.len(ed.undo) > UNDO_DEPTH {
-        let _ = std.list.remove(mut ed.undo, 0)
+    if list.len(ed.undo) < UNDO_DEPTH {
+        list.push(mut ed.undo, take step)
+    } else {
+        let idx = ed.undo_head
+        let _ = list.set(mut ed.undo, idx, take step)
+        ed.undo_head = (idx + 1) % UNDO_DEPTH
     }
 }
 
@@ -368,59 +381,81 @@ pub fn open_step(mut ed: TextEdit, kind: EditKind) {
 
 // Call after the change: the step now ends at the present marks, blocks and selection.
 pub fn close_step(mut ed: TextEdit) {
-    let n = list.len(ed.undo)
-    if n == 0 {
-        return
-    }
-    let marks = model.marks_copy(ed.marks)
-    let lines = model.lines_copy(ed.lines)
-    let a = ed.anchor
-    let f = ed.focus
-    ed.undo[n - 1].marks_after = take marks
-    ed.undo[n - 1].lines_after = take lines
-    ed.undo[n - 1].anchor_after = a
-    ed.undo[n - 1].focus_after = f
+    snapshot(mut ed, true)
 }
 
-fn record_change(mut ed: TextEdit, at: u64, take removed: String, take inserted: String) {
-    let step_opt = list.pop(mut ed.undo)
-    match take step_opt {
-        Some(take step) => {
-            let mut st = take step
-            let k = list.len(st.changes)
-            let mut joined = false
-            if k > 0 {
-                let last_at = st.changes[k - 1].at
-                let last_ins = string.byte_len(st.changes[k - 1].inserted)
-                let rem = string.byte_len(removed)
-                let ins = string.byte_len(inserted)
-                if rem == 0 && at == last_at + last_ins {
-                    // Typing on from where the last change ended.
-                    string.push(mut st.changes[k - 1].inserted, inserted)
-                    joined = true
-                } else if ins == 0 && last_ins == 0 && at + rem == last_at {
-                    // Backspacing on.
-                    let mut both = string.from(removed)
-                    string.push(mut both, st.changes[k - 1].removed)
-                    st.changes[k - 1].removed = take both
-                    st.changes[k - 1].at = at
-                    joined = true
-                } else if ins == 0 && last_ins == 0 && at == last_at {
-                    // Deleting forward on.
-                    string.push(mut st.changes[k - 1].removed, removed)
-                    joined = true
-                }
-            }
-            if !joined {
-                list.push(
-                    mut st.changes,
-                    Change(at: at, removed: take removed, inserted: take inserted),
-                )
-            }
-            list.push(mut ed.undo, take st)
-        },
-        None => {},
+fn snapshot(mut ed: TextEdit, blocks_changed: bool) {
+    if list.is_empty(ed.undo) {
+        return
     }
+    let idx = undo_index(ed, list.len(ed.undo) - 1)
+    if !list.is_empty(ed.marks) || !list.is_empty(ed.undo[idx].marks_after) {
+        sync_marks(mut ed.undo[idx].marks_after, ed.marks)
+    }
+    if blocks_changed || list.len(ed.undo[idx].lines_after) != list.len(ed.lines) {
+        ed.undo[idx].lines_after = model.lines_copy(ed.lines)
+    }
+    ed.undo[idx].anchor_after = ed.anchor
+    ed.undo[idx].focus_after = ed.focus
+}
+
+fn sync_marks(mut dest: List[model.MarkRange], src: List[model.MarkRange]) {
+    if list.len(dest) != list.len(src) {
+        dest = model.marks_copy(src)
+        return
+    }
+    for i in 0 .. list.len(src) {
+        if dest[i].mark != src[i].mark {
+            dest[i].mark = model.mark_copy(src[i].mark)
+        }
+        dest[i].start = src[i].start
+        dest[i].end = src[i].end
+    }
+}
+
+fn record_change(mut changes: List[Change], at: u64, take removed: String, take inserted: String) {
+    let n = list.len(changes)
+    if n > 0 {
+        let last = n - 1
+        let last_at = changes[last].at
+        let last_ins = string.byte_len(changes[last].inserted)
+        let rem = string.byte_len(removed)
+        if rem == 0 && at == last_at + last_ins {
+            string.push(mut changes[last].inserted, inserted)
+            return
+        }
+        if string.byte_len(inserted) == 0 && last_ins == 0 {
+            if at + rem == last_at {
+                let mut both = take removed
+                string.push(mut both, changes[last].removed)
+                changes[last].removed = take both
+                changes[last].at = at
+                return
+            }
+            if at == last_at {
+                string.push(mut changes[last].removed, removed)
+                return
+            }
+        }
+    }
+    list.push(mut changes, Change(at: at, removed: take removed, inserted: take inserted))
+}
+
+fn reverse_history(mut xs: List[Step], lo: u64, hi: u64) {
+    for i in 0u64 .. (hi - lo) / 2 {
+        list.swap(mut xs, lo + i, hi - 1 - i)
+    }
+}
+
+fn linearise_undo(mut ed: TextEdit) {
+    if ed.undo_head == 0 {
+        return
+    }
+    let n = list.len(ed.undo)
+    reverse_history(mut ed.undo, 0, ed.undo_head)
+    reverse_history(mut ed.undo, ed.undo_head, n)
+    std.list.reverse(mut ed.undo)
+    ed.undo_head = 0
 }
 
 fn bump(mut ed: TextEdit, at: u64, removed: u64, inserted: u64) noalloc {
@@ -447,6 +482,13 @@ fn carry_composition(mut ed: TextEdit, a: u64, b: u64, ins: u64) noalloc {
     }
 }
 
+fn replay_change(mut ed: TextEdit, at: u64, removed: String, inserted: String) {
+    let end = at + string.byte_len(removed)
+    carry_composition(mut ed, at, end, string.byte_len(inserted))
+    let _ = splice_lines(mut ed, at, end, inserted, false)
+    ed.text = model.splice(ed.text, at, end, inserted)
+}
+
 // Puts a step's text back, or on again, and reports the change as one span.
 fn replay(mut ed: TextEdit, step: Step, forward: bool) {
     let old_len = string.byte_len(ed.text)
@@ -462,29 +504,11 @@ fn replay(mut ed: TextEdit, step: Step, forward: bool) {
         if at < low {
             low = at
         }
-        let rem = string.byte_len(step.changes[idx].removed)
-        let ins = string.byte_len(step.changes[idx].inserted)
+        let change = step.changes[idx]
         if forward {
-            carry_composition(mut ed, at, at + rem, ins)
+            replay_change(mut ed, at, change.removed, change.inserted)
         } else {
-            carry_composition(mut ed, at, at + ins, rem)
-        }
-        if forward {
-            let next = model.splice(
-                ed.text,
-                at,
-                at + string.byte_len(step.changes[idx].removed),
-                step.changes[idx].inserted,
-            )
-            ed.text = take next
-        } else {
-            let next = model.splice(
-                ed.text,
-                at,
-                at + string.byte_len(step.changes[idx].inserted),
-                step.changes[idx].removed,
-            )
-            ed.text = take next
+            replay_change(mut ed, at, change.inserted, change.removed)
         }
     }
     if k > 0 {
@@ -500,7 +524,6 @@ fn replay(mut ed: TextEdit, step: Step, forward: bool) {
         } else {
             bump(mut ed, low, old_len - low, new_len - low)
         }
-        ed.line_starts = scan_line_starts(ed.text)
     }
     if forward {
         ed.marks = model.marks_copy(step.marks_after)
@@ -518,6 +541,7 @@ pub fn undo(mut ed: TextEdit) -> bool {
     if ed.read_only {
         return false
     }
+    linearise_undo(mut ed)
     let step_opt = list.pop(mut ed.undo)
     match take step_opt {
         Some(take step) => {
@@ -567,59 +591,70 @@ fn count_breaks(s: String) -> u64 noalloc {
     n
 }
 
-// Marks, blocks and line starts follow bytes `a..b` giving way to `ins`.
-fn apply(mut ed: TextEdit, a: u64, b: u64, ins: String, take ins_marks: List[model.Mark]) {
-    let n_ins = string.byte_len(ins)
-    let first = line_of(ed, a)
-    let gone = line_of(ed, b) - first
+fn resize_gap[T: plain](mut xs: List[T], at: u64, gone: u64, added: u64, blank: T) {
+    let n = list.len(xs)
+    if added > gone {
+        list.fill(mut xs, added - gone, blank)
+    }
+    if added != gone {
+        list.copy_within(mut xs, at + gone, at + added, n - at - gone)
+        if added < gone {
+            list.truncate(mut xs, n - gone + added)
+        }
+    }
+}
+
+fn splice_lines(mut ed: TextEdit, a: u64, b: u64, ins: String, blocks: bool) -> bool {
     let added = count_breaks(ins)
-
-    // Blocks: lines swallowed by the removal go, lines the insertion adds are paragraphs,
-    // or code when they split a code line.
-    if list.len(ed.lines) > 0 {
-        let old_n = list.len(ed.lines)
-        // Removing whole lines from a line's start keeps the block of the line that
-        // moves up, not of the one that went.
-        let whole = n_ins == 0
-            && gone > 0
-            && a == line_start(ed, first)
-            && b == line_start(ed, first + gone)
-        let fresh = model.block_after_break(ed.lines[first].block)
-        let mut next: List[model.LineAttr] = list.with_capacity(old_n + added)
-        for i in 0 .. old_n {
-            if whole {
-                if i >= first && i < first + gone {
-                    continue
-                }
-            } else if i > first && i <= first + gone {
-                continue
-            }
-            list.push(mut next, model.LineAttr(block: ed.lines[i].block, soft: ed.lines[i].soft))
-            if i == first && !whole {
-                for _j in 0 .. added {
-                    list.push(mut next, model.LineAttr(block: fresh, soft: false))
-                }
+    let n = list.len(ed.line_starts)
+    if n == 1 && added == 0 {
+        return false
+    }
+    let first = line_of(ed, a)
+    let gone = if a == b {
+        0u64
+    } else {
+        line_of(ed, b) - first
+    }
+    let size = string.byte_len(ins)
+    if blocks && (gone > 0 || added > 0) && !list.is_empty(ed.lines) {
+        let whole = size == 0 && a == ed.line_starts[first] && b == ed.line_starts[first + gone]
+        let at = if whole {
+            first
+        } else {
+            first + 1
+        }
+        let fresh = model.LineAttr(
+            block: model.block_after_break(ed.lines[first].block),
+            soft: false,
+        )
+        resize_gap(mut ed.lines, at, gone, added, fresh)
+        list.fill_slice(mut ed.lines, at, added, fresh)
+    }
+    let start = first + 1
+    resize_gap(mut ed.line_starts, start, gone, added, 0u64)
+    if added > 0 {
+        let raw = string.as_bytes(ins)
+        let mut line = start
+        for i in 0 .. size {
+            if raw[i] == 10 {
+                ed.line_starts[line] = a + i + 1
+                line += 1
             }
         }
-        ed.lines = take next
     }
-
-    // Line starts.
-    let old_starts = list.len(ed.line_starts)
-    let mut starts: List[u64] = list.with_capacity(old_starts + added)
-    for i in 0u64 .. first + 1 {
-        list.push(mut starts, ed.line_starts[i])
-    }
-    let raw = string.as_bytes(ins)
-    for i in 0 .. n_ins {
-        if raw[i] == 10 {
-            list.push(mut starts, a + i + 1)
+    if size != b - a {
+        for i in start + added .. list.len(ed.line_starts) {
+            ed.line_starts[i] = ed.line_starts[i] - (b - a) + size
         }
     }
-    for i in first + gone + 1 .. old_starts {
-        list.push(mut starts, ed.line_starts[i] + n_ins - (b - a))
-    }
-    ed.line_starts = take starts
+    gone > 0 || added > 0
+}
+
+fn apply(mut ed: TextEdit, a: u64, b: u64, ins: String, take ins_marks: List[model.Mark]) -> bool {
+    let n_ins = string.byte_len(ins)
+
+    let blocks_changed = splice_lines(mut ed, a, b, ins, true)
 
     // Marks: those before stay, those after shift, those the change cuts into are split
     // around it. A pill cut into is no longer a pill.
@@ -628,21 +663,14 @@ fn apply(mut ed: TextEdit, a: u64, b: u64, ins: String, take ins_marks: List[mod
         let mut next: List[
             model.MarkRange,
         ] = list.with_capacity(list.len(old) + list.len(ins_marks) + 1)
-        for m in old {
+        for take m in take old {
             if m.end <= a {
-                list.push(
-                    mut next,
-                    model.MarkRange(mark: model.mark_copy(m.mark), start: m.start, end: m.end),
-                )
+                list.push(mut next, take m)
             } else if m.start >= b {
-                list.push(
-                    mut next,
-                    model.MarkRange(
-                        mark: model.mark_copy(m.mark),
-                        start: m.start + n_ins - (b - a),
-                        end: m.end + n_ins - (b - a),
-                    ),
-                )
+                let mut shifted = take m
+                shifted.start = shifted.start - (b - a) + n_ins
+                shifted.end = shifted.end - (b - a) + n_ins
+                list.push(mut next, take shifted)
             } else if !model.is_pill(m.mark) {
                 if m.start < a {
                     list.push(
@@ -651,23 +679,16 @@ fn apply(mut ed: TextEdit, a: u64, b: u64, ins: String, take ins_marks: List[mod
                     )
                 }
                 if m.end > b {
-                    list.push(
-                        mut next,
-                        model.MarkRange(
-                            mark: model.mark_copy(m.mark),
-                            start: a + n_ins,
-                            end: m.end + n_ins - (b - a),
-                        ),
-                    )
+                    let mut right = take m
+                    right.start = a + n_ins
+                    right.end = right.end - (b - a) + n_ins
+                    list.push(mut next, take right)
                 }
             }
         }
         if n_ins > 0 {
-            for m in ins_marks {
-                list.push(
-                    mut next,
-                    model.MarkRange(mark: model.mark_copy(m), start: a, end: a + n_ins),
-                )
+            for take m in take ins_marks {
+                list.push(mut next, model.MarkRange(mark: take m, start: a, end: a + n_ins))
             }
         }
         ed.marks = model.normalise(take next)
@@ -678,7 +699,9 @@ fn apply(mut ed: TextEdit, a: u64, b: u64, ins: String, take ins_marks: List[mod
     let next_text = model.splice(ed.text, a, b, ins)
     ed.text = take next_text
     bump(mut ed, a, b - a, n_ins)
-    record_change(mut ed, a, take removed, string.from(ins))
+    let idx = undo_index(ed, list.len(ed.undo) - 1)
+    record_change(mut ed.undo[idx].changes, a, take removed, string.from(ins))
+    blocks_changed
 }
 
 // The marks text typed at `a` takes, or text that replaces `a..b`: the armed typing
@@ -845,7 +868,7 @@ pub fn replace_marked(
     }
     open_step(mut ed, kind)
     let n_ins = string.byte_len(ins)
-    apply(mut ed, lo, hi, ins, take marks)
+    let blocks_changed = apply(mut ed, lo, hi, ins, take marks)
     let at = lo + n_ins
     if is_composing(ed) {
         ed.anchor = moved_by(ed.anchor, lo, hi, n_ins)
@@ -856,7 +879,7 @@ pub fn replace_marked(
     }
     ed.affinity = Downstream
     forget_transient(mut ed)
-    close_step(mut ed)
+    snapshot(mut ed, blocks_changed)
     true
 }
 
@@ -906,12 +929,12 @@ pub fn adopt(mut ed: TextEdit, text: String) -> bool {
     let anchor = moved_by(ed.anchor, lo, hi, m - tail - lo)
     let focus = moved_by(ed.focus, lo, hi, m - tail - lo)
     open_step(mut ed, EkOther)
-    apply(mut ed, lo, hi, ins, take marks)
+    let blocks_changed = apply(mut ed, lo, hi, ins, take marks)
     ed.anchor = anchor
     ed.focus = focus
     ed.affinity = Downstream
     forget_transient(mut ed)
-    close_step(mut ed)
+    snapshot(mut ed, blocks_changed)
     true
 }
 
@@ -926,6 +949,7 @@ pub fn set_text(mut ed: TextEdit, text: String) {
     ed.lines = list.new()
     ed.undo = list.new()
     ed.redo = list.new()
+    ed.undo_head = 0
     ed.composition = None
     put(mut ed, end, end, Downstream)
     bump(mut ed, 0, removed, end)
