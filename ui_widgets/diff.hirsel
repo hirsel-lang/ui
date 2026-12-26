@@ -58,18 +58,46 @@ fn clamp_i64(v: i64, lo: i64, hi: i64) -> i64 noalloc {
 pub fn myers(a: List[u64], b: List[u64]) -> List[DiffOp] {
     let na = list.len(a)
     let nb = list.len(b)
+    let mut lead: u64 = 0
+    while lead < na && lead < nb && a[lead] == b[lead] {
+        lead += 1
+    }
+    let mut a_end = na
+    let mut b_end = nb
+    while lead < a_end && lead < b_end && a[a_end - 1] == b[b_end - 1] {
+        a_end -= 1
+        b_end -= 1
+    }
+    if lead == a_end || lead == b_end {
+        let mut out: List[DiffOp] = list.new()
+        if lead > 0 {
+            list.push(mut out, OpEqual(old: 0u64, new: 0u64, len: lead))
+        }
+        if a_end > lead {
+            list.push(mut out, OpDelete(old: lead, len: a_end - lead))
+        }
+        if b_end > lead {
+            list.push(mut out, OpInsert(new: lead, len: b_end - lead))
+        }
+        if a_end < na {
+            list.push(mut out, OpEqual(old: a_end, new: b_end, len: na - a_end))
+        }
+        return out
+    }
     let mut ca: List[bool] = list.new()
     list.fill(mut ca, na, false)
     let mut cb: List[bool] = list.new()
     list.fill(mut cb, nb, false)
-    let size = na + nb + 3
     let mut vf: List[i64] = list.new()
-    list.fill(mut vf, size, 0i64)
     let mut vb: List[i64] = list.new()
-    list.fill(mut vb, size, 0i64)
-    let nb_i: i64 = int.truncate(nb)
-    let off = nb_i + 1
-    let mut work: List[Span] = [Span(a_lo: 0u64, a_hi: na, b_lo: 0u64, b_hi: nb)]
+    if a_end - lead > 1 || b_end - lead > 1 {
+        let size = a_end - lead + (b_end - lead) + 3
+        list.fill(mut vf, size, 0i64)
+        list.fill(mut vb, size, 0i64)
+    }
+    let below: i64 = int.truncate(b_end - lead)
+    let off = below + 1
+    let mut work: List[Span] = [Span(a_lo: lead, a_hi: a_end, b_lo: lead, b_hi: b_end)]
     while let Some(sp) = list.pop(mut work) {
         let mut a_lo = sp.a_lo
         let mut a_hi = sp.a_hi
@@ -91,6 +119,9 @@ pub fn myers(a: List[u64], b: List[u64]) -> List[DiffOp] {
             for i in a_lo .. a_hi {
                 ca[i] = true
             }
+        } else if a_hi - a_lo == 1 && b_hi - b_lo == 1 {
+            ca[a_lo] = true
+            cb[b_lo] = true
         } else {
             match middle_snake(a, a_lo, a_hi, b, b_lo, b_hi, mut vf, mut vb, off) {
                 Some((x, y)) => {
@@ -171,24 +202,26 @@ fn middle_snake(
             fmax -= 1
         }
         let mut d = fmax
+        let mut hi = vf[ix(d + 1, off)]
         while d >= fmin {
-            let lo = vf[ix(d - 1, off)]
-            let hi = vf[ix(d + 1, off)]
+            let at = ix(d, off)
+            let lo = vf[int.wrapping_sub(at, 1)]
             let mut x = if lo >= hi {
-                lo + 1
+                int.wrapping_add(lo, 1)
             } else {
                 hi
             }
-            let mut y = x - d
+            let mut y = int.wrapping_sub(x, d)
             while x < xlim && y < ylim && a[int.truncate(x)] == b[int.truncate(y)] {
-                x += 1
-                y += 1
+                x = int.wrapping_add(x, 1)
+                y = int.wrapping_add(y, 1)
             }
-            vf[ix(d, off)] = x
-            if odd && bmin <= d && d <= bmax && vb[ix(d, off)] <= x {
+            vf[at] = x
+            if odd && bmin <= d && d <= bmax && vb[at] <= x {
                 return split_point(x, y, xoff, xlim, yoff, ylim)
             }
-            d -= 2
+            hi = lo
+            d = int.wrapping_sub(d, 2)
         }
         if bmin > dmin {
             bmin -= 1
@@ -203,24 +236,29 @@ fn middle_snake(
             bmax -= 1
         }
         let mut e = bmax
+        let mut hi = vb[ix(e + 1, off)]
         while e >= bmin {
-            let lo = vb[ix(e - 1, off)]
-            let hi = vb[ix(e + 1, off)]
+            let at = ix(e, off)
+            let lo = vb[int.wrapping_sub(at, 1)]
             let mut x = if lo < hi {
                 lo
             } else {
-                hi - 1
+                int.wrapping_sub(hi, 1)
             }
-            let mut y = x - e
-            while xoff < x && yoff < y && a[int.truncate(x - 1)] == b[int.truncate(y - 1)] {
-                x -= 1
-                y -= 1
+            let mut y = int.wrapping_sub(x, e)
+            while xoff < x
+                && yoff < y
+                && a[int.truncate(int.wrapping_sub(x, 1))]
+                    == b[int.truncate(int.wrapping_sub(y, 1))] {
+                x = int.wrapping_sub(x, 1)
+                y = int.wrapping_sub(y, 1)
             }
-            vb[ix(e, off)] = x
-            if !odd && fmin <= e && e <= fmax && x <= vf[ix(e, off)] {
+            vb[at] = x
+            if !odd && fmin <= e && e <= fmax && x <= vf[at] {
                 return split_point(x, y, xoff, xlim, yoff, ylim)
             }
-            e -= 2
+            hi = lo
+            e = int.wrapping_sub(e, 2)
         }
     }
     // Too costly to finish: split where the forward search got furthest.
@@ -303,35 +341,96 @@ fn is_blank(c: char) -> bool noalloc {
     n != 0x0A && n != 0x0D && (std.char.is_whitespace(c) || n == 0xFEFF)
 }
 
-// The tokens of a line: a run of word characters, a run of blanks, or any other single
-// character.
-pub fn word_tokens(s: String) -> List[ByteRange] {
-    let mut out: List[ByteRange] = list.new()
-    let mut at: u64 = 0
-    // 0 other, 1 word, 2 blank: what the token being built is made of.
-    let mut prev: u32 = 0
-    while let Some((c, next)) = string.next_scalar(s, at) {
-        let k = if is_word(c) {
+fn kind_at(s: String, at: u64) -> (u32, u64) noalloc {
+    let raw = string.as_bytes(s)
+    if at < list.len(raw) && raw[at] < 0x80 {
+        let b = raw[at]
+        let k = if int.is_ascii_alpha(b) || int.is_ascii_digit(b) || b == b'_' {
             1u32
-        } else if is_blank(c) {
+        } else if b == b' ' || b == 0x09 || b == 0x0B || b == 0x0C {
             2u32
         } else {
             0u32
         }
-        let n = list.len(out)
-        if k != 0 && k == prev && n > 0 {
-            out[n - 1].end = next
-        } else {
-            list.push(mut out, ByteRange(start: at, end: next))
+        return (k, at + 1)
+    }
+    match string.next_scalar(s, at) {
+        Some((c, next)) => {
+            let k = if is_word(c) {
+                1u32
+            } else if is_blank(c) {
+                2u32
+            } else {
+                0u32
+            }
+            (k, next)
+        },
+        None => (0u32, at),
+    }
+}
+
+fn tokens_between(
+    s: String,
+    start: u64,
+    known: u64,
+    before: u32,
+    end: u64,
+    after: u32,
+    stop: u64,
+) -> List[ByteRange] {
+    let mut out: List[ByteRange] = list.new()
+    let mut from = start
+    let mut at = known
+    // 0 other, 1 word, 2 blank: what the token being built is made of.
+    let mut prev = before
+    while at < end {
+        let (k, next) = kind_at(s, at)
+        if at > from && (k == 0 || k != prev) {
+            list.push(mut out, ByteRange(start: from, end: at))
+            from = at
         }
         prev = k
         at = next
     }
+    if end > from && stop > end && after != prev {
+        list.push(mut out, ByteRange(start: from, end: end))
+        from = end
+    }
+    if stop > from {
+        list.push(mut out, ByteRange(start: from, end: stop))
+    }
     out
 }
 
+// The tokens of a line: a run of word characters, a run of blanks, or any other single
+// character.
+pub fn word_tokens(s: String) -> List[ByteRange] {
+    let n = string.byte_len(s)
+    if n == 0 {
+        return []
+    }
+    tokens_between(s, 0, 0, 0, n, 0, n)
+}
+
+const INTERNED: u64 = 0x8000000000000000
+
+const UNKNOWN: u64 = 0xFFFFFFFFFFFFFFFF
+
+const TRIMMED: u64 = 0xFFFFFFFFFFFFFFFE
+
+fn packed(raw: Bytes) -> u64 noalloc {
+    let mut id = list.len(raw)
+    for b in raw {
+        id = (id << 8) | int.widen(b)
+    }
+    id
+}
+
 fn intern(mut ids: Map[String, u64], s: String) -> u64 {
-    let n = map.len(ids)
+    if string.byte_len(s) < 8 {
+        return packed(string.as_bytes(s))
+    }
+    let n = INTERNED | map.len(ids)
     let got = std.map.get_or(ids, s, n)
     if got == n {
         map.insert(mut ids, string.from(s), n)
@@ -339,14 +438,127 @@ fn intern(mut ids: Map[String, u64], s: String) -> u64 {
     got
 }
 
+fn interned(ids: Map[String, u64], s: String) -> u64 noalloc {
+    if string.byte_len(s) < 8 {
+        packed(string.as_bytes(s))
+    } else {
+        std.map.get_or(ids, s, UNKNOWN)
+    }
+}
+
+fn continues(raw: Bytes, at: u64) -> bool noalloc {
+    at < list.len(raw) && (raw[at] & 0xC0) == 0x80
+}
+
+fn kind_before(s: String, at: u64) -> (u32, u64) noalloc {
+    let raw = string.as_bytes(s)
+    let mut from = at - 1
+    while from > 0 && continues(raw, from) {
+        from -= 1
+    }
+    let (k, _) = kind_at(s, from)
+    (k, from)
+}
+
+fn common_start(old: String, new: String) -> u64 noalloc {
+    let a = string.as_bytes(old)
+    let b = string.as_bytes(new)
+    let na = list.len(a)
+    let nb = list.len(b)
+    let mut at: u64 = 0
+    while at + 8 <= na && at + 8 <= nb && list.word_le::[u64](a, at) == list.word_le::[u64](b, at) {
+        at += 8
+    }
+    while at < na && at < nb && a[at] == b[at] {
+        at += 1
+    }
+    while continues(a, at) || continues(b, at) {
+        at -= 1
+    }
+    at
+}
+
+fn common_end(old: String, new: String, start: u64) -> u64 noalloc {
+    let a = string.as_bytes(old)
+    let b = string.as_bytes(new)
+    let na = list.len(a)
+    let nb = list.len(b)
+    let most = if na < nb {
+        na - start
+    } else {
+        nb - start
+    }
+    let mut n: u64 = 0
+    while n + 8 <= most
+        && list.word_le::[u64](a, na - n - 8) == list.word_le::[u64](b, nb - n - 8) {
+        n += 8
+    }
+    while n < most && a[na - n - 1] == b[nb - n - 1] {
+        n += 1
+    }
+    while continues(a, na - n) {
+        n -= 1
+    }
+    n
+}
+
+fn run_before(s: String, at: u64) -> (u32, u64) noalloc {
+    if at == 0 {
+        return (0u32, at)
+    }
+    let (k, last) = kind_before(s, at)
+    if k == 0 {
+        return (k, at)
+    }
+    let mut from = last
+    while from > 0 {
+        let (kind, start) = kind_before(s, from)
+        if kind != k {
+            break
+        }
+        from = start
+    }
+    (k, from)
+}
+
+fn run_after(s: String, at: u64) -> (u32, u64) noalloc {
+    let (k, next) = kind_at(s, at)
+    if k == 0 {
+        return (k, at)
+    }
+    let mut end = next
+    while end < string.byte_len(s) {
+        let (kind, after) = kind_at(s, end)
+        if kind != k {
+            break
+        }
+        end = after
+    }
+    (k, end)
+}
+
 // The stretch of `old` and of `new` that differs, each from its first changed word to its
 // last; None on a side nothing was removed from or added to.
 pub fn word_changes(old: String, new: String) -> (Option[ByteRange], Option[ByteRange]) {
-    if string.scalar_count(old) > MAX_LINE_WORDS || string.scalar_count(new) > MAX_LINE_WORDS {
+    if (string.byte_len(old) > MAX_LINE_WORDS && string.scalar_count(old) > MAX_LINE_WORDS)
+        || (string.byte_len(new) > MAX_LINE_WORDS && string.scalar_count(new) > MAX_LINE_WORDS) {
         return (None, None)
     }
-    let ta = word_tokens(old)
-    let tb = word_tokens(new)
+    let same = common_start(old, new)
+    let shared = common_end(old, new, same)
+    let old_end = string.byte_len(old) - shared
+    let new_end = string.byte_len(new) - shared
+    if same == old_end && same == new_end {
+        return (None, None)
+    }
+    let (before, start) = run_before(old, same)
+    let (after, old_stop) = run_after(old, old_end)
+    let new_stop = old_stop - old_end + new_end
+    let ta = tokens_between(old, start, same, before, old_end, after, old_stop)
+    let tb = tokens_between(new, start, same, before, new_end, after, new_stop)
+    if list.len(ta) == 1 && list.len(tb) == 1 {
+        return (Some(ta[0]), Some(tb[0]))
+    }
     let mut ids: Map[String, u64] = map.new()
     let mut ia: List[u64] = list.with_capacity(list.len(ta))
     for t in ta {
@@ -354,7 +566,7 @@ pub fn word_changes(old: String, new: String) -> (Option[ByteRange], Option[Byte
     }
     let mut ib: List[u64] = list.with_capacity(list.len(tb))
     for t in tb {
-        list.push(mut ib, intern(mut ids, string.slice(new, t.start, t.end)))
+        list.push(mut ib, interned(ids, string.slice(new, t.start, t.end)))
     }
     let mut ra: Option[ByteRange] = None
     let mut rb: Option[ByteRange] = None
@@ -433,6 +645,31 @@ pub type FileDiff: codec {
 // whole.
 pub const EXPAND_STEP: u64 = 20
 
+fn line_ranges(text: String) -> List[ByteRange] {
+    let mut out: List[ByteRange] = list.new()
+    let raw = string.as_bytes(text)
+    let n = list.len(raw)
+    let mut start: u64 = 0
+    while start < n {
+        let stop = match std.list.find_byte(raw, start, n, 0x0Au8) {
+            Some(i) => i,
+            None => n,
+        }
+        let end = if stop > start && raw[stop - 1] == 0x0D {
+            stop - 1
+        } else {
+            stop
+        }
+        list.push(mut out, ByteRange(start: start, end: end))
+        start = stop + 1
+    }
+    out
+}
+
+fn cut(text: String, r: ByteRange) -> View[String] in text noalloc {
+    string.slice(text, r.start, r.end)
+}
+
 // `text` as lines without their breaks (`\n` or `\r\n`). A text that ends in a break has no
 // empty last line.
 pub fn split_lines(text: String) -> List[String] {
@@ -458,7 +695,7 @@ pub fn split_lines(text: String) -> List[String] {
 
 // A line's scalars without its white space, which is how two lines are compared for likeness.
 fn stripped(s: String) -> List[u32] {
-    let mut out: List[u32] = list.new()
+    let mut out: List[u32] = list.with_capacity(string.byte_len(s))
     let mut at: u64 = 0
     while let Some((c, next)) = string.next_scalar(s, at) {
         if !std.char.is_whitespace(c) && char.to_u32(c) != 0xFEFF {
@@ -512,7 +749,7 @@ const MIN_GAIN: f64 = 0.5
 // How far the shorter side of a run of `removed` and `added` lines is shifted along the
 // longer one before its lines pair: 0 unless the run has more lines on one side and its
 // lines match better shifted.
-fn pair_offset(removed: List[String], added: List[String]) -> u64 {
+fn pair_offset(old: String, removed: List[ByteRange], new: String, added: List[ByteRange]) -> u64 {
     let d = list.len(removed)
     let a = list.len(added)
     let pairs = if d < a {
@@ -528,13 +765,13 @@ fn pair_offset(removed: List[String], added: List[String]) -> u64 {
     if pairs == 0 || surplus == 0 || int.saturating_mul(pairs, surplus + 1) > MAX_COMPARISONS {
         return 0
     }
-    let mut sr: List[List[u32]] = list.new()
+    let mut sr: List[List[u32]] = list.with_capacity(d)
     for l in removed {
-        list.push(mut sr, stripped(l))
+        list.push(mut sr, stripped(cut(old, l)))
     }
-    let mut sa: List[List[u32]] = list.new()
+    let mut sa: List[List[u32]] = list.with_capacity(a)
     for l in added {
-        list.push(mut sa, stripped(l))
+        list.push(mut sa, stripped(cut(new, l)))
     }
     let longer_added = a > d
     let mut best_at: u64 = 0
@@ -589,41 +826,22 @@ fn push_added(mut lines: List[DiffLine], new_no: u64, text: String) {
     )
 }
 
-// Lays out one run of changes: lines `old_at..old_at + d` of `old` removed, lines
-// `new_at..new_at + a` of `new` added. Removed lines come first, unless the run pairs
-// shifted, which puts the longer side's unpaired lines around the pairs.
-fn push_run(
-    mut lines: List[DiffLine],
-    old: List[String],
-    old_at: u64,
-    d: u64,
-    new: List[String],
-    new_at: u64,
-    a: u64,
-) {
-    let mut removed: List[String] = list.new()
-    for i in 0 .. d {
-        list.push(mut removed, string.from(old[old_at + i]))
-    }
-    let mut added: List[String] = list.new()
-    for j in 0 .. a {
-        list.push(mut added, string.from(new[new_at + j]))
-    }
-    push_changes(mut lines, removed, old_at, added, new_at)
-}
-
-// The same for the lines themselves: `removed` followed line `old_at` of the old text and
-// `added` line `new_at` of the new one (both counted from 0).
+// Lays out one run of changes: `removed` followed line `old_at` of the old text and `added`
+// line `new_at` of the new one (both counted from 0), each a line's place in `old` or `new`.
+// Removed lines come first, unless the run pairs shifted, which puts the longer side's
+// unpaired lines around the pairs.
 fn push_changes(
     mut lines: List[DiffLine],
-    removed: List[String],
+    old: String,
+    removed: List[ByteRange],
     old_at: u64,
-    added: List[String],
+    new: String,
+    added: List[ByteRange],
     new_at: u64,
 ) {
     let d = list.len(removed)
     let a = list.len(added)
-    let offset = pair_offset(removed, added)
+    let offset = pair_offset(old, removed, new, added)
     let pairs = if d < a {
         d
     } else {
@@ -640,17 +858,17 @@ fn push_changes(
         0u64
     }
     for i in 0 .. lead_removed {
-        push_removed(mut lines, old_at + i + 1, removed[i])
+        push_removed(mut lines, old_at + i + 1, cut(old, removed[i]))
     }
     for j in 0 .. lead_added {
-        push_added(mut lines, new_at + j + 1, added[j])
+        push_added(mut lines, new_at + j + 1, cut(new, added[j]))
     }
     let first = list.len(lines)
     for k in 0 .. pairs {
-        push_removed(mut lines, old_at + lead_removed + k + 1, removed[lead_removed + k])
+        push_removed(mut lines, old_at + lead_removed + k + 1, cut(old, removed[lead_removed + k]))
     }
     for k in 0 .. pairs {
-        push_added(mut lines, new_at + lead_added + k + 1, added[lead_added + k])
+        push_added(mut lines, new_at + lead_added + k + 1, cut(new, added[lead_added + k]))
     }
     for k in 0 .. pairs {
         let i = first + k
@@ -662,30 +880,66 @@ fn push_changes(
         lines[j].change = cn
     }
     for i in lead_removed + pairs .. d {
-        push_removed(mut lines, old_at + i + 1, removed[i])
+        push_removed(mut lines, old_at + i + 1, cut(old, removed[i]))
     }
     for j in lead_added + pairs .. a {
-        push_added(mut lines, new_at + j + 1, added[j])
+        push_added(mut lines, new_at + j + 1, cut(new, added[j]))
     }
+}
+
+fn line_ids(
+    old: String,
+    old_lines: List[ByteRange],
+    new: String,
+    new_lines: List[ByteRange],
+) -> (List[u64], List[u64]) {
+    let na = list.len(old_lines)
+    let nb = list.len(new_lines)
+    let mut lead: u64 = 0
+    while lead < na && lead < nb && cut(old, old_lines[lead]) == cut(new, new_lines[lead]) {
+        lead += 1
+    }
+    let mut a_end = na
+    let mut b_end = nb
+    while lead < a_end
+        && lead < b_end
+        && cut(old, old_lines[a_end - 1]) == cut(new, new_lines[b_end - 1]) {
+        a_end -= 1
+        b_end -= 1
+    }
+    let mut ids: Map[String, u64] = map.new()
+    let mut ia: List[u64] = list.with_capacity(na)
+    list.fill(mut ia, lead, TRIMMED)
+    for i in lead .. a_end {
+        list.push(mut ia, intern(mut ids, cut(old, old_lines[i])))
+    }
+    list.fill(mut ia, na - a_end, TRIMMED)
+    let mut ib: List[u64] = list.with_capacity(nb)
+    list.fill(mut ib, lead, TRIMMED)
+    for j in lead .. b_end {
+        list.push(mut ib, interned(ids, cut(new, new_lines[j])))
+    }
+    list.fill(mut ib, nb - b_end, TRIMMED)
+    (take ia, take ib)
 }
 
 // The diff of `old` to `new`, with unchanged lines more than `context` away from any change
 // folded into gaps.
 pub fn diff_texts(old: String, new: String, context: u64) -> FileDiff {
-    let old_lines = split_lines(old)
-    let new_lines = split_lines(new)
-    let mut ids: Map[String, u64] = map.new()
-    let mut ia: List[u64] = list.with_capacity(list.len(old_lines))
-    for l in old_lines {
-        list.push(mut ia, intern(mut ids, l))
-    }
-    let mut ib: List[u64] = list.with_capacity(list.len(new_lines))
-    for l in new_lines {
-        list.push(mut ib, intern(mut ids, l))
-    }
+    let old_lines = line_ranges(old)
+    let new_lines = line_ranges(new)
+    let (ia, ib) = line_ids(old, old_lines, new, new_lines)
     let ops = myers(ia, ib)
 
-    let mut lines: List[DiffLine] = list.new()
+    let mut total: u64 = 0
+    for op in ops {
+        total += match op {
+            OpEqual(old: _, new: _, len) => len,
+            OpDelete(old: _, len) => len,
+            OpInsert(new: _, len) => len,
+        }
+    }
+    let mut lines: List[DiffLine] = list.with_capacity(total)
     let mut additions: u64 = 0
     let mut deletions: u64 = 0
     let n_ops = list.len(ops)
@@ -700,7 +954,7 @@ pub fn diff_texts(old: String, new: String, context: u64) -> FileDiff {
                             kind: LineContext,
                             old_no: o + i + 1,
                             new_no: n + i + 1,
-                            text: string.from(old_lines[o + i]),
+                            text: string.from(cut(old, old_lines[o + i])),
                             change: None,
                             pair: None,
                             no_newline: false,
@@ -724,7 +978,15 @@ pub fn diff_texts(old: String, new: String, context: u64) -> FileDiff {
                     }
                 }
                 additions += a
-                push_run(mut lines, old_lines, o, len, new_lines, new_at, a)
+                push_changes(
+                    mut lines,
+                    old,
+                    list.slice(old_lines, o, o + len),
+                    o,
+                    new,
+                    list.slice(new_lines, new_at, new_at + a),
+                    new_at,
+                )
                 k += if a > 0 {
                     2
                 } else {
@@ -733,14 +995,13 @@ pub fn diff_texts(old: String, new: String, context: u64) -> FileDiff {
             },
             OpInsert(new: n, len) => {
                 additions += len
-                push_run(mut lines, old_lines, 0, 0, new_lines, n, len)
+                push_changes(mut lines, old, [], 0, new, list.slice(new_lines, n, n + len), n)
                 k += 1
             },
         }
     }
 
     let mut gaps: List[Gap] = list.new()
-    let total = list.len(lines)
     let mut i: u64 = 0
     while i < total {
         if lines[i].kind != LineContext {
@@ -800,14 +1061,11 @@ fn ends_bare(text: String) -> bool noalloc {
 fn widest_line(lines: List[DiffLine]) -> u64 noalloc {
     let mut widest: u64 = 0
     for l in lines {
-        let mut n: u64 = 0
-        let mut tat: u64 = 0
-        while let Some((_, next)) = string.next_scalar(l.text, tat) {
-            n += 1
-            tat = next
-        }
-        if n > widest {
-            widest = n
+        if string.byte_len(l.text) > widest {
+            let n = string.scalar_count(l.text)
+            if n > widest {
+                widest = n
+            }
         }
     }
     widest
@@ -1226,15 +1484,16 @@ pub fn section_text(header: String) -> String {
 // `new_no`, and moves both numbers past them.
 fn flush_run(
     mut lines: List[DiffLine],
-    mut removed: List[String],
-    mut added: List[String],
+    patch: String,
+    mut removed: List[ByteRange],
+    mut added: List[ByteRange],
     mut old_no: u64,
     mut new_no: u64,
 ) {
     if list.len(removed) == 0 && list.len(added) == 0 {
         return
     }
-    push_changes(mut lines, removed, old_no - 1, added, new_no - 1)
+    push_changes(mut lines, patch, removed, old_no - 1, patch, added, new_no - 1)
     old_no += list.len(removed)
     new_no += list.len(added)
     list.clear(mut removed)
@@ -1244,7 +1503,8 @@ fn flush_run(
 // Reads the lines of a hunk from line `from` of the patch, as many as its header counts on
 // each side, and returns the line after them. Removed and added lines are paired and their
 // changed words marked, as `diff_texts` does.
-fn read_hunk(mut b: Building, all: List[String], from: u64, h: Hunk) -> u64 {
+fn read_hunk(mut b: Building, patch: String, all: List[ByteRange], from: u64, h: Hunk) -> u64 {
+    let raw = string.as_bytes(patch)
     let n = list.len(all)
     let mut i = from
     // A side with no lines names the line before where they would be.
@@ -1260,18 +1520,18 @@ fn read_hunk(mut b: Building, all: List[String], from: u64, h: Hunk) -> u64 {
     }
     let mut old_left = h.old_count
     let mut new_left = h.new_count
-    let mut removed: List[String] = list.new()
-    let mut added: List[String] = list.new()
+    let mut removed: List[ByteRange] = list.new()
+    let mut added: List[ByteRange] = list.new()
     // What the last line read was: 1 removed, 2 added, 3 unchanged.
     let mut last: u32 = 0
     while i < n {
-        let raw = string.as_bytes(all[i])
-        let len = list.len(raw)
+        let line = all[i]
+        let len = line.end - line.start
         // Git may cut the trailing space off an empty unchanged line.
         let sign: u8 = if len == 0 {
             b' '
         } else {
-            raw[0]
+            raw[line.start]
         }
         if sign == 0x5C {
             if last == 1 {
@@ -1288,30 +1548,37 @@ fn read_hunk(mut b: Building, all: List[String], from: u64, h: Hunk) -> u64 {
         if old_left == 0 && new_left == 0 {
             break
         }
-        let text = tail(all[i], 1)
+        let text = ByteRange(
+            start: if len == 0 {
+                line.end
+            } else {
+                line.start + 1
+            },
+            end: line.end,
+        )
         if sign == b'-' && old_left > 0 {
             // Removed lines after added ones begin a new run.
             if list.len(added) > 0 {
-                flush_run(mut b.lines, mut removed, mut added, mut old_no, mut new_no)
+                flush_run(mut b.lines, patch, mut removed, mut added, mut old_no, mut new_no)
             }
-            list.push(mut removed, take text)
+            list.push(mut removed, text)
             b.deletions += 1
             old_left -= 1
             last = 1
         } else if sign == b'+' && new_left > 0 {
-            list.push(mut added, take text)
+            list.push(mut added, text)
             b.additions += 1
             new_left -= 1
             last = 2
         } else if sign == b' ' && old_left > 0 && new_left > 0 {
-            flush_run(mut b.lines, mut removed, mut added, mut old_no, mut new_no)
+            flush_run(mut b.lines, patch, mut removed, mut added, mut old_no, mut new_no)
             list.push(
                 mut b.lines,
                 DiffLine(
                     kind: LineContext,
                     old_no: old_no,
                     new_no: new_no,
-                    text: take text,
+                    text: string.from(cut(patch, text)),
                     change: None,
                     pair: None,
                     no_newline: false,
@@ -1327,7 +1594,7 @@ fn read_hunk(mut b: Building, all: List[String], from: u64, h: Hunk) -> u64 {
         }
         i += 1
     }
-    flush_run(mut b.lines, mut removed, mut added, mut old_no, mut new_no)
+    flush_run(mut b.lines, patch, mut removed, mut added, mut old_no, mut new_no)
     i
 }
 
@@ -1383,39 +1650,42 @@ fn read_header(mut b: Building, l: String) {
 // have no lines. Text before the first file (a commit message) is passed over. An empty list
 // when the text is no patch.
 pub fn parse(patch: String) -> List[DiffFile] {
-    let all = split_lines(patch)
+    let all = line_ranges(patch)
     let n = list.len(all)
     let mut out: List[DiffFile] = list.new()
     let mut b = building_new()
     let mut i: u64 = 0
     while i < n {
-        if has_prefix(all[i], "diff --git ") {
+        let line = cut(patch, all[i])
+        if has_prefix(line, "diff --git ") {
             finish(mut out, take b)
             b = building_new()
             b.open = true
-            let (old_path, new_path) = git_paths(all[i])
+            let (old_path, new_path) = git_paths(line)
             b.old_path = take old_path
             b.new_path = take new_path
             i += 1
-        } else if has_prefix(all[i], "--- ") && i + 1 < n && has_prefix(all[i + 1], "+++ ") {
+        } else if has_prefix(line, "--- ")
+            && i + 1 < n
+            && has_prefix(cut(patch, all[i + 1]), "+++ ") {
             // `diff -u` has no line that starts a file: names after a hunk begin the next one.
             if !b.open || list.len(b.sections) > 0 {
                 finish(mut out, take b)
                 b = building_new()
                 b.open = true
             }
-            b.old_path = patch_path(all[i])
-            b.new_path = patch_path(all[i + 1])
+            b.old_path = patch_path(line)
+            b.new_path = patch_path(cut(patch, all[i + 1]))
             i += 2
-        } else if has_prefix(all[i], "@@ -") {
-            match read_hunk_header(all[i]) {
+        } else if has_prefix(line, "@@ -") {
+            match read_hunk_header(line) {
                 Some(h) => {
                     b.open = true
                     list.push(
                         mut b.sections,
-                        Section(line: list.len(b.lines), header: string.from(all[i])),
+                        Section(line: list.len(b.lines), header: string.from(line)),
                     )
-                    i = read_hunk(mut b, all, i + 1, h)
+                    i = read_hunk(mut b, patch, all, i + 1, h)
                 },
                 None => {
                     i += 1
@@ -1423,7 +1693,7 @@ pub fn parse(patch: String) -> List[DiffFile] {
             }
         } else {
             if b.open {
-                read_header(mut b, all[i])
+                read_header(mut b, line)
             }
             i += 1
         }
