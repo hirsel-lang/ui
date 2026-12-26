@@ -1308,21 +1308,22 @@ const RAISED_Z: i32 = 10
 fn compose_top_layers[Msg](mut rr: RenderRoot[Msg], vp: geom.Rect) -> u64 {
     let mut visited: u64 = 0
     list.clear(mut rr.top_layers)
-    while list.len(rr.deferred) > 0 {
-        let mut best: u64 = 0
-        let mut best_z: i32 = 0
-        for i in 0u64 .. list.len(rr.deferred) {
-            // A raised node sits under every popup.
-            let z = match arena.top_overlay_spec(rr.tree, rr.deferred[i]) {
+    // Composition can discover a child with lower z than the other pending overlays.
+    let mut pending: Heap[(i32, u64, u32)] = heap.new()
+    let mut serial = 0u64
+    loop {
+        for node in rr.deferred {
+            let z = match arena.top_overlay_spec(rr.tree, node) {
                 Some(spec) => spec.z_index,
                 None => RAISED_Z,
             }
-            if i == 0 || z < best_z {
-                best = i
-                best_z = z
-            }
+            heap.push(mut pending, (z, serial, node))
+            serial += 1
         }
-        let id = list.remove(mut rr.deferred, best)
+        list.clear(mut rr.deferred)
+        let Some((_, _, id)) = heap.pop(mut pending) else {
+            break
+        }
         let idx: u64 = int.widen(id)
         if rr.tree.styles[idx].raised {
             // Where its parent would have composed it, against the whole window.

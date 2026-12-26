@@ -76,6 +76,7 @@ pub type Doc {
     // The link definitions (`[label]: url`) of the text: each label, lower case with single
     // spaces, and where it goes.
     def_names: List[String],
+    def_index: Map[String, u64],
     def_urls: List[String],
 }
 
@@ -99,6 +100,7 @@ type Cx {
     links: List[String],
     // Link definitions: the label, lower case with single spaces, and where it goes.
     def_names: List[String],
+    def_index: Map[String, u64],
     def_urls: List[String],
     dialect: Dialect,
     // 0 while reading the document's own blocks, more inside a quote, list or callout.
@@ -481,15 +483,6 @@ fn ref_def(s: String) -> Option[RefDef] {
     Some(RefDef(name: take name, url: take url))
 }
 
-fn def_index(cx: Cx, name: String) -> Option[u64] noalloc {
-    for i in 0 .. list.len(cx.def_names) {
-        if cx.def_names[i] == name {
-            return Some(i)
-        }
-    }
-    None
-}
-
 // Reads every link definition of `lines` that is not inside a code fence.
 fn collect_defs(lines: List[String], mut cx: Cx) {
     let n = list.len(lines)
@@ -509,12 +502,9 @@ fn collect_defs(lines: List[String], mut cx: Cx) {
             continue
         }
         if let Some(d) = ref_def(lines[i]) {
-            let known = match def_index(cx, d.name) {
-                Some(_) => true,
-                None => false,
-            }
             // The first definition of a label is the one that counts.
-            if !known {
+            if option.is_none(map.get(cx.def_index, d.name)) {
+                map.insert(mut cx.def_index, string.from(d.name), list.len(cx.def_names))
                 list.push(mut cx.def_names, string.from(d.name))
                 list.push(mut cx.def_urls, string.from(d.url))
             }
@@ -1409,14 +1399,14 @@ fn inline_into(text: String, a: u64, end: u64, base: Marks, mut runs: List[Run],
                         } else {
                             label_key(text, close + 2, second)
                         }
-                        if let Some(at) = def_index(cx, name) {
+                        if let Some(at) = map.get(cx.def_index, name) {
                             url = Some(string.from(cx.def_urls[at]))
                             stop = second
                         }
                     }
                 } else if close > open + 1 {
                     // `[label]` alone, when it is defined.
-                    if let Some(at) = def_index(cx, label_key(text, open + 1, close)) {
+                    if let Some(at) = map.get(cx.def_index, label_key(text, open + 1, close)) {
                         url = Some(string.from(cx.def_urls[at]))
                     }
                 }
@@ -2055,6 +2045,7 @@ pub fn parse_with(src: String, dialect: Dialect) -> Doc {
         links: list.new(),
         starts: list.new(),
         def_names: list.new(),
+        def_index: map.new(),
         def_urls: list.new(),
     )
     let _ = parse_more(mut doc, src, dialect, 0, 0, 0)
@@ -2083,6 +2074,7 @@ pub fn parse_more(
     let mut cx = Cx(
         links: replace(mut doc.links, list.new()),
         def_names: replace(mut doc.def_names, list.new()),
+        def_index: replace(mut doc.def_index, map.new()),
         def_urls: replace(mut doc.def_urls, list.new()),
         dialect: dialect,
         depth: 0u64,
@@ -2093,6 +2085,7 @@ pub fn parse_more(
     let Cx(
         links: take links,
         def_names: take names,
+        def_index: take index,
         def_urls: take urls,
         dialect: _,
         depth: _,
@@ -2101,6 +2094,7 @@ pub fn parse_more(
     let defs = list.len(names)
     doc.links = take links
     doc.def_names = take names
+    doc.def_index = take index
     doc.def_urls = take urls
     // The blocks are moved over in their order: off the end into a pile, and off the pile.
     let mut pile: List[Block] = list.with_capacity(list.len(blocks))
