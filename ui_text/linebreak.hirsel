@@ -53,40 +53,53 @@ fn class_at(units: List[Unit], i: u64) -> u32 noalloc {
     }
 }
 
-fn collect(s: String) -> List[Unit] {
-    let mut units: List[Unit] = list.with_capacity(string.byte_len(s))
-    let mut at: u64 = 0
-    while let Some((ch, next)) = string.next_scalar(s, at) {
-        let raw = ucd.line(char.to_u32(ch))
-        let class = raw & 63
-        if class == ucd.LB_CM || class == ucd.LB_ZWJ {
-            let n = list.len(units)
-            let joins = class == ucd.LB_ZWJ
-            if n > 0 {
-                let on = units[n - 1].class
-                if !hard(on) && on != ucd.LB_SP && on != ucd.LB_ZW {
-                    units[n - 1].joins = joins
-                    at = next
-                    continue
-                }
+fn push_unit(mut units: List[Unit], at: u64, raw: u32) {
+    let class = raw & 63
+    if class == ucd.LB_CM || class == ucd.LB_ZWJ {
+        let n = list.len(units)
+        let joins = class == ucd.LB_ZWJ
+        if n > 0 {
+            let on = units[n - 1].class
+            if !hard(on) && on != ucd.LB_SP && on != ucd.LB_ZW {
+                units[n - 1].joins = joins
+                return
             }
-            list.push(
-                mut units,
-                Unit(at: at, class: ucd.LB_AL, wide: false, reserved: false, joins: joins),
-            )
-        } else {
-            list.push(
-                mut units,
-                Unit(
-                    at: at,
-                    class: class,
-                    wide: raw & ucd.LB_WIDE != 0,
-                    reserved: raw & ucd.LB_RESERVED_PICTOGRAPH != 0,
-                    joins: false,
-                ),
-            )
         }
-        at = next
+        list.push(
+            mut units,
+            Unit(at: at, class: ucd.LB_AL, wide: false, reserved: false, joins: joins),
+        )
+    } else {
+        list.push(
+            mut units,
+            Unit(
+                at: at,
+                class: class,
+                wide: raw & ucd.LB_WIDE != 0,
+                reserved: raw & ucd.LB_RESERVED_PICTOGRAPH != 0,
+                joins: false,
+            ),
+        )
+    }
+}
+
+fn collect(s: String) -> List[Unit] {
+    let data = string.as_bytes(s)
+    let ranges = ucd.LINE
+    let mut units: List[Unit] = list.with_capacity(list.len(data))
+    let mut at: u64 = 0
+    while at < list.len(data) {
+        let b = data[at]
+        if b < 128 {
+            push_unit(mut units, at, ascii_class(b))
+            at += 1
+        } else {
+            let Some((ch, next)) = string.next_scalar(s, at) else {
+                break
+            }
+            push_unit(mut units, at, ucd.line_from(ranges, char.to_u32(ch)))
+            at = next
+        }
     }
     units
 }
@@ -269,10 +282,7 @@ fn may_end(
     true
 }
 
-// The bytes of `s` before which a line may end or must, in order. The end of `s` is not
-// among them.
-pub fn opportunities(s: String) -> List[u64] {
-    let units = collect(s)
+fn unit_breaks(units: List[Unit]) -> List[u64] {
     let mut out: List[u64] = list.new()
     let mut last: u32 = NOTHING
     let mut last_at: u64 = 0
@@ -287,13 +297,7 @@ pub fn opportunities(s: String) -> List[u64] {
             last = c
             last_at = i
         }
-        number = if c == ucd.LB_NU || (number == 1 && (c == ucd.LB_SY || c == ucd.LB_IS)) {
-            1
-        } else if number == 1 && (c == ucd.LB_CL || c == ucd.LB_CP) {
-            2
-        } else {
-            0
-        }
+        number = next_number(number, c)
         flags = if c == ucd.LB_RI {
             flags + 1
         } else {
@@ -301,4 +305,206 @@ pub fn opportunities(s: String) -> List[u64] {
         }
     }
     out
+}
+
+fn next_number(number: u32, c: u32) -> u32 noalloc {
+    if c == ucd.LB_NU || (number == 1 && (c == ucd.LB_SY || c == ucd.LB_IS)) {
+        1
+    } else if number == 1 && (c == ucd.LB_CL || c == ucd.LB_CP) {
+        2
+    } else {
+        0
+    }
+}
+
+fn ascii_class(b: u8) -> u32 noalloc {
+    match b {
+        9 | b'|' => ucd.LB_BA,
+        10 => ucd.LB_LF,
+        11 | 12 => ucd.LB_BK,
+        13 => ucd.LB_CR,
+        b' ' => ucd.LB_SP,
+        b'!' | b'?' => ucd.LB_EX,
+        34 | 39 => ucd.LB_QU,
+        b'$' | b'+' | 92 => ucd.LB_PR,
+        b'%' => ucd.LB_PO,
+        b'(' | b'[' | b'{' => ucd.LB_OP,
+        b')' | b']' => ucd.LB_CP,
+        b'}' => ucd.LB_CL,
+        b',' | b'.' | b':' | b';' => ucd.LB_IS,
+        b'-' => ucd.LB_HY,
+        b'/' => ucd.LB_SY,
+        _ => if b < 32 || b == 127 {
+            ucd.LB_CM
+        } else if int.is_ascii_digit(b) {
+            ucd.LB_NU
+        } else {
+            ucd.LB_AL
+        },
+    }
+}
+
+// Both lookahead rules start on a class that absorbs LB9 controls.
+fn digit_follows(raw: Bytes, start: u64, allow_separator: bool) -> bool noalloc {
+    let mut skipped = false
+    for i in start .. list.len(raw) {
+        let c = ascii_class(raw[i])
+        if c == ucd.LB_CM {
+            continue
+        }
+        if allow_separator && !skipped && c == ucd.LB_IS {
+            skipped = true
+            continue
+        }
+        return c == ucd.LB_NU
+    }
+    false
+}
+
+fn ascii_may_end(
+    raw: Bytes,
+    i: u64,
+    before: u32,
+    a: u32,
+    b: u32,
+    last: u32,
+    number: u32,
+) -> bool noalloc {
+    if a == ucd.LB_AL && b == ucd.LB_AL {
+        return false
+    }
+    if hard(a) {
+        return !(a == ucd.LB_CR && b == ucd.LB_LF)
+    }
+    if hard(b)
+        || b == ucd.LB_SP
+        || last == ucd.LB_OP
+        || b == ucd.LB_CL
+        || b == ucd.LB_CP
+        || b == ucd.LB_EX
+        || b == ucd.LB_SY {
+        return false
+    }
+    if b == ucd.LB_IS {
+        return a == ucd.LB_SP && digit_follows(raw, i + 1, false)
+    }
+    if a == ucd.LB_SP {
+        return true
+    }
+    if a == ucd.LB_QU || b == ucd.LB_QU || b == ucd.LB_BA || b == ucd.LB_HY {
+        return false
+    }
+    if b == ucd.LB_AL {
+        if a == ucd.LB_HY {
+            return before != NOTHING && !hard(before) && before != ucd.LB_SP
+        }
+        return a != ucd.LB_AL && a != ucd.LB_NU && !affix(a) && a != ucd.LB_IS && a != ucd.LB_CP
+    }
+    if b == ucd.LB_NU {
+        return number != 1
+            && a != ucd.LB_AL
+            && !affix(a)
+            && a != ucd.LB_HY
+            && a != ucd.LB_IS
+            && a != ucd.LB_CP
+    }
+    if affix(b) {
+        return number == 0 && a != ucd.LB_AL
+    }
+    if b == ucd.LB_OP {
+        return a != ucd.LB_AL && a != ucd.LB_NU && !(affix(a) && digit_follows(raw, i + 1, true))
+    }
+    true
+}
+
+fn ascii_breaks(raw: Bytes) -> List[u64] {
+    let mut out: List[u64] = []
+    let mut before = NOTHING
+    let mut a = NOTHING
+    let mut last = NOTHING
+    let mut number: u32 = 0
+    for i in 0 .. list.len(raw) {
+        let mut b = ascii_class(raw[i])
+        if b == ucd.LB_CM {
+            if a != NOTHING && !hard(a) && a != ucd.LB_SP {
+                continue
+            }
+            b = ucd.LB_AL
+        }
+        if a != NOTHING && ascii_may_end(raw, i, before, a, b, last, number) {
+            list.push(mut out, i)
+        }
+        before = a
+        a = b
+        if b != ucd.LB_SP {
+            last = b
+        }
+        number = next_number(number, b)
+    }
+    out
+}
+
+// The bytes of `s` before which a line may end or must, in order. The end of `s` is not
+// among them.
+pub fn opportunities(s: String) -> List[u64] {
+    let raw = string.as_bytes(s)
+    let n = list.len(raw)
+    if n == 0 {
+        return []
+    }
+    if raw[0] < 128 {
+        for i in 1 .. n {
+            if raw[i] >= 128 {
+                return unit_breaks(collect(s))
+            }
+        }
+        return ascii_breaks(raw)
+    }
+    unit_breaks(collect(s))
+}
+
+fn scalar_breaks(s: String) -> List[u64] {
+    let mut units: List[Unit] = list.with_capacity(string.byte_len(s))
+    let mut at: u64 = 0
+    while let Some((ch, next)) = string.next_scalar(s, at) {
+        push_unit(mut units, at, ucd.line(char.to_u32(ch)))
+        at = next
+    }
+    unit_breaks(units)
+}
+
+@test
+fn ascii_breaks_match_the_scalar_rules() {
+    assert(opportunities("") == scalar_breaks(""))
+    for a in 0u8 .. 128 {
+        let single = result.unwrap(string.from_utf8([a]))
+        assert(opportunities(single) == scalar_breaks(single))
+        assert(ascii_class(a) == ucd.line(int.widen(a)))
+        let mixed = "\(single)\u{301}é 中\(single)"
+        assert(opportunities(mixed) == scalar_breaks(mixed))
+        for b in 0u8 .. 128 {
+            let pair = result.unwrap(string.from_utf8([a, b]))
+            assert(opportunities(pair) == scalar_breaks(pair))
+            let joined = "中\u{200D}\(pair)é"
+            assert(opportunities(joined) == scalar_breaks(joined))
+            for c in 0u8 .. 128 {
+                let s = result.unwrap(string.from_utf8([a, b, c]))
+                assert(opportunities(s) == scalar_breaks(s))
+            }
+        }
+    }
+    let classes = string.as_bytes("a\t\n\u{B}\r\u{0} !\"$%()-,/0}")
+    for a in classes {
+        for b in classes {
+            for c in classes {
+                for d in classes {
+                    let s = result.unwrap(string.from_utf8([a, b, c, d]))
+                    assert(opportunities(s) == scalar_breaks(s))
+                }
+            }
+        }
+    }
+    for s in ["$(.7", "$\u{0}(\u{1}.\u{7F}7", "1/.,2)%", "(   -a", "a -b\r\n.2", "a b -c世界"] {
+        assert(opportunities(s) == scalar_breaks(s))
+    }
 }
