@@ -92,7 +92,7 @@ export class Scene {
 
 // `webGpu` and `webGl2` make a renderer on the canvas; `webGpu` may be null. `size` gives the
 // canvas's size in pixels.
-export async function createPresenter({ canvas, webGpu, webGl2, size, sleep = wait }) {
+export async function createPresenter({ canvas, webGpu, webGl2, size, sleep = wait, signal }) {
   const scene = new Scene();
   let renderer = null;
 
@@ -104,11 +104,15 @@ export async function createPresenter({ canvas, webGpu, webGl2, size, sleep = wa
   }
 
   function adopt(next) {
+    if (signal?.aborted) {
+      next.dispose?.();
+      return;
+    }
     renderer = next;
     scene.resend();
     if (next.lost) {
       next.lost.then(() => {
-        if (renderer !== next) return;
+        if (signal?.aborted || renderer !== next) return;
         renderer = null;
         reopen();
       });
@@ -117,12 +121,13 @@ export async function createPresenter({ canvas, webGpu, webGl2, size, sleep = wa
   }
 
   async function reopen() {
-    for (let attempt = 0; !renderer; attempt++) {
+    for (let attempt = 0; !renderer && !signal?.aborted; attempt++) {
       await sleep(RETRY_MS[Math.min(attempt, RETRY_MS.length - 1)]);
+      if (signal?.aborted) return;
       try {
         adopt(await webGpu());
       } catch (err) {
-        console.warn('WebGPU is not back yet:', err);
+        if (!signal?.aborted) console.warn('WebGPU is not back yet:', err);
       }
     }
   }
@@ -131,8 +136,12 @@ export async function createPresenter({ canvas, webGpu, webGl2, size, sleep = wa
     // Without this the browser never gives the context back.
     e.preventDefault();
     renderer = null;
-  });
-  canvas.addEventListener('webglcontextrestored', () => adopt(webGl2()));
+  }, { signal });
+  canvas.addEventListener('webglcontextrestored', () => adopt(webGl2()), { signal });
+  signal?.addEventListener('abort', () => {
+    renderer?.dispose?.();
+    renderer = null;
+  }, { once: true });
 
   if (webGpu) {
     try {

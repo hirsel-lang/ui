@@ -6,7 +6,7 @@
 import { createWebGpuRenderer } from './renderer_webgpu.js';
 import { createWebGl2Renderer } from './renderer_webgl2.js';
 import { createPresenter } from './presenter.js';
-import { syncA11yDom } from './a11y_dom.js';
+import { clearA11yDom, syncA11yDom } from './a11y_dom.js';
 import { createNotifier } from './notify.js';
 import { createFrameTrace } from './frame_trace.js';
 import { unwrapOutcome as unwrap, wireLimit } from './outcome.js';
@@ -67,7 +67,25 @@ function mapButton(domBtn) {
   return 2;
 }
 
-export async function mountHirselApp({
+export async function mountHirselApp(options) {
+  const controller = new AbortController();
+  const lifetime = {
+    signal: controller.signal,
+    dispose() {
+      if (controller.signal.aborted) return;
+      controller.abort();
+      lifetime.cleanup?.();
+    },
+  };
+  try {
+    return await start(options, lifetime);
+  } catch (error) {
+    lifetime.dispose();
+    throw error;
+  }
+}
+
+async function start({
   canvas,
   a11yRoot,
   imeInput,
@@ -89,14 +107,15 @@ export async function mountHirselApp({
   // The letters of the Ctrl/Cmd shortcuts the app wants and the browser has a use for, such as
   // ['f'] for an app with its own find.
   keys = [],
-}) {
+}, lifetime) {
+  const { signal, dispose } = lifetime;
   onStatus('Initializing GPU renderer...');
   const params = new URLSearchParams(window.location.search);
   const forceGl = params.get('renderer') === 'webgl2';
 
   const presenter = await createPresenter({
-    canvas,
-    webGpu: forceGl ? null : () => createWebGpuRenderer(canvas, shaderBaseUrl),
+    canvas, signal,
+    webGpu: forceGl ? null : () => createWebGpuRenderer(canvas, shaderBaseUrl, signal),
     webGl2: () => createWebGl2Renderer(canvas),
     size: () => [canvas.width, canvas.height],
   });
@@ -126,6 +145,21 @@ export async function mountHirselApp({
   // The generated SDK moved module exports under modules.<name>.entries.
   const open = binding.open.modules?.web?.entries ?? binding.open.web;
   const machine = unwrapOutcome('open', open.open(dims.cssW, dims.cssH, dims.dpr, LIMITS));
+  let rafId = null;
+  let ro;
+  let notifier;
+  let captured = null;
+  lifetime.cleanup = () => {
+    try {
+      if (rafId !== null) cancelAnimationFrame(rafId);
+      ro?.disconnect();
+      if (captured !== null) release(captured);
+      clearA11yDom(a11yRoot, [canvas, imeInput]);
+      notifier?.dispose();
+    } finally {
+      if (!machine.retired) machine.close();
+    }
+  };
   const web = machine.step.modules?.web?.entries ?? machine.step.web;
   if (setup) unwrapOutcome('setup', setup(web, LIMITS));
 
@@ -145,15 +179,13 @@ export async function mountHirselApp({
 
   const trace = onCapture ? createFrameTrace() : null;
   const queue = [{ tag: 'EvWireLimit', value: limit }];
-  let rafId = 0;
   let ticking = false;
   let consecutive = false;
   let wantsFrames = true;
   let lastStepMs = 0;
-  let stopped = false;
 
   function schedule() {
-    if (!rafId && !stopped) {
+    if (rafId === null && !signal.aborted) {
       consecutive = ticking;
       rafId = requestAnimationFrame(tick);
     }
@@ -161,6 +193,7 @@ export async function mountHirselApp({
 
   // `when` is the time of the DOM event that `ev` came from.
   function pushEvent(ev, when = 0) {
+    if (signal.aborted) return;
     trace?.input(ev.tag, when);
     const len = queue.length;
     if (len > 0) {
@@ -191,13 +224,14 @@ export async function mountHirselApp({
     schedule();
   }
 
-  const notifier = createNotifier({
+  notifier = createNotifier({
     api: window.Notification,
     pushEvent,
     focus: () => window.focus(),
   });
 
   function tick(nowMs) {
+    if (signal.aborted) return;
     ticking = true;
     try {
       turn(nowMs);
@@ -207,7 +241,7 @@ export async function mountHirselApp({
   }
 
   function turn(nowMs) {
-    rafId = 0;
+    rafId = null;
     trace?.begin(nowMs, consecutive);
     const batch = queue.splice(0, queue.length);
     const t0 = performance.now();
@@ -217,7 +251,7 @@ export async function mountHirselApp({
     } catch (error) {
       // A retired machine took the app's state with it, so no later step can work.
       if (machine.retired) {
-        stopped = true;
+        dispose();
         onStatus(`Stopped: ${error.message}`);
       }
       throw error;
@@ -233,6 +267,7 @@ export async function mountHirselApp({
     const drawn = presenter.present(frame);
     if (frame.rendered) trace?.submitted(drawn);
     afterStep(web);
+    if (signal.aborted) return;
     if (frame.a11y_dirty) {
       syncA11yDom(a11yRoot, frame, (node) => {
         pushEvent({ tag: 'EvAccessible', values: [node.id, node.incarnation, ...node.revision, 0] });
@@ -247,6 +282,7 @@ export async function mountHirselApp({
       navigator.clipboard.writeText(frame.clipboard_write.value).catch(() => {});
     }
     notifier.apply(frame);
+    if (signal.aborted) return;
     if (imeInput) {
       if (frame.ime_active) {
         imeInput.style.left = `${frame.ime_x}px`;
@@ -259,6 +295,7 @@ export async function mountHirselApp({
       }
     }
 
+    if (signal.aborted) return;
     wantsFrames = frame.wants_frames;
     const heldMb = (Number(machine.held) / (1024 * 1024)).toFixed(1);
     onStatus(`${presenter.backend} | ${presenter.scene.count} quads | ${lastStepMs.toFixed(1)} ms | ${heldMb} MB WASM`);
@@ -273,36 +310,62 @@ export async function mountHirselApp({
     return [e.clientX - r.left, e.clientY - r.top];
   }
 
+  let inside = false;
+  function release(id) {
+    captured = null;
+    if (canvas.hasPointerCapture(id)) canvas.releasePointerCapture(id);
+  }
+
+  function leave(e) {
+    if (!inside) return;
+    inside = false;
+    pushEvent({ tag: 'EvPointerLeave' }, e.timeStamp);
+  }
+
+  function cancel(e) {
+    if (e.pointerId !== captured) return;
+    release(e.pointerId);
+    leave(e);
+  }
+
   canvas.addEventListener('pointermove', (e) => {
+    if (e.isPrimary === false || (captured !== null && e.pointerId !== captured)) return;
+    inside = true;
     const [x, y] = canvasCoords(e);
     // The browser merges the moves of a frame into one event, which has the time of the last.
     for (const merged of trace ? (e.getCoalescedEvents?.() ?? []).slice(0, -1) : []) {
       trace.input('EvPointerMove', merged.timeStamp);
     }
     pushEvent({ tag: 'EvPointerMove', values: [x, y] }, e.timeStamp);
-  });
+  }, { signal });
 
   canvas.addEventListener('pointerdown', (e) => {
+    if (e.isPrimary === false || captured !== null) return;
     canvas.setPointerCapture(e.pointerId);
+    captured = e.pointerId;
+    inside = true;
     const [x, y] = canvasCoords(e);
     pushEvent({ tag: 'EvPointerDown', values: [x, y, mapButton(e.button), mapMods(e), Math.max(1, e.detail | 0)] }, e.timeStamp);
-  });
+  }, { signal });
 
   canvas.addEventListener('pointerup', (e) => {
-    if (canvas.hasPointerCapture(e.pointerId)) {
-      canvas.releasePointerCapture(e.pointerId);
-    }
+    if (e.pointerId !== captured) return;
+    release(e.pointerId);
     const [x, y] = canvasCoords(e);
     pushEvent({ tag: 'EvPointerUp', values: [x, y, mapButton(e.button), mapMods(e)] }, e.timeStamp);
-  });
+  }, { signal });
 
+  canvas.addEventListener('pointercancel', cancel, { signal });
+  canvas.addEventListener('lostpointercapture', cancel, { signal });
   canvas.addEventListener('pointerleave', (e) => {
-    pushEvent({ tag: 'EvPointerLeave' }, e.timeStamp);
-  });
+    if (e.isPrimary === false || (captured !== null && e.pointerId !== captured)) return;
+    if (captured !== null) release(e.pointerId);
+    leave(e);
+  }, { signal });
 
   canvas.addEventListener('contextmenu', (e) => {
     e.preventDefault();
-  });
+  }, { signal });
 
   canvas.addEventListener('wheel', (e) => {
     e.preventDefault();
@@ -311,19 +374,19 @@ export async function mountHirselApp({
     // ui_core moves content by the delta (positive dy shows what is above), the opposite of a DOM wheel delta.
     // A trackpad pinch arrives as a wheel with ctrlKey set.
     pushEvent({ tag: 'EvWheel', values: [x, y, -e.deltaX * scale, -e.deltaY * scale, mapMods(e)] }, e.timeStamp);
-  }, { passive: false });
+  }, { passive: false, signal });
 
   let composing = false;
   // The key held down types its character itself; the text field hears of it too.
   let keyTypes = false;
   if (imeInput) {
     const utf8 = new TextEncoder();
-    imeInput.addEventListener('compositionstart', () => { composing = true; });
+    imeInput.addEventListener('compositionstart', () => { composing = true; }, { signal });
     imeInput.addEventListener('compositionupdate', (e) => {
       const txt = e.data || '';
       const end = utf8.encode(txt).length;
       pushEvent({ tag: 'EvImePreedit', values: [txt, end, end] }, e.timeStamp);
-    });
+    }, { signal });
     imeInput.addEventListener('compositionend', (e) => {
       composing = false;
       const txt = e.data || '';
@@ -331,7 +394,7 @@ export async function mountHirselApp({
       if (txt.length > 0) {
         pushEvent({ tag: 'EvImeCommit', value: txt }, e.timeStamp);
       }
-    });
+    }, { signal });
     // Text no key typed: from the emoji picker, dictation or a handwriting panel.
     imeInput.addEventListener('input', (e) => {
       if (composing || e.isComposing) return;
@@ -340,7 +403,7 @@ export async function mountHirselApp({
       }
       keyTypes = false;
       imeInput.value = '';
-    });
+    }, { signal });
   }
 
   const taken = new Set(['a', 'c', 'x', 'y', 'z', ...keys]);
@@ -371,14 +434,14 @@ export async function mountHirselApp({
     }
     keyTypes = !e.defaultPrevented;
     pushEvent({ tag: 'EvKeyDown', values: [mapped.cp, mapped.kc, mapped.mods] }, e.timeStamp);
-  });
+  }, { signal });
 
   window.addEventListener('keyup', (e) => {
     keyTypes = false;
     const mapped = mapKey(e);
     if (!mapped) return;
     pushEvent({ tag: 'EvKeyUp', values: [mapped.kc, mapped.mods] });
-  });
+  }, { signal });
 
   window.addEventListener('paste', (e) => {
     const text = e.clipboardData ? e.clipboardData.getData('text/plain') : '';
@@ -386,9 +449,10 @@ export async function mountHirselApp({
       e.preventDefault();
       pushEvent({ tag: 'EvPaste', value: text }, e.timeStamp);
     }
-  });
+  }, { signal });
 
-  const ro = new ResizeObserver(() => {
+  ro = new ResizeObserver(() => {
+    if (signal.aborted) return;
     const next = readSize();
     if (next.cssW !== dims.cssW || next.cssH !== dims.cssH || next.dpr !== dims.dpr) {
       dims = next;
@@ -399,16 +463,11 @@ export async function mountHirselApp({
 
   const calm = window.matchMedia('(prefers-reduced-motion: reduce)');
   const reportMotion = () => pushEvent({ tag: 'EvReduceMotion', value: calm.matches });
-  calm.addEventListener('change', reportMotion);
+  calm.addEventListener('change', reportMotion, { signal });
   reportMotion();
 
-  window.addEventListener('beforeunload', () => {
-    if (rafId) cancelAnimationFrame(rafId);
-    ro.disconnect();
-    calm.removeEventListener('change', reportMotion);
-    if (!machine.retired) machine.close();
-  });
+  window.addEventListener('beforeunload', dispose, { signal });
 
   schedule();
-  return { presenter, machine, web, schedule };
+  return { presenter, machine, web, schedule, dispose };
 }

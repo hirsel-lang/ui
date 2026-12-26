@@ -685,6 +685,7 @@ function createDataStore(gl, unit, texelWords) {
   const rowWords = TEX_W * texelWords;
   let rows = 0;
   return {
+    dispose: () => gl.deleteTexture(tex),
     // Uploads the rows that changed, or all of them into a taller texture.
     sync(region) {
       const changes = region.take();
@@ -712,8 +713,11 @@ function createDataStore(gl, unit, texelWords) {
 
 function link(gl, vsSrc, fsSrc) {
   const prog = gl.createProgram();
-  gl.attachShader(prog, compile(gl, gl.VERTEX_SHADER, vsSrc));
-  gl.attachShader(prog, compile(gl, gl.FRAGMENT_SHADER, fsSrc));
+  for (const [type, source] of [[gl.VERTEX_SHADER, vsSrc], [gl.FRAGMENT_SHADER, fsSrc]]) {
+    const shader = compile(gl, type, source);
+    gl.attachShader(prog, shader);
+    gl.deleteShader(shader);
+  }
   gl.linkProgram(prog);
   if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
     throw new Error(gl.getProgramInfoLog(prog) || 'program link failed');
@@ -792,16 +796,20 @@ export function createWebGl2Renderer(canvas) {
     gl.deleteTexture(t.tex);
   }
 
-  function ensureTargets(pw, ph) {
-    const w = Math.max(1, pw | 0);
-    const h = Math.max(1, ph | 0);
-    if (w === texW && h === texH && mainTarget) return;
+  function destroyTargets() {
     if (mainTarget) {
       destroyTarget(mainTarget);
       destroyTarget(blurTarget);
       for (const t of layerTargets) destroyTarget(t);
       gl.deleteRenderbuffer(depthRb);
     }
+  }
+
+  function ensureTargets(pw, ph) {
+    const w = Math.max(1, pw | 0);
+    const h = Math.max(1, ph | 0);
+    if (w === texW && h === texH && mainTarget) return;
+    destroyTargets();
     texW = w;
     texH = h;
     depthRb = gl.createRenderbuffer();
@@ -815,6 +823,16 @@ export function createWebGl2Renderer(canvas) {
 
   return {
     backend: 'WebGL2',
+    dispose() {
+      destroyTargets();
+      instances.dispose();
+      outlines.dispose();
+      images.dispose();
+      gl.deleteVertexArray(vao);
+      gl.useProgram(null);
+      gl.deleteProgram(prog);
+      gl.deleteProgram(postProg);
+    },
 
     render(scene, physW, physH) {
       const frame = scene.view;

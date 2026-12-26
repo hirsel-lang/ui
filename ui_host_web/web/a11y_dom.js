@@ -188,6 +188,18 @@ export function a11yAttributes(nodes) {
 const STATE = new WeakMap();
 let nextMirror = 0;
 
+export function clearA11yDom(rootEl, focusOwners) {
+  const st = STATE.get(rootEl);
+  if (!st) return;
+  STATE.delete(rootEl);
+  st.listeners.abort();
+  for (const el of st.elements.values()) el.remove();
+  for (const owner of focusOwners) {
+    owner?.removeAttribute('aria-activedescendant');
+    owner?.removeAttribute('aria-owns');
+  }
+}
+
 // A later node in the slot `id` is another control, so it never inherits an element.
 function identity(n) {
   return `${n.id}-${n.incarnation}`;
@@ -204,7 +216,7 @@ export function syncA11yDom(rootEl, frame, onActivateNode, focusOwners = [], doc
   if (!rootEl || !frame.a11y_dirty) return;
   let st = STATE.get(rootEl);
   if (!st) {
-    st = { elements: new Map(), prefix: `hirsel-a11y-${nextMirror++}-` };
+    st = { elements: new Map(), prefix: `hirsel-a11y-${nextMirror++}-`, listeners: new AbortController() };
     STATE.set(rootEl, st);
     if (!rootEl.id) rootEl.id = `${st.prefix}root`;
   }
@@ -223,12 +235,12 @@ export function syncA11yDom(rootEl, frame, onActivateNode, focusOwners = [], doc
       el.style.position = 'absolute';
       el.addEventListener('click', (ev) => {
         const cur = el.hirselNode;
-        if (!cur || (cur.flags & FLAG.DISABLED)) return;
+        if (st.listeners.signal.aborted || !cur || (cur.flags & FLAG.DISABLED)) return;
         if (!(cur.flags & FLAG.CLICKABLE) && cur.role !== ROLE.TEXT_INPUT) return;
         ev.preventDefault();
         ev.stopPropagation();
         onActivateNode(cur);
-      });
+      }, { signal: st.listeners.signal });
       st.elements.set(who, el);
     }
     seen.add(who);

@@ -23,6 +23,7 @@ export function permissionCode(api) {
 export function createNotifier({ api, pushEvent, focus }) {
   const live = new Map();
   let asking = null;
+  let disposed = false;
 
   // One question to the user at a time; whoever else needs the answer waits on the same one.
   // Some browsers only ask during a user gesture and resolve to 'default' otherwise.
@@ -44,6 +45,7 @@ export function createNotifier({ api, pushEvent, focus }) {
   }
 
   function show(n) {
+    if (disposed) return;
     let shown;
     try {
       shown = new api(n.title, { body: n.body, tag: n.id, silent: !n.sound, data: n.info });
@@ -51,8 +53,10 @@ export function createNotifier({ api, pushEvent, focus }) {
       // Chrome on Android only allows notifications from a service worker.
       return;
     }
+    remove(n.id);
     live.set(n.id, shown);
     shown.onclick = () => {
+      if (live.get(n.id) !== shown) return;
       pushEvent({ tag: 'EvNotifyClick', values: [n.id, '', n.info] });
       focus();
     };
@@ -75,6 +79,7 @@ export function createNotifier({ api, pushEvent, focus }) {
     const shown = live.get(id);
     if (!shown) return;
     live.delete(id);
+    shown.onclick = shown.onclose = null;
     shown.close();
   }
 
@@ -88,7 +93,12 @@ export function createNotifier({ api, pushEvent, focus }) {
   }
 
   return {
+    dispose() {
+      disposed = true;
+      for (const id of live.keys()) remove(id);
+    },
     apply(frame) {
+      if (disposed) return;
       for (const n of frame.notify_posts) post(n);
       for (const id of frame.notify_removes) remove(id);
       if (frame.notify_permission !== QUESTION_NONE) answer(frame.notify_permission);

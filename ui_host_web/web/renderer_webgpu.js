@@ -13,29 +13,41 @@ function align16(n) {
   return Math.max(16, (n + 15) & ~15);
 }
 
-export async function createWebGpuRenderer(canvas, shaderBaseUrl) {
+export async function createWebGpuRenderer(canvas, shaderBaseUrl, signal) {
   if (!navigator.gpu) {
     throw new Error('navigator.gpu is not available');
   }
   const adapter = await navigator.gpu.requestAdapter();
+  signal?.throwIfAborted();
   if (!adapter) {
     throw new Error('No WebGPU adapter found');
   }
   const device = await adapter.requestDevice();
+  try {
+    return await configure(canvas, shaderBaseUrl, device, signal);
+  } catch (error) {
+    device.destroy();
+    throw error;
+  }
+}
+
+async function configure(canvas, shaderBaseUrl, device, signal) {
+  signal?.throwIfAborted();
   const format = navigator.gpu.getPreferredCanvasFormat();
 
   const [uberCode, postCode] = await Promise.all([
-    fetch(`${shaderBaseUrl}/uber.wgsl`).then((r) => {
+    fetch(`${shaderBaseUrl}/uber.wgsl`, { signal }).then((r) => {
       if (!r.ok) throw new Error(`Failed to fetch uber.wgsl: ${r.status}`);
       return r.text();
     }),
-    fetch(`${shaderBaseUrl}/post.wgsl`).then((r) => {
+    fetch(`${shaderBaseUrl}/post.wgsl`, { signal }).then((r) => {
       if (!r.ok) throw new Error(`Failed to fetch post.wgsl: ${r.status}`);
       return r.text();
     }),
   ]);
 
   // Last of what can fail: a canvas that has given out a WebGPU context gives out no WebGL2 one.
+  signal?.throwIfAborted();
   const context = canvas.getContext('webgpu');
   if (!context) {
     throw new Error('Failed to create webgpu canvas context');
@@ -216,6 +228,10 @@ export async function createWebGpuRenderer(canvas, shaderBaseUrl) {
   return {
     backend: 'WebGPU',
     lost: device.lost,
+    dispose() {
+      context.unconfigure();
+      device.destroy();
+    },
 
     render(scene, physW, physH) {
       ensureTargets(physW, physH);

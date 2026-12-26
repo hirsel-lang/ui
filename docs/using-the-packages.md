@@ -27,6 +27,13 @@ Source can name only what its own package binds, so also bind each UI package yo
 - **Web**: `hirsel assets export . --from ui_host_web --output dist/ui` writes the page runtime to `dist/ui/ui_host_web/web`, with `host.js` and the shaders in it. Set `compute.wire_bytes`, below.
 - **macOS**: grant `Foreign("hirsel.ai/ui_host_darwin@0/host/DarwinWin")` and `Foreign("hirsel.ai/ui_host_darwin@0/host/DarwinGpu")`.
 
+## Replacing a web app
+
+Keep the handle from `const app = await mountHirselApp(options)`. Call
+`app.dispose()` before removing the canvas or mounting another app in the same
+window. It detaches the host, cancels pending frames and closes the machine.
+Repeated calls are safe. The page still owns the canvas, IME input and mirror root.
+
 ## The web frame limit
 
 `wire_bytes` under `compute` in a web app's `hirsel.hdata` is the most bytes one frame may take, and Hirsel's default of 1 MiB is small for a full window. The first frame is the largest, because it carries every shape (128 bytes each), the outlines of every glyph on show, the pixels of every picture (4 bytes each) and the accessibility tree. Later frames carry changes. The first frames of the web examples:
