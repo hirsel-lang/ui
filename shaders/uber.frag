@@ -1,6 +1,9 @@
 #version 450
 // Vulkan 1.3 fragment shader matching ui_core/scene.hirsel and ui_text/outline.hirsel.
 
+// 0 = full alpha pass, 1 = specialized opaque pass, 2 = fast UI alpha pass (rect/glyph/segment).
+layout(constant_id = 0) const uint PASS_MODE = 0u;
+
 const uint KIND_RECT         = 0u;
 const uint KIND_SHADOW       = 1u;
 const uint KIND_GLYPH        = 2u;
@@ -20,6 +23,7 @@ layout(push_constant) uniform Globals {
     float scale_factor;
     float depth_scale;
     uint  opaque_pass;
+    uint  reverse_base;
 } g;
 
 struct Instance {
@@ -47,6 +51,11 @@ layout(std430, set = 0, binding = 2) readonly buffer Images {
 
 layout(location = 0) in vec2 v_local_pos;
 layout(location = 1) flat in uint v_inst_id;
+layout(location = 2) flat in vec4 v_fill;
+layout(location = 3) in vec2 v_em_pos;
+layout(location = 4) flat in uvec4 v_meta;
+layout(location = 5) flat in vec4 v_geom;
+layout(location = 6) flat in vec4 v_radii;
 layout(location = 0) out vec4 out_color;
 
 float rounded_box_sdf(vec2 p, vec2 half_sz, vec4 radii) {
@@ -116,18 +125,99 @@ float box_shadow(vec2 p, vec2 lo, vec2 hi, float sigma, vec4 radii) {
     return clamp(sum, 0.0, 1.0);
 }
 
-float eval_windfoil_coverage(uint band_base, uint band_count, float y_min, float y_max, vec2 em_pt, float em_per_px) {
+float eval_windfoil_coverage(
+    uint band_base,
+    uint band_count,
+    float y_min,
+    float y_max,
+    vec2 em_pt,
+    float em_per_px,
+    float inv_px
+) {
     if (band_count == 0u || em_per_px <= 0.0) return 0.0;
     float y_span = y_max - y_min;
     if (y_span <= 1e-6) return 0.0;
-    float inv_px = 1.0 / em_per_px;
-    float total = 0.0;
 
+    float sy0 = em_pt.y - 0.375 * em_per_px;
+    float sy3 = em_pt.y + 0.375 * em_per_px;
+    if (sy3 < y_min || sy0 > y_max) return 0.0;
+
+    float inv_span = 1.0 / y_span;
+    float bc_f = float(band_count);
+    float half_px = 0.5 * em_per_px;
+    float px_lo = em_pt.x - half_px;
+    float px_hi = em_pt.x + half_px;
+
+    // Fast path: all 4 subpixel scanlines lie inside the same horizontal band
+    // (1 band header read and 1 curve read per curve instead of 4, plus convex-hull x culling).
+    if (sy0 >= y_min && sy3 <= y_max) {
+        uint b0 = min(uint(floor(clamp((sy0 - y_min) * inv_span, 0.0, 0.9999) * bc_f)), band_count - 1u);
+        uint b3 = min(uint(floor(clamp((sy3 - y_min) * inv_span, 0.0, 0.9999) * bc_f)), band_count - 1u);
+        if (b0 == b3) {
+            float sy1 = em_pt.y - 0.125 * em_per_px;
+            float sy2 = em_pt.y + 0.125 * em_per_px;
+            uvec4 hdr = outlines[band_base + b0];
+            uint curve_start = hdr.x;
+            uint curve_count = hdr.y;
+            vec4 w4 = vec4(0.0);
+            for (uint ci = 0u; ci < curve_count; ++ci) {
+                uvec4 t0 = outlines[curve_start + ci * 2u];
+                uvec4 t1 = outlines[curve_start + ci * 2u + 1u];
+                vec2 p0 = vec2(uintBitsToFloat(t0.x), uintBitsToFloat(t0.y));
+                vec2 p2 = vec2(uintBitsToFloat(t1.x), uintBitsToFloat(t1.y));
+                float y_lo = min(p0.y, p2.y);
+                float y_hi = max(p0.y, p2.y);
+                if (sy3 < y_lo || sy0 >= y_hi) continue;
+                vec2 p1 = vec2(uintBitsToFloat(t0.z), uintBitsToFloat(t0.w));
+                float x_hi = max(p0.x, max(p1.x, p2.x));
+                if (x_hi <= px_lo) continue;
+                float sign_w = (p0.y < p2.y) ? 1.0 : -1.0;
+                float x_lo = min(p0.x, min(p1.x, p2.x));
+                if (x_lo >= px_hi) {
+                    if (sy0 >= y_lo && sy0 < y_hi) w4.x += sign_w;
+                    if (sy1 >= y_lo && sy1 < y_hi) w4.y += sign_w;
+                    if (sy2 >= y_lo && sy2 < y_hi) w4.z += sign_w;
+                    if (sy3 >= y_lo && sy3 < y_hi) w4.w += sign_w;
+                    continue;
+                }
+                float a = p0.y - 2.0 * p1.y + p2.y;
+                float b = p1.y - p0.y;
+                bool linear = abs(a) < 1e-6;
+                if (linear && abs(b) < 1e-7) continue;
+                float inv_2b = linear ? (1.0 / (2.0 * b)) : 0.0;
+                float inv_a = linear ? 0.0 : (1.0 / a);
+                float b2 = b * b;
+                float sys[4] = float[4](sy0, sy1, sy2, sy3);
+                for (int s = 0; s < 4; ++s) {
+                    float sy = sys[s];
+                    if (sy < y_lo || sy >= y_hi) continue;
+                    float c = p0.y - sy;
+                    float t;
+                    if (linear) {
+                        t = clamp(-c * inv_2b, 0.0, 1.0);
+                    } else {
+                        float sr = sqrt(max(b2 - a * c, 0.0));
+                        float t1v = (-b + sr) * inv_a;
+                        float t2v = (-b - sr) * inv_a;
+                        t = (t1v >= -1e-4 && t1v <= 1.0001) ? clamp(t1v, 0.0, 1.0) : clamp(t2v, 0.0, 1.0);
+                    }
+                    float u = 1.0 - t;
+                    float ix = u * u * p0.x + 2.0 * u * t * p1.x + t * t * p2.x;
+                    float cov = clamp((ix - em_pt.x) * inv_px + 0.5, 0.0, 1.0);
+                    w4[s] += sign_w * cov;
+                }
+            }
+            vec4 c4 = clamp(abs(w4), vec4(0.0), vec4(1.0));
+            return clamp((c4.x + c4.y + c4.z + c4.w) * 0.25, 0.0, 1.0);
+        }
+    }
+
+    float total = 0.0;
     for (int s = 0; s < 4; ++s) {
         float sy = em_pt.y + ((float(s) + 0.5) * 0.25 - 0.5) * em_per_px;
         if (sy < y_min || sy > y_max) continue;
-        float norm = clamp((sy - y_min) / y_span, 0.0, 0.9999);
-        uint b_idx = min(uint(floor(norm * float(band_count))), band_count - 1u);
+        float norm = clamp((sy - y_min) * inv_span, 0.0, 0.9999);
+        uint b_idx = min(uint(floor(norm * bc_f)), band_count - 1u);
         uvec4 hdr = outlines[band_base + b_idx];
         uint curve_start = hdr.x;
         uint curve_count = hdr.y;
@@ -137,12 +227,19 @@ float eval_windfoil_coverage(uint band_base, uint band_count, float y_min, float
             uvec4 t0 = outlines[curve_start + ci * 2u];
             uvec4 t1 = outlines[curve_start + ci * 2u + 1u];
             vec2 p0 = vec2(uintBitsToFloat(t0.x), uintBitsToFloat(t0.y));
-            vec2 p1 = vec2(uintBitsToFloat(t0.z), uintBitsToFloat(t0.w));
             vec2 p2 = vec2(uintBitsToFloat(t1.x), uintBitsToFloat(t1.y));
             float y_lo = min(p0.y, p2.y);
             float y_hi = max(p0.y, p2.y);
             if (sy < y_lo || sy >= y_hi) continue;
-
+            vec2 p1 = vec2(uintBitsToFloat(t0.z), uintBitsToFloat(t0.w));
+            float x_hi = max(p0.x, max(p1.x, p2.x));
+            if (x_hi <= px_lo) continue;
+            float sign_w = (p0.y < p2.y) ? 1.0 : -1.0;
+            float x_lo = min(p0.x, min(p1.x, p2.x));
+            if (x_lo >= px_hi) {
+                winding += sign_w;
+                continue;
+            }
             float a = p0.y - 2.0 * p1.y + p2.y;
             float b = p1.y - p0.y;
             float c = p0.y - sy;
@@ -160,7 +257,7 @@ float eval_windfoil_coverage(uint band_base, uint band_count, float y_min, float
             float u = 1.0 - t;
             float ix = u * u * p0.x + 2.0 * u * t * p1.x + t * t * p2.x;
             float cov = clamp((ix - em_pt.x) * inv_px + 0.5, 0.0, 1.0);
-            winding += (p0.y < p2.y) ? cov : -cov;
+            winding += sign_w * cov;
         }
         total += clamp(abs(winding), 0.0, 1.0);
     }
@@ -191,110 +288,9 @@ vec4 sample_image_bilinear(uint base, uint w, uint h, vec2 uv) {
     return mix(mix(c00, c10, t.x), mix(c01, c11, t.x), t.y);
 }
 
-// The premultiplied colour of the instance at p, before its clip.
-vec4 shade(Instance inst, vec2 p) {
-    uint kind = inst.params.y;
-    float border_w = uintBitsToFloat(inst.params.x);
-    float sigma = uintBitsToFloat(inst.params.z);
-    vec2 half_sz = inst.rect.zw * 0.5;
-    vec2 center = inst.rect.xy + half_sz;
-
-    if (kind == KIND_RECT) {
-        float d = rounded_box_sdf(p - center, half_sz, inst.radii);
-        float cov = clamp(0.5 - d * g.scale_factor, 0.0, 1.0);
-        if (border_w > 0.0 && inst.border.a > 0.0) {
-            float inner = clamp(0.5 - (d + border_w) * g.scale_factor, 0.0, 1.0);
-            float ring = max(0.0, cov - inner);
-            return inst.fill * inner + inst.border * ring;
-        }
-        return inst.fill * cov;
-    } else if (kind == KIND_GRADIENT) {
-        float d = rounded_box_sdf(p - center, half_sz, inst.radii);
-        float cov = clamp(0.5 - d * g.scale_factor, 0.0, 1.0);
-        float t = clamp((p.y - inst.rect.y) / max(inst.rect.w, 1e-4), 0.0, 1.0);
-        return mix(inst.fill, inst.border, t) * cov;
-    } else if (kind == KIND_SHADOW) {
-        return inst.fill * box_shadow(p, inst.uv.xy, inst.uv.zw, sigma, inst.radii);
-    } else if (kind == KIND_INSET_SHADOW) {
-        float d = rounded_box_sdf(p - center, half_sz, inst.radii);
-        float inside = clamp(0.5 - d * g.scale_factor, 0.0, 1.0);
-        return inst.fill * (inside * (1.0 - box_shadow(p, inst.uv.xy, inst.uv.zw, sigma, inst.radii)));
-    } else if (kind == KIND_DASHED) {
-        vec2 lp = p - center;
-        float d = rounded_box_sdf(lp, half_sz, inst.radii);
-        float outer = clamp(0.5 - d * g.scale_factor, 0.0, 1.0);
-        float inner = clamp(0.5 - (d + border_w) * g.scale_factor, 0.0, 1.0);
-        float ring = max(0.0, outer - inner);
-        float dist_h = abs(half_sz.y - abs(lp.y));
-        float dist_v = abs(half_sz.x - abs(lp.x));
-        float arc = (dist_h <= dist_v)
-            ? ((lp.y < 0.0) ? (lp.x + half_sz.x) : ((half_sz.x - lp.x) + inst.rect.z + inst.rect.w))
-            : ((lp.x >= 0.0) ? ((lp.y + half_sz.y) + inst.rect.z) : ((half_sz.y - lp.y) + inst.rect.z * 2.0 + inst.rect.w));
-        float dash = max(sigma, 1.0);
-        float gap = max(inst.uv.x, 1.0);
-        float period = dash + gap;
-        float phase = arc - floor(arc / period) * period;
-        float dash_cov = min(clamp(phase * g.scale_factor, 0.0, 1.0), clamp((dash - phase) * g.scale_factor, 0.0, 1.0));
-        return inst.fill * (ring * dash_cov);
-    } else if (kind == KIND_SEGMENT) {
-        vec2 pa = p - inst.uv.xy;
-        vec2 ba = inst.uv.zw - inst.uv.xy;
-        float h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-6), 0.0, 1.0);
-        float d = length(pa - ba * h) - border_w;
-        float cov = clamp(0.5 - d * g.scale_factor, 0.0, 1.0);
-        return inst.fill * cov;
-    } else if (kind == KIND_ARC) {
-        float d = arc_sdf(p - center, inst.uv.x, inst.uv.y, inst.uv.z, border_w);
-        return inst.fill * clamp(0.5 - d * g.scale_factor, 0.0, 1.0);
-    } else if (kind == KIND_IMAGE) {
-        float d = rounded_box_sdf(p - center, half_sz, inst.radii);
-        float cov = clamp(0.5 - d * g.scale_factor, 0.0, 1.0);
-        vec2 t = (p - inst.rect.xy) / max(inst.rect.zw, vec2(1e-5));
-        vec2 uv = mix(inst.uv.xy, inst.uv.zw, t);
-        uint img_w = inst.aux.y & 0xFFFFu;
-        uint img_h = (inst.aux.y >> 16u) & 0xFFFFu;
-        vec4 tex = sample_image_bilinear(inst.aux.x, img_w, img_h, uv);
-        // ImageStore pixels are already premultiplied, like the colours the pipeline blends.
-        return tex * inst.fill * cov;
-    } else if (kind == KIND_BACKDROP_BLUR) {
-        // Frosted-glass single-pass fallback tint (multi-pass render targets handle full Gaussian blur).
-        float d = rounded_box_sdf(p - center, half_sz, inst.radii);
-        float cov = clamp(0.5 - d * g.scale_factor, 0.0, 1.0);
-        float frost = clamp(sigma * 0.012, 0.0, 0.14) * cov;
-        return vec4(vec3(0.85, 0.90, 1.0) * frost, frost);
-    } else if (kind == KIND_GLYPH) {
-        vec2 t = (p - inst.rect.xy) / max(inst.rect.zw, vec2(1e-5));
-        vec2 em_pt = vec2(mix(inst.uv.x, inst.uv.z, t.x), mix(inst.uv.w, inst.uv.y, t.y));
-        float cov = eval_windfoil_coverage(
-            inst.aux.x, inst.aux.y, inst.border.x, inst.border.y, em_pt, sigma / max(g.scale_factor, 0.25)
-        );
-        return inst.fill * cov;
-    }
-    return vec4(0.0);
-}
-
-// The instance in window coordinates: it stands in the space its params name (`Space` in
-// ui_core/scene.hirsel), whose own record says how far that is moved.
-Instance placed(uint id) {
-    Instance inst = insts[id];
-    if (inst.params.w != 0u) {
-        vec4 shift = insts[inst.params.w - 1u].rect.xyxy;
-        uint kind = inst.params.y;
-        inst.rect.xy += shift.xy;
-        inst.clip += shift;
-        if (kind == KIND_SHADOW || kind == KIND_INSET_SHADOW || kind == KIND_SEGMENT) inst.uv += shift;
-    }
-    return inst;
-}
-
-bool outside(vec4 clip, vec2 p) {
-    return p.x < clip.x || p.y < clip.y || p.x > clip.z || p.y > clip.w;
-}
-
 // Coverage of a clip at p: 1 inside a square one, and the rounded-box SDF of its rect with the
 // corner radii packed in its flags word (see ui_core/scene.hirsel) otherwise.
 float clip_coverage(vec4 clip, uint flags, vec2 p) {
-    if ((flags & 0xFFFFFFF0u) == 0u) return 1.0;
     vec4 radii = vec4(
         float((flags >> 4u) & 127u),
         float((flags >> 11u) & 127u),
@@ -307,22 +303,145 @@ float clip_coverage(vec4 clip, uint flags, vec2 p) {
 }
 
 void main() {
-    Instance inst = placed(v_inst_id);
-    vec2 p = v_local_pos;
-    if (outside(inst.clip, p)) discard;
-    float cov = clip_coverage(inst.clip, inst.aux.z, p);
-    if (inst.params.w != 0u) {
-        uint space = inst.params.w - 1u;
-        if (outside(insts[space].clip, p)) discard;
-        cov *= clip_coverage(insts[space].clip, insts[space].aux.z, p);
-    }
-    if (g.opaque_pass != 0u) {
-        out_color = inst.fill;
+    // Specialized opaque pass: clipped in vertex shader, zero SSBO reads, zero discard, full early-Z.
+    if (PASS_MODE == 1u) {
+        out_color = v_fill;
         return;
     }
-    uint kind = inst.params.y;
-    if (kind == KIND_LAYER || kind == KIND_LAYER_END) {
-        discard;
+
+    uint meta0 = v_meta.x;
+    uint kind = meta0 & 255u;
+    float cov = 1.0;
+    if ((meta0 & 256u) != 0u) {
+        uint id = v_inst_id;
+        vec2 p = v_local_pos;
+        uint space_w = v_meta.w;
+        vec2 shift = (space_w != 0u) ? insts[space_w - 1u].rect.xy : vec2(0.0);
+        uint flags = insts[id].aux.z;
+        if ((flags & 0xFFFFFFF0u) != 0u) {
+            cov = clip_coverage(insts[id].clip + shift.xyxy, flags, p);
+        }
+        if (space_w != 0u) {
+            uint sp = space_w - 1u;
+            uint sp_flags = insts[sp].aux.z;
+            if ((sp_flags & 0xFFFFFFF0u) != 0u) {
+                cov *= clip_coverage(insts[sp].clip, sp_flags, p);
+            }
+        }
     }
-    out_color = shade(inst, p) * cov;
+    if (PASS_MODE == 0u && g.opaque_pass != 0u) {
+        out_color = v_fill;
+        return;
+    }
+
+    vec4 color = vec4(0.0);
+
+    if (kind == KIND_RECT) {
+        float d = rounded_box_sdf(v_em_pos, v_geom.xy, v_radii);
+        float c = clamp(0.5 - d * g.scale_factor, 0.0, 1.0);
+        float border_w = v_geom.z;
+        if (border_w > 0.0) {
+            vec4 border = insts[v_inst_id].border;
+            if (border.a > 0.0) {
+                float inner = clamp(0.5 - (d + border_w) * g.scale_factor, 0.0, 1.0);
+                float ring = max(0.0, c - inner);
+                color = v_fill * inner + border * ring;
+            } else {
+                color = v_fill * c;
+            }
+        } else {
+            color = v_fill * c;
+        }
+    } else if (kind == KIND_GLYPH) {
+        float gcov = eval_windfoil_coverage(
+            v_meta.y, v_meta.z, v_geom.x, v_geom.y, v_em_pos, v_geom.z, v_geom.w
+        );
+        color = v_fill * gcov;
+    } else if (kind == KIND_SEGMENT) {
+        vec2 pa = v_em_pos;
+        vec2 ba = v_geom.xy;
+        float h = clamp(dot(pa, ba) * v_geom.z, 0.0, 1.0);
+        float d = length(pa - ba * h) - v_geom.w;
+        color = v_fill * clamp(0.5 - d * g.scale_factor, 0.0, 1.0);
+    } else if (PASS_MODE == 0u) {
+        uint id = v_inst_id;
+        vec2 p = v_local_pos;
+        vec4 rect = v_geom;
+        vec2 shift = v_radii.xy;
+        vec2 half_sz = rect.zw * 0.5;
+        vec2 center = rect.xy + half_sz;
+        float border_w = uintBitsToFloat(v_meta.y);
+        float sigma = uintBitsToFloat(v_meta.z);
+        if (kind == KIND_GRADIENT) {
+            float d = rounded_box_sdf(p - center, half_sz, insts[id].radii);
+            float c = clamp(0.5 - d * g.scale_factor, 0.0, 1.0);
+            float t = clamp((p.y - rect.y) / max(rect.w, 1e-4), 0.0, 1.0);
+            color = mix(v_fill, insts[id].border, t) * c;
+        } else if (kind == KIND_SHADOW) {
+            vec4 uv = insts[id].uv + shift.xyxy;
+            color = v_fill * box_shadow(p, uv.xy, uv.zw, sigma, insts[id].radii);
+        } else if (kind == KIND_INSET_SHADOW) {
+            vec4 uv = insts[id].uv + shift.xyxy;
+            float d = rounded_box_sdf(p - center, half_sz, insts[id].radii);
+            float inside = clamp(0.5 - d * g.scale_factor, 0.0, 1.0);
+            color = v_fill * (inside * (1.0 - box_shadow(p, uv.xy, uv.zw, sigma, insts[id].radii)));
+        } else if (kind == KIND_DASHED) {
+            vec2 lp = p - center;
+            float d = rounded_box_sdf(lp, half_sz, insts[id].radii);
+            float outer = clamp(0.5 - d * g.scale_factor, 0.0, 1.0);
+            float inner = clamp(0.5 - (d + border_w) * g.scale_factor, 0.0, 1.0);
+            float ring = max(0.0, outer - inner);
+            float dist_h = abs(half_sz.y - abs(lp.y));
+            float dist_v = abs(half_sz.x - abs(lp.x));
+            float arc = (dist_h <= dist_v)
+                ? ((lp.y < 0.0) ? (lp.x + half_sz.x) : ((half_sz.x - lp.x) + rect.z + rect.w))
+                : ((lp.x >= 0.0) ? ((lp.y + half_sz.y) + rect.z) : ((half_sz.y - lp.y) + rect.z * 2.0 + rect.w));
+            float dash = max(sigma, 1.0);
+            float gap = max(insts[id].uv.x, 1.0);
+            float period = dash + gap;
+            float phase = arc - floor(arc / period) * period;
+            float dash_cov = min(clamp(phase * g.scale_factor, 0.0, 1.0), clamp((dash - phase) * g.scale_factor, 0.0, 1.0));
+            color = v_fill * (ring * dash_cov);
+        } else if (kind == KIND_ARC) {
+            vec4 uv = insts[id].uv;
+            float d = arc_sdf(p - center, uv.x, uv.y, uv.z, border_w);
+            color = v_fill * clamp(0.5 - d * g.scale_factor, 0.0, 1.0);
+        } else if (kind == KIND_TRIANGLE) {
+            vec2 q = (p - rect.xy) / max(rect.zw, vec2(1e-5)) - vec2(0.5);
+            vec4 radii = insts[id].radii;
+            vec2 tip = radii.xy;
+            vec2 dir = radii.zw;
+            vec2 perp = vec2(-dir.y, dir.x);
+            float d = max(
+                max(dot(q - tip, -dir), (dot(q - tip, dir) - 0.5) * 0.70710678),
+                abs(dot(q - tip, perp)) - max(0.0, 0.5 - dot(q - tip, dir)) * 0.85
+            );
+            vec2 uv = clamp((p - rect.xy) / max(rect.zw, vec2(1e-5)), vec2(0.0), vec2(1.0));
+            float d2;
+            if (dir.y > 0.5) {
+                d2 = max(uv.y - 0.85, max(0.15 - uv.y, abs(uv.x - 0.5) - (0.85 - uv.y) * 0.65));
+            } else if (dir.y < -0.5) {
+                d2 = max(0.15 - uv.y, max(uv.y - 0.85, abs(uv.x - 0.5) - (uv.y - 0.15) * 0.65));
+            } else if (dir.x > 0.5) {
+                d2 = max(uv.x - 0.85, max(0.15 - uv.x, abs(uv.y - 0.5) - (0.85 - uv.x) * 0.65));
+            } else {
+                d2 = max(0.15 - uv.x, max(uv.x - 0.85, abs(uv.y - 0.5) - (uv.x - 0.15) * 0.65));
+            }
+            float edge = min(rect.z, rect.w) * d2;
+            color = v_fill * clamp(0.5 - edge * g.scale_factor, 0.0, 1.0);
+        } else if (kind == KIND_IMAGE) {
+            vec4 uv = insts[id].uv;
+            vec2 t = (p - rect.xy) / max(rect.zw, vec2(1e-5));
+            vec2 sample_uv = mix(uv.xy, uv.zw, clamp(t, vec2(0.0), vec2(1.0)));
+            uvec2 aux_xy = insts[id].aux.xy;
+            uint iw = aux_xy.y & 0xFFFFu;
+            uint ih = (aux_xy.y >> 16u) & 0xFFFFu;
+            vec4 tex = sample_image_bilinear(aux_xy.x, iw, ih, sample_uv);
+            float d = rounded_box_sdf(p - center, half_sz, insts[id].radii);
+            float c = clamp(0.5 - d * g.scale_factor, 0.0, 1.0);
+            color = tex * v_fill * c;
+        }
+    }
+
+    out_color = color * cov;
 }

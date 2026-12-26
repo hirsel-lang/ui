@@ -761,11 +761,25 @@ typedef struct {
 } VkPresentInfoKHR;
 
 typedef struct {
+    uint32_t constantID;
+    uint32_t offset;
+    size_t size;
+} VkSpecializationMapEntry;
+
+typedef struct {
+    uint32_t mapEntryCount;
+    const VkSpecializationMapEntry *pMapEntries;
+    size_t dataSize;
+    const void *pData;
+} VkSpecializationInfo;
+
+typedef struct {
     float viewport_w;
     float viewport_h;
     float scale_factor;
     float depth_scale;
     uint32_t opaque_pass;
+    uint32_t reverse_base;
 } PushGlobals;
 
 // Imported directly from libvulkan.so.1 (vulkan.symbols)
@@ -1067,16 +1081,20 @@ typedef struct {
     // Per image: presentation still waits on it after the frame's slot has been reused.
     VkSemaphore render_done[MAX_SWAPCHAIN_IMAGES];
 
-    VkImage depth_image;
-    VkDeviceMemory depth_mem;
-    VkImageView depth_view;
+    VkImage depth_image[MAX_FRAMES_IN_FLIGHT];
+    VkDeviceMemory depth_mem[MAX_FRAMES_IN_FLIGHT];
+    VkImageView depth_view[MAX_FRAMES_IN_FLIGHT];
+    VkBool32 depth_ready[MAX_FRAMES_IN_FLIGHT];
 
-    // What a frame that no window shows is drawn into. It is kept from one to the next.
-    OffscreenTarget still;
-    VkImage still_depth;
-    VkDeviceMemory still_depth_mem;
-    VkImageView still_depth_view;
+    // What a frame that no window shows is drawn into. One per in-flight slot so back-to-back
+    // offscreen frames do not serialize on a shared target.
+    OffscreenTarget still[MAX_FRAMES_IN_FLIGHT];
+    VkImage still_depth[MAX_FRAMES_IN_FLIGHT];
+    VkDeviceMemory still_depth_mem[MAX_FRAMES_IN_FLIGHT];
+    VkImageView still_depth_view[MAX_FRAMES_IN_FLIGHT];
+    VkBool32 still_ready[MAX_FRAMES_IN_FLIGHT];
     VkExtent2D still_extent;
+    uint32_t last_still_slot;
 
     VkShaderModule vert_mod;
     VkShaderModule frag_mod;
@@ -1085,6 +1103,7 @@ typedef struct {
     VkPipelineLayout pipe_layout;
     VkPipeline pipe_opaque;
     VkPipeline pipe_alpha;
+    VkPipeline pipe_alpha_ui;
 
     // Multi-pass BackdropBlur + KIND_LAYER post-processing resources
     VkShaderModule post_vert_mod;
@@ -1297,12 +1316,15 @@ static VkResult send_words(
 }
 
 static void destroy_swapchain_resources(LinuxGpuState *st) {
-    if (st->depth_view) st->pfn_destroy_view(st->device, st->depth_view, NULL);
-    if (st->depth_image) st->pfn_destroy_image(st->device, st->depth_image, NULL);
-    if (st->depth_mem) st->pfn_free_mem(st->device, st->depth_mem, NULL);
-    st->depth_view = 0;
-    st->depth_image = 0;
-    st->depth_mem = 0;
+    for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++) {
+        if (st->depth_view[i]) st->pfn_destroy_view(st->device, st->depth_view[i], NULL);
+        if (st->depth_image[i]) st->pfn_destroy_image(st->device, st->depth_image[i], NULL);
+        if (st->depth_mem[i]) st->pfn_free_mem(st->device, st->depth_mem[i], NULL);
+        st->depth_view[i] = 0;
+        st->depth_image[i] = 0;
+        st->depth_mem[i] = 0;
+        st->depth_ready[i] = VK_FALSE;
+    }
     for (uint32_t i = 0; i < MAX_SWAPCHAIN_IMAGES; i++) {
         if (st->swap_views[i]) st->pfn_destroy_view(st->device, st->swap_views[i], NULL);
         if (st->render_done[i]) st->pfn_destroy_sem(st->device, st->render_done[i], NULL);
@@ -1445,8 +1467,8 @@ static VkResult create_swapchain_resources(LinuxGpuState *st) {
         r = st->pfn_create_view(st->device, &ivci, NULL, &st->swap_views[i]);
         if (r == VK_SUCCESS) r = st->pfn_create_sem(st->device, &smci, NULL, &st->render_done[i]);
     }
-    if (r == VK_SUCCESS) {
-        r = create_depth_target(st, ext, &st->depth_image, &st->depth_mem, &st->depth_view);
+    for (uint32_t i = 0; r == VK_SUCCESS && i < MAX_FRAMES_IN_FLIGHT; i++) {
+        r = create_depth_target(st, ext, &st->depth_image[i], &st->depth_mem[i], &st->depth_view[i]);
     }
     if (r != VK_SUCCESS) {
         destroy_swapchain_resources(st);
@@ -1559,11 +1581,37 @@ static int create_graphics_pipelines(LinuxGpuState *st) {
     gp_alpha.pDepthStencilState = &ds_alpha;
     gp_alpha.pColorBlendState = &cb_alpha;
 
-    VkGraphicsPipelineCreateInfo infos[2] = { gp_opaque, gp_alpha };
-    VkPipeline out_pipes[2] = { 0, 0 };
-    if (st->pfn_create_pipes(st->device, 0, 2, infos, NULL, out_pipes) != VK_SUCCESS) return -1;
+    static const VkSpecializationMapEntry spec_map = { 0u, 0u, sizeof(uint32_t) };
+    static const uint32_t pass_mode_opaque = 1u;
+    static const uint32_t pass_mode_alpha = 0u;
+    static const uint32_t pass_mode_alpha_ui = 2u;
+    VkSpecializationInfo spec_opaque = { 1u, &spec_map, sizeof(uint32_t), &pass_mode_opaque };
+    VkSpecializationInfo spec_alpha = { 1u, &spec_map, sizeof(uint32_t), &pass_mode_alpha };
+    VkSpecializationInfo spec_alpha_ui = { 1u, &spec_map, sizeof(uint32_t), &pass_mode_alpha_ui };
+
+    VkPipelineShaderStageCreateInfo stages_opaque[2] = { stages[0], stages[1] };
+    stages_opaque[0].pSpecializationInfo = &spec_opaque;
+    stages_opaque[1].pSpecializationInfo = &spec_opaque;
+
+    VkPipelineShaderStageCreateInfo stages_alpha[2] = { stages[0], stages[1] };
+    stages_alpha[0].pSpecializationInfo = &spec_alpha;
+    stages_alpha[1].pSpecializationInfo = &spec_alpha;
+
+    VkPipelineShaderStageCreateInfo stages_alpha_ui[2] = { stages[0], stages[1] };
+    stages_alpha_ui[0].pSpecializationInfo = &spec_alpha_ui;
+    stages_alpha_ui[1].pSpecializationInfo = &spec_alpha_ui;
+
+    gp_opaque.pStages = stages_opaque;
+    gp_alpha.pStages = stages_alpha;
+    VkGraphicsPipelineCreateInfo gp_alpha_ui = gp_alpha;
+    gp_alpha_ui.pStages = stages_alpha_ui;
+
+    VkGraphicsPipelineCreateInfo infos[3] = { gp_opaque, gp_alpha, gp_alpha_ui };
+    VkPipeline out_pipes[3] = { 0, 0, 0 };
+    if (st->pfn_create_pipes(st->device, 0, 3, infos, NULL, out_pipes) != VK_SUCCESS) return -1;
     st->pipe_opaque = out_pipes[0];
     st->pipe_alpha = out_pipes[1];
+    st->pipe_alpha_ui = out_pipes[2];
     return 0;
 }
 
@@ -1869,6 +1917,8 @@ static float bits_to_f32(uint32_t bits) {
     return v;
 }
 
+#define FAST_ALPHA_KIND_MASK ((1u << 0u) | (1u << 2u) | (1u << 5u) | (1u << 15u))
+
 // `flags` holds the flags of every record of the batch.
 static void flush_uber_batch(
     LinuxGpuState *st,
@@ -1877,13 +1927,14 @@ static void flush_uber_batch(
     uint32_t batch_start,
     uint32_t batch_count,
     uint32_t flags,
+    int complex_alpha,
     float viewport_w,
     float viewport_h,
     float scale_factor)
 {
     if (batch_count == 0u) return;
     st->pfn_cmd_bind_ds(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, st->pipe_layout, 0u, 1u, &desc_set, 0u, NULL);
-    PushGlobals pc = { viewport_w, viewport_h, scale_factor, 1.0f / 262144.0f, 1u };
+    PushGlobals pc = { viewport_w, viewport_h, scale_factor, 1.0f / 262144.0f, 1u, batch_start + batch_start + batch_count - 1u };
     if (flags & FLAG_OPAQUE) {
         st->pfn_cmd_bind_pipe(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, st->pipe_opaque);
         st->pfn_cmd_push(cmd, st->pipe_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0u, (uint32_t)sizeof(pc), &pc);
@@ -1891,7 +1942,7 @@ static void flush_uber_batch(
     }
 
     pc.opaque_pass = 0u;
-    st->pfn_cmd_bind_pipe(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, st->pipe_alpha);
+    st->pfn_cmd_bind_pipe(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, complex_alpha ? st->pipe_alpha : st->pipe_alpha_ui);
     st->pfn_cmd_push(cmd, st->pipe_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0u, (uint32_t)sizeof(pc), &pc);
     st->pfn_cmd_draw(cmd, 4u, batch_count, 0u, batch_start);
 }
@@ -1904,8 +1955,10 @@ static void record_scene_passes(
     VkDescriptorSet desc_set,
     VkImage root_img,
     VkImageView root_view,
+    VkBool32 root_ready,
     VkImage depth_img,
     VkImageView depth_view,
+    VkBool32 depth_ready,
     VkExtent2D extent,
     uint32_t color_fmt,
     const uint32_t *instances_ptr,
@@ -1916,29 +1969,34 @@ static void record_scene_passes(
     uint32_t bg_rgba)
 {
     int has_special = 0;
+    int complex_alpha = 0;
     uint32_t flags = 0u;
     for (uint32_t i = 0; i < inst_count; i++) {
         const uint32_t *w = instances_ptr + (uint64_t)i * 32u;
         uint32_t kind = w[17];
         if (kind == KIND_BACKDROP_BLUR || kind == KIND_LAYER || kind == KIND_LAYER_END) {
             has_special = 1;
+            complex_alpha = 1;
             break;
         }
+        if (kind >= 16u || ((1u << kind) & FAST_ALPHA_KIND_MASK) == 0u) complex_alpha = 1;
         flags |= w[30];
     }
     int can_multipass = has_special && (ensure_post_targets(st, extent.width, extent.height, color_fmt) == 0);
 
-    barrier_image(st, cmd, root_img, VK_IMAGE_ASPECT_COLOR_BIT,
-        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-        // Also where the acquire semaphore is waited on.
-        VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-        VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
-    // The depth, post and windowless targets are shared, so the frame before this one has to be done
-    // with them.
-    barrier_image(st, cmd, depth_img, VK_IMAGE_ASPECT_DEPTH_BIT,
-        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-        VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT, VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-        VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT, VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+    if (!root_ready) {
+        barrier_image(st, cmd, root_img, VK_IMAGE_ASPECT_COLOR_BIT,
+            VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            // Wait for swapchain acquire semaphore (no-op for freshly created offscreen targets).
+            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, 0,
+            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+    }
+    if (!depth_ready) {
+        barrier_image(st, cmd, depth_img, VK_IMAGE_ASPECT_DEPTH_BIT,
+            VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+            VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
+            VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT, VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+    }
 
     VkViewport vp = { 0.0f, 0.0f, (float)extent.width, (float)extent.height, 0.0f, 1.0f };
     VkRect2D sc = { { 0, 0 }, extent };
@@ -1976,7 +2034,7 @@ static void record_scene_passes(
     if (!can_multipass) {
         // The scan stopped at the first special, and what follows it can be opaque.
         if (has_special) flags |= FLAG_OPAQUE;
-        flush_uber_batch(st, cmd, desc_set, 0u, inst_count, flags, viewport_w, viewport_h, scale_factor);
+        flush_uber_batch(st, cmd, desc_set, 0u, inst_count, flags, complex_alpha, viewport_w, viewport_h, scale_factor);
         st->pfn_cmd_end_rendering(cmd);
         return;
     }
@@ -1992,16 +2050,19 @@ static void record_scene_passes(
 
     uint32_t batch_start = 0u;
     flags = 0u;
+    complex_alpha = 0;
     for (uint32_t i = 0; i < inst_count; i++) {
         const uint32_t *w = instances_ptr + (uint64_t)i * 32u;
         uint32_t kind = w[17];
         if (kind != KIND_BACKDROP_BLUR && kind != KIND_LAYER && kind != KIND_LAYER_END) {
+            if (kind >= 16u || ((1u << kind) & FAST_ALPHA_KIND_MASK) == 0u) complex_alpha = 1;
             flags |= w[30];
             continue;
         }
-        flush_uber_batch(st, cmd, desc_set, batch_start, i - batch_start, flags, viewport_w, viewport_h, scale_factor);
+        flush_uber_batch(st, cmd, desc_set, batch_start, i - batch_start, flags, complex_alpha, viewport_w, viewport_h, scale_factor);
         batch_start = i + 1u;
         flags = 0u;
+        complex_alpha = 0;
 
         if (kind == KIND_BACKDROP_BLUR) {
             VkImage cur_img = stack_img[stack_top];
@@ -2150,7 +2211,7 @@ static void record_scene_passes(
         }
     }
 
-    flush_uber_batch(st, cmd, desc_set, batch_start, inst_count - batch_start, flags, viewport_w, viewport_h, scale_factor);
+    flush_uber_batch(st, cmd, desc_set, batch_start, inst_count - batch_start, flags, complex_alpha, viewport_w, viewport_h, scale_factor);
     st->pfn_cmd_end_rendering(cmd);
 }
 
@@ -2387,27 +2448,39 @@ static VkResult open_slot(LinuxGpuState *st, FrameSlot *slot) {
 }
 
 static void destroy_still(LinuxGpuState *st) {
-    destroy_offscreen_target(st, &st->still);
-    if (st->still_depth_view) st->pfn_destroy_view(st->device, st->still_depth_view, NULL);
-    if (st->still_depth) st->pfn_destroy_image(st->device, st->still_depth, NULL);
-    if (st->still_depth_mem) st->pfn_free_mem(st->device, st->still_depth_mem, NULL);
-    st->still_depth_view = 0;
-    st->still_depth = 0;
-    st->still_depth_mem = 0;
+    for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++) {
+        destroy_offscreen_target(st, &st->still[i]);
+        if (st->still_depth_view[i]) st->pfn_destroy_view(st->device, st->still_depth_view[i], NULL);
+        if (st->still_depth[i]) st->pfn_destroy_image(st->device, st->still_depth[i], NULL);
+        if (st->still_depth_mem[i]) st->pfn_free_mem(st->device, st->still_depth_mem[i], NULL);
+        st->still_depth_view[i] = 0;
+        st->still_depth[i] = 0;
+        st->still_depth_mem[i] = 0;
+        st->still_ready[i] = VK_FALSE;
+    }
+    st->last_still_slot = 0;
 }
 
 static VkResult ensure_still(LinuxGpuState *st) {
     VkExtent2D ext = { st->width, st->height };
-    if (st->still_depth_view && st->still_extent.width == ext.width && st->still_extent.height == ext.height) {
+    if (st->still_depth_view[0] && st->still_extent.width == ext.width && st->still_extent.height == ext.height) {
         return VK_SUCCESS;
     }
     VkResult r = st->pfn_wait_idle(st->device);
     if (r != VK_SUCCESS) return r;
     destroy_still(st);
     st->still_extent = ext;
-    r = create_color_target(st, &st->still, ext.width, ext.height, st->swap_format);
-    if (r != VK_SUCCESS) return r;
-    return create_depth_target(st, ext, &st->still_depth, &st->still_depth_mem, &st->still_depth_view);
+    for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++) {
+        r = create_color_target(st, &st->still[i], ext.width, ext.height, st->swap_format);
+        if (r == VK_SUCCESS) {
+            r = create_depth_target(st, ext, &st->still_depth[i], &st->still_depth_mem[i], &st->still_depth_view[i]);
+        }
+        if (r != VK_SUCCESS) {
+            destroy_still(st);
+            return r;
+        }
+    }
+    return VK_SUCCESS;
 }
 
 // The ticks from `from` to `to`, of which the device keeps `stamp_bits` bits.
@@ -2454,6 +2527,7 @@ static void close_device(LinuxGpuState *st) {
     if (st->post_frag_mod) st->pfn_destroy_shader(d, st->post_frag_mod, NULL);
     if (st->pipe_opaque) st->pfn_destroy_pipe(d, st->pipe_opaque, NULL);
     if (st->pipe_alpha) st->pfn_destroy_pipe(d, st->pipe_alpha, NULL);
+    if (st->pipe_alpha_ui) st->pfn_destroy_pipe(d, st->pipe_alpha_ui, NULL);
     if (st->vert_mod) st->pfn_destroy_shader(d, st->vert_mod, NULL);
     if (st->frag_mod) st->pfn_destroy_shader(d, st->frag_mod, NULL);
     destroy_mapped_buffer(st, &st->outlines.buf);
@@ -2702,13 +2776,20 @@ static VkResult draw_frame(
         st->pfn_cmd_reset_queries(cmd, slot->stamps, 0, 2);
         st->pfn_cmd_stamp(cmd, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, slot->stamps, 0);
     }
+    uint32_t s = st->frame_slot;
+    VkBool32 root_ready = !windowed && st->still_ready[s];
+    VkBool32 depth_ready = windowed ? st->depth_ready[s] : st->still_ready[s];
     record_scene_passes(
         st, cmd, slot->desc_set,
-        windowed ? st->swap_images[img] : st->still.image, windowed ? st->swap_views[img] : st->still.view,
-        windowed ? st->depth_image : st->still_depth, windowed ? st->depth_view : st->still_depth_view,
+        windowed ? st->swap_images[img] : st->still[s].image, windowed ? st->swap_views[img] : st->still[s].view,
+        root_ready,
+        windowed ? st->depth_image[s] : st->still_depth[s], windowed ? st->depth_view[s] : st->still_depth_view[s],
+        depth_ready,
         windowed ? st->swap_extent : st->still_extent, st->swap_format,
         instances_ptr, (uint32_t)(instances_len / INSTANCE_WORDS),
         viewport_w, viewport_h, scale_factor, bg_rgba);
+    if (windowed) st->depth_ready[s] = VK_TRUE;
+    else st->still_ready[s] = VK_TRUE;
     if (windowed) barrier_image(st, cmd, st->swap_images[img], VK_IMAGE_ASPECT_COLOR_BIT,
         VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
         VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
@@ -2741,6 +2822,7 @@ static VkResult draw_frame(
     }
     r = st->pfn_queue_submit(st->queue, 1, &si, slot->retired);
     if (r != VK_SUCCESS) return r;
+    if (!windowed) st->last_still_slot = s;
     slot->untold = stamped && !windowed;
     st->frame_slot = (st->frame_slot + 1u) % MAX_FRAMES_IN_FLIGHT;
     if (!windowed) return VK_SUCCESS;
@@ -2932,7 +3014,8 @@ uint32_t hling_trace_read(void *gpu, uint8_t *out, uint64_t cap, uint32_t frozen
 // Waits for the frame last drawn without a window, and copies it out.
 int32_t hling_read_frame(void *gpu, uint8_t *out_rgba_ptr, uint64_t out_rgba_len) {
     LinuxGpuState *st = (LinuxGpuState *)gpu;
-    if (!st || !st->device || !st->still_depth_view) return -1;
+    if (!st || !st->device || !st->still_depth_view[0]) return -1;
+    VkImage src_img = st->still[st->last_still_slot].image;
     VkExtent2D ext = st->still_extent;
     uint64_t byte_len = (uint64_t)ext.width * (uint64_t)ext.height * 4u;
     if (out_rgba_len < byte_len) return -2;
@@ -2947,7 +3030,7 @@ int32_t hling_read_frame(void *gpu, uint8_t *out_rgba_ptr, uint64_t out_rgba_len
     VkCommandBufferBeginInfo cbbi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, NULL, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, NULL };
     r = st->pfn_begin_cb(cmd, &cbbi);
     if (r == VK_SUCCESS) {
-        barrier_image(st, cmd, st->still.image, VK_IMAGE_ASPECT_COLOR_BIT,
+        barrier_image(st, cmd, src_img, VK_IMAGE_ASPECT_COLOR_BIT,
             VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
             VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
             VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
@@ -2957,8 +3040,8 @@ int32_t hling_read_frame(void *gpu, uint8_t *out_rgba_ptr, uint64_t out_rgba_len
         reg.imageExtent.width = ext.width;
         reg.imageExtent.height = ext.height;
         reg.imageExtent.depth = 1u;
-        st->pfn_cmd_copy_img_to_buf(cmd, st->still.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, stage.buffer, 1u, &reg);
-        barrier_image(st, cmd, st->still.image, VK_IMAGE_ASPECT_COLOR_BIT,
+        st->pfn_cmd_copy_img_to_buf(cmd, src_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, stage.buffer, 1u, &reg);
+        barrier_image(st, cmd, src_img, VK_IMAGE_ASPECT_COLOR_BIT,
             VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
             VK_PIPELINE_STAGE_2_TRANSFER_BIT, 0,
             VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);

@@ -66,7 +66,8 @@ void main() {
     float d = rounded_box_sdf(logical_pos - center, half_sz, p.radii);
     float cov = clamp(0.5 - d * max(p.scale_factor, 0.25), 0.0, 1.0);
     if (cov <= 1e-4) {
-        discard;
+        out_color = vec4(0.0);
+        return;
     }
     vec3 acc = vec3(0.0);
     float wsum = 0.0;
