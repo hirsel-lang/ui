@@ -1,0 +1,255 @@
+fn memory_type(
+    properties: Bytes,
+    mask: u32,
+    required: u32,
+    preferred: u32,
+) -> Result[u32, Failure] {
+    let mut fallback: u32 = 32
+    for i in 0u32 .. u32_at(properties, 0) {
+        let flags = u32_at(properties, 4 + 8 * int.widen(i))
+        if mask & (1u32 << i) != 0 && flags & required == required {
+            if flags & preferred == preferred {
+                return Ok(i)
+            }
+            fallback = i
+        }
+    }
+    if fallback == 32 {
+        Error(Unsupported)
+    } else {
+        Ok(fallback)
+    }
+}
+
+fn allocate(
+    os: Service,
+    c: Context,
+    handle: u64,
+    image: bool,
+    cached: bool,
+) -> Result[u64, Failure] waits {
+    let mut req = block(24)
+    let query = if image {
+        VK_GET_IMAGE_MEMORY_REQUIREMENTS
+    } else {
+        VK_GET_BUFFER_MEMORY_REQUIREMENTS
+    }
+    issue(os, query, [c.device, handle, 0], 4, mut req)?
+    let kind = memory_type(
+        c.memory,
+        u32_at(req.data, 16),
+        if image {
+            1
+        } else {
+            6
+        },
+        if cached {
+            8
+        } else {
+            1
+        },
+    )?
+    let mut info = block(32)
+    word(mut info, 0, 5)
+    wide(mut info, 16, u64_at(req.data, 0))
+    word(mut info, 24, kind)
+    let mem = create_handle(os, VK_ALLOCATE_MEMORY, c.device, mut info)?
+    let bind = if image {
+        VK_BIND_IMAGE_MEMORY
+    } else {
+        VK_BIND_BUFFER_MEMORY
+    }
+    match simple(os, bind, [c.device, handle, mem, 0]) {
+        Ok(()) => Ok(mem),
+        Error(e) => {
+            dispose(os, VK_FREE_MEMORY, c.device, mem)
+            Error(e)
+        },
+    }
+}
+
+fn free_buffer(os: Service, dev: u64, b: Buffer) waits {
+    if b.mapped != 0 {
+        let _ = simple(os, VK_UNMAP_MEMORY, [dev, b.memory])
+    }
+    dispose(os, VK_DESTROY_BUFFER, dev, b.handle)
+    dispose(os, VK_FREE_MEMORY, dev, b.memory)
+}
+
+fn buffer(os: Service, c: Context, size: u64, usage: u32) -> Result[Buffer, Failure] waits {
+    let mut b = Buffer(handle: 0, memory: 0, mapped: 0, size: size)
+    let mut info = block(56)
+    word(mut info, 0, 12)
+    wide(mut info, 24, b.size)
+    word(mut info, 32, usage)
+    b.handle = create_handle(os, VK_CREATE_BUFFER, c.device, mut info)?
+    b.memory = allocate(os, c, b.handle, false, usage == 2)?
+    let mut mapped = block(8)
+    issue(os, VK_MAP_MEMORY, [c.device, b.memory, 0, size, 0, 0], 32, mut mapped)?
+    b.mapped = u64_at(mapped.data, 0)
+    Ok(b)
+}
+
+type Buffer {
+    handle: u64,
+    memory: u64,
+    mapped: u64,
+    size: u64,
+}
+
+fn empty_buffer() -> Buffer {
+    Buffer(handle: 0, memory: 0, mapped: 0, size: 0)
+}
+
+type Target {
+    image: u64,
+    memory: u64,
+    image_view: u64,
+    set: u64,
+}
+
+fn target_image(
+    os: Service,
+    c: Context,
+    depth: bool,
+    sampled: bool,
+) -> Result[Target, Failure] waits {
+    let format = if depth {
+        126u32
+    } else {
+        c.format
+    }
+    let mut p = block(88)
+    word(mut p, 0, 14)
+    words(mut p, 20, [1, format, c.width, c.height, 1, 1, 1, 1])
+    word(
+        mut p,
+        56,
+        if depth {
+            32
+        } else if sampled {
+            23
+        } else {
+            17
+        },
+    )
+    let image = create_handle(os, VK_CREATE_IMAGE, c.device, mut p)?
+    let memory = allocate(os, c, image, true, false)?
+    let mut info = block(80)
+    word(mut info, 0, 15)
+    wide(mut info, 24, image)
+    words(mut info, 32, [1, format])
+    words(
+        mut info,
+        56,
+        [
+            if depth {
+                2
+            } else {
+                1
+            },
+            0,
+            1,
+            0,
+            1,
+        ],
+    )
+    let image_view = create_handle(os, VK_CREATE_IMAGE_VIEW, c.device, mut info)?
+    let mut set = 0u64
+    if sampled {
+        set = descriptor_set(os, c, c.post.bindings)?
+        descriptor(os, c, set, 0, 2, image_view, 0)?
+        descriptor(os, c, set, 1, 0, c.sampler, 0)?
+    }
+    Ok(Target(image: image, memory: memory, image_view: image_view, set: set))
+}
+
+fn upload(
+    os: Service,
+    b: Buffer,
+    fence: u64,
+    src: List[u32],
+    start: u64,
+    end: u64,
+) -> Result[(), Failure] waits {
+    if end > list.len(src) || end > b.size / 4 {
+        return Error(Invalid)
+    }
+    let mut at = start
+    while at < end {
+        let n = std.order.min(TRANSFER_BYTES / 4, end - at)
+        let mut p = block(n * 4)
+        words(mut p, 0, list.slice(src, at, at + n))
+        issue(os, MAPPED_WRITE, [b.mapped + at * 4, 0, n * 4, fence], 2, mut p)?
+        at += n
+    }
+    Ok(())
+}
+
+fn ensure_buffer(
+    os: Service,
+    c: Context,
+    set: u64,
+    binding: u32,
+    mut b: Buffer,
+    count: u64,
+) -> Result[bool, Failure] waits {
+    if b.size > 0 && b.size >= count * 4 {
+        return Ok(false)
+    }
+    let mut size = 4096u64
+    while size < count * 4 {
+        size *= 2
+    }
+    let next = buffer(os, c, size, 32)?
+    descriptor(os, c, set, binding, 7, next.handle, size)?
+    free_buffer(os, c.device, b)
+    b = next
+    Ok(true)
+}
+
+fn send_scene(
+    os: Service,
+    c: Context,
+    mut f: Frame,
+    instances: List[u32],
+    outlines: List[u32],
+    images: ui_core.image.ImageStore,
+) -> Result[(), Failure] waits {
+    let n = list.len(instances)
+    if ensure_buffer(os, c, f.set, 0, mut f.instances, n)? {
+        list.clear(mut f.shadow)
+    }
+    let mut at = 0u64
+    while at < n {
+        let end = std.order.min(at + 1024, n)
+        if end > list.len(f.shadow)
+            || list.slice(instances, at, end) != list.slice(f.shadow, at, end) {
+            upload(os, f.instances, f.fence, instances, at, end)?
+            if end > list.len(f.shadow) {
+                list.fill(mut f.shadow, end - list.len(f.shadow), 0)
+            }
+            list.copy_from_slice(mut f.shadow, at, list.slice(instances, at, end))
+        }
+        at = end
+    }
+    let m = list.len(outlines)
+    if ensure_buffer(os, c, f.set, 1, mut f.outlines, m)? || m < f.outline_len {
+        f.outline_len = 0
+    }
+    upload(os, f.outlines, f.fence, outlines, f.outline_len, m)?
+    f.outline_len = m
+    let k = list.len(images.pixels)
+    if ensure_buffer(os, c, f.set, 2, mut f.images, k)? || k < f.image_len {
+        f.image_len = 0
+    }
+    if f.version != images.version && f.image_len != 0 {
+        for (start, end) in ui_core.image.edits_since(images, f.version, f.image_len) {
+            upload(os, f.images, f.fence, images.pixels, start, end)?
+        }
+    }
+    upload(os, f.images, f.fence, images.pixels, f.image_len, k)?
+    f.image_len = k
+    f.version = images.version
+    Ok(())
+}

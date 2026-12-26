@@ -1,10 +1,10 @@
 // Differential CPU-vs-Vulkan GPU golden verification harness.
 // Renders the exact same 128 B uber-quad scene (rects, gradients, shadows, dashed borders,
 // ImageStore PNG quad, Windfoil icons & rich text, BackdropBlur, and KIND_LAYER opacity)
-// through ui_test.raster and ui_host_linux.host.render_offscreen_rgba, writing diff heatmaps.
+// through ui_test.raster and both Linux Vulkan frame slots, writing diff heatmaps.
 
 pub fn main(
-    gpu_cap: Foreign[ui_host_linux.host.LinuxGpu],
+    gpu_cap: Foreign[ui_host_linux.host.LinuxVulkan],
     out_dir: Dir,
     shaders_dir: Dir,
 ) -> Result[(), ui_host_linux.host.HostError] waits {
@@ -14,25 +14,12 @@ pub fn main(
     let _ = std.file.read(shaders_dir, mut frag_spv, "uber.frag.spv")
 
     let mut golden = gpu_scene.scene.build_golden_root()
-    let off = match compare(gpu_cap, out_dir, "gpu_diff", mut golden, vert_spv, frag_spv) {
-        Ok(n) => n,
-        Error(GpuInitFailed) => {
-            // No Vulkan 1.3 ICD installed on this machine; CPU reference still verified.
-            result
-                .unwrap(std.file.write(
-                out_dir,
-                "gpu_diff_status.txt",
-                string.as_bytes("SKIP: no Vulkan 1.3 ICD available\n"),
-            ))
-            return Ok(())
-        },
-        Error(e) => return Error(e),
-    }
+    let off = compare(gpu_cap, out_dir, "gpu_diff", mut golden, vert_spv, frag_spv)?
     let mut edges_off: u64 = 0
     for scale in gpu_scene.scene.EDGE_SCALES {
         let mut rr = gpu_scene.scene.build_edges_root(scale)
         let name = "gpu_diff_edges_\(float.round(scale * 100.0))"
-        edges_off += compare(gpu_cap, out_dir, name, mut rr, vert_spv, frag_spv)?
+        edges_off += compare(gpu_cap, out_dir, name, mut rr, [], [])?
     }
     // The CPU blurs a backdrop in two box passes and the GPU in one separable one. Edges are the
     // same sum on both.
@@ -44,7 +31,7 @@ pub fn main(
 
 // How many pixels the two renderers disagree on.
 fn compare(
-    gpu_cap: Foreign[ui_host_linux.host.LinuxGpu],
+    gpu_cap: Foreign[ui_host_linux.host.LinuxVulkan],
     out_dir: Dir,
     name: String,
     mut rr: ui_core.root.RenderRoot[gpu_scene.scene.DiffMsg],
@@ -63,15 +50,34 @@ fn compare(
         bg,
     )
     gpu_scene.scene.write_scene(out_dir, name, rr, bg)
-    let gpu_pixels = ui_host_linux.host.render_offscreen_rgba(
-        gpu_cap,
-        mut rr,
-        width,
-        height,
-        bg,
-        vert_spv,
-        frag_spv,
-    )?
+    let mut gpu = ui_host_linux.host.open_offscreen(gpu_cap, width, height, vert_spv, frag_spv)?
+    if name == "gpu_diff" {
+        let renderer = ui_host_linux.host.renderer(gpu)
+        result.unwrap(std.file.write(out_dir, "gpu_diff_renderer.txt", string.as_bytes(renderer)))
+    }
+    // Reuse each slot for a different scene. The clear has no instances and
+    // must replace the entire frame, even after a layer or a blur.
+    let clear: ui_core.root.RenderRoot[
+        gpu_scene.scene.DiffMsg,
+    ] = ui_core.root.root_new(256.0, 192.0, rr.scale_factor)
+    ui_core.root.redraw(mut rr)
+    ui_host_linux.host.submit(mut gpu, rr, bg)?
+    ui_host_linux.host.submit(mut gpu, clear, ui_core.geom.hex(0x224466))?
+    let _ = ui_host_linux.host.make_room(mut gpu)?
+    let _ = ui_host_linux.host.drawn_ns(mut gpu)
+    if ui_host_linux.host.drawn_ns(mut gpu) != None {
+        return Error(FrameSubmitFailed(-97i32))
+    }
+    ui_host_linux.host.submit(mut gpu, clear, ui_core.geom.hex(0x881144))?
+    let cleared = ui_host_linux.host.read_back(mut gpu)?
+    for i in 0u64 .. int.widen(width * height) {
+        let pixel: u32 = list.word_le(cleared, 4 * i)
+        if pixel != 0xff441188 {
+            return Error(FrameSubmitFailed(-98i32))
+        }
+    }
+    ui_host_linux.host.submit(mut gpu, rr, bg)?
+    let gpu_pixels = ui_host_linux.host.read_back(mut gpu)?
     Ok(gpu_scene.scene.write_report(out_dir, name, cpu_fb, take gpu_pixels))
 }
 

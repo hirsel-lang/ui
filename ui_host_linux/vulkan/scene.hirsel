@@ -1,0 +1,336 @@
+const UNDEFINED: u32 = 0
+
+const COLOR: u32 = 2
+
+const DEPTH: u32 = 3
+
+const SAMPLED: u32 = 5
+
+const TRANSFER_SRC: u32 = 6
+
+const TRANSFER_DST: u32 = 7
+
+// Synchronization2 stage and access masks for each use of a frame image.
+fn access(layout: u32) -> (u64, u64) {
+    if layout == COLOR {
+        (0x400, 0x180)
+    } else if layout == DEPTH {
+        (0x300, 0x600)
+    } else if layout == SAMPLED {
+        (0x80, 0x100000000)
+    } else if layout == TRANSFER_SRC {
+        (0x1000, 0x800)
+    } else if layout == TRANSFER_DST {
+        (0x1000, 0x1000)
+    } else {
+        (1, 0)
+    }
+}
+
+fn transition(
+    os: Service,
+    cmd: u64,
+    image: u64,
+    before: u32,
+    after: u32,
+) -> Result[(), Failure] waits {
+    let mut p = block(160)
+    word(mut p, 0, 1000314003)
+    word(mut p, 48, 1)
+    ptr(mut p, 56, 64)
+    word(mut p, 64, 1000314002)
+    let (src_stage, src_access) = access(before)
+    let (dst_stage, dst_access) = access(after)
+    // Discarding a reused attachment still has to wait for previous reads or depth writes.
+    if before == UNDEFINED && after == DEPTH {
+        wide(mut p, 80, dst_stage)
+        wide(mut p, 88, dst_access)
+    } else {
+        wide(mut p, 80, src_stage)
+        wide(mut p, 88, src_access)
+    }
+    wide(mut p, 96, dst_stage)
+    wide(mut p, 104, dst_access)
+    words(mut p, 112, [before, after, 0xffffffff, 0xffffffff])
+    wide(mut p, 128, image)
+    words(
+        mut p,
+        136,
+        [
+            if after == DEPTH {
+                2
+            } else {
+                1
+            },
+            0,
+            1,
+            0,
+            1,
+        ],
+    )
+    issue(os, VK_CMD_PIPELINE_BARRIER2, [cmd, 0], 2, mut p)
+}
+
+fn begin_render(
+    os: Service,
+    c: Context,
+    f: Frame,
+    color: Target,
+    clear: bool,
+    bg: u32,
+    depth: bool,
+) -> Result[(), Failure] waits {
+    let cmd = f.cmd
+    let mut p = block(216)
+    word(mut p, 0, 1000044000)
+    words(mut p, 28, [c.width, c.height, 1, 0, 1])
+    ptr(mut p, 48, 72)
+    word(mut p, 72, 1000044001)
+    wide(mut p, 88, color.image_view)
+    word(mut p, 96, COLOR)
+    if clear {
+        word(mut p, 116, 1)
+        for i in 0u32 .. 4u32 {
+            let channel: f32 = float.from_int((bg >> (24 - 8 * i)) & 255)
+            word(mut p, 124 + int.widen(i) * 4, float.to_bits32(channel / 255.0))
+        }
+    }
+    if depth {
+        transition(os, cmd, f.depth.image, UNDEFINED, DEPTH)?
+        ptr(mut p, 56, 144)
+        word(mut p, 144, 1000044001)
+        wide(mut p, 160, f.depth.image_view)
+        word(mut p, 168, DEPTH)
+        words(mut p, 188, [1, 1, 0x3f800000])
+    }
+    issue(os, VK_CMD_BEGIN_RENDERING, [cmd, 0], 2, mut p)?
+    let mut viewport = block(24)
+    words(
+        mut viewport,
+        8,
+        [
+            float.to_bits32(float.from_int(c.width)),
+            float.to_bits32(float.from_int(c.height)),
+            0,
+            0x3f800000,
+        ],
+    )
+    issue(os, VK_CMD_SET_VIEWPORT, [cmd, 0, 1, 0], 8, mut viewport)?
+    let mut scissor = block(16)
+    words(mut scissor, 8, [c.width, c.height])
+    issue(os, VK_CMD_SET_SCISSOR, [cmd, 0, 1, 0], 8, mut scissor)
+}
+
+fn bind(os: Service, cmd: u64, layout: u64, set: u64) -> Result[(), Failure] waits {
+    let mut p = block(8)
+    wide(mut p, 0, set)
+    issue(os, VK_CMD_BIND_DESCRIPTOR_SETS, [cmd, 0, layout, 0, 1, 0, 0, 0], 32, mut p)
+}
+
+fn draw(
+    os: Service,
+    c: Context,
+    cmd: u64,
+    mode: u32,
+    mut push: Packet,
+    first: u64,
+    count: u64,
+) -> Result[(), Failure] waits {
+    let post = mode >= POST_COPY
+    let layout = if post {
+        c.post.layout
+    } else {
+        c.uber.layout
+    }
+    let stage: u64 = if post {
+        16
+    } else {
+        17
+    }
+    simple(os, VK_CMD_BIND_PIPELINE, [cmd, 0, c.pipes[int.widen(mode)]])?
+    let size = list.len(push.data)
+    issue(os, VK_CMD_PUSH_CONSTANTS, [cmd, layout, stage, 0, size, 0], 32, mut push)?
+    simple(
+        os,
+        VK_CMD_DRAW,
+        [
+            cmd,
+            if post {
+                3
+            } else {
+                4
+            },
+            count,
+            0,
+            first,
+        ],
+    )
+}
+
+fn viewport_words(c: Context, scale: f32) -> List[u32] {
+    [
+        float.to_bits32(float.from_int(c.width) / scale),
+        float.to_bits32(float.from_int(c.height) / scale),
+        float.to_bits32(scale),
+    ]
+}
+
+fn batch(
+    os: Service,
+    c: Context,
+    f: Frame,
+    scale: f32,
+    first: u64,
+    end: u64,
+    has_opaque: bool,
+    complex: bool,
+) -> Result[(), Failure] waits {
+    if first == end {
+        return Ok(())
+    }
+    bind(os, f.cmd, c.uber.layout, f.set)?
+    let mut push = block(24)
+    words(mut push, 0, viewport_words(c, scale))
+    words(mut push, 12, [float.to_bits32(1.0 / 262144.0), 1, int.narrow(first + end - 1)])
+    if has_opaque {
+        draw(os, c, f.cmd, OPAQUE, mut push, first, end - first)?
+    }
+    word(mut push, 16, 0)
+    draw(
+        os,
+        c,
+        f.cmd,
+        if complex {
+            ALPHA
+        } else {
+            ALPHA_UI
+        },
+        mut push,
+        first,
+        end - first,
+    )
+}
+
+fn copy_region(c: Context) -> Packet {
+    let mut p = block(56)
+    words(mut p, 16, [1, 0, 0, 1])
+    words(mut p, 44, [c.width, c.height, 1])
+    p
+}
+
+fn blur(
+    os: Service,
+    c: Context,
+    f: Frame,
+    current: Target,
+    record: List[u32],
+    scale: f32,
+) -> Result[(), Failure] waits {
+    let a = f.blur[0]
+    let b = f.blur[1]
+    let cmd = f.cmd
+    transition(os, cmd, current.image, COLOR, TRANSFER_SRC)?
+    transition(os, cmd, a.image, UNDEFINED, TRANSFER_DST)?
+    let mut area = block(68)
+    words(mut area, 0, [1, 0, 0, 1])
+    words(mut area, 28, [1, 0, 0, 1])
+    words(mut area, 56, [c.width, c.height, 1])
+    issue(
+        os,
+        VK_CMD_COPY_IMAGE,
+        [cmd, current.image, int.widen(TRANSFER_SRC), a.image, int.widen(TRANSFER_DST), 1, 0],
+        64,
+        mut area,
+    )?
+    transition(os, cmd, a.image, TRANSFER_DST, SAMPLED)?
+    transition(os, cmd, b.image, UNDEFINED, COLOR)?
+    begin_render(os, c, f, b, true, 0, false)?
+    let mut pp = block(64)
+    words(mut pp, 0, list.slice(record, 0, 8))
+    words(mut pp, 32, viewport_words(c, scale))
+    word(mut pp, 44, record[18])
+    bind(os, cmd, c.post.layout, a.set)?
+    draw(os, c, cmd, POST_COPY, mut pp, 0, 1)?
+    simple(os, VK_CMD_END_RENDERING, [cmd])?
+    transition(os, cmd, b.image, COLOR, SAMPLED)?
+    transition(os, cmd, current.image, TRANSFER_SRC, COLOR)?
+    begin_render(os, c, f, current, false, 0, true)?
+    word(mut pp, 48, 1)
+    bind(os, cmd, c.post.layout, b.set)?
+    draw(os, c, cmd, POST_BLEND, mut pp, 0, 1)
+}
+
+fn record_scene(
+    os: Service,
+    c: Context,
+    f: Frame,
+    instances: List[u32],
+    scale: f32,
+    bg: u32,
+) -> Result[(), Failure] waits {
+    let cmd = f.cmd
+    transition(os, cmd, f.colors[0].image, UNDEFINED, COLOR)?
+    begin_render(os, c, f, f.colors[0], true, bg, true)?
+    let mut opacity: List[u32] = []
+    let mut layer = 0u64
+    let mut first = 0u64
+    let mut has_opaque = false
+    let mut complex = false
+    let n = list.len(instances) / ui_core.scene.INSTANCE_WORDS
+    for i in 0u64 .. n {
+        let at = i * ui_core.scene.INSTANCE_WORDS
+        let kind = instances[at + 17]
+        if kind != ui_core.scene.KIND_BACKDROP_BLUR
+            && kind != ui_core.scene.KIND_LAYER
+            && kind != ui_core.scene.KIND_LAYER_END {
+            has_opaque = has_opaque || instances[at + 30] & ui_core.scene.FLAG_OPAQUE != 0
+            complex = complex
+                || (
+                    kind != ui_core.scene.KIND_RECT
+                        && kind != ui_core.scene.KIND_GLYPH
+                        && kind != ui_core.scene.KIND_SEGMENT
+                        && kind != ui_core.scene.KIND_SPACE
+                )
+            continue
+        }
+        batch(os, c, f, scale, first, i, has_opaque, complex)?
+        first = i + 1
+        has_opaque = false
+        complex = false
+        simple(os, VK_CMD_END_RENDERING, [cmd])?
+        if kind == ui_core.scene.KIND_BACKDROP_BLUR {
+            blur(
+                os,
+                c,
+                f,
+                f.colors[layer],
+                list.slice(instances, at, at + ui_core.scene.INSTANCE_WORDS),
+                scale,
+            )?
+        } else if kind == ui_core.scene.KIND_LAYER {
+            list.push(mut opacity, instances[at + 18])
+            layer += 1
+            transition(os, cmd, f.colors[layer].image, UNDEFINED, COLOR)?
+            begin_render(os, c, f, f.colors[layer], true, 0, true)?
+        } else {
+            if layer == 0 {
+                return Error(Invalid)
+            }
+            let source = f.colors[layer]
+            layer -= 1
+            transition(os, cmd, source.image, COLOR, SAMPLED)?
+            transition(os, cmd, f.colors[layer].image, COLOR, COLOR)?
+            begin_render(os, c, f, f.colors[layer], false, 0, true)?
+            let mut pp = block(64)
+            words(mut pp, 32, viewport_words(c, scale))
+            words(mut pp, 44, [option.unwrap(list.pop(mut opacity)), 2])
+            bind(os, cmd, c.post.layout, source.set)?
+            draw(os, c, cmd, POST_BLEND, mut pp, 0, 1)?
+        }
+    }
+    if layer != 0 {
+        return Error(Invalid)
+    }
+    batch(os, c, f, scale, first, n, has_opaque, complex)?
+    simple(os, VK_CMD_END_RENDERING, [cmd])
+}

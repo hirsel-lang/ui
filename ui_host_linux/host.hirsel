@@ -10,6 +10,8 @@ pub opaque type LinuxBusHandle {}
 
 pub opaque type LinuxGpu {}
 
+pub opaque type LinuxVulkan {}
+
 pub opaque type LinuxGpuHandle {}
 
 // Event kind tags matching hosts/PROTOCOL.md
@@ -68,7 +70,11 @@ const SHOWN_WORDS: u64 = 80
 // The longest wait before a frame that did not reach the compositor is drawn again.
 const RETRY_MS: u32 = 16
 
-pub type HostError = WindowOpenFailed | GpuInitFailed | FrameSubmitFailed(i32)
+pub type HostError =
+    WindowOpenFailed
+    | GpuInitFailed
+    | FrameSubmitFailed(i32)
+    | VulkanFailed(vulkan.Failure)
 
 pub opaque resource type LinuxWindow {
     win_cap: Foreign[LinuxWin],
@@ -1151,18 +1157,6 @@ fn packed(c: ui_core.geom.Color) -> u32 {
     out
 }
 
-// Draws without a window, through the same renderer and with the same frames in flight, into an
-// image it keeps from one frame to the next.
-pub opaque resource type Offscreen {
-    cap: Foreign[LinuxGpu],
-    gpu: foreign.Ptr[LinuxGpuHandle],
-    width: u32,
-    height: u32,
-    sent_images: u64,
-} drop(w) {
-    gpu_native.destroy(w.cap, w.gpu)
-}
-
 fn send_images(
     cap: Foreign[LinuxGpu],
     gpu: foreign.Ptr[LinuxGpuHandle],
@@ -1184,101 +1178,74 @@ fn send_images(
     rc
 }
 
-// `width` and `height` are in pixels. The shaders are as for `open_window`.
+// The session owns all Vulkan objects, including both frames in flight.
+pub opaque resource type Offscreen {
+    service: vulkan.Service,
+    gpu: vulkan.Renderer,
+} drop(w) {}
+
+// Sizes are in pixels. Empty shader arguments use the embedded UI shaders.
 pub fn open_offscreen(
-    cap: Foreign[LinuxGpu],
+    cap: Foreign[LinuxVulkan],
     width: u32,
     height: u32,
     vert_spv: Bytes,
     frag_spv: Bytes,
-) -> Result[Offscreen, HostError] {
-    let Some(take gpu) = gpu_native.create(cap, 0u64, 0u64, vert_spv, frag_spv) else {
+) -> Result[Offscreen, HostError] waits {
+    let Some(take service) = vulkan.open(cap) else {
         return Error(GpuInitFailed)
     }
-    let _ = gpu_native.resize(cap, gpu, width, height)
-    match Offscreen(cap: cap, gpu: take gpu, width: width, height: height, sent_images: 0) {
+    let gpu = vulkan.create(service, width, height, vert_spv, frag_spv)
+        ?=> |e| VulkanFailed(clone(e))
+    match Offscreen(service: take service, gpu: take gpu) {
         Ok(take w) => Ok(take w),
-        Error((_, (_, take lost, _, _, _))) => {
-            gpu_native.destroy(cap, take lost)
-            Error(GpuInitFailed)
-        },
+        Error(_) => Error(GpuInitFailed),
     }
 }
 
-// Hands the picture `rr` last drew to the GPU, without waiting for it to be finished.
+// Submit the last scene drawn by rr. Only reusing a busy slot waits for the GPU.
 pub fn submit[Msg](
     mut w: Offscreen,
     rr: ui_core.root.RenderRoot[Msg],
     bg: ui_core.geom.Color,
 ) -> Result[(), HostError] waits {
-    for rc in [
-        gpu_native.upload_outlines(w.cap, w.gpu, rr.fonts.outlines.texels),
-        send_images(w.cap, w.gpu, rr.images, mut w.sent_images),
-    ] {
-        if rc != 0 {
-            return Error(FrameSubmitFailed(rc))
-        }
-    }
-    let rc = gpu_native.submit_frame(
-        w.cap,
-        w.gpu,
+    vulkan.submit(
+        w.service,
+        mut w.gpu,
         rr.scene.words,
-        float.from_int(w.width) / rr.scale_factor,
-        float.from_int(w.height) / rr.scale_factor,
+        rr.fonts.outlines.texels,
+        rr.images,
         rr.scale_factor,
         packed(bg),
     )
-    if rc != 0 {
-        return Error(FrameSubmitFailed(rc))
-    }
+        ?=> |e| VulkanFailed(clone(e))
     Ok(())
 }
 
 // The last frame submitted, as RGBA, once the GPU has finished it.
 pub fn read_back(mut w: Offscreen) -> Result[Bytes, HostError] waits {
-    let len: u64 = int.widen(w.width) * int.widen(w.height) * 4
-    let mut rgba: Bytes = list.with_capacity(len)
-    list.fill(mut rgba, len, 0u8)
-    let rc = gpu_native.read_frame(w.cap, w.gpu, mut rgba)
-    if rc != 0 {
-        return Error(FrameSubmitFailed(rc))
-    }
-    Ok(take rgba)
+    let pixels = vulkan.read_back(w.service, mut w.gpu) ?=> |e| VulkanFailed(clone(e))
+    Ok(take pixels)
 }
 
-// Waits until the GPU is done with a frame `submit` can write over. Without this `submit` waits
-// itself. True when it had to.
+// Retire the next writable slot. True if the GPU was still using it.
 pub fn make_room(mut w: Offscreen) -> Result[bool, HostError] waits {
-    let rc = gpu_native.make_room(w.cap, w.gpu)
-    if rc < 0 {
-        return Error(FrameSubmitFailed(rc))
-    }
-    Ok(rc == 1)
+    let waited = vulkan.make_room(w.service, mut w.gpu) ?=> |e| VulkanFailed(clone(e))
+    Ok(waited)
 }
 
-// Nanoseconds the GPU drew the frame `make_room` waited for. It is told once, and only by a device
-// that keeps time.
+// The retired frame’s GPU duration, once, on devices with timestamps.
 pub fn drawn_ns(mut w: Offscreen) -> Option[u64] {
-    let ns = gpu_native.drawn_ns(w.cap, w.gpu)
-    if ns == 0 {
-        None
-    } else {
-        Some(ns)
-    }
+    vulkan.take_duration(mut w.gpu)
 }
 
-// The device and the driver that draw.
 pub fn renderer(w: Offscreen) -> String {
-    let mut name: Bytes = list.with_capacity(800)
-    list.fill(mut name, 800, 0u8)
-    let len: u64 = int.widen(gpu_native.describe(w.cap, w.gpu, mut name))
-    list.truncate(mut name, len)
-    result.unwrap_or(string.from_utf8(name), "")
+    vulkan.describe(w.gpu)
 }
 
 // One picture drawn by the GPU, for comparing it with the CPU's.
 pub fn render_offscreen_rgba[Msg](
-    gpu_cap: Foreign[LinuxGpu],
+    gpu_cap: Foreign[LinuxVulkan],
     mut rr: ui_core.root.RenderRoot[Msg],
     width: u32,
     height: u32,

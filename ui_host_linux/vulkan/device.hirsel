@@ -1,0 +1,201 @@
+fn instance_info(windowed: bool) -> Packet {
+    let mut p = block(136)
+    word(mut p, 0, 1)
+    ptr(mut p, 24, 64)
+    word(mut p, 108, 0x00403000)
+    if windowed {
+        word(mut p, 48, 2)
+        ptr(mut p, 56, 120)
+        cstring(mut p, 120, "VK_KHR_surface")
+        cstring(mut p, 128, "VK_KHR_wayland_surface")
+    }
+    p
+}
+
+fn device_info(family: u32, windowed: bool) -> Packet {
+    let mut p = block(720)
+    word(mut p, 0, 3)
+    word(mut p, 20, 1)
+    ptr(mut p, 24, 72)
+    word(mut p, 72, 2)
+    words(mut p, 92, [family, 1])
+    ptr(mut p, 104, 112)
+    word(mut p, 112, 0x3f800000)
+    if windowed {
+        word(mut p, 48, 1)
+        ptr(mut p, 56, 120)
+        cstring(mut p, 120, "VK_KHR_swapchain")
+    }
+    ptr(mut p, 8, 400)
+    word(mut p, 400, 53)
+    word(mut p, 452, 1)
+    word(mut p, 464, 1)
+    p
+}
+
+fn pick_device(os: Service, mut c: Context) -> Result[(), Failure] waits {
+    let mut devices = block(8 + 8 * 64)
+    word(mut devices, 0, 64)
+    issue(os, VK_ENUMERATE_PHYSICAL_DEVICES, [c.instance, 0, 8], 6, mut devices)?
+    for i in 0u64 .. arg(devices.data, 0) {
+        let gpu = u64_at(devices.data, 8 + i * 8)
+        let mut props = block(1376)
+        word(mut props, 0, 1000059001)
+        ptr(mut props, 8, 840)
+        word(mut props, 840, 1000196000)
+        issue(os, VK_GET_PHYSICAL_DEVICE_PROPERTIES2, [gpu, 0], 2, mut props)?
+        if u32_at(props.data, 16) < 0x00403000 {
+            continue
+        }
+        let mut count = block(4)
+        issue(os, VK_GET_PHYSICAL_DEVICE_QUEUE_FAMILY_PROPERTIES, [gpu, 0, 0], 2, mut count)?
+        let total = arg(count.data, 0)
+        if total == 0 {
+            continue
+        }
+        if total > 65536 {
+            return Error(Invalid)
+        }
+        let mut families = block(8 + total * 24)
+        word(mut families, 0, int.narrow(total))
+        issue(os, VK_GET_PHYSICAL_DEVICE_QUEUE_FAMILY_PROPERTIES, [gpu, 0, 8], 6, mut families)?
+        for j in 0u64 .. arg(families.data, 0) {
+            if (u32_at(families.data, 8 + j * 24) & 1) == 0 {
+                continue
+            }
+            if c.surface != 0 {
+                let mut support = block(4)
+                issue(
+                    os,
+                    VK_GET_PHYSICAL_DEVICE_SURFACE_SUPPORT_KHR,
+                    [gpu, j, c.surface, 0],
+                    8,
+                    mut support,
+                )?
+                if u32_at(support.data, 0) == 0 {
+                    continue
+                }
+            }
+            let mut info = device_info(int.narrow(j), c.surface != 0)
+            match create_handle(os, VK_CREATE_DEVICE, gpu, mut info) {
+                Error(Native(_, _)) => continue,
+                Error(e) => return Error(e),
+                Ok(dev) => {
+                    c.device = dev
+                    c.physical = gpu
+                    c.family = int.narrow(j)
+                    c.bits = u32_at(families.data, 16 + j * 24)
+                    c.period = float.from_bits32(u32_at(props.data, 736))
+                    c.name = device_name(props.data)
+                    let mut queue = block(8)
+                    issue(os, VK_GET_DEVICE_QUEUE, [dev, j, 0, 0], 8, mut queue)?
+                    c.queue = u64_at(queue.data, 0)
+                    let mut memory = block(520)
+                    issue(os, VK_GET_PHYSICAL_DEVICE_MEMORY_PROPERTIES, [gpu, 0], 2, mut memory)?
+                    c.memory = clone(memory.data)
+                    return Ok(())
+                },
+            }
+        }
+    }
+    Error(Unsupported)
+}
+
+type Context {
+    instance: u64,
+    surface: u64,
+    physical: u64,
+    device: u64,
+    family: u32,
+    queue: u64,
+    memory: Bytes,
+    name: String,
+    bits: u32,
+    period: f32,
+    queries: u64,
+    pool: u64,
+    descriptors: u64,
+    sampler: u64,
+    uber: Layout,
+    post: Layout,
+    pipes: List[u64],
+    width: u32,
+    height: u32,
+    format: u32,
+}
+
+fn property_text(props: Bytes, start: u64) -> String {
+    let mut end = start
+    while end < start + 256 && props[end] != 0 {
+        end += 1
+    }
+    result.unwrap_or(string.from_utf8(clone(list.slice(props, start, end))), "")
+}
+
+fn device_name(props: Bytes) -> String {
+    let device = property_text(props, 36)
+    let driver = property_text(props, 860)
+    let info = property_text(props, 1116)
+    "\(device), \(driver) \(info)"
+}
+
+fn context(
+    os: Service,
+    width: u32,
+    height: u32,
+    vert: Bytes,
+    frag: Bytes,
+) -> Result[Context, Failure] waits {
+    if width == 0 || height == 0 || width > 32768 || height > 32768 {
+        return Error(Invalid)
+    }
+    let mut inst = instance_info(false)
+    issue(os, VK_CREATE_INSTANCE, [0, 0, 112], 5, mut inst)?
+    let mut c = Context(
+        instance: u64_at(inst.data, 112),
+        surface: 0,
+        physical: 0,
+        device: 0,
+        family: 0,
+        queue: 0,
+        memory: [],
+        name: "",
+        bits: 0,
+        period: 0.0,
+        queries: 0,
+        pool: 0,
+        descriptors: 0,
+        sampler: 0,
+        uber: Layout(bindings: 0, layout: 0),
+        post: Layout(bindings: 0, layout: 0),
+        pipes: [],
+        width: width,
+        height: height,
+        format: 37,
+    )
+    pick_device(os, mut c)?
+    let mut pool = block(24)
+    word(mut pool, 0, 39)
+    words(mut pool, 16, [2, c.family])
+    c.pool = create_handle(os, VK_CREATE_COMMAND_POOL, c.device, mut pool)?
+    if c.bits > 0 && c.bits <= 64 && c.period > 0.0 {
+        let mut queries = block(32)
+        word(mut queries, 0, 11)
+        words(mut queries, 20, [2, 128])
+        c.queries = create_handle(os, VK_CREATE_QUERY_POOL, c.device, mut queries)?
+    }
+    c.uber = layout(os, c, false)?
+    c.post = layout(os, c, true)?
+    let mut sets = block(64)
+    word(mut sets, 0, 33)
+    words(mut sets, 20, [14, 3])
+    ptr(mut sets, 32, 40)
+    words(mut sets, 40, [7, 6, 2, 12, 0, 12])
+    c.descriptors = create_handle(os, VK_CREATE_DESCRIPTOR_POOL, c.device, mut sets)?
+    let mut sampler = block(80)
+    word(mut sampler, 0, 31)
+    words(mut sampler, 20, [1, 1, 0, 2, 2, 2])
+    c.sampler = create_handle(os, VK_CREATE_SAMPLER, c.device, mut sampler)?
+    c.pipes = pipelines(os, c, vert, frag)?
+    Ok(take c)
+}

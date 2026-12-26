@@ -1,0 +1,255 @@
+fn shader(os: Service, c: Context, spv: Bytes) -> Result[u64, Failure] waits {
+    let mut p = block(40)
+    word(mut p, 0, 16)
+    wide(mut p, 24, list.len(spv))
+    ptr(mut p, 32, 40)
+    list.append(mut p.data, spv)
+    create_handle(os, VK_CREATE_SHADER_MODULE, c.device, mut p)
+}
+
+fn stage(mut p: Packet, at: u64, flag: u32, handle: u64) {
+    word(mut p, at, 18)
+    word(mut p, at + 20, flag)
+    wide(mut p, at + 24, handle)
+    let offset = list.len(p.data)
+    ptr(mut p, at + 32, offset)
+    list.append(mut p.data, b"main\x00")
+}
+
+fn graphics_info(layout: u64, format: u32, mode: u32) -> Packet {
+    let post = mode >= POST_COPY
+    let mut p = block(792)
+    word(mut p, 0, 28)
+    ptr(mut p, 8, 144)
+    word(mut p, 20, 2)
+    ptr(mut p, 24, 184)
+    wide(mut p, 104, layout)
+    word(mut p, 144, 1000044002)
+    word(mut p, 164, 1)
+    ptr(mut p, 168, 732)
+    word(mut p, 732, format)
+    if mode != POST_COPY {
+        word(mut p, 176, 126)
+    }
+    ptr(mut p, 32, 280)
+    word(mut p, 280, 19)
+    ptr(mut p, 40, 328)
+    word(mut p, 328, 20)
+    word(
+        mut p,
+        348,
+        if post {
+            3
+        } else {
+            4
+        },
+    )
+    ptr(mut p, 56, 360)
+    word(mut p, 360, 22)
+    word(mut p, 380, 1)
+    word(mut p, 392, 1)
+    ptr(mut p, 64, 408)
+    word(mut p, 408, 23)
+    word(mut p, 464, 0x3f800000)
+    ptr(mut p, 72, 472)
+    word(mut p, 472, 24)
+    word(mut p, 492, 1)
+    ptr(mut p, 80, 520)
+    word(mut p, 520, 25)
+    if !post {
+        words(
+            mut p,
+            540,
+            [
+                1,
+                if mode == OPAQUE {
+                    1
+                } else {
+                    0
+                },
+                3,
+            ],
+        )
+    }
+    ptr(mut p, 88, 624)
+    word(mut p, 624, 26)
+    word(mut p, 652, 1)
+    ptr(mut p, 656, 680)
+    words(
+        mut p,
+        680,
+        [
+            if mode == OPAQUE || mode == POST_COPY {
+                0
+            } else {
+                1
+            },
+            1,
+            7,
+            0,
+            1,
+            7,
+            0,
+            15,
+        ],
+    )
+    ptr(mut p, 96, 736)
+    word(mut p, 736, 27)
+    word(mut p, 756, 2)
+    ptr(mut p, 760, 768)
+    words(mut p, 768, [0, 1])
+    p
+}
+
+const ALPHA: u32 = 0
+
+const OPAQUE: u32 = 1
+
+const ALPHA_UI: u32 = 2
+
+const POST_COPY: u32 = 3
+
+const POST_BLEND: u32 = 4
+
+fn pipeline(os: Service, c: Context, vs: u64, fs: u64, mode: u32) -> Result[u64, Failure] waits {
+    let post = mode >= POST_COPY
+    let mut p = graphics_info(
+        if post {
+            c.post.layout
+        } else {
+            c.uber.layout
+        },
+        c.format,
+        mode,
+    )
+    stage(mut p, 184, 1, vs)
+    stage(mut p, 232, 16, fs)
+    let out: u64 = if post {
+        808
+    } else {
+        864
+    }
+    let extra = out + 8 - list.len(p.data)
+    list.fill(mut p.data, extra, 0)
+    if !post {
+        // Both stages use the same VkSpecializationInfo for PASS_MODE, ID 0.
+        ptr(mut p, 224, 808)
+        ptr(mut p, 272, 808)
+        word(mut p, 808, 1)
+        ptr(mut p, 816, 840)
+        wide(mut p, 824, 4)
+        ptr(mut p, 832, 856)
+        wide(mut p, 848, 4)
+        word(mut p, 856, mode)
+    }
+    issue(os, VK_CREATE_GRAPHICS_PIPELINES, [c.device, 0, 1, 0, 0, out], 40, mut p)?
+    Ok(u64_at(p.data, out))
+}
+
+fn pipelines(
+    os: Service,
+    c: Context,
+    vert: Bytes,
+    frag: Bytes,
+) -> Result[List[u64], Failure] waits {
+    let vs = shader(os, c, vert)?
+    let fs = shader(os, c, frag)?
+    let mut pipes: List[u64] = []
+    for mode in [ALPHA, OPAQUE, ALPHA_UI] {
+        list.push(mut pipes, pipeline(os, c, vs, fs, mode)?)
+    }
+    dispose(os, VK_DESTROY_SHADER_MODULE, c.device, vs)
+    dispose(os, VK_DESTROY_SHADER_MODULE, c.device, fs)
+    let post_vs = shader(os, c, bytebuf.as_bytes(POST_VERT))?
+    let post_fs = shader(os, c, bytebuf.as_bytes(POST_FRAG))?
+    for mode in [POST_COPY, POST_BLEND] {
+        list.push(mut pipes, pipeline(os, c, post_vs, post_fs, mode)?)
+    }
+    dispose(os, VK_DESTROY_SHADER_MODULE, c.device, post_vs)
+    dispose(os, VK_DESTROY_SHADER_MODULE, c.device, post_fs)
+    Ok(take pipes)
+}
+
+type Layout {
+    bindings: u64,
+    layout: u64,
+}
+
+fn layout(os: Service, c: Context, post: bool) -> Result[Layout, Failure] waits {
+    let mut p = block(152)
+    word(mut p, 0, 32)
+    ptr(mut p, 8, 32)
+    word(mut p, 20, 3)
+    ptr(mut p, 24, 64)
+    word(mut p, 32, 1000161000)
+    word(mut p, 48, 3)
+    ptr(mut p, 56, 136)
+    if post {
+        words(mut p, 64, [0, 2, 1, 16])
+        words(mut p, 88, [1, 0, 1, 16])
+        word(mut p, 112, 2)
+    } else {
+        for i in 0u64 .. 3u64 {
+            words(mut p, 64 + 24 * i, [int.narrow(i), 7, 1, 17])
+        }
+    }
+    let bindings = create_handle(os, VK_CREATE_DESCRIPTOR_SET_LAYOUT, c.device, mut p)?
+    let mut info = block(72)
+    word(mut info, 0, 30)
+    word(mut info, 20, 1)
+    ptr(mut info, 24, 48)
+    word(mut info, 32, 1)
+    ptr(mut info, 40, 56)
+    wide(mut info, 48, bindings)
+    words(
+        mut info,
+        56,
+        if post {
+            [16, 0, 64]
+        } else {
+            [17, 0, 24]
+        },
+    )
+    let handle = create_handle(os, VK_CREATE_PIPELINE_LAYOUT, c.device, mut info)?
+    Ok(Layout(bindings: bindings, layout: handle))
+}
+
+fn descriptor_set(os: Service, c: Context, bindings: u64) -> Result[u64, Failure] waits {
+    let mut p = block(56)
+    word(mut p, 0, 34)
+    wide(mut p, 16, c.descriptors)
+    word(mut p, 24, 1)
+    ptr(mut p, 32, 40)
+    wide(mut p, 40, bindings)
+    issue(os, VK_ALLOCATE_DESCRIPTOR_SETS, [c.device, 0, 48], 6, mut p)?
+    Ok(u64_at(p.data, 48))
+}
+
+fn descriptor(
+    os: Service,
+    c: Context,
+    set: u64,
+    binding: u32,
+    kind: u32,
+    handle: u64,
+    size: u64,
+) -> Result[(), Failure] waits {
+    let mut p = block(88)
+    word(mut p, 0, 35)
+    wide(mut p, 16, set)
+    words(mut p, 24, [binding, 0, 1, kind])
+    if kind == 7 {
+        ptr(mut p, 48, 64)
+        wide(mut p, 64, handle)
+        wide(mut p, 80, size)
+    } else {
+        ptr(mut p, 40, 64)
+        if kind == 2 {
+            wide(mut p, 72, handle)
+            word(mut p, 80, SAMPLED)
+        } else {
+            wide(mut p, 64, handle)
+        }
+    }
+    issue(os, VK_UPDATE_DESCRIPTOR_SETS, [c.device, 1, 0, 0, 0], 4, mut p)
+}

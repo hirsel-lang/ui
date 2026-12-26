@@ -1,0 +1,290 @@
+fn alloc_command(os: Service, c: Context) -> Result[u64, Failure] waits {
+    let mut p = block(40)
+    word(mut p, 0, 40)
+    wide(mut p, 16, c.pool)
+    word(mut p, 28, 1)
+    issue(os, VK_ALLOCATE_COMMAND_BUFFERS, [c.device, 0, 32], 6, mut p)?
+    Ok(u64_at(p.data, 32))
+}
+
+fn submit_info(cmd: u64, wait: u64, signal: u64) -> Packet {
+    let mut p = block(104)
+    word(mut p, 0, 4)
+    word(mut p, 40, 1)
+    ptr(mut p, 48, 72)
+    wide(mut p, 72, cmd)
+    if wait != 0 {
+        word(mut p, 16, 1)
+        ptr(mut p, 24, 80)
+        ptr(mut p, 32, 88)
+        wide(mut p, 80, wait)
+        word(mut p, 88, 0x10000)
+        word(mut p, 56, 1)
+        ptr(mut p, 64, 96)
+        wide(mut p, 96, signal)
+    }
+    p
+}
+
+type Frame {
+    cmd: u64,
+    fence: u64,
+    set: u64,
+    pending: bool,
+    instances: Buffer,
+    shadow: List[u32],
+    images: Buffer,
+    version: u64,
+    image_len: u64,
+    outlines: Buffer,
+    outline_len: u64,
+    colors: List[Target],
+    depth: Target,
+    blur: List[Target],
+}
+
+pub opaque type Renderer {
+    ctx: Context,
+    slots: List[Frame],
+    serial: u64,
+    duration: u64,
+    readback: Buffer,
+}
+
+fn frame(os: Service, c: Context) -> Result[Frame, Failure] waits {
+    let mut info = block(24)
+    word(mut info, 0, 8)
+    word(mut info, 16, 1)
+    let fence = create_handle(os, VK_CREATE_FENCE, c.device, mut info)?
+    Ok(Frame(
+        cmd: alloc_command(os, c)?,
+        fence: fence,
+        set: descriptor_set(os, c, c.uber.bindings)?,
+        pending: false,
+        instances: empty_buffer(),
+        shadow: [],
+        images: empty_buffer(),
+        version: 0,
+        image_len: 0,
+        outlines: empty_buffer(),
+        outline_len: 0,
+        colors: [target_image(os, c, false, false)?],
+        depth: target_image(os, c, true, false)?,
+        blur: [],
+    ))
+}
+
+pub fn create(
+    os: Service,
+    width: u32,
+    height: u32,
+    vert: Bytes,
+    frag: Bytes,
+) -> Result[Renderer, Failure] waits {
+    let ctx = context(
+        os,
+        width,
+        height,
+        if list.is_empty(vert) {
+            bytebuf.as_bytes(UBER_VERT)
+        } else {
+            vert
+        },
+        if list.is_empty(frag) {
+            bytebuf.as_bytes(UBER_FRAG)
+        } else {
+            frag
+        },
+    )?
+    let slots: List[Frame] = [frame(os, ctx)?, frame(os, ctx)?]
+    Ok(Renderer(ctx: take ctx, slots: take slots, serial: 0, duration: 0, readback: empty_buffer()))
+}
+
+pub fn describe(r: Renderer) -> String {
+    clone(r.ctx.name)
+}
+
+fn elapsed(os: Service, c: Context, slot: u64) -> Result[u64, Failure] waits {
+    if c.queries == 0 {
+        return Ok(0)
+    }
+    let mut q = block(1024)
+    let rc = call(
+        os,
+        VK_GET_QUERY_POOL_RESULTS,
+        [c.device, c.queries, slot * 64, 64, 1024, 0, 16, 5],
+        32,
+        mut q,
+    )?
+    if rc > 1 {
+        return Error(Native(VK_GET_QUERY_POOL_RESULTS, rc))
+    }
+    if u64_at(q.data, 8) == 0 || u64_at(q.data, 24) == 0 {
+        return Ok(0)
+    }
+    let mask = 0xffffffffffffffffu64 >> int.widen(64u32 - c.bits)
+    let diff = int.wrapping_sub(u64_at(q.data, 16), u64_at(q.data, 0)) & mask
+    let ns: f64 = float.from_int(diff) * float.widen(c.period)
+    Ok(result.unwrap_or(float.to_int(float.round(ns)), 0u64))
+}
+
+pub fn take_duration(mut r: Renderer) -> Option[u64] {
+    let ns = r.duration
+    r.duration = 0
+    if ns == 0 {
+        None
+    } else {
+        Some(ns)
+    }
+}
+
+pub fn make_room(os: Service, mut r: Renderer) -> Result[bool, Failure] waits {
+    let i = r.serial % 2
+    if !r.slots[i].pending {
+        return Ok(false)
+    }
+    let mut p = block(8)
+    wide(mut p, 0, r.slots[i].fence)
+    let mut empty = block(0)
+    let rc = call(os, VK_GET_FENCE_STATUS, [r.ctx.device, r.slots[i].fence], 0, mut empty)?
+    if rc == 1 {
+        issue(os, VK_WAIT_FOR_FENCES, [r.ctx.device, 1, 0, 1, 0xffffffffffffffff], 4, mut p)?
+    } else if rc != 0 {
+        return Error(Native(VK_GET_FENCE_STATUS, rc))
+    }
+    r.duration = elapsed(os, r.ctx, i)?
+    r.slots[i].pending = false
+    Ok(rc == 1)
+}
+
+fn prepare_targets(
+    os: Service,
+    c: Context,
+    mut f: Frame,
+    instances: List[u32],
+) -> Result[(), Failure] waits {
+    if list.len(instances) % ui_core.scene.INSTANCE_WORDS != 0 {
+        return Error(Invalid)
+    }
+    let mut depth = 0u64
+    for i in 0u64 .. list.len(instances) / ui_core.scene.INSTANCE_WORDS {
+        let kind = instances[i * ui_core.scene.INSTANCE_WORDS + 17]
+        if kind == ui_core.scene.KIND_LAYER {
+            depth += 1
+            if depth > 4 {
+                return Error(Invalid)
+            }
+            if depth >= list.len(f.colors) {
+                list.push(mut f.colors, target_image(os, c, false, true)?)
+            }
+        } else if kind == ui_core.scene.KIND_LAYER_END {
+            if depth == 0 {
+                return Error(Invalid)
+            }
+            depth -= 1
+        } else if kind == ui_core.scene.KIND_BACKDROP_BLUR {
+            while list.len(f.blur) < 2 {
+                list.push(mut f.blur, target_image(os, c, false, true)?)
+            }
+        }
+    }
+    if depth != 0 {
+        return Error(Invalid)
+    }
+    Ok(())
+}
+
+fn record(
+    os: Service,
+    c: Context,
+    f: Frame,
+    i: u64,
+    instances: List[u32],
+    scale: f32,
+    bg: u32,
+) -> Result[(), Failure] waits {
+    let cmd = f.cmd
+    simple(os, VK_RESET_COMMAND_BUFFER, [cmd, 0])?
+    let mut info = block(32)
+    word(mut info, 0, 42)
+    word(mut info, 16, 1)
+    issue(os, VK_BEGIN_COMMAND_BUFFER, [cmd, 0], 2, mut info)?
+    if c.queries != 0 {
+        simple(os, VK_CMD_RESET_QUERY_POOL, [cmd, c.queries, i * 64, 64])?
+        simple(os, VK_CMD_WRITE_TIMESTAMP2, [cmd, 1, c.queries, i * 64])?
+    }
+    record_scene(os, c, f, instances, scale, bg)?
+    if c.queries != 0 {
+        simple(os, VK_CMD_WRITE_TIMESTAMP2, [cmd, 0x2000, c.queries, i * 64 + 1])?
+    }
+    simple(os, VK_END_COMMAND_BUFFER, [cmd])
+}
+
+pub fn submit(
+    os: Service,
+    mut r: Renderer,
+    instances: List[u32],
+    outlines: List[u32],
+    images: ui_core.image.ImageStore,
+    scale: f32,
+    bg: u32,
+) -> Result[(), Failure] waits {
+    let _ = make_room(os, mut r)?
+    let i = r.serial % 2
+    prepare_targets(os, r.ctx, mut r.slots[i], instances)?
+    send_scene(os, r.ctx, mut r.slots[i], instances, outlines, images)?
+    record(os, r.ctx, r.slots[i], i, instances, scale, bg)?
+    let fence = r.slots[i].fence
+    let mut fences = block(8)
+    wide(mut fences, 0, fence)
+    issue(os, VK_RESET_FENCES, [r.ctx.device, 1, 0], 4, mut fences)?
+    let mut info = submit_info(r.slots[i].cmd, 0, 0)
+    issue(os, VK_QUEUE_SUBMIT, [r.ctx.queue, 1, 0, fence], 4, mut info)?
+    r.slots[i].pending = true
+    r.serial += 1
+    Ok(())
+}
+
+pub fn read_back(os: Service, mut r: Renderer) -> Result[Bytes, Failure] waits {
+    if r.serial == 0 {
+        return Error(Invalid)
+    }
+    simple(os, VK_DEVICE_WAIT_IDLE, [r.ctx.device])?
+    if r.readback.handle == 0 {
+        let size: u64 = int.widen(r.ctx.width) * int.widen(r.ctx.height) * 4
+        r.readback = buffer(os, r.ctx, size, 2)?
+    }
+    let b = r.readback
+    let i = (r.serial - 1) % 2
+    let cmd = r.slots[i].cmd
+    let image = r.slots[i].colors[0].image
+    simple(os, VK_RESET_COMMAND_BUFFER, [cmd, 0])?
+    let mut begin = block(32)
+    word(mut begin, 0, 42)
+    word(mut begin, 16, 1)
+    issue(os, VK_BEGIN_COMMAND_BUFFER, [cmd, 0], 2, mut begin)?
+    transition(os, cmd, image, COLOR, TRANSFER_SRC)?
+    let mut area = copy_region(r.ctx)
+    issue(
+        os,
+        VK_CMD_COPY_IMAGE_TO_BUFFER,
+        [cmd, image, int.widen(TRANSFER_SRC), b.handle, 1, 0],
+        32,
+        mut area,
+    )?
+    transition(os, cmd, image, TRANSFER_SRC, COLOR)?
+    simple(os, VK_END_COMMAND_BUFFER, [cmd])?
+    let mut info = submit_info(cmd, 0, 0)
+    issue(os, VK_QUEUE_SUBMIT, [r.ctx.queue, 1, 0, 0], 4, mut info)?
+    simple(os, VK_DEVICE_WAIT_IDLE, [r.ctx.device])?
+    let mut out: Bytes = list.with_capacity(b.size)
+    let mut at = 0u64
+    while at < b.size {
+        let n = std.order.min(TRANSFER_BYTES, b.size - at)
+        let mut p = block(n)
+        issue(os, MAPPED_READ, [0, b.mapped + at, n], 1, mut p)?
+        list.append(mut out, p.data)
+        at += n
+    }
+    Ok(take out)
+}
