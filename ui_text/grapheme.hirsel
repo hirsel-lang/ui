@@ -181,6 +181,14 @@ fn join_after(join: Join, value: u32) -> Join noalloc {
     JoinNone
 }
 
+fn pair_glues(prev: u32, class: u32) -> bool noalloc {
+    class == ucd.GB_EXTEND
+        || class == ucd.GB_ZWJ
+        || class == ucd.GB_SPACING
+        || prev == ucd.GB_PREPEND
+        || one_syllable(prev, class)
+}
+
 // The end of the cluster that starts at byte `from` of `s`; `from` must itself be a boundary.
 // The length of `s` when `from` is at or past its end.
 pub fn next_boundary(s: String, from: u64) -> u64 noalloc {
@@ -216,11 +224,7 @@ pub fn next_boundary(s: String, from: u64) -> u64 noalloc {
         if class == ucd.GB_CONTROL || class == ucd.GB_CR || class == ucd.GB_LF {
             return at
         }
-        let glue = class == ucd.GB_EXTEND
-            || class == ucd.GB_ZWJ
-            || class == ucd.GB_SPACING
-            || prev == ucd.GB_PREPEND
-            || one_syllable(prev, class)
+        let glue = pair_glues(prev, class)
             || (join == PictographJoiner && class == ucd.GB_PICTOGRAPH)
             || (join == ConsonantLinker && value >> 4 == ucd.CONJUNCT_CONSONANT)
             || (class == ucd.GB_REGIONAL && prev == ucd.GB_REGIONAL && flags % 2 == 1)
@@ -239,21 +243,30 @@ pub fn next_boundary(s: String, from: u64) -> u64 noalloc {
 
 // The start of the cluster that holds the character before byte `at` of `s`; 0 at the start.
 pub fn prev_boundary(s: String, at: u64) -> u64 noalloc {
-    let n = string.byte_len(s)
+    let raw = string.as_bytes(s)
+    let n = list.len(raw)
     let stop = if at < n {
         at
     } else {
         n
     }
-    let mut here: u64 = 0
-    while here < stop {
-        let next = next_boundary(s, here)
-        if next >= stop {
-            return here
-        }
-        here = next
+    if stop == 0 {
+        return 0
     }
-    here
+    let back = stop - 1
+    if raw[back] < 128 {
+        if back == 0 {
+            return 0
+        }
+        if raw[back - 1] < 128 {
+            return if raw[back - 1] == 13 && raw[back] == 10 {
+                back - 1
+            } else {
+                back
+            }
+        }
+    }
+    floor_boundary(s, back)
 }
 
 // Cluster starts strictly before stop, including the cluster containing stop
@@ -269,26 +282,92 @@ pub fn starts_before(s: String, stop: u64) -> List[u64] {
     starts
 }
 
+fn boundary_anchor(s: String, start: u64) -> (u64, bool) noalloc {
+    let raw = string.as_bytes(s)
+    let mut here = start
+    let mut right = ucd.grapheme(decode(raw, here).0)
+    let mut exact = true
+    while here > 0 {
+        if (right & 15) == ucd.GB_REGIONAL {
+            let mut ri = here
+            let mut count = 0u64
+            while ri >= 4
+                && raw[ri - 4] == 0xF0
+                && raw[ri - 3] == 0x9F
+                && raw[ri - 2] == 0x87
+                && raw[ri - 1] >= 0xA6
+                && raw[ri - 1] <= 0xBF {
+                ri -= 4
+                count += 1
+            }
+            if count >= 2 {
+                let anchor = if count % 2 == 0 {
+                    here
+                } else {
+                    here - 4
+                }
+                return (anchor, exact)
+            }
+        }
+        let before = std.string.floor_boundary(s, here - 1)
+        let left = ucd.grapheme(decode(raw, before).0)
+        let prev = left & 15
+        let class = right & 15
+        let strict_control = prev == ucd.GB_CONTROL
+            || prev == ucd.GB_CR
+            || prev == ucd.GB_LF
+            || class == ucd.GB_CONTROL
+            || class == ucd.GB_CR
+            || class == ucd.GB_LF
+        let guaranteed_glue = (!strict_control && pair_glues(prev, class))
+            || (prev == ucd.GB_CR && class == ucd.GB_LF)
+        if !guaranteed_glue {
+            let context_may_join = !strict_control
+                && (
+                    (prev == ucd.GB_ZWJ && class == ucd.GB_PICTOGRAPH)
+                        || (left >> 4 != 0 && right >> 4 == ucd.CONJUNCT_CONSONANT)
+                        || (prev == ucd.GB_REGIONAL && class == ucd.GB_REGIONAL)
+                )
+            if !context_may_join {
+                break
+            }
+            exact = false
+        }
+        right = left
+        here = before
+    }
+    (here, exact)
+}
+
 // The nearest boundary at or before byte `at` of `s`.
 pub fn floor_boundary(s: String, at: u64) -> u64 noalloc {
-    let n = string.byte_len(s)
-    let stop = if at < n {
-        at
-    } else {
-        n
-    }
-    if stop == 0 || stop == n {
-        return stop
-    }
     let raw = string.as_bytes(s)
-    if raw[stop - 1] < 128 && raw[stop] < 128 {
-        return if raw[stop - 1] == 13 && raw[stop] == 10 {
-            stop - 1
+    let n = list.len(raw)
+    if at == 0 {
+        return 0
+    }
+    if at >= n {
+        return n
+    }
+    if raw[at] < 128 && raw[at - 1] < 128 {
+        return if raw[at - 1] == 13 && raw[at] == 10 {
+            at - 1
         } else {
-            stop
+            at
         }
     }
-    let mut here: u64 = 0
+    let stop = if raw[at] < 128 {
+        at
+    } else {
+        std.string.floor_boundary(s, at)
+    }
+    if stop == 0 {
+        return 0
+    }
+    let (mut here, exact) = boundary_anchor(s, stop)
+    if exact {
+        return here
+    }
     while here < stop {
         let next = next_boundary(s, here)
         if next > stop {
