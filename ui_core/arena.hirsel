@@ -50,6 +50,20 @@ pub type TextDraft {
     layout: ui_text.text.TextLayout,
 }
 
+// Lightweight POD measurement cache per text node so lazy text layout doesn't re-measure
+// or thrash the shared layout cache on repaints. `limit >= 1.0e29` means unwrapped.
+pub type TextMetrics {
+    width: f32,
+    height: f32,
+    limit: f32,
+    fonts: u64,
+    valid: bool,
+}
+
+pub fn text_metrics_empty() -> TextMetrics noalloc {
+    TextMetrics(width: 0.0, height: 0.0, limit: 0.0, fonts: 0, valid: false)
+}
+
 pub type FragmentRange {
     pre_start: u32,
     pre_count: u32,
@@ -182,6 +196,7 @@ pub type RetainedTree[Msg] {
     drawn_inputs: Map[u32, drawn.DrawnText],
     // What measuring laid out, for placing to take (`layout.draft_fits`).
     text_drafts: List[Option[TextDraft]],
+    text_metrics: List[TextMetrics],
     clicks: List[Option[Msg]],
     submits: List[Option[Msg]],
     image_ids: List[u32],
@@ -207,10 +222,16 @@ pub type RetainedTree[Msg] {
     // The painted fragments, one after another: every repaint of a node adds one, and leaves
     // the one before it to be compacted.
     fragments: scene.Scene,
+    freed_fragment_words: u64,
     runs: List[Run],
     ports: List[Port],
     // Room for the rows of a selection while its node is painted.
     selected: List[ui_text.text.SelectionRect],
+    // Stack-based scratch buffers reused across recursive layout_node/measure_node calls.
+    layout_kids: List[u32],
+    layout_overlays: List[u32],
+    layout_main: List[f32],
+    layout_cross: List[f32],
     regions: reuse.Regions,
     // How many times a text or rich text node was shaped and broken into lines: what a
     // change of colour, selection or position must not add to.
@@ -284,6 +305,7 @@ pub fn tree_new[Msg]() -> RetainedTree[Msg] {
     let edits: List[Option[ui_edit.edit.TextEdit]] = list.new()
     let text_layouts: List[Option[ui_text.text.TextLayout]] = list.new()
     let text_drafts: List[Option[TextDraft]] = list.new()
+    let text_metrics: List[TextMetrics] = list.new()
     let clicks: List[Option[Msg]] = list.new()
     let submits: List[Option[Msg]] = list.new()
     let image_ids: List[u32] = list.new()
@@ -326,6 +348,7 @@ pub fn tree_new[Msg]() -> RetainedTree[Msg] {
         laid_inputs: map.new(),
         drawn_inputs: map.new(),
         text_drafts: take text_drafts,
+        text_metrics: take text_metrics,
         clicks: take clicks,
         submits: take submits,
         image_ids: take image_ids,
@@ -346,9 +369,14 @@ pub fn tree_new[Msg]() -> RetainedTree[Msg] {
         frag_ranges: take frag_ranges,
         // Nothing is cut away until a fragment is placed in a scene.
         fragments: scene.scene_new(geom.rect(-1.0e6, -1.0e6, 2.0e6, 2.0e6)),
+        freed_fragment_words: 0,
         runs: list.new(),
         ports: list.new(),
         selected: list.new(),
+        layout_kids: list.new(),
+        layout_overlays: list.new(),
+        layout_main: list.new(),
+        layout_cross: list.new(),
         regions: reuse.regions_new(),
         text_shapes: 0,
         layout_pass: 0,
@@ -419,6 +447,7 @@ pub fn alloc_node[Msg](mut t: RetainedTree[Msg], kind: NodeKind, key: u64, paren
         t.edit_sessions[idx] = session.none()
         t.text_layouts[idx] = None
         t.text_drafts[idx] = None
+        t.text_metrics[idx] = text_metrics_empty()
         t.clicks[idx] = None
         t.submits[idx] = None
         t.image_ids[idx] = 0
@@ -493,6 +522,7 @@ pub fn alloc_node[Msg](mut t: RetainedTree[Msg], kind: NodeKind, key: u64, paren
     list.push(mut t.edit_sessions, session.none())
     list.push(mut t.text_layouts, None)
     list.push(mut t.text_drafts, None)
+    list.push(mut t.text_metrics, text_metrics_empty())
     list.push(mut t.clicks, None)
     list.push(mut t.submits, None)
     list.push(mut t.image_ids, 0u32)
@@ -604,10 +634,17 @@ pub fn free_subtree[Msg](mut t: RetainedTree[Msg], id: u32) {
     t.dismisses[idx] = None
     t.submits[idx] = None
     session.park(mut t, id)
+    let fr = t.frag_ranges[idx]
+    if fr.valid {
+        let count: u64 = int.widen(fr.pre_count + fr.content_count + fr.post_count)
+        t.freed_fragment_words += count * scene.INSTANCE_WORDS
+        t.frag_ranges[idx].valid = false
+    }
     t.text_layouts[idx] = None
     let _ = map.remove(mut t.laid_inputs, id)
     let _ = map.remove(mut t.drawn_inputs, id)
     t.text_drafts[idx] = None
+    t.text_metrics[idx] = text_metrics_empty()
     let cleared_spans: List[vnode.RichSpan] = list.new()
     t.rich_spans[idx] = take cleared_spans
     list.push(mut t.free_list, id)
@@ -646,6 +683,9 @@ pub fn bubble_layout[Msg](mut t: RetainedTree[Msg], id: u32) noalloc {
     let mut cur = id
     while cur != NONE_NODE {
         let idx: u64 = int.widen(cur)
+        if cur != id && std.bitset.get(t.needs_layout, idx) {
+            break
+        }
         std.bitset.set(mut t.needs_layout, idx)
         t.measure_caches[idx] = measure_cache_empty()
         cur = t.links[idx].parent
@@ -656,6 +696,9 @@ pub fn bubble_compose[Msg](mut t: RetainedTree[Msg], id: u32) noalloc {
     let mut cur = id
     while cur != NONE_NODE {
         let idx: u64 = int.widen(cur)
+        if std.bitset.get(t.needs_compose, idx) {
+            break
+        }
         std.bitset.set(mut t.needs_compose, idx)
         cur = t.links[idx].parent
     }
@@ -665,6 +708,9 @@ pub fn bubble_paint[Msg](mut t: RetainedTree[Msg], id: u32) noalloc {
     let mut cur = id
     while cur != NONE_NODE {
         let idx: u64 = int.widen(cur)
+        if std.bitset.get(t.needs_paint, idx) {
+            break
+        }
         std.bitset.set(mut t.needs_paint, idx)
         cur = t.links[idx].parent
     }
@@ -859,6 +905,7 @@ pub fn mark_rescaled[Msg](mut t: RetainedTree[Msg]) noalloc {
         if t.links[idx].alive {
             std.bitset.set(mut t.needs_layout, idx)
             std.bitset.set(mut t.needs_compose, idx)
+            t.measure_caches[idx] = measure_cache_empty()
         }
     }
 }
@@ -941,6 +988,35 @@ fn set_looks[Msg](
     look_changed(mut t, id, was)
 }
 
+// Same as `set_looks`, reading `rs.visual` in place without copying when unchanged.
+fn set_looks_rs[Msg](
+    mut t: RetainedTree[Msg],
+    id: u32,
+    rs: Box[style.ResolvedStyle],
+    take hover: Option[Box[style.VisualStyle]],
+    take pressed: Option[Box[style.VisualStyle]],
+    take focus: Option[Box[style.VisualStyle]],
+) noalloc {
+    let idx: u64 = int.widen(id)
+    if option.is_some(hover) != option.is_some(t.hover_visuals[idx]) {
+        mark_dirty_compose_only(mut t, id)
+    }
+    let state = t.flags[idx]
+    let resting = !state.active && !state.focused && !state.hovered
+    if resting && visual_style_eq_rs(t.visuals, idx, rs) {
+        t.hover_visuals[idx] = take hover
+        t.pressed_visuals[idx] = take pressed
+        t.focus_visuals[idx] = take focus
+        return
+    }
+    let was = effective_visual(t, idx)
+    t.visuals[idx] = rs.visual
+    t.hover_visuals[idx] = take hover
+    t.pressed_visuals[idx] = take pressed
+    t.focus_visuals[idx] = take focus
+    look_changed(mut t, id, was)
+}
+
 pub fn mark_dirty_a11y[Msg](mut t: RetainedTree[Msg], id: u32) noalloc {
     let idx: u64 = int.widen(id)
     std.bitset.set(mut t.dirty_a11y, idx)
@@ -970,46 +1046,163 @@ pub fn append_child[Msg](mut t: RetainedTree[Msg], parent: u32, child: u32) noal
 }
 
 fn compact_style_eq(a: style.CompactStyle, b: style.CompactStyle) -> bool noalloc {
-    a.dir == b.dir
-        && a.align == b.align
-        && a.justify == b.justify
-        && a.overflow_x == b.overflow_x
-        && a.overflow_y == b.overflow_y
-        && size_spec_eq(a.width, b.width)
-        && size_spec_eq(a.height, b.height)
-        && float.to_bits32(a.min_w) == float.to_bits32(b.min_w)
-        && float.to_bits32(a.min_h) == float.to_bits32(b.min_h)
-        && float.to_bits32(a.max_w) == float.to_bits32(b.max_w)
-        && float.to_bits32(a.max_h) == float.to_bits32(b.max_h)
-        && float.to_bits32(a.pad.top) == float.to_bits32(b.pad.top)
-        && float.to_bits32(a.pad.right) == float.to_bits32(b.pad.right)
-        && float.to_bits32(a.pad.bottom) == float.to_bits32(b.pad.bottom)
-        && float.to_bits32(a.pad.left) == float.to_bits32(b.pad.left)
-        && float.to_bits32(a.gap) == float.to_bits32(b.gap)
-        && float.to_bits32(a.flex_shrink) == float.to_bits32(b.flex_shrink)
-        && a.flex_wrap == b.flex_wrap
-        && a.grid_cols == b.grid_cols
-        && a.hit_behavior == b.hit_behavior
-        && float.to_bits32(a.hit_slop.x) == float.to_bits32(b.hit_slop.x)
-        && float.to_bits32(a.hit_slop.y) == float.to_bits32(b.hit_slop.y)
-        && a.cursor == b.cursor
-        && a.draggable == b.draggable
-        && a.release_inside == b.release_inside
-        && a.input_scope == b.input_scope
-        && a.takes_wheel == b.takes_wheel
-        && float.to_bits32(a.offset_x) == float.to_bits32(b.offset_x)
-        && float.to_bits32(a.offset_y) == float.to_bits32(b.offset_y)
-        && a.sticky == b.sticky
-        && float.to_bits32(a.sticky_top) == float.to_bits32(b.sticky_top)
-        && a.thumb_of == b.thumb_of
-        && a.thumb_x == b.thumb_x
-        && float.to_bits32(a.span_before) == float.to_bits32(b.span_before)
-        && float.to_bits32(a.span_after) == float.to_bits32(b.span_after)
-        && a.raised == b.raised
-        && a.window_drag == b.window_drag
-        && a.multiline == b.multiline
-        && a.enter_submits == b.enter_submits
-        && a.compositor_layer == b.compositor_layer
+    let m = a.touched | b.touched
+    if m == 0 {
+        return true
+    }
+    if (m & style.LAY_DIR_ALIGN) != 0 {
+        if a.dir != b.dir || a.align != b.align || a.justify != b.justify {
+            return false
+        }
+    }
+    if (m & style.LAY_SIZE) != 0 {
+        if !size_spec_eq(a.width, b.width) || !size_spec_eq(a.height, b.height) {
+            return false
+        }
+    }
+    if (m & style.LAY_SPACE) != 0 {
+        if float.to_bits32(a.pad.top) != float.to_bits32(b.pad.top)
+            || float.to_bits32(a.pad.right) != float.to_bits32(b.pad.right)
+            || float.to_bits32(a.pad.bottom) != float.to_bits32(b.pad.bottom)
+            || float.to_bits32(a.pad.left) != float.to_bits32(b.pad.left)
+            || float.to_bits32(a.gap) != float.to_bits32(b.gap) {
+            return false
+        }
+    }
+    if (m & style.LAY_OVERFLOW) != 0 {
+        if a.overflow_x != b.overflow_x || a.overflow_y != b.overflow_y {
+            return false
+        }
+    }
+    if (m & style.LAY_BOUNDS) != 0 {
+        if float.to_bits32(a.min_w) != float.to_bits32(b.min_w)
+            || float.to_bits32(a.min_h) != float.to_bits32(b.min_h)
+            || float.to_bits32(a.max_w) != float.to_bits32(b.max_w)
+            || float.to_bits32(a.max_h) != float.to_bits32(b.max_h) {
+            return false
+        }
+    }
+    if (m & style.LAY_FLEX) != 0 {
+        if float.to_bits32(a.flex_shrink) != float.to_bits32(b.flex_shrink)
+            || a.flex_wrap != b.flex_wrap
+            || a.grid_cols != b.grid_cols {
+            return false
+        }
+    }
+    if (m & style.LAY_INPUT) != 0 {
+        if a.hit_behavior != b.hit_behavior
+            || float.to_bits32(a.hit_slop.x) != float.to_bits32(b.hit_slop.x)
+            || float.to_bits32(a.hit_slop.y) != float.to_bits32(b.hit_slop.y)
+            || a.cursor != b.cursor
+            || a.draggable != b.draggable
+            || a.release_inside != b.release_inside
+            || a.input_scope != b.input_scope
+            || a.takes_wheel != b.takes_wheel
+            || a.window_drag != b.window_drag {
+            return false
+        }
+    }
+    if (m & style.LAY_LAYER) != 0 {
+        if float.to_bits32(a.offset_x) != float.to_bits32(b.offset_x)
+            || float.to_bits32(a.offset_y) != float.to_bits32(b.offset_y)
+            || a.sticky != b.sticky
+            || float.to_bits32(a.sticky_top) != float.to_bits32(b.sticky_top)
+            || a.thumb_of != b.thumb_of
+            || a.thumb_x != b.thumb_x
+            || float.to_bits32(a.span_before) != float.to_bits32(b.span_before)
+            || float.to_bits32(a.span_after) != float.to_bits32(b.span_after)
+            || a.raised != b.raised
+            || a.multiline != b.multiline
+            || a.enter_submits != b.enter_submits
+            || a.compositor_layer != b.compositor_layer {
+            return false
+        }
+    }
+    true
+}
+
+fn compact_style_eq_rs(
+    styles: List[style.CompactStyle],
+    idx: u64,
+    rs: Box[style.ResolvedStyle],
+) -> bool noalloc {
+    let m = styles[idx].touched | rs.layout.touched
+    if m == 0 {
+        return true
+    }
+    if (m & style.LAY_DIR_ALIGN) != 0 {
+        if styles[idx].dir != rs.layout.dir
+            || styles[idx].align != rs.layout.align
+            || styles[idx].justify != rs.layout.justify {
+            return false
+        }
+    }
+    if (m & style.LAY_SIZE) != 0 {
+        if !size_spec_eq(styles[idx].width, rs.layout.width)
+            || !size_spec_eq(styles[idx].height, rs.layout.height) {
+            return false
+        }
+    }
+    if (m & style.LAY_SPACE) != 0 {
+        if float.to_bits32(styles[idx].pad.top) != float.to_bits32(rs.layout.pad.top)
+            || float.to_bits32(styles[idx].pad.right) != float.to_bits32(rs.layout.pad.right)
+            || float.to_bits32(styles[idx].pad.bottom) != float.to_bits32(rs.layout.pad.bottom)
+            || float.to_bits32(styles[idx].pad.left) != float.to_bits32(rs.layout.pad.left)
+            || float.to_bits32(styles[idx].gap) != float.to_bits32(rs.layout.gap) {
+            return false
+        }
+    }
+    if (m & style.LAY_OVERFLOW) != 0 {
+        if styles[idx].overflow_x != rs.layout.overflow_x
+            || styles[idx].overflow_y != rs.layout.overflow_y {
+            return false
+        }
+    }
+    if (m & style.LAY_BOUNDS) != 0 {
+        if float.to_bits32(styles[idx].min_w) != float.to_bits32(rs.layout.min_w)
+            || float.to_bits32(styles[idx].min_h) != float.to_bits32(rs.layout.min_h)
+            || float.to_bits32(styles[idx].max_w) != float.to_bits32(rs.layout.max_w)
+            || float.to_bits32(styles[idx].max_h) != float.to_bits32(rs.layout.max_h) {
+            return false
+        }
+    }
+    if (m & style.LAY_FLEX) != 0 {
+        if float.to_bits32(styles[idx].flex_shrink) != float.to_bits32(rs.layout.flex_shrink)
+            || styles[idx].flex_wrap != rs.layout.flex_wrap
+            || styles[idx].grid_cols != rs.layout.grid_cols {
+            return false
+        }
+    }
+    if (m & style.LAY_INPUT) != 0 {
+        if styles[idx].hit_behavior != rs.layout.hit_behavior
+            || float.to_bits32(styles[idx].hit_slop.x) != float.to_bits32(rs.layout.hit_slop.x)
+            || float.to_bits32(styles[idx].hit_slop.y) != float.to_bits32(rs.layout.hit_slop.y)
+            || styles[idx].cursor != rs.layout.cursor
+            || styles[idx].draggable != rs.layout.draggable
+            || styles[idx].release_inside != rs.layout.release_inside
+            || styles[idx].input_scope != rs.layout.input_scope
+            || styles[idx].takes_wheel != rs.layout.takes_wheel
+            || styles[idx].window_drag != rs.layout.window_drag {
+            return false
+        }
+    }
+    if (m & style.LAY_LAYER) != 0 {
+        if float.to_bits32(styles[idx].offset_x) != float.to_bits32(rs.layout.offset_x)
+            || float.to_bits32(styles[idx].offset_y) != float.to_bits32(rs.layout.offset_y)
+            || styles[idx].sticky != rs.layout.sticky
+            || float.to_bits32(styles[idx].sticky_top) != float.to_bits32(rs.layout.sticky_top)
+            || styles[idx].thumb_of != rs.layout.thumb_of
+            || styles[idx].thumb_x != rs.layout.thumb_x
+            || float.to_bits32(styles[idx].span_before) != float.to_bits32(rs.layout.span_before)
+            || float.to_bits32(styles[idx].span_after) != float.to_bits32(rs.layout.span_after)
+            || styles[idx].raised != rs.layout.raised
+            || styles[idx].multiline != rs.layout.multiline
+            || styles[idx].enter_submits != rs.layout.enter_submits
+            || styles[idx].compositor_layer != rs.layout.compositor_layer {
+            return false
+        }
+    }
+    true
 }
 
 fn size_spec_eq(a: style.SizeSpec, b: style.SizeSpec) -> bool noalloc {
@@ -1030,56 +1223,214 @@ pub fn color_eq(a: geom.Color, b: geom.Color) -> bool noalloc {
 }
 
 fn visual_style_eq(a: style.VisualStyle, b: style.VisualStyle) -> bool noalloc {
-    let grad_eq = match (a.bg_bottom, b.bg_bottom) {
-        (None, None) => true,
-        (Some(x), Some(y)) => color_eq(x, y),
-        _ => false,
+    let m = a.touched | b.touched
+    if m == 0 {
+        return true
     }
-    color_eq(a.bg, b.bg)
-        && grad_eq
-        && float.to_bits32(a.scroll_fade) == float.to_bits32(b.scroll_fade)
-        && color_eq(a.scroll_surface, b.scroll_surface)
-        && float.to_bits32(a.scroll_margin) == float.to_bits32(b.scroll_margin)
-        && color_eq(a.border_color, b.border_color)
-        && float.to_bits32(a.border_width) == float.to_bits32(b.border_width)
-        && float.to_bits32(a.border_dash) == float.to_bits32(b.border_dash)
-        && float.to_bits32(a.border_gap) == float.to_bits32(b.border_gap)
-        && float.to_bits32(a.stroke_y0) == float.to_bits32(b.stroke_y0)
-        && float.to_bits32(a.stroke_y1) == float.to_bits32(b.stroke_y1)
-        && float.to_bits32(a.stroke_width) == float.to_bits32(b.stroke_width)
-        && color_eq(a.stroke_color, b.stroke_color)
-        && float.to_bits32(a.arc_from) == float.to_bits32(b.arc_from)
-        && float.to_bits32(a.arc_sweep) == float.to_bits32(b.arc_sweep)
-        && float.to_bits32(a.arc_width) == float.to_bits32(b.arc_width)
-        && color_eq(a.arc_color, b.arc_color)
-        && float.to_bits32(a.radii.tl) == float.to_bits32(b.radii.tl)
-        && float.to_bits32(a.radii.tr) == float.to_bits32(b.radii.tr)
-        && float.to_bits32(a.radii.br) == float.to_bits32(b.radii.br)
-        && float.to_bits32(a.radii.bl) == float.to_bits32(b.radii.bl)
-        && a.squircle == b.squircle
-        && color_eq(a.shadow_color, b.shadow_color)
-        && float.to_bits32(a.shadow_blur) == float.to_bits32(b.shadow_blur)
-        && float.to_bits32(a.shadow_offset_x) == float.to_bits32(b.shadow_offset_x)
-        && float.to_bits32(a.shadow_offset_y) == float.to_bits32(b.shadow_offset_y)
-        && a.shadow_inset == b.shadow_inset
-        && float.to_bits32(a.opacity) == float.to_bits32(b.opacity)
-        && float.to_bits32(a.backdrop_blur) == float.to_bits32(b.backdrop_blur)
-        && color_eq(a.text_color, b.text_color)
-        && float.to_bits32(a.font_size) == float.to_bits32(b.font_size)
-        && a.font_id == b.font_id
-        && float.to_bits32(a.line_height) == float.to_bits32(b.line_height)
-        && a.no_wrap == b.no_wrap
-        && a.ellipsis == b.ellipsis
-        && a.caret == b.caret
-        && a.caret_at == b.caret_at
-        && a.caret_affinity == b.caret_affinity
-        && color_eq(a.caret_color, b.caret_color)
-        && a.sel_lo == b.sel_lo
-        && a.sel_hi == b.sel_hi
-        && color_eq(a.sel_color, b.sel_color)
-        && a.focus_ring_inset == b.focus_ring_inset
-        && float.to_bits32(a.focus_ring_gap) == float.to_bits32(b.focus_ring_gap)
-        && color_eq(a.scrim, b.scrim)
+    if (m & style.VIS_BG) != 0 {
+        let grad_eq = match (a.bg_bottom, b.bg_bottom) {
+            (None, None) => true,
+            (Some(x), Some(y)) => color_eq(x, y),
+            _ => false,
+        }
+        if !color_eq(a.bg, b.bg) || !grad_eq {
+            return false
+        }
+    }
+    if (m & style.VIS_TEXT) != 0 {
+        if !color_eq(a.text_color, b.text_color)
+            || float.to_bits32(a.font_size) != float.to_bits32(b.font_size)
+            || a.font_id != b.font_id
+            || float.to_bits32(a.line_height) != float.to_bits32(b.line_height)
+            || a.no_wrap != b.no_wrap
+            || a.ellipsis != b.ellipsis {
+            return false
+        }
+    }
+    if (m & style.VIS_RADII) != 0 {
+        if float.to_bits32(a.radii.tl) != float.to_bits32(b.radii.tl)
+            || float.to_bits32(a.radii.tr) != float.to_bits32(b.radii.tr)
+            || float.to_bits32(a.radii.br) != float.to_bits32(b.radii.br)
+            || float.to_bits32(a.radii.bl) != float.to_bits32(b.radii.bl)
+            || a.squircle != b.squircle {
+            return false
+        }
+    }
+    if (m & style.VIS_BORDER) != 0 {
+        if !color_eq(a.border_color, b.border_color)
+            || float.to_bits32(a.border_width) != float.to_bits32(b.border_width)
+            || float.to_bits32(a.border_dash) != float.to_bits32(b.border_dash)
+            || float.to_bits32(a.border_gap) != float.to_bits32(b.border_gap) {
+            return false
+        }
+    }
+    if (m & style.VIS_STROKE) != 0 {
+        if float.to_bits32(a.stroke_y0) != float.to_bits32(b.stroke_y0)
+            || float.to_bits32(a.stroke_y1) != float.to_bits32(b.stroke_y1)
+            || float.to_bits32(a.stroke_width) != float.to_bits32(b.stroke_width)
+            || !color_eq(a.stroke_color, b.stroke_color) {
+            return false
+        }
+    }
+    if (m & style.VIS_ARC) != 0 {
+        if float.to_bits32(a.arc_from) != float.to_bits32(b.arc_from)
+            || float.to_bits32(a.arc_sweep) != float.to_bits32(b.arc_sweep)
+            || float.to_bits32(a.arc_width) != float.to_bits32(b.arc_width)
+            || !color_eq(a.arc_color, b.arc_color) {
+            return false
+        }
+    }
+    if (m & style.VIS_SHADOW) != 0 {
+        if !color_eq(a.shadow_color, b.shadow_color)
+            || float.to_bits32(a.shadow_blur) != float.to_bits32(b.shadow_blur)
+            || float.to_bits32(a.shadow_offset_x) != float.to_bits32(b.shadow_offset_x)
+            || float.to_bits32(a.shadow_offset_y) != float.to_bits32(b.shadow_offset_y)
+            || a.shadow_inset != b.shadow_inset {
+            return false
+        }
+    }
+    if (m & style.VIS_EFFECT) != 0 {
+        if float.to_bits32(a.opacity) != float.to_bits32(b.opacity)
+            || float.to_bits32(a.backdrop_blur) != float.to_bits32(b.backdrop_blur) {
+            return false
+        }
+    }
+    if (m & style.VIS_SCROLL) != 0 {
+        if float.to_bits32(a.scroll_fade) != float.to_bits32(b.scroll_fade)
+            || !color_eq(a.scroll_surface, b.scroll_surface)
+            || float.to_bits32(a.scroll_margin) != float.to_bits32(b.scroll_margin) {
+            return false
+        }
+    }
+    if (m & style.VIS_EDIT) != 0 {
+        if a.caret != b.caret
+            || a.caret_at != b.caret_at
+            || a.caret_affinity != b.caret_affinity
+            || !color_eq(a.caret_color, b.caret_color)
+            || a.sel_lo != b.sel_lo
+            || a.sel_hi != b.sel_hi
+            || !color_eq(a.sel_color, b.sel_color) {
+            return false
+        }
+    }
+    if (m & style.VIS_CHROME) != 0 {
+        if a.focus_ring_inset != b.focus_ring_inset
+            || float.to_bits32(a.focus_ring_gap) != float.to_bits32(b.focus_ring_gap)
+            || !color_eq(a.scrim, b.scrim) {
+            return false
+        }
+    }
+    true
+}
+
+fn visual_style_eq_rs(
+    visuals: List[style.VisualStyle],
+    idx: u64,
+    rs: Box[style.ResolvedStyle],
+) -> bool noalloc {
+    let m = visuals[idx].touched | rs.visual.touched
+    if m == 0 {
+        return true
+    }
+    if (m & style.VIS_BG) != 0 {
+        let grad_eq = match (visuals[idx].bg_bottom, rs.visual.bg_bottom) {
+            (None, None) => true,
+            (Some(x), Some(y)) => color_eq(x, y),
+            _ => false,
+        }
+        if !color_eq(visuals[idx].bg, rs.visual.bg) || !grad_eq {
+            return false
+        }
+    }
+    if (m & style.VIS_TEXT) != 0 {
+        if !color_eq(visuals[idx].text_color, rs.visual.text_color)
+            || float.to_bits32(visuals[idx].font_size) != float.to_bits32(rs.visual.font_size)
+            || visuals[idx].font_id != rs.visual.font_id
+            || float.to_bits32(visuals[idx].line_height) != float.to_bits32(rs.visual.line_height)
+            || visuals[idx].no_wrap != rs.visual.no_wrap
+            || visuals[idx].ellipsis != rs.visual.ellipsis {
+            return false
+        }
+    }
+    if (m & style.VIS_RADII) != 0 {
+        if float.to_bits32(visuals[idx].radii.tl) != float.to_bits32(rs.visual.radii.tl)
+            || float.to_bits32(visuals[idx].radii.tr) != float.to_bits32(rs.visual.radii.tr)
+            || float.to_bits32(visuals[idx].radii.br) != float.to_bits32(rs.visual.radii.br)
+            || float.to_bits32(visuals[idx].radii.bl) != float.to_bits32(rs.visual.radii.bl)
+            || visuals[idx].squircle != rs.visual.squircle {
+            return false
+        }
+    }
+    if (m & style.VIS_BORDER) != 0 {
+        if !color_eq(visuals[idx].border_color, rs.visual.border_color)
+            || float.to_bits32(visuals[idx].border_width) != float.to_bits32(rs.visual.border_width)
+            || float.to_bits32(visuals[idx].border_dash) != float.to_bits32(rs.visual.border_dash)
+            || float.to_bits32(visuals[idx].border_gap) != float.to_bits32(rs.visual.border_gap) {
+            return false
+        }
+    }
+    if (m & style.VIS_STROKE) != 0 {
+        if float.to_bits32(visuals[idx].stroke_y0) != float.to_bits32(rs.visual.stroke_y0)
+            || float.to_bits32(visuals[idx].stroke_y1) != float.to_bits32(rs.visual.stroke_y1)
+            || float.to_bits32(visuals[idx].stroke_width) != float.to_bits32(rs.visual.stroke_width)
+            || !color_eq(visuals[idx].stroke_color, rs.visual.stroke_color) {
+            return false
+        }
+    }
+    if (m & style.VIS_ARC) != 0 {
+        if float.to_bits32(visuals[idx].arc_from) != float.to_bits32(rs.visual.arc_from)
+            || float.to_bits32(visuals[idx].arc_sweep) != float.to_bits32(rs.visual.arc_sweep)
+            || float.to_bits32(visuals[idx].arc_width) != float.to_bits32(rs.visual.arc_width)
+            || !color_eq(visuals[idx].arc_color, rs.visual.arc_color) {
+            return false
+        }
+    }
+    if (m & style.VIS_SHADOW) != 0 {
+        if !color_eq(visuals[idx].shadow_color, rs.visual.shadow_color)
+            || float.to_bits32(visuals[idx].shadow_blur) != float.to_bits32(rs.visual.shadow_blur)
+            || float.to_bits32(visuals[idx].shadow_offset_x)
+                != float.to_bits32(rs.visual.shadow_offset_x)
+            || float.to_bits32(visuals[idx].shadow_offset_y)
+                != float.to_bits32(rs.visual.shadow_offset_y)
+            || visuals[idx].shadow_inset != rs.visual.shadow_inset {
+            return false
+        }
+    }
+    if (m & style.VIS_EFFECT) != 0 {
+        if float.to_bits32(visuals[idx].opacity) != float.to_bits32(rs.visual.opacity)
+            || float.to_bits32(visuals[idx].backdrop_blur)
+                != float.to_bits32(rs.visual.backdrop_blur) {
+            return false
+        }
+    }
+    if (m & style.VIS_SCROLL) != 0 {
+        if float.to_bits32(visuals[idx].scroll_fade) != float.to_bits32(rs.visual.scroll_fade)
+            || !color_eq(visuals[idx].scroll_surface, rs.visual.scroll_surface)
+            || float.to_bits32(visuals[idx].scroll_margin)
+                != float.to_bits32(rs.visual.scroll_margin) {
+            return false
+        }
+    }
+    if (m & style.VIS_EDIT) != 0 {
+        if visuals[idx].caret != rs.visual.caret
+            || visuals[idx].caret_at != rs.visual.caret_at
+            || visuals[idx].caret_affinity != rs.visual.caret_affinity
+            || !color_eq(visuals[idx].caret_color, rs.visual.caret_color)
+            || visuals[idx].sel_lo != rs.visual.sel_lo
+            || visuals[idx].sel_hi != rs.visual.sel_hi
+            || !color_eq(visuals[idx].sel_color, rs.visual.sel_color) {
+            return false
+        }
+    }
+    if (m & style.VIS_CHROME) != 0 {
+        if visuals[idx].focus_ring_inset != rs.visual.focus_ring_inset
+            || float.to_bits32(visuals[idx].focus_ring_gap)
+                != float.to_bits32(rs.visual.focus_ring_gap)
+            || !color_eq(visuals[idx].scrim, rs.visual.scrim) {
+            return false
+        }
+    }
+    true
 }
 
 fn rich_spans_layout_eq(a: List[vnode.RichSpan], b: List[vnode.RichSpan]) -> bool noalloc {
@@ -1118,6 +1469,8 @@ fn rich_spans_visual_eq(a: List[vnode.RichSpan], b: List[vnode.RichSpan]) -> boo
 fn view_kind[Msg](v: vnode.Element[Msg]) -> NodeKind noalloc {
     match v {
         Empty => KindEmpty,
+        SimpleBoxNode(..) => KindBox,
+        SimpleTextNode(..) => KindText,
         BoxNode(..) => KindBox,
         TextNode(..) => KindText,
         RichTextNode(..) => KindRichText,
@@ -1136,6 +1489,8 @@ fn view_kind[Msg](v: vnode.Element[Msg]) -> NodeKind noalloc {
 fn view_key[Msg](v: vnode.Element[Msg]) -> u64 noalloc {
     match v {
         Empty => 0,
+        SimpleBoxNode(key, ..) => key,
+        SimpleTextNode(key, ..) => key,
         BoxNode(key, ..) => key,
         TextNode(key, ..) => key,
         RichTextNode(key, ..) => key,
@@ -1196,6 +1551,14 @@ fn set_sem[Msg](
     take value: String,
 ) {
     let idx: u64 = int.widen(id)
+    if !t.sems[idx].has_sem
+        && !sem.has_sem
+        && string.byte_len(t.labels[idx]) == 0
+        && string.byte_len(label) == 0
+        && string.byte_len(t.values[idx]) == 0
+        && string.byte_len(value) == 0 {
+        return
+    }
     let mut changed = false
     if !style.sem_eq(t.sems[idx], sem) {
         t.sems[idx] = sem
@@ -1212,6 +1575,48 @@ fn set_sem[Msg](
     if changed {
         std.bitset.set(mut t.dirty_a11y, idx)
     }
+}
+
+fn clear_sem[Msg](mut t: RetainedTree[Msg], id: u32) {
+    let idx: u64 = int.widen(id)
+    if t.sems[idx].has_sem
+        || string.byte_len(t.labels[idx]) != 0
+        || string.byte_len(t.values[idx]) != 0 {
+        t.sems[idx] = style.sem_default()
+        t.labels[idx] = string.new()
+        t.values[idx] = string.new()
+        std.bitset.set(mut t.dirty_a11y, idx)
+    }
+}
+
+fn set_sem_rs[Msg](
+    mut t: RetainedTree[Msg],
+    id: u32,
+    rs: Box[style.ResolvedStyle],
+    take label: String,
+    take value: String,
+) {
+    let idx: u64 = int.widen(id)
+    if !t.sems[idx].has_sem
+        && !rs.sem.has_sem
+        && string.byte_len(t.labels[idx]) == 0
+        && string.byte_len(label) == 0
+        && string.byte_len(t.values[idx]) == 0
+        && string.byte_len(value) == 0 {
+        return
+    }
+    set_sem(mut t, id, rs.sem, take label, take value)
+}
+
+fn set_sem_rs_empty[Msg](mut t: RetainedTree[Msg], id: u32, rs: Box[style.ResolvedStyle]) {
+    let idx: u64 = int.widen(id)
+    if !t.sems[idx].has_sem
+        && !rs.sem.has_sem
+        && string.byte_len(t.labels[idx]) == 0
+        && string.byte_len(t.values[idx]) == 0 {
+        return
+    }
+    set_sem(mut t, id, rs.sem, string.new(), string.new())
 }
 
 // Reconciles a pure Element[Msg] tree into the retained SoA tree, preserving untouched nodes,
@@ -1254,6 +1659,309 @@ fn reconcile_node[Msg](
     let idx: u64 = int.widen(id)
     match take v {
         Empty => {},
+        SimpleBoxNode(
+            key: _,
+            width,
+            height,
+            pad_x,
+            pad_y,
+            gap,
+            radius,
+            bg,
+            flags,
+            children: take kids,
+        ) => {
+            if t.sems[idx].has_sem
+                || string.byte_len(t.labels[idx]) != 0
+                || string.byte_len(t.values[idx]) != 0 {
+                clear_sem(mut t, id)
+            }
+            let want_dir: style.FlexDir = if (flags & vnode.SB_ROW) != 0 {
+                RowDir
+            } else {
+                ColDir
+            }
+            let want_align = vnode.sb_u32_to_align(flags >> vnode.SB_ALIGN_SHIFT)
+            let want_justify = vnode.sb_u32_to_justify(flags >> vnode.SB_JUSTIFY_SHIFT)
+            let want_ov: style.Overflow = if (flags & vnode.SB_CLIP) != 0 {
+                OverflowClip
+            } else {
+                OverflowVisible
+            }
+            let mut lay_touched: u32 = 0
+            if (flags & vnode.SB_T_DIR_ALIGN) != 0 {
+                lay_touched |= style.LAY_DIR_ALIGN
+            }
+            if (flags & vnode.SB_T_SIZE) != 0 {
+                lay_touched |= style.LAY_SIZE
+            }
+            if (flags & vnode.SB_T_SPACE) != 0 {
+                lay_touched |= style.LAY_SPACE
+            }
+            if (flags & vnode.SB_T_OVERFLOW) != 0 {
+                lay_touched |= style.LAY_OVERFLOW
+            }
+            let cur_lt = t.styles[idx].touched
+            let extra_lay = (
+                cur_lt
+                    & ~(style.LAY_DIR_ALIGN | style.LAY_SIZE | style.LAY_SPACE | style.LAY_OVERFLOW)
+            )
+                != 0
+            let lm = cur_lt | lay_touched
+            let mut lay_dirty = extra_lay
+            if !lay_dirty && lm != 0 {
+                if (lm & style.LAY_DIR_ALIGN) != 0 {
+                    if t.styles[idx].dir != want_dir
+                        || t.styles[idx].align != want_align
+                        || t.styles[idx].justify != want_justify {
+                        lay_dirty = true
+                    }
+                }
+                if !lay_dirty && (lm & style.LAY_SIZE) != 0 {
+                    if !size_spec_eq(t.styles[idx].width, width)
+                        || !size_spec_eq(t.styles[idx].height, height) {
+                        lay_dirty = true
+                    }
+                }
+                if !lay_dirty && (lm & style.LAY_SPACE) != 0 {
+                    if float.to_bits32(t.styles[idx].pad.top) != float.to_bits32(pad_y)
+                        || float.to_bits32(t.styles[idx].pad.right) != float.to_bits32(pad_x)
+                        || float.to_bits32(t.styles[idx].pad.bottom) != float.to_bits32(pad_y)
+                        || float.to_bits32(t.styles[idx].pad.left) != float.to_bits32(pad_x)
+                        || float.to_bits32(t.styles[idx].gap) != float.to_bits32(gap) {
+                        lay_dirty = true
+                    }
+                }
+                if !lay_dirty && (lm & style.LAY_OVERFLOW) != 0 {
+                    if t.styles[idx].overflow_x != want_ov || t.styles[idx].overflow_y != want_ov {
+                        lay_dirty = true
+                    }
+                }
+            }
+            if lay_dirty {
+                if extra_lay {
+                    t.styles[idx] = style.compact_default()
+                }
+                t.styles[idx].touched = lay_touched
+                t.styles[idx].dir = want_dir
+                t.styles[idx].align = want_align
+                t.styles[idx].justify = want_justify
+                t.styles[idx].width = width
+                t.styles[idx].height = height
+                t.styles[idx].pad = geom.Edges(top: pad_y, right: pad_x, bottom: pad_y, left: pad_x)
+                t.styles[idx].gap = gap
+                t.styles[idx].overflow_x = want_ov
+                t.styles[idx].overflow_y = want_ov
+                mark_dirty_layout(mut t, id)
+            }
+
+            let mut vis_touched: u32 = 0
+            if (flags & vnode.SB_T_BG) != 0 {
+                vis_touched |= style.VIS_BG
+            }
+            if (flags & vnode.SB_T_RADII) != 0 {
+                vis_touched |= style.VIS_RADII
+            }
+            let st_flags = t.flags[idx]
+            let simple_state = !st_flags.active
+                && !st_flags.focused
+                && !st_flags.hovered
+                && option.is_none(t.hover_visuals[idx])
+                && option.is_none(t.pressed_visuals[idx])
+                && option.is_none(t.focus_visuals[idx])
+            if simple_state {
+                let cur_vt = t.visuals[idx].touched
+                let extra_vis = (cur_vt & ~(style.VIS_BG | style.VIS_RADII)) != 0
+                let vm = cur_vt | vis_touched
+                let mut vis_dirty = extra_vis
+                if !vis_dirty && vm != 0 {
+                    if (vm & style.VIS_BG) != 0 {
+                        if !color_eq(t.visuals[idx].bg, bg)
+                            || option.is_some(t.visuals[idx].bg_bottom) {
+                            vis_dirty = true
+                        }
+                    }
+                    if !vis_dirty && (vm & style.VIS_RADII) != 0 {
+                        let rb = float.to_bits32(radius)
+                        if float.to_bits32(t.visuals[idx].radii.tl) != rb
+                            || float.to_bits32(t.visuals[idx].radii.tr) != rb
+                            || float.to_bits32(t.visuals[idx].radii.br) != rb
+                            || float.to_bits32(t.visuals[idx].radii.bl) != rb
+                            || t.visuals[idx].squircle {
+                            vis_dirty = true
+                        }
+                    }
+                }
+                if vis_dirty {
+                    let does_clip = clips(t, idx)
+                    let was_edge = if does_clip {
+                        edge_of(t.visuals[idx])
+                    } else {
+                        Edge(radii: geom.corners_all(0.0), border: 0.0, opacity: 1.0)
+                    }
+                    if extra_vis {
+                        t.visuals[idx] = style.visual_default()
+                    }
+                    t.visuals[idx].touched = vis_touched
+                    t.visuals[idx].bg = bg
+                    t.visuals[idx].bg_bottom = None
+                    t.visuals[idx].radii = geom.corners_all(radius)
+                    t.visuals[idx].squircle = false
+                    if does_clip
+                        && !geom.clip_eq(
+                            clip_of(t, idx, t.window_rects[idx], was_edge),
+                            clip_of(t, idx, t.window_rects[idx], edge_of(t.visuals[idx])),
+                        ) {
+                        mark_dirty_compose_only(mut t, id)
+                    }
+                    mark_dirty_paint_only(mut t, id)
+                }
+            } else {
+                let mut vis = style.visual_default()
+                vis.touched = vis_touched
+                vis.bg = bg
+                vis.radii = geom.corners_all(radius)
+                set_looks(mut t, id, vis, None, None, None)
+            }
+            if option.is_some(t.clicks[idx]) {
+                std.bitset.set(mut t.dirty_a11y, idx)
+                t.clicks[idx] = None
+            }
+            t.focus_meta[idx].focusable = false
+            t.focus_meta[idx].tab_index = 0
+            if t.links[idx].first_child != NONE_NODE || list.len(kids) != 0 {
+                reconcile_children(mut t, id, take kids)
+            }
+        },
+        SimpleTextNode(
+            key: _,
+            content: take content,
+            width,
+            min_w,
+            shrink,
+            font_id,
+            font_size,
+            text_color,
+            flags,
+        ) => {
+            if t.sems[idx].has_sem
+                || string.byte_len(t.labels[idx]) != 0
+                || string.byte_len(t.values[idx]) != 0 {
+                clear_sem(mut t, id)
+            }
+            let text_changed = t.texts[idx] != content
+            if text_changed {
+                std.bitset.set(mut t.dirty_a11y, idx)
+            }
+            let mut lay_touched: u32 = 0
+            if (flags & vnode.ST_T_SIZE) != 0 {
+                lay_touched |= style.LAY_SIZE
+            }
+            if (flags & vnode.ST_T_BOUNDS) != 0 {
+                lay_touched |= style.LAY_BOUNDS
+            }
+            if (flags & vnode.ST_T_FLEX) != 0 {
+                lay_touched |= style.LAY_FLEX
+            }
+            let cur_lt = t.styles[idx].touched
+            let extra_lay = (cur_lt & ~(style.LAY_SIZE | style.LAY_BOUNDS | style.LAY_FLEX)) != 0
+            let lm = cur_lt | lay_touched
+            let mut lay_dirty = extra_lay
+            if !lay_dirty && lm != 0 {
+                if (lm & style.LAY_SIZE) != 0 {
+                    if !size_spec_eq(t.styles[idx].width, width)
+                        || !size_spec_eq(t.styles[idx].height, SizeAuto) {
+                        lay_dirty = true
+                    }
+                }
+                if !lay_dirty && (lm & style.LAY_BOUNDS) != 0 {
+                    if float.to_bits32(t.styles[idx].min_w) != float.to_bits32(min_w)
+                        || float.to_bits32(t.styles[idx].min_h) != float.to_bits32(0.0f32)
+                        || float.to_bits32(t.styles[idx].max_w) != float.to_bits32(style.INF_SIZE)
+                        || float.to_bits32(t.styles[idx].max_h) != float.to_bits32(style.INF_SIZE) {
+                        lay_dirty = true
+                    }
+                }
+                if !lay_dirty && (lm & style.LAY_FLEX) != 0 {
+                    if float.to_bits32(t.styles[idx].flex_shrink) != float.to_bits32(shrink)
+                        || t.styles[idx].flex_wrap
+                        || t.styles[idx].grid_cols != 0 {
+                        lay_dirty = true
+                    }
+                }
+            }
+            let want_no_wrap = (flags & vnode.ST_NO_WRAP) != 0
+            let want_ellipsis = (flags & vnode.ST_ELLIPSIS) != 0
+            let font_changed = t.visuals[idx].font_id != font_id
+                || float.to_bits32(t.visuals[idx].font_size) != float.to_bits32(font_size)
+                || float.to_bits32(t.visuals[idx].line_height) != float.to_bits32(0.0f32)
+                || t.visuals[idx].no_wrap != want_no_wrap
+                || t.visuals[idx].ellipsis != want_ellipsis
+            if lay_dirty || text_changed || font_changed {
+                if lay_dirty {
+                    if extra_lay {
+                        t.styles[idx] = style.compact_default()
+                    }
+                    t.styles[idx].touched = lay_touched
+                    t.styles[idx].width = width
+                    t.styles[idx].height = SizeAuto
+                    t.styles[idx].min_w = min_w
+                    t.styles[idx].min_h = 0.0
+                    t.styles[idx].max_w = style.INF_SIZE
+                    t.styles[idx].max_h = style.INF_SIZE
+                    t.styles[idx].flex_shrink = shrink
+                    t.styles[idx].flex_wrap = false
+                    t.styles[idx].grid_cols = 0
+                }
+                if text_changed {
+                    t.texts[idx] = take content
+                }
+                t.text_layouts[idx] = None
+                t.text_metrics[idx] = text_metrics_empty()
+                mark_dirty_layout(mut t, id)
+            }
+            let vis_touched = if (flags & vnode.ST_T_TEXT) != 0 {
+                style.VIS_TEXT
+            } else {
+                0u32
+            }
+            let st_flags = t.flags[idx]
+            let simple_state = !st_flags.active
+                && !st_flags.focused
+                && !st_flags.hovered
+                && option.is_none(t.hover_visuals[idx])
+                && option.is_none(t.pressed_visuals[idx])
+                && option.is_none(t.focus_visuals[idx])
+            if simple_state {
+                let cur_vt = t.visuals[idx].touched
+                let extra_vis = (cur_vt & ~style.VIS_TEXT) != 0
+                let vis_dirty = extra_vis
+                    || font_changed
+                    || !color_eq(t.visuals[idx].text_color, text_color)
+                if vis_dirty {
+                    if extra_vis {
+                        t.visuals[idx] = style.visual_default()
+                    }
+                    t.visuals[idx].touched = vis_touched
+                    t.visuals[idx].font_id = font_id
+                    t.visuals[idx].font_size = font_size
+                    t.visuals[idx].line_height = 0.0
+                    t.visuals[idx].no_wrap = want_no_wrap
+                    t.visuals[idx].ellipsis = want_ellipsis
+                    t.visuals[idx].text_color = text_color
+                    mark_dirty_paint_only(mut t, id)
+                }
+            } else {
+                let mut vis = style.visual_default()
+                vis.touched = vis_touched
+                vis.font_id = font_id
+                vis.font_size = font_size
+                vis.no_wrap = want_no_wrap
+                vis.ellipsis = want_ellipsis
+                vis.text_color = text_color
+                set_looks(mut t, id, vis, None, None, None)
+            }
+        },
         BoxNode(
             key: _,
             style: rs,
@@ -1264,12 +1972,12 @@ fn reconcile_node[Msg](
             value: take vl,
             children: take kids,
         ) => {
-            set_sem(mut t, id, rs.sem, take lb, take vl)
-            if !compact_style_eq(t.styles[idx], rs.layout) {
+            set_sem_rs(mut t, id, rs, take lb, take vl)
+            if !compact_style_eq_rs(t.styles, idx, rs) {
                 t.styles[idx] = rs.layout
                 mark_dirty_layout(mut t, id)
             }
-            set_looks(mut t, id, rs.visual, take hover_look, take pressed_look, None)
+            set_looks_rs(mut t, id, rs, take hover_look, take pressed_look, None)
             let is_clickable = option.is_some(oc)
             if is_clickable != option.is_some(t.clicks[idx]) {
                 std.bitset.set(mut t.dirty_a11y, idx)
@@ -1286,7 +1994,7 @@ fn reconcile_node[Msg](
             }
         },
         TextNode(key: _, content: take content, style: rs) => {
-            set_sem(mut t, id, rs.sem, string.new(), string.new())
+            set_sem_rs_empty(mut t, id, rs)
             let text_changed = t.texts[idx] != content
             if text_changed {
                 std.bitset.set(mut t.dirty_a11y, idx)
@@ -1297,34 +2005,38 @@ fn reconcile_node[Msg](
                     != float.to_bits32(rs.visual.line_height)
                 || t.visuals[idx].no_wrap != rs.visual.no_wrap
                 || t.visuals[idx].ellipsis != rs.visual.ellipsis
-            if !compact_style_eq(t.styles[idx], rs.layout) || text_changed || font_changed {
+            if !compact_style_eq_rs(t.styles, idx, rs) || text_changed || font_changed {
                 t.styles[idx] = rs.layout
-                t.texts[idx] = take content
+                if text_changed {
+                    t.texts[idx] = take content
+                }
                 t.text_layouts[idx] = None
+                t.text_metrics[idx] = text_metrics_empty()
                 mark_dirty_layout(mut t, id)
             }
             // BrushIndex indirection: color-only changes repaint without re-shaping text!
-            set_looks(mut t, id, rs.visual, None, None, None)
+            set_looks_rs(mut t, id, rs, None, None, None)
         },
         RichTextNode(key: _, spans: take spans, style: rs) => {
-            set_sem(mut t, id, rs.sem, string.new(), string.new())
+            set_sem_rs_empty(mut t, id, rs)
             let lay_changed = !rich_spans_layout_eq(t.rich_spans[idx], spans)
                 || float.to_bits32(t.visuals[idx].line_height)
                     != float.to_bits32(rs.visual.line_height)
                 || t.visuals[idx].no_wrap != rs.visual.no_wrap
                 || t.visuals[idx].ellipsis != rs.visual.ellipsis
             let vis_changed = lay_changed || !rich_spans_visual_eq(t.rich_spans[idx], spans)
-            if !compact_style_eq(t.styles[idx], rs.layout) || lay_changed {
+            if !compact_style_eq_rs(t.styles, idx, rs) || lay_changed {
                 t.styles[idx] = rs.layout
                 t.rich_spans[idx] = take spans
                 t.text_layouts[idx] = None
+                t.text_metrics[idx] = text_metrics_empty()
                 mark_dirty_layout(mut t, id)
                 std.bitset.set(mut t.dirty_a11y, idx)
             } else if vis_changed {
                 t.rich_spans[idx] = take spans
                 mark_dirty_paint_only(mut t, id)
             }
-            set_looks(mut t, id, rs.visual, None, None, None)
+            set_looks_rs(mut t, id, rs, None, None, None)
         },
         TextInputNode(
             key: _,
@@ -1336,7 +2048,7 @@ fn reconcile_node[Msg](
             label: take lb,
             source,
         ) => {
-            set_sem(mut t, id, rs.sem, take lb, string.new())
+            set_sem_rs(mut t, id, rs, take lb, string.new())
             let value_changed = session.offer(mut t, id, source, take value)
             let lines_changed = t.styles[idx].multiline != rs.layout.multiline
             let ph_changed = t.placeholders[idx] != placeholder
@@ -1347,15 +2059,16 @@ fn reconcile_node[Msg](
                 || float.to_bits32(t.visuals[idx].font_size) != float.to_bits32(rs.visual.font_size)
                 || float.to_bits32(t.visuals[idx].line_height)
                     != float.to_bits32(rs.visual.line_height)
-            if !compact_style_eq(t.styles[idx], rs.layout)
+            if !compact_style_eq_rs(t.styles, idx, rs)
                 || value_changed
                 || ph_changed
                 || font_changed {
                 t.styles[idx] = rs.layout
                 t.text_layouts[idx] = None
+                t.text_metrics[idx] = text_metrics_empty()
                 mark_dirty_layout(mut t, id)
             }
-            set_looks(mut t, id, rs.visual, None, None, take focus_look)
+            set_looks_rs(mut t, id, rs, None, None, take focus_look)
             t.submits[idx] = take os
             t.focus_meta[idx].focusable = true
             if t.focus_meta[idx].context_tag == 0 {
@@ -1366,18 +2079,18 @@ fn reconcile_node[Msg](
             }
         },
         SurfaceNode(key: _, style: rs, content: take content) => {
-            set_sem(mut t, id, rs.sem, string.new(), string.new())
+            set_sem_rs_empty(mut t, id, rs)
             t.focus_meta[idx].focusable = content.tab_stop && !rs.layout.input_scope
             t.focus_meta[idx].tab_index = if rs.layout.tab_skip {
                 -1
             } else {
                 0
             }
-            if !compact_style_eq(t.styles[idx], rs.layout) {
+            if !compact_style_eq_rs(t.styles, idx, rs) {
                 t.styles[idx] = rs.layout
                 mark_dirty_layout(mut t, id)
             }
-            set_looks(mut t, id, rs.visual, None, None, None)
+            set_looks_rs(mut t, id, rs, None, None, None)
             for i in 0 .. list.len(t.surfaces) {
                 if t.surfaces[i].0 == id {
                     t.surfaces[i] = (id, take content)
@@ -1387,40 +2100,40 @@ fn reconcile_node[Msg](
             list.push(mut t.surfaces, (id, take content))
         },
         ImageNode(key: _, image_id, style: rs, label: take lb) => {
-            set_sem(mut t, id, rs.sem, take lb, string.new())
+            set_sem_rs(mut t, id, rs, take lb, string.new())
             let img_changed = t.image_ids[idx] != image_id
-            if !compact_style_eq(t.styles[idx], rs.layout) || img_changed {
+            if !compact_style_eq_rs(t.styles, idx, rs) || img_changed {
                 t.styles[idx] = rs.layout
                 t.image_ids[idx] = image_id
                 mark_dirty_layout(mut t, id)
             }
-            if !visual_style_eq(t.visuals[idx], rs.visual) || img_changed {
+            if !visual_style_eq_rs(t.visuals, idx, rs) || img_changed {
                 t.visuals[idx] = rs.visual
                 mark_dirty_paint_only(mut t, id)
             }
         },
         IconNode(key: _, icon_id, size, style: rs, label: take lb) => {
-            set_sem(mut t, id, rs.sem, take lb, string.new())
+            set_sem_rs(mut t, id, rs, take lb, string.new())
             let id_changed = t.icon_ids[idx] != icon_id
             let sz_changed = float.to_bits32(t.icon_sizes[idx]) != float.to_bits32(size)
-            if !compact_style_eq(t.styles[idx], rs.layout) || sz_changed || id_changed {
+            if !compact_style_eq_rs(t.styles, idx, rs) || sz_changed || id_changed {
                 t.styles[idx] = rs.layout
                 t.icon_ids[idx] = icon_id
                 t.icon_sizes[idx] = size
                 mark_dirty_layout(mut t, id)
             }
-            if !visual_style_eq(t.visuals[idx], rs.visual) || id_changed || sz_changed {
+            if !visual_style_eq_rs(t.visuals, idx, rs) || id_changed || sz_changed {
                 t.visuals[idx] = rs.visual
                 mark_dirty_paint_only(mut t, id)
             }
         },
         ScrollNode(key: _, style: rs, scroll_x, scroll_y, label: take lb, child: take ch) => {
-            set_sem(mut t, id, rs.sem, take lb, string.new())
-            if !compact_style_eq(t.styles[idx], rs.layout) {
+            set_sem_rs(mut t, id, rs, take lb, string.new())
+            if !compact_style_eq_rs(t.styles, idx, rs) {
                 t.styles[idx] = rs.layout
                 mark_dirty_layout(mut t, id)
             }
-            set_looks(mut t, id, rs.visual, None, None, None)
+            set_looks_rs(mut t, id, rs, None, None, None)
             // `vnode.scroll_free` leaves the offsets to the wheel.
             let kept = float.to_bits32(scroll_x) == float.to_bits32(vnode.SCROLL_KEEP)
             if kept != t.scrolls[idx].retained {
@@ -1447,13 +2160,13 @@ fn reconcile_node[Msg](
             label: take lb,
             child: take ch,
         ) => {
-            set_sem(mut t, id, rs.sem, take lb, string.new())
+            set_sem_rs(mut t, id, rs, take lb, string.new())
             t.dismisses[idx] = take od
-            if !compact_style_eq(t.styles[idx], rs.layout) {
+            if !compact_style_eq_rs(t.styles, idx, rs) {
                 t.styles[idx] = rs.layout
                 mark_dirty_layout(mut t, id)
             }
-            set_looks(mut t, id, rs.visual, None, None, None)
+            set_looks_rs(mut t, id, rs, None, None, None)
             // An overlay is sized and (inline) placed during layout, so a moved or re-anchored
             // one must be laid out again even when its style is unchanged (an animated offset,
             // for example).
@@ -1534,7 +2247,7 @@ fn reconcile_children[Msg](
     // no place among them and follows the key of what it holds. Never reuse a
     // node twice, even if a view contains duplicate keys.
     let mut remaining = t.links[pidx].child_count
-    let mut before: Map[u64, u32] = map.new()
+    let mut before: Option[Map[u64, u32]] = None
     let mut indexed = false
     let mut tried = false
     t.links[pidx].first_child = NONE_NODE
@@ -1552,16 +2265,24 @@ fn reconcile_children[Msg](
                     existing = NONE_NODE
                 } else {
                     tried = true
-                    map.reserve(mut before, int.widen(remaining))
-                    indexed = index_siblings(t, cur, mut before)
+                    let mut m: Map[u64, u32] = map.new()
+                    map.reserve(mut m, int.widen(remaining))
+                    indexed = index_siblings(t, cur, mut m)
+                    if indexed {
+                        before = Some(take m)
+                    }
                 }
             }
         }
         if indexed && key != 0 {
-            if let Some(pred) = map.remove(mut before, key) {
-                prev = pred
-                if prev != NONE_NODE {
-                    existing = t.links[int.widen(prev)].next_sibling
+            if let Some(mut m) = before {
+                if let Some(pred) = map.remove(mut m, key) {
+                    prev = pred
+                    if prev != NONE_NODE {
+                        existing = t.links[int.widen(prev)].next_sibling
+                    }
+                } else {
+                    existing = NONE_NODE
                 }
             } else {
                 existing = NONE_NODE
@@ -1583,7 +2304,9 @@ fn reconcile_children[Msg](
             if indexed && next != NONE_NODE {
                 let next_key = t.links[int.widen(next)].key
                 if next_key != 0 {
-                    map.insert(mut before, next_key, prev)
+                    if let Some(mut m) = before {
+                        map.insert(mut m, next_key, prev)
+                    }
                 }
             }
             t.links[idx].next_sibling = NONE_NODE

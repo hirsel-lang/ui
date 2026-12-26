@@ -24,14 +24,29 @@ pub type Look {
 
 pub type DrawnText {
     look: Look,
-    // Where its records start in the content of the fragment, and how many they are.
+    // Where its records start in the scene of `frame`, and how many they are.
     from: u32,
     count: u32,
+    frame: u64,
+    space_id: u32,
+    clip: geom.Clip,
+    keep: geom.Rect,
+    space_square: bool,
     glyphs: List[DrawnGlyph],
 }
 
 pub fn nothing(look: Look) -> DrawnText {
-    DrawnText(look: look, from: 0, count: 0, glyphs: list.new())
+    DrawnText(
+        look: look,
+        from: 0,
+        count: 0,
+        frame: 0,
+        space_id: 0,
+        clip: geom.clip_rect(geom.rect_zero()),
+        keep: geom.rect_zero(),
+        space_square: true,
+        glyphs: list.new(),
+    )
 }
 
 pub fn drawn_glyph(g: ui_text.text.ShapedGlyph, at: u32) -> DrawnGlyph noalloc {
@@ -67,27 +82,62 @@ fn same_glyph(was: DrawnGlyph, g: ui_text.text.ShapedGlyph) -> bool noalloc {
         && g.font_id != ui_text.text.EMOJI_FONT_ID
 }
 
+// How many glyphs at the start and at the end of `glyphs[start..end]` are drawn as they were.
+pub fn unchanged_slice(
+    was: DrawnText,
+    look: Look,
+    glyphs: List[ui_text.text.ShapedGlyph],
+    start: u64,
+    end: u64,
+) -> (u64, u64) noalloc {
+    if !look_eq(was.look, look) {
+        return (0, 0)
+    }
+    let n = list.len(was.glyphs)
+    let m = end - start
+    let both = std.order.min(n, m)
+    let mut head: u64 = 0
+    while head < both {
+        let gi = start + head
+        if was.glyphs[head].glyph_id != glyphs[gi].glyph_id
+            || was.glyphs[head].font_id != glyphs[gi].font_id
+            || !float.eq(was.glyphs[head].x, glyphs[gi].x)
+            || !float.eq(was.glyphs[head].y, glyphs[gi].y)
+            || !float.eq(was.glyphs[head].dx, glyphs[gi].dx)
+            || !float.eq(was.glyphs[head].dy, glyphs[gi].dy)
+            || !float.eq(was.glyphs[head].size_px, glyphs[gi].size_px)
+            || glyphs[gi].font_id == ui_text.text.EMOJI_FONT_ID {
+            break
+        }
+        head += 1
+    }
+    let mut tail: u64 = 0
+    let rem = both - head
+    while tail < rem {
+        let wi = n - tail - 1
+        let gi = end - tail - 1
+        if was.glyphs[wi].glyph_id != glyphs[gi].glyph_id
+            || was.glyphs[wi].font_id != glyphs[gi].font_id
+            || !float.eq(was.glyphs[wi].x, glyphs[gi].x)
+            || !float.eq(was.glyphs[wi].y, glyphs[gi].y)
+            || !float.eq(was.glyphs[wi].dx, glyphs[gi].dx)
+            || !float.eq(was.glyphs[wi].dy, glyphs[gi].dy)
+            || !float.eq(was.glyphs[wi].size_px, glyphs[gi].size_px)
+            || glyphs[gi].font_id == ui_text.text.EMOJI_FONT_ID {
+            break
+        }
+        tail += 1
+    }
+    (head, tail)
+}
+
 // How many glyphs at the start and at the end of `glyphs` are drawn as they were.
 pub fn unchanged(
     was: DrawnText,
     look: Look,
     glyphs: List[ui_text.text.ShapedGlyph],
 ) -> (u64, u64) noalloc {
-    if !look_eq(was.look, look) {
-        return (0, 0)
-    }
-    let n = list.len(was.glyphs)
-    let m = list.len(glyphs)
-    let both = std.order.min(n, m)
-    let mut head: u64 = 0
-    while head < both && same_glyph(was.glyphs[head], glyphs[head]) {
-        head += 1
-    }
-    let mut tail: u64 = 0
-    while tail < both - head && same_glyph(was.glyphs[n - tail - 1], glyphs[m - tail - 1]) {
-        tail += 1
-    }
-    (head, tail)
+    unchanged_slice(was, look, glyphs, 0, list.len(glyphs))
 }
 
 // How many records stand before glyph `i`.
@@ -105,9 +155,18 @@ pub fn put_between(mut d: DrawnText, head: u64, tail: u64, fresh: List[DrawnGlyp
     let end = list.len(d.glyphs) - tail
     let from = records_before(d, end)
     let behind = d.count - from
-    ui_text.text.replace_range(mut d.glyphs, head, end, fresh)
-    for i in head + list.len(fresh) .. list.len(d.glyphs) {
-        d.glyphs[i].at = d.glyphs[i].at - from + to
+    let flen = list.len(fresh)
+    if flen == end - head {
+        for i in 0 .. flen {
+            d.glyphs[head + i] = fresh[i]
+        }
+    } else {
+        ui_text.text.replace_range(mut d.glyphs, head, end, fresh)
+    }
+    if to != from {
+        for i in head + flen .. list.len(d.glyphs) {
+            d.glyphs[i].at = d.glyphs[i].at - from + to
+        }
     }
     d.count = to + behind
 }

@@ -1055,6 +1055,11 @@ pub fn scene_append_translated(
     let cclip = dst.frame.clip.rect
     let ccx1 = cclip.x + cclip.w
     let ccy1 = cclip.y + cclip.h
+    let square_outer = dst.current_clip_radii == 0 && geom.corners_square(space.clip.radii)
+    let ccx0_bits = float.to_bits32(cclip.x)
+    let ccy0_bits = float.to_bits32(cclip.y)
+    let ccx1_bits = float.to_bits32(ccx1)
+    let ccy1_bits = float.to_bits32(ccy1)
     let near = geom.rect_intersect(cclip, space.keep)
     let any = !geom.rect_is_empty(near)
 
@@ -1108,24 +1113,49 @@ pub fn scene_append_translated(
             let ocy0 = float.from_bits32(dst.words[at + 25]) + dy
             let ocx1 = float.from_bits32(dst.words[at + 26]) + dx
             let ocy1 = float.from_bits32(dst.words[at + 27]) + dy
-            let inside_clip = float.ge(ocx0, cclip.x)
-                && float.ge(ocy0, cclip.y)
-                && float.le(ocx1, ccx1)
-                && float.le(ocy1, ccy1)
             let mut flags = dst.words[at + 30]
-            if shifted
-                || !inside_clip
-                || dst.current_clip_radii != 0
-                || !geom.corners_square(space.clip.radii) {
-                let src_clip = geom.rect(ocx0, ocy0, ocx1 - ocx0, ocy1 - ocy0)
-                let merged = geom.rect_intersect(src_clip, cclip)
-                let radii = instance_clip_radii(src_clip, flags, dst.frame.clip)
-                flags = flags_under_clip(flags, radii, space)
-                dst.words[at + 24] = float.to_bits32(merged.x)
-                dst.words[at + 25] = float.to_bits32(merged.y)
-                dst.words[at + 26] = float.to_bits32(merged.x + merged.w)
-                dst.words[at + 27] = float.to_bits32(merged.y + merged.h)
-                dst.words[at + 30] = flags
+            if square_outer && (flags & CLIP_RADII_MASK) == 0 {
+                if float.le(ocx0, cclip.x)
+                    && float.le(ocy0, cclip.y)
+                    && float.ge(ocx1, ccx1)
+                    && float.ge(ocy1, ccy1) {
+                    dst.words[at + 24] = ccx0_bits
+                    dst.words[at + 25] = ccy0_bits
+                    dst.words[at + 26] = ccx1_bits
+                    dst.words[at + 27] = ccy1_bits
+                    flags = flags & FLAG_OPAQUE
+                    dst.words[at + 30] = flags
+                } else {
+                    let nx0 = std.float.max_f32(ocx0, cclip.x)
+                    let ny0 = std.float.max_f32(ocy0, cclip.y)
+                    let nx1 = std.float.max_f32(nx0, std.float.min_f32(ocx1, ccx1))
+                    let ny1 = std.float.max_f32(ny0, std.float.min_f32(ocy1, ccy1))
+                    dst.words[at + 24] = float.to_bits32(nx0)
+                    dst.words[at + 25] = float.to_bits32(ny0)
+                    dst.words[at + 26] = float.to_bits32(nx1)
+                    dst.words[at + 27] = float.to_bits32(ny1)
+                    flags = flags & FLAG_OPAQUE
+                    dst.words[at + 30] = flags
+                }
+            } else {
+                let inside_clip = float.ge(ocx0, cclip.x)
+                    && float.ge(ocy0, cclip.y)
+                    && float.le(ocx1, ccx1)
+                    && float.le(ocy1, ccy1)
+                if shifted
+                    || !inside_clip
+                    || dst.current_clip_radii != 0
+                    || !geom.corners_square(space.clip.radii) {
+                    let src_clip = geom.rect(ocx0, ocy0, ocx1 - ocx0, ocy1 - ocy0)
+                    let merged = geom.rect_intersect(src_clip, cclip)
+                    let radii = instance_clip_radii(src_clip, flags, dst.frame.clip)
+                    flags = flags_under_clip(flags, radii, space)
+                    dst.words[at + 24] = float.to_bits32(merged.x)
+                    dst.words[at + 25] = float.to_bits32(merged.y)
+                    dst.words[at + 26] = float.to_bits32(merged.x + merged.w)
+                    dst.words[at + 27] = float.to_bits32(merged.y + merged.h)
+                    dst.words[at + 30] = flags
+                }
             }
             if (flags & FLAG_OPAQUE) != 0 {
                 dst.opaque_count += 1

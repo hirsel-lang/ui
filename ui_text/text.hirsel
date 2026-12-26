@@ -34,6 +34,26 @@ type FacePlan {
     plan: shaper.Plan,
 }
 
+type LayoutCacheEntry {
+    font_id: u32,
+    size_bits: u32,
+    brush: u32,
+    wrap_bits: u32,
+    unwrapped: bool,
+    content: String,
+    layout: TextLayout,
+}
+
+const LAYOUT_CACHE_SETS: u64 = 512
+
+const LAYOUT_CACHE_SET_MASK: u64 = 511
+
+const LAYOUT_CACHE_WAYS: u64 = 4
+
+const LAYOUT_CACHE_SLOTS: u64 = 2048
+
+const LAYOUT_CACHE_MAX_BYTES: u64 = 128
+
 pub type FontRegistry {
     faces: List[FontFace],
     outlines: outline.OutlineStore,
@@ -47,6 +67,10 @@ pub type FontRegistry {
     smoothings: u64,
     // What shaping works in, kept for its room.
     buffer: otl.Buffer,
+    // 4-way set-associative cross-node cache of single-style shaped text layouts for short labels.
+    layout_cache: List[Option[LayoutCacheEntry]],
+    layout_cache_fonts: u64,
+    layout_cache_rr: u64,
 }
 
 // A host with colour glyph support opts in before the first layout. Like
@@ -95,6 +119,9 @@ pub fn registry_new() -> FontRegistry {
         shaped: 0,
         smoothings: 0,
         buffer: otl.buffer_new(),
+        layout_cache: list.new(),
+        layout_cache_fonts: 1,
+        layout_cache_rr: 0,
     )
 }
 
@@ -1409,6 +1436,125 @@ fn lay_out(
     lay
 }
 
+fn ensure_layout_cache(mut reg: FontRegistry) {
+    let fstate = fonts_state(reg)
+    if reg.layout_cache_fonts != fstate {
+        for i in 0 .. list.len(reg.layout_cache) {
+            reg.layout_cache[i] = None
+        }
+        reg.layout_cache_fonts = fstate
+    }
+    if list.len(reg.layout_cache) < LAYOUT_CACHE_SLOTS {
+        list.reserve(mut reg.layout_cache, LAYOUT_CACHE_SLOTS)
+        for _ in list.len(reg.layout_cache) .. LAYOUT_CACHE_SLOTS {
+            list.push(mut reg.layout_cache, None)
+        }
+    }
+}
+
+fn layout_cache_set_base(content: String, font_id: u32, size_bits: u32, brush: u32) -> u64 noalloc {
+    let raw = string.as_bytes(content)
+    let h0 = std.check.xxh3(raw, 0, list.len(raw))
+    let mix: u64 = int.widen(font_id) ^ (int.widen(size_bits) << 16) ^ (int.widen(brush) << 48)
+    let h = int.wrapping_mul(h0 ^ mix, 0xBF58476D1CE4E5B9u64)
+    ((h ^ (h >> 31)) & LAYOUT_CACHE_SET_MASK) * LAYOUT_CACHE_WAYS
+}
+
+fn cache_entry_matches(
+    reg: FontRegistry,
+    e: LayoutCacheEntry,
+    content: String,
+    font_id: u32,
+    size_bits: u32,
+    brush: u32,
+    wrap_bits: u32,
+    max_width: Option[f32],
+) -> bool noalloc {
+    if e.font_id != font_id || e.size_bits != size_bits || e.brush != brush {
+        return false
+    }
+    if e.wrap_bits != wrap_bits && !(e.unwrapped && still_fits(reg, e.layout, max_width)) {
+        return false
+    }
+    e.content == content
+}
+
+fn cache_pick_slot(mut reg: FontRegistry, base: u64) -> u64 noalloc {
+    for w in 0u64 .. LAYOUT_CACHE_WAYS {
+        if option.is_none(reg.layout_cache[base + w]) {
+            return base + w
+        }
+    }
+    let victim = reg.layout_cache_rr & (LAYOUT_CACHE_WAYS - 1)
+    reg.layout_cache_rr = int.wrapping_add(reg.layout_cache_rr, 1u64)
+    base + victim
+}
+
+// Measures short single-style text via the 4-way layout cache without cloning a TextLayout.
+// Returns `Some((width, height, unwrapped))`, or `None` for strings longer than `LAYOUT_CACHE_MAX_BYTES`.
+pub fn measure_text_cached(
+    mut reg: FontRegistry,
+    content: String,
+    font_id: u32,
+    size_px: f32,
+    brush_index: u32,
+    max_width: Option[f32],
+) -> Option[(f32, f32, bool)] {
+    if string.byte_len(content) > LAYOUT_CACHE_MAX_BYTES {
+        return None
+    }
+    ensure_layout_cache(mut reg)
+    let size_bits = float.to_bits32(size_px)
+    let wrap_bits = match max_width {
+        Some(w) => float.to_bits32(w),
+        None => float.to_bits32(UNLIMITED),
+    }
+    let base = layout_cache_set_base(content, font_id, size_bits, brush_index)
+    for way in 0u64 .. LAYOUT_CACHE_WAYS {
+        if let Some(e) = reg.layout_cache[base + way] {
+            if cache_entry_matches(
+                reg,
+                e,
+                content,
+                font_id,
+                size_bits,
+                brush_index,
+                wrap_bits,
+                max_width,
+            ) {
+                return Some((e.layout.width, e.layout.height, e.unwrapped))
+            }
+        }
+    }
+    let lh = line_height_px(reg, font_id, size_px)
+    let asc = ascent_px(reg, font_id, size_px)
+    let runs: List[
+        Run,
+    ] = [Run(end: string.byte_len(content), font_id: font_id, size_px: size_px, brush: brush_index)]
+    let lay = lay_out(mut reg, content, runs, max_width, lh, asc, 0.0)
+    let w = lay.width
+    let h = lay.height
+    let unw = layout_is_unwrapped(lay)
+    let store_bits = if unw {
+        float.to_bits32(UNLIMITED)
+    } else {
+        wrap_bits
+    }
+    let slot = cache_pick_slot(mut reg, base)
+    reg.layout_cache[
+        slot
+    ] = Some(LayoutCacheEntry(
+        font_id: font_id,
+        size_bits: size_bits,
+        brush: brush_index,
+        wrap_bits: store_bits,
+        unwrapped: unw,
+        content: string.from(content),
+        layout: take lay,
+    ))
+    Some((w, h, unw))
+}
+
 // Shapes UTF-8 text in one style and wraps it to `max_width`. Colors are looked up by
 // `brush_index`, so changing one never shapes the text again.
 pub fn layout_text(
@@ -1419,12 +1565,60 @@ pub fn layout_text(
     brush_index: u32,
     max_width: Option[f32],
 ) -> TextLayout {
+    let cacheable = string.byte_len(content) <= LAYOUT_CACHE_MAX_BYTES
+    let size_bits = float.to_bits32(size_px)
+    let wrap_bits = match max_width {
+        Some(w) => float.to_bits32(w),
+        None => float.to_bits32(UNLIMITED),
+    }
+    let mut base = 0u64
+    if cacheable {
+        ensure_layout_cache(mut reg)
+        base = layout_cache_set_base(content, font_id, size_bits, brush_index)
+        for way in 0u64 .. LAYOUT_CACHE_WAYS {
+            if let Some(e) = reg.layout_cache[base + way] {
+                if cache_entry_matches(
+                    reg,
+                    e,
+                    content,
+                    font_id,
+                    size_bits,
+                    brush_index,
+                    wrap_bits,
+                    max_width,
+                ) {
+                    return clone(e.layout)
+                }
+            }
+        }
+    }
     let lh = line_height_px(reg, font_id, size_px)
     let asc = ascent_px(reg, font_id, size_px)
     let runs: List[
         Run,
     ] = [Run(end: string.byte_len(content), font_id: font_id, size_px: size_px, brush: brush_index)]
-    lay_out(mut reg, content, runs, max_width, lh, asc, 0.0)
+    let lay = lay_out(mut reg, content, runs, max_width, lh, asc, 0.0)
+    if cacheable {
+        let unw = layout_is_unwrapped(lay)
+        let store_bits = if unw {
+            float.to_bits32(UNLIMITED)
+        } else {
+            wrap_bits
+        }
+        let slot = cache_pick_slot(mut reg, base)
+        reg.layout_cache[
+            slot
+        ] = Some(LayoutCacheEntry(
+            font_id: font_id,
+            size_bits: size_bits,
+            brush: brush_index,
+            wrap_bits: store_bits,
+            unwrapped: unw,
+            content: string.from(content),
+            layout: clone(lay),
+        ))
+    }
+    lay
 }
 
 // What a layout was made from, for `relayout_text`.
@@ -1446,6 +1640,21 @@ pub fn fonts_state(reg: FontRegistry) -> u64 noalloc {
 
 pub fn is_unwrapped(lay: TextLayout) -> bool noalloc {
     float.eq(lay.limit, UNLIMITED)
+}
+
+fn layout_is_unwrapped(lay: TextLayout) -> bool noalloc {
+    if float.eq(lay.limit, UNLIMITED) {
+        return true
+    }
+    if float.ge(lay.width, lay.limit) {
+        return false
+    }
+    for ln in lay.lines {
+        if ln.soft {
+            return false
+        }
+    }
+    true
 }
 
 // Says whether laying the text of `lay` out for `max_width` now gives the same lines: they are

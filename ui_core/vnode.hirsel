@@ -152,6 +152,80 @@ pub type EditSource {
     seen: Option[u64],
 }
 
+// Compact flag bits for `SimpleBoxNode` and `SimpleTextNode` (inline common-case elements that
+// avoid heap-allocating a 600-byte `Box[ResolvedStyle]` while fitting inside `Element[Msg]`).
+pub const SB_ROW: u32 = 1
+
+pub const SB_ALIGN_SHIFT: u32 = 1
+
+pub const SB_ALIGN_MASK: u32 = 3
+
+pub const SB_JUSTIFY_SHIFT: u32 = 3
+
+pub const SB_JUSTIFY_MASK: u32 = 3
+
+pub const SB_CLIP: u32 = 32
+
+pub const SB_T_DIR_ALIGN: u32 = 64
+
+pub const SB_T_SIZE: u32 = 128
+
+pub const SB_T_SPACE: u32 = 256
+
+pub const SB_T_OVERFLOW: u32 = 512
+
+pub const SB_T_BG: u32 = 1024
+
+pub const SB_T_RADII: u32 = 2048
+
+pub const ST_NO_WRAP: u32 = 1
+
+pub const ST_ELLIPSIS: u32 = 2
+
+pub const ST_T_SIZE: u32 = 4
+
+pub const ST_T_BOUNDS: u32 = 8
+
+pub const ST_T_FLEX: u32 = 16
+
+pub const ST_T_TEXT: u32 = 32
+
+pub fn sb_align_to_u32(a: style.Align) -> u32 noalloc {
+    match a {
+        AlignStretch => 0,
+        AlignStart => 1,
+        AlignCenter => 2,
+        AlignEnd => 3,
+    }
+}
+
+pub fn sb_u32_to_align(v: u32) -> style.Align noalloc {
+    match v & 3 {
+        1 => AlignStart,
+        2 => AlignCenter,
+        3 => AlignEnd,
+        _ => AlignStretch,
+    }
+}
+
+pub fn sb_justify_to_u32(j: style.Justify) -> u32 noalloc {
+    match j {
+        JustifyStart => 0,
+        JustifyCenter => 1,
+        JustifyEnd => 2,
+        JustifyBetween => 3,
+    }
+}
+
+pub fn sb_u32_to_justify(v: u32) -> style.Justify noalloc {
+    match v & 3 {
+        1 => JustifyCenter,
+        2 => JustifyEnd,
+        3 => JustifyBetween,
+        _ => JustifyStart,
+    }
+}
+
 // Closed declarative Element[Msg] tree. Plain functions compose components naturally:
 //   fn counter_card(count: u64) -> vnode.Element[AppMsg] { ... }
 // A resolved style is over a kilobyte, so an element points to its own and stays cheap to move.
@@ -159,6 +233,29 @@ pub type Element[
     Msg,
 ] =
     Empty
+    | SimpleBoxNode(
+        key: u64,
+        width: style.SizeSpec,
+        height: style.SizeSpec,
+        pad_x: f32,
+        pad_y: f32,
+        gap: f32,
+        radius: f32,
+        bg: geom.Color,
+        flags: u32,
+        children: List[Element[Msg]],
+    )
+    | SimpleTextNode(
+        key: u64,
+        content: String,
+        width: style.SizeSpec,
+        min_w: f32,
+        shrink: f32,
+        font_id: u32,
+        font_size: f32,
+        text_color: geom.Color,
+        flags: u32,
+    )
     | BoxNode(
         key: u64,
         style: Box[style.ResolvedStyle],
@@ -240,17 +337,205 @@ pub fn empty[Msg]() -> Element[Msg] noalloc {
     Empty
 }
 
-pub fn box_v[Msg](ops: List[style.StyleOp], take children: List[Element[Msg]]) -> Element[Msg] {
-    BoxNode(
-        key: 0,
-        style: box.new(style.resolve_ops(ops)),
-        hover_look: None,
-        pressed_look: None,
-        on_click: None,
-        label: string.new(),
-        value: string.new(),
+fn box_from_ops[Msg](
+    key: u64,
+    ops: List[style.StyleOp],
+    force_dir: u32,
+    take children: List[Element[Msg]],
+) -> Element[Msg] {
+    let mut width: style.SizeSpec = SizeAuto
+    let mut height: style.SizeSpec = SizeAuto
+    let mut pad_x: f32 = 0.0
+    let mut pad_y: f32 = 0.0
+    let mut gap: f32 = 0.0
+    let mut radius: f32 = 0.0
+    let mut bg: geom.Color = style.TRANSPARENT_COLOR
+    let mut flags: u32 = 0
+    for op in ops {
+        match op {
+            Row => {
+                flags = (flags | SB_ROW) | SB_T_DIR_ALIGN
+            },
+            Col => {
+                flags = (flags & ~SB_ROW) | SB_T_DIR_ALIGN
+            },
+            AlignItems(a) => {
+                flags = (flags & ~(SB_ALIGN_MASK << SB_ALIGN_SHIFT))
+                    | (sb_align_to_u32(a) << SB_ALIGN_SHIFT)
+                    | SB_T_DIR_ALIGN
+            },
+            JustifyContent(j) => {
+                flags = (flags & ~(SB_JUSTIFY_MASK << SB_JUSTIFY_SHIFT))
+                    | (sb_justify_to_u32(j) << SB_JUSTIFY_SHIFT)
+                    | SB_T_DIR_ALIGN
+            },
+            W(v) => {
+                width = SizePx(v)
+                flags |= SB_T_SIZE
+            },
+            H(v) => {
+                height = SizePx(v)
+                flags |= SB_T_SIZE
+            },
+            WPct(v) => {
+                width = SizePct(v)
+                flags |= SB_T_SIZE
+            },
+            HPct(v) => {
+                height = SizePct(v)
+                flags |= SB_T_SIZE
+            },
+            WGrow(w) => {
+                width = SizeGrow(w)
+                flags |= SB_T_SIZE
+            },
+            HGrow(w) => {
+                height = SizeGrow(w)
+                flags |= SB_T_SIZE
+            },
+            Grow => {
+                width = SizeGrow(1.0)
+                height = SizeGrow(1.0)
+                flags |= SB_T_SIZE
+            },
+            Pad(v) => {
+                pad_x = v
+                pad_y = v
+                flags |= SB_T_SPACE
+            },
+            PadXY(x, y) => {
+                pad_x = x
+                pad_y = y
+                flags |= SB_T_SPACE
+            },
+            Gap(v) => {
+                gap = v
+                flags |= SB_T_SPACE
+            },
+            Clip => {
+                flags |= SB_CLIP | SB_T_OVERFLOW
+            },
+            Radius(r) => {
+                radius = r
+                flags |= SB_T_RADII
+            },
+            Bg(c) => {
+                bg = c
+                flags |= SB_T_BG
+            },
+            _ => {
+                let mut rs = style.resolve_ops(ops)
+                if force_dir == 1 {
+                    rs.layout.dir = RowDir
+                    rs.layout.touched |= style.LAY_DIR_ALIGN
+                } else if force_dir == 2 {
+                    rs.layout.dir = ColDir
+                    rs.layout.touched |= style.LAY_DIR_ALIGN
+                }
+                return BoxNode(
+                    key: key,
+                    style: box.new(take rs),
+                    hover_look: None,
+                    pressed_look: None,
+                    on_click: None,
+                    label: string.new(),
+                    value: string.new(),
+                    children: take children,
+                )
+            },
+        }
+    }
+    if force_dir == 1 {
+        flags = (flags | SB_ROW) | SB_T_DIR_ALIGN
+    } else if force_dir == 2 {
+        flags = (flags & ~SB_ROW) | SB_T_DIR_ALIGN
+    }
+    SimpleBoxNode(
+        key: key,
+        width: width,
+        height: height,
+        pad_x: pad_x,
+        pad_y: pad_y,
+        gap: gap,
+        radius: radius,
+        bg: bg,
+        flags: flags,
         children: take children,
     )
+}
+
+fn text_from_ops[Msg](key: u64, take content: String, ops: List[style.StyleOp]) -> Element[Msg] {
+    let mut width: style.SizeSpec = SizeAuto
+    let mut min_w: f32 = 0.0
+    let mut shrink: f32 = 0.0
+    let mut font_id: u32 = 0
+    let mut font_size: f32 = 14.0
+    let mut text_color: geom.Color = style.DEFAULT_TEXT_COLOR
+    let mut flags: u32 = 0
+    for op in ops {
+        match op {
+            FontId(id) => {
+                font_id = id
+                flags |= ST_T_TEXT
+            },
+            FontSize(sz) => {
+                font_size = sz
+                flags |= ST_T_TEXT
+            },
+            TextColor(c) => {
+                text_color = c
+                flags |= ST_T_TEXT
+            },
+            NoWrap => {
+                flags |= ST_NO_WRAP | ST_T_TEXT
+            },
+            Ellipsis => {
+                flags |= ST_NO_WRAP | ST_ELLIPSIS | ST_T_TEXT
+            },
+            W(v) => {
+                width = SizePx(v)
+                flags |= ST_T_SIZE
+            },
+            WPct(v) => {
+                width = SizePct(v)
+                flags |= ST_T_SIZE
+            },
+            WGrow(w) => {
+                width = SizeGrow(w)
+                flags |= ST_T_SIZE
+            },
+            MinW(v) => {
+                min_w = v
+                flags |= ST_T_BOUNDS
+            },
+            Shrink(v) => {
+                shrink = v
+                flags |= ST_T_FLEX
+            },
+            _ => {
+                return TextNode(
+                    key: key,
+                    content: take content,
+                    style: box.new(style.resolve_ops(ops)),
+                )
+            },
+        }
+    }
+    SimpleTextNode(
+        key: key,
+        content: take content,
+        width: width,
+        min_w: min_w,
+        shrink: shrink,
+        font_id: font_id,
+        font_size: font_size,
+        text_color: text_color,
+        flags: flags,
+    )
+}
+
+pub fn box_v[Msg](ops: List[style.StyleOp], take children: List[Element[Msg]]) -> Element[Msg] {
+    box_from_ops(0, ops, 0, take children)
 }
 
 pub fn keyed_box[Msg](
@@ -258,16 +543,7 @@ pub fn keyed_box[Msg](
     ops: List[style.StyleOp],
     take children: List[Element[Msg]],
 ) -> Element[Msg] {
-    BoxNode(
-        key: key,
-        style: box.new(style.resolve_ops(ops)),
-        hover_look: None,
-        pressed_look: None,
-        on_click: None,
-        label: string.new(),
-        value: string.new(),
-        children: take children,
-    )
+    box_from_ops(key, ops, 0, take children)
 }
 
 // Several copies of a component can use the same local keys. The nearest scope sends
@@ -282,9 +558,10 @@ pub fn input_scope[Msg](
 ) -> Element[Msg] {
     let mut rs = style.resolve_ops(ops)
     rs.layout.input_scope = true
+    rs.layout.touched |= style.LAY_INPUT
     BoxNode(
         key: key,
-        style: box.new(rs),
+        style: box.new(take rs),
         hover_look: None,
         pressed_look: None,
         on_click: Some(take enter),
@@ -295,37 +572,15 @@ pub fn input_scope[Msg](
 }
 
 pub fn row[Msg](ops: List[style.StyleOp], take children: List[Element[Msg]]) -> Element[Msg] {
-    let mut s = style.resolve_ops(ops)
-    s.layout.dir = RowDir
-    BoxNode(
-        key: 0,
-        style: box.new(s),
-        hover_look: None,
-        pressed_look: None,
-        on_click: None,
-        label: string.new(),
-        value: string.new(),
-        children: take children,
-    )
+    box_from_ops(0, ops, 1, take children)
 }
 
 pub fn col[Msg](ops: List[style.StyleOp], take children: List[Element[Msg]]) -> Element[Msg] {
-    let mut s = style.resolve_ops(ops)
-    s.layout.dir = ColDir
-    BoxNode(
-        key: 0,
-        style: box.new(s),
-        hover_look: None,
-        pressed_look: None,
-        on_click: None,
-        label: string.new(),
-        value: string.new(),
-        children: take children,
-    )
+    box_from_ops(0, ops, 2, take children)
 }
 
 pub fn text_v[Msg](take content: String, ops: List[style.StyleOp]) -> Element[Msg] {
-    TextNode(key: 0, content: take content, style: box.new(style.resolve_ops(ops)))
+    text_from_ops(0, take content, ops)
 }
 
 pub fn span(
@@ -413,7 +668,7 @@ pub fn rich_text[Msg](take spans: List[RichSpan], ops: List[style.StyleOp]) -> E
 
 // `text_v` with a key: for text that is looked up later (`root.text_hit`, `rect_of_key`).
 pub fn text_keyed[Msg](key: u64, take content: String, ops: List[style.StyleOp]) -> Element[Msg] {
-    TextNode(key: key, content: take content, style: box.new(style.resolve_ops(ops)))
+    text_from_ops(key, take content, ops)
 }
 
 // `rich_text` with a key: for text that is looked up later (`root.text_hit`, `rect_of_key`).
@@ -437,6 +692,7 @@ pub fn image[Msg](key: u64, image_id: u32, ops: List[style.StyleOp]) -> Element[
 pub fn icon[Msg](icon_id: u32, size: f32, color: geom.Color) -> Element[Msg] {
     let mut s = style.resolved_default()
     s.visual.text_color = color
+    s.visual.touched |= style.VIS_TEXT
     IconNode(key: 0, icon_id: icon_id, size: size, style: box.new(s), label: string.new())
 }
 
@@ -449,13 +705,13 @@ pub fn text_input[Msg](
     take on_submit: Option[Msg],
 ) -> Element[Msg] {
     let base = style.resolve_ops(ops)
-    let foc = style.resolve_ops_base(base, focus_ops)
+    let foc = style.resolve_visual_base(base.visual, focus_ops)
     TextInputNode(
         key: key,
         value: take value,
         placeholder: take placeholder,
         style: box.new(base),
-        focus_look: Some(box.new(foc.visual)),
+        focus_look: Some(box.new(foc)),
         on_submit: take on_submit,
         label: string.new(),
         source: EditSource(document: 0, seen: None),
@@ -472,13 +728,14 @@ pub fn text_area[Msg](
 ) -> Element[Msg] {
     let mut base = style.resolve_ops(ops)
     base.layout.multiline = true
-    let foc = style.resolve_ops_base(base, focus_ops)
+    base.layout.touched |= style.LAY_LAYER
+    let foc = style.resolve_visual_base(base.visual, focus_ops)
     TextInputNode(
         key: key,
         value: take value,
         placeholder: take placeholder,
         style: box.new(base),
-        focus_look: Some(box.new(foc.visual)),
+        focus_look: Some(box.new(foc)),
         on_submit: take on_submit,
         label: string.new(),
         source: EditSource(document: 0, seen: None),
@@ -509,13 +766,14 @@ pub fn button[Msg](
     take msg: Msg,
 ) -> Element[Msg] {
     let base = style.resolve_ops(ops)
-    let mut label_style = style.resolve_ops([])
+    let mut label_style = style.resolved_default()
     label_style.visual.text_color = base.visual.text_color
     label_style.visual.font_size = base.visual.font_size
     label_style.visual.font_id = base.visual.font_id
     label_style.visual.line_height = base.visual.line_height
     label_style.visual.no_wrap = base.visual.no_wrap
     label_style.visual.ellipsis = base.visual.ellipsis
+    label_style.visual.touched |= base.visual.touched & style.VIS_TEXT
     let kids: List[
         Element[Msg],
     ] = [TextNode(key: 0, content: take label, style: box.new(label_style))]
@@ -547,11 +805,14 @@ fn button_box[Msg](
 ) -> Element[Msg] {
     let mut base = style0
     base.layout.release_inside = true
+    base.layout.touched |= style.LAY_INPUT
     if !base.sem.has_role {
+        base.sem.has_sem = true
         base.sem.has_role = true
         base.sem.role = RoleButton
     }
     if base.sem.disabled || !option.is_some(on_click) {
+        base.sem.has_sem = true
         base.sem.disabled = true
         base.layout.cursor = CursorDefault
         return BoxNode(
@@ -565,13 +826,13 @@ fn button_box[Msg](
             children: take children,
         )
     }
-    let hover = style.resolve_ops_base(base, hover_ops)
-    let pressed = style.resolve_ops_base(hover, pressed_ops)
+    let hover = style.resolve_visual_base(base.visual, hover_ops)
+    let pressed = style.resolve_visual_base(hover, pressed_ops)
     BoxNode(
         key: key,
         style: box.new(base),
-        hover_look: Some(box.new(hover.visual)),
-        pressed_look: Some(box.new(pressed.visual)),
+        hover_look: Some(box.new(hover)),
+        pressed_look: Some(box.new(pressed)),
         on_click: take on_click,
         label: string.new(),
         value: string.new(),
@@ -587,11 +848,11 @@ pub fn clickable[Msg](
     take children: List[Element[Msg]],
 ) -> Element[Msg] {
     let base = style.resolve_ops(ops)
-    let hover = style.resolve_ops_base(base, hover_ops)
+    let hover = style.resolve_visual_base(base.visual, hover_ops)
     BoxNode(
         key: key,
         style: box.new(base),
-        hover_look: Some(box.new(hover.visual)),
+        hover_look: Some(box.new(hover)),
         pressed_look: None,
         on_click: Some(take msg),
         label: string.new(),
@@ -611,13 +872,13 @@ pub fn clickable_states[Msg](
     take children: List[Element[Msg]],
 ) -> Element[Msg] {
     let base = style.resolve_ops(ops)
-    let hover = style.resolve_ops_base(base, hover_ops)
-    let pressed = style.resolve_ops_base(hover, pressed_ops)
+    let hover = style.resolve_visual_base(base.visual, hover_ops)
+    let pressed = style.resolve_visual_base(hover, pressed_ops)
     BoxNode(
         key: key,
         style: box.new(base),
-        hover_look: Some(box.new(hover.visual)),
-        pressed_look: Some(box.new(pressed.visual)),
+        hover_look: Some(box.new(hover)),
+        pressed_look: Some(box.new(pressed)),
         on_click: Some(take msg),
         label: string.new(),
         value: string.new(),
@@ -635,6 +896,7 @@ pub fn scroll[Msg](
     let mut s = style.resolve_ops(ops)
     s.layout.overflow_x = OverflowClip
     s.layout.overflow_y = OverflowScroll
+    s.layout.touched |= style.LAY_OVERFLOW
     ScrollNode(
         key: key,
         style: box.new(s),
@@ -660,6 +922,7 @@ pub fn scroll_free[Msg](
     if s.layout.overflow_x != OverflowScroll && s.layout.overflow_y != OverflowScroll {
         s.layout.overflow_x = OverflowClip
         s.layout.overflow_y = OverflowScroll
+        s.layout.touched |= style.LAY_OVERFLOW
     }
     ScrollNode(
         key: key,
@@ -733,6 +996,63 @@ pub fn named[Msg](take v: Element[Msg], take name: String) -> Element[Msg] {
 // name: the chosen item of a select, "40%" on a slider, the date in a date field.
 pub fn described[Msg](take v: Element[Msg], take name: String, take val: String) -> Element[Msg] {
     match take v {
+        SimpleBoxNode(
+            key,
+            width,
+            height,
+            pad_x,
+            pad_y,
+            gap,
+            radius,
+            bg,
+            flags,
+            children: take kids,
+        ) => {
+            let mut rs = style.resolved_default()
+            if (flags & SB_T_DIR_ALIGN) != 0 {
+                rs.layout.dir = if (flags & SB_ROW) != 0 {
+                    RowDir
+                } else {
+                    ColDir
+                }
+                rs.layout.align = sb_u32_to_align(flags >> SB_ALIGN_SHIFT)
+                rs.layout.justify = sb_u32_to_justify(flags >> SB_JUSTIFY_SHIFT)
+                rs.layout.touched |= style.LAY_DIR_ALIGN
+            }
+            if (flags & SB_T_SIZE) != 0 {
+                rs.layout.width = width
+                rs.layout.height = height
+                rs.layout.touched |= style.LAY_SIZE
+            }
+            if (flags & SB_T_SPACE) != 0 {
+                rs.layout.pad = geom.edges_xy(pad_x, pad_y)
+                rs.layout.gap = gap
+                rs.layout.touched |= style.LAY_SPACE
+            }
+            if (flags & SB_T_OVERFLOW) != 0 && (flags & SB_CLIP) != 0 {
+                rs.layout.overflow_x = OverflowClip
+                rs.layout.overflow_y = OverflowClip
+                rs.layout.touched |= style.LAY_OVERFLOW
+            }
+            if (flags & SB_T_BG) != 0 {
+                rs.visual.bg = bg
+                rs.visual.touched |= style.VIS_BG
+            }
+            if (flags & SB_T_RADII) != 0 {
+                rs.visual.radii = geom.corners_all(radius)
+                rs.visual.touched |= style.VIS_RADII
+            }
+            BoxNode(
+                key: key,
+                style: box.new(take rs),
+                hover_look: None,
+                pressed_look: None,
+                on_click: None,
+                label: take name,
+                value: take val,
+                children: take kids,
+            )
+        },
         BoxNode(
             key,
             style: take rs,
@@ -831,6 +1151,56 @@ pub fn described[Msg](take v: Element[Msg], take name: String, take val: String)
 pub fn map_msg[A, B](take v: Element[A], f: fn(take A) -> B) -> Element[B] {
     match take v {
         Empty => Empty,
+        SimpleBoxNode(
+            key,
+            width,
+            height,
+            pad_x,
+            pad_y,
+            gap,
+            radius,
+            bg,
+            flags,
+            children: take kids,
+        ) => {
+            let mut mapped_kids: List[Element[B]] = list.with_capacity(list.len(kids))
+            for take k in take kids {
+                list.push(mut mapped_kids, map_msg(take k, f))
+            }
+            SimpleBoxNode(
+                key: key,
+                width: width,
+                height: height,
+                pad_x: pad_x,
+                pad_y: pad_y,
+                gap: gap,
+                radius: radius,
+                bg: bg,
+                flags: flags,
+                children: take mapped_kids,
+            )
+        },
+        SimpleTextNode(
+            key,
+            content: take c,
+            width,
+            min_w,
+            shrink,
+            font_id,
+            font_size,
+            text_color,
+            flags,
+        ) => SimpleTextNode(
+            key: key,
+            content: take c,
+            width: width,
+            min_w: min_w,
+            shrink: shrink,
+            font_id: font_id,
+            font_size: font_size,
+            text_color: text_color,
+            flags: flags,
+        ),
         SurfaceNode(
             key,
             style: take rs,

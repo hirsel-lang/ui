@@ -2,9 +2,14 @@
 // with 4-slot MeasurementCache, Masonry-style cache-purity cross-check,
 // and physical-pixel snapping (fixing Masonry's logical-only rounding issue #1264).
 
-fn cache_lookup(c: arena.MeasureCache, aw_bits: u32, ah_bits: u32) -> Option[geom.Size] noalloc {
+fn cache_lookup(
+    caches: List[arena.MeasureCache],
+    idx: u64,
+    aw_bits: u32,
+    ah_bits: u32,
+) -> Option[geom.Size] noalloc {
     for i in 0u64 .. 4 {
-        let e = c.entries[i]
+        let e = caches[idx].entries[i]
         if e.valid && e.avail_w_bits == aw_bits && e.avail_h_bits == ah_bits {
             return Some(geom.size(e.out_w, e.out_h))
         }
@@ -12,9 +17,15 @@ fn cache_lookup(c: arena.MeasureCache, aw_bits: u32, ah_bits: u32) -> Option[geo
     None
 }
 
-fn cache_store(mut c: arena.MeasureCache, aw_bits: u32, ah_bits: u32, sz: geom.Size) noalloc {
-    let slot: u64 = int.widen(c.next_evict % 4)
-    c.entries[
+fn cache_store(
+    mut caches: List[arena.MeasureCache],
+    idx: u64,
+    aw_bits: u32,
+    ah_bits: u32,
+    sz: geom.Size,
+) noalloc {
+    let slot: u64 = int.widen(caches[idx].next_evict % 4)
+    caches[idx].entries[
         slot
     ] = arena.MeasureEntry(
         valid: true,
@@ -23,7 +34,7 @@ fn cache_store(mut c: arena.MeasureCache, aw_bits: u32, ah_bits: u32, sz: geom.S
         out_w: sz.w,
         out_h: sz.h,
     )
-    c.next_evict = int.wrapping_add(c.next_evict, 1u8) % 4
+    caches[idx].next_evict = int.wrapping_add(caches[idx].next_evict, 1u8) % 4
 }
 
 fn resolve_axis(
@@ -40,6 +51,14 @@ fn resolve_axis(
         SizeGrow(_) => std.float.max_f32(content, avail),
     }
     std.float.clamp(raw, min_v, max_v)
+}
+
+fn axis_is_definite(spec: style.SizeSpec) -> bool noalloc {
+    match spec {
+        SizePx(_) => true,
+        SizePct(_) => true,
+        _ => false,
+    }
 }
 
 fn grow_weight(spec: style.SizeSpec) -> f32 noalloc {
@@ -137,13 +156,12 @@ fn lines_fit[Msg](
     let Some(lay) = t.text_layouts[idx] else {
         return false
     }
-    let vis = t.visuals[idx]
     let max = match wrap {
         Some(w) => Some(w + snap_room(t, idx)),
         None => None,
     }
     // A label cut to a width is not the lines of its text.
-    if vis.ellipsis && !ui_text.text.is_unwrapped(lay)
+    if t.visuals[idx].ellipsis && !ui_text.text.is_unwrapped(lay)
         || !ui_text.text.still_fits(fonts, lay, max) {
         return false
     }
@@ -153,8 +171,8 @@ fn lines_fit[Msg](
     match map.get(t.laid_inputs, int.narrow(idx)) {
         Some(
             was,
-        ) => was.font_id == vis.font_id
-            && float.eq(was.size_px, vis.font_size)
+        ) => was.font_id == t.visuals[idx].font_id
+            && float.eq(was.size_px, t.visuals[idx].font_size)
             && was.content == input_text(t, idx),
         None => false,
     }
@@ -213,6 +231,58 @@ fn measure_text[Msg](
     if lines_fit(t, fonts, idx, wrap) {
         if let Some(lay) = t.text_layouts[idx] {
             return geom.size(lay.width, lay.height)
+        }
+    }
+    if t.links[idx].kind == KindText
+        && !t.visuals[idx].ellipsis
+        && float.le(t.visuals[idx].line_height, 0.0f32) {
+        let eff_wrap = match wrap {
+            Some(w) => Some(w + snap_room(t, idx)),
+            None => None,
+        }
+        let fstate = ui_text.text.fonts_state(fonts)
+        let tm = t.text_metrics[idx]
+        if tm.valid && tm.fonts == fstate {
+            let fits = if float.ge(tm.limit, 1.0e29f32) {
+                match eff_wrap {
+                    None => true,
+                    Some(w) => float.le(tm.width, w),
+                }
+            } else {
+                match eff_wrap {
+                    None => false,
+                    Some(
+                        w,
+                    ) => float.eq(tm.limit, w) || (float.le(tm.width, w) && float.le(w, tm.limit)),
+                }
+            }
+            if fits {
+                return geom.size(tm.width, tm.height)
+            }
+        }
+        if let Some(
+            (w, h, unw),
+        ) = ui_text.text.measure_text_cached(
+            mut fonts,
+            t.texts[idx],
+            t.visuals[idx].font_id,
+            t.visuals[idx].font_size,
+            0,
+            eff_wrap,
+        ) {
+            let lim = if unw {
+                1.0e30f32
+            } else {
+                match eff_wrap {
+                    Some(ew) => ew,
+                    None => 1.0e30f32,
+                }
+            }
+            t.text_metrics[
+                idx
+            ] = arena.TextMetrics(width: w, height: h, limit: lim, fonts: fstate, valid: true)
+            t.text_shapes += 1
+            return geom.size(w, h)
         }
     }
     if !draft_fits(t, idx, wrap) {
@@ -275,66 +345,71 @@ fn build_styled_spans(spans: List[vnode.RichSpan]) -> List[ui_text.text.StyledSp
 
 // Distribute space once using the same rules in both measurement and
 // placement. Sizes enter as natural lengths and leave as allocated lengths.
-fn distribute[Msg](
-    t: arena.RetainedTree[Msg],
+fn distribute_slice(
+    styles: List[style.CompactStyle],
     idx: u64,
     kids: List[u32],
+    kids_base: u64,
+    n: u64,
     main_avail: f32,
     gap_total: f32,
     mut final_main: List[f32],
-) -> f32 {
-    let st = t.styles[idx]
-    let is_row = st.dir == RowDir
-    let n = list.len(kids)
+    main_base: u64,
+) -> f32 noalloc {
+    let is_row = styles[idx].dir == RowDir
     let mut fixed_sum: f32 = 0.0
     let mut total_grow: f32 = 0.0
     for i in 0 .. n {
-        let cst = t.styles[int.widen(kids[i])]
+        let cidx: u64 = int.widen(kids[kids_base + i])
         let weight = if is_row {
-            grow_weight(cst.width)
+            grow_weight(styles[cidx].width)
         } else {
-            grow_weight(cst.height)
+            grow_weight(styles[cidx].height)
         }
         if float.gt(weight, 0.0f32) {
-            final_main[i] = if is_row {
-                cst.min_w
+            final_main[main_base + i] = if is_row {
+                styles[cidx].min_w
             } else {
-                cst.min_h
+                styles[cidx].min_h
             }
         }
         total_grow += weight
-        fixed_sum += final_main[i]
+        fixed_sum += final_main[main_base + i]
     }
-    let free_space = std.float.max_f32(0.0f32, main_avail - fixed_sum - gap_total)
     let mut used_main = gap_total
-    for i in 0 .. n {
-        let cst = t.styles[int.widen(kids[i])]
-        let weight = if is_row {
-            grow_weight(cst.width)
-        } else {
-            grow_weight(cst.height)
+    if float.gt(total_grow, 0.0f32) {
+        let free_space = std.float.max_f32(0.0f32, main_avail - fixed_sum - gap_total)
+        for i in 0 .. n {
+            let cidx: u64 = int.widen(kids[kids_base + i])
+            let weight = if is_row {
+                grow_weight(styles[cidx].width)
+            } else {
+                grow_weight(styles[cidx].height)
+            }
+            let extra = if float.gt(weight, 0.0f32) {
+                free_space * (weight / total_grow)
+            } else {
+                0.0f32
+            }
+            let raw = final_main[main_base + i] + extra
+            final_main[main_base + i] = if is_row {
+                std.float.clamp(raw, styles[cidx].min_w, styles[cidx].max_w)
+            } else {
+                std.float.clamp(raw, styles[cidx].min_h, styles[cidx].max_h)
+            }
+            used_main += final_main[main_base + i]
         }
-        let extra = if float.gt(weight, 0.0f32) {
-            free_space * (weight / total_grow)
-        } else {
-            0.0f32
-        }
-        let raw = final_main[i] + extra
-        final_main[i] = if is_row {
-            std.float.clamp(raw, cst.min_w, cst.max_w)
-        } else {
-            std.float.clamp(raw, cst.min_h, cst.max_h)
-        }
-        used_main += final_main[i]
+    } else {
+        used_main = gap_total + fixed_sum
     }
 
     // Children that do not fit: those with a `Shrink` weight give up the overflow between
     // them, by weight times size, none below its minimum. What one cannot give because
     // of its minimum is asked of the others on the next round.
     let scrolls_main = if is_row {
-        st.overflow_x == OverflowScroll
+        styles[idx].overflow_x == OverflowScroll
     } else {
-        st.overflow_y == OverflowScroll
+        styles[idx].overflow_y == OverflowScroll
     }
     let mut rounds: u64 = 0
     while !scrolls_main && float.gt(used_main - main_avail, 0.01f32) && rounds < n {
@@ -342,42 +417,55 @@ fn distribute[Msg](
         let over = used_main - main_avail
         let mut scaled: f32 = 0.0
         for i in 0 .. n {
-            let cst = t.styles[int.widen(kids[i])]
+            let cidx: u64 = int.widen(kids[kids_base + i])
             let floor = if is_row {
-                cst.min_w
+                styles[cidx].min_w
             } else {
-                cst.min_h
+                styles[cidx].min_h
             }
-            if float.gt(cst.flex_shrink, 0.0f32) && float.gt(final_main[i], floor) {
-                scaled += cst.flex_shrink * final_main[i]
+            let sh = styles[cidx].flex_shrink
+            if float.gt(sh, 0.0f32) && float.gt(final_main[main_base + i], floor) {
+                scaled += sh * final_main[main_base + i]
             }
         }
         if !float.gt(scaled, 0.0f32) {
             break
         }
         for i in 0 .. n {
-            let cst = t.styles[int.widen(kids[i])]
+            let cidx: u64 = int.widen(kids[kids_base + i])
             let floor = if is_row {
-                cst.min_w
+                styles[cidx].min_w
             } else {
-                cst.min_h
+                styles[cidx].min_h
             }
-            if float.gt(cst.flex_shrink, 0.0f32) && float.gt(final_main[i], floor) {
+            let sh = styles[cidx].flex_shrink
+            if float.gt(sh, 0.0f32) && float.gt(final_main[main_base + i], floor) {
                 let next = std.float.max_f32(
                     floor,
-                    final_main[i] - over * (cst.flex_shrink * final_main[i] / scaled),
+                    final_main[main_base + i] - over * (sh * final_main[main_base + i] / scaled),
                 )
-                used_main -= final_main[i] - next
-                final_main[i] = next
+                used_main -= final_main[main_base + i] - next
+                final_main[main_base + i] = next
             }
         }
     }
     used_main
 }
 
-fn wraps_at_width(st: style.CompactStyle) -> bool noalloc {
-    if let SizeAuto = st.height {
-        return float.gt(grow_weight(st.width), 0.0f32) || float.gt(st.flex_shrink, 0.0f32)
+fn wraps_at_width[Msg](t: arena.RetainedTree[Msg], idx: u64) -> bool noalloc {
+    let kind = t.links[idx].kind
+    if kind == KindText || kind == KindRichText {
+        if t.visuals[idx].no_wrap {
+            return false
+        }
+    } else if kind == KindImage || kind == KindIcon || kind == KindEmpty {
+        return false
+    } else if kind == KindTextInput && !t.styles[idx].multiline {
+        return false
+    }
+    if let SizeAuto = t.styles[idx].height {
+        return float.gt(grow_weight(t.styles[idx].width), 0.0f32)
+            || float.gt(t.styles[idx].flex_shrink, 0.0f32)
     }
     false
 }
@@ -400,7 +488,7 @@ pub fn measure_node[Msg](
     }
     let aw_bits = float.to_bits32(avail_w)
     let ah_bits = float.to_bits32(avail_h)
-    let cached = cache_lookup(t.measure_caches[idx], aw_bits, ah_bits)
+    let cached = cache_lookup(t.measure_caches, idx, aw_bits, ah_bits)
     if let Some(hit) = cached {
         if !verify_purity {
             return hit
@@ -420,9 +508,7 @@ pub fn measure_node[Msg](
         return hit
     }
     let res = measure_node_uncached(mut t, mut fonts, images, id, avail_w, avail_h, verify_purity)
-    let mut mc = t.measure_caches[idx]
-    cache_store(mut mc, aw_bits, ah_bits, res)
-    t.measure_caches[idx] = mc
+    cache_store(mut t.measure_caches, idx, aw_bits, ah_bits, res)
     res
 }
 
@@ -436,19 +522,24 @@ fn measure_node_uncached[Msg](
     verify_purity: bool,
 ) -> geom.Size {
     let idx: u64 = int.widen(id)
-    let st = t.styles[idx]
-    let pad_h = st.pad.left + st.pad.right
-    let pad_v = st.pad.top + st.pad.bottom
+    let pad_h = t.styles[idx].pad.left + t.styles[idx].pad.right
+    let pad_v = t.styles[idx].pad.top + t.styles[idx].pad.bottom
+    let st_width = t.styles[idx].width
+    let st_height = t.styles[idx].height
+    let min_w = t.styles[idx].min_w
+    let max_w = t.styles[idx].max_w
+    let min_h = t.styles[idx].min_h
+    let max_h = t.styles[idx].max_h
     // A node with a fixed size offers its children that size, whatever room it was offered
     // itself: text inside a 230-pixel card wraps at the card's width even when the card is
     // measured from a narrower or wider place (an overlay hung off a small trigger). A node
     // with a maximum width offers its children no more than that, so its text wraps there.
-    let own_w = match st.width {
-        SizePx(px) => std.float.clamp(px, st.min_w, st.max_w),
-        _ => std.float.min_f32(avail_w, st.max_w),
+    let own_w = match st_width {
+        SizePx(px) => std.float.clamp(px, min_w, max_w),
+        _ => std.float.min_f32(avail_w, max_w),
     }
-    let own_h = match st.height {
-        SizePx(px) => std.float.clamp(px, st.min_h, st.max_h),
+    let own_h = match st_height {
+        SizePx(px) => std.float.clamp(px, min_h, max_h),
         _ => avail_h,
     }
     let inner_avail_w = std.float.max_f32(0.0f32, own_w - pad_h)
@@ -456,8 +547,9 @@ fn measure_node_uncached[Msg](
 
     let kind = t.links[idx].kind
     if kind == KindText {
-        let vis = t.visuals[idx]
-        let wrap_w: Option[f32] = if !vis.no_wrap && float.lt(inner_avail_w, style.INF_SIZE * 0.5) {
+        let wrap_w: Option[
+            f32,
+        ] = if !t.visuals[idx].no_wrap && float.lt(inner_avail_w, style.INF_SIZE * 0.5) {
             Some(inner_avail_w)
         } else {
             None
@@ -467,8 +559,8 @@ fn measure_node_uncached[Msg](
         let cw = float.ceil(made.w) + pad_h
         let ch = float.ceil(made.h) + pad_v
         return geom.size(
-            resolve_axis(st.width, avail_w, cw, st.min_w, st.max_w),
-            resolve_axis(st.height, avail_h, ch, st.min_h, st.max_h),
+            resolve_axis(st_width, avail_w, cw, min_w, max_w),
+            resolve_axis(st_height, avail_h, ch, min_h, max_h),
         )
     }
 
@@ -484,25 +576,30 @@ fn measure_node_uncached[Msg](
         let cw = float.ceil(made.w) + pad_h
         let ch = float.ceil(made.h) + pad_v
         return geom.size(
-            resolve_axis(st.width, avail_w, cw, st.min_w, st.max_w),
-            resolve_axis(st.height, avail_h, ch, st.min_h, st.max_h),
+            resolve_axis(st_width, avail_w, cw, min_w, max_w),
+            resolve_axis(st_height, avail_h, ch, min_h, max_h),
         )
     }
 
     if kind == KindTextInput {
-        let vis = t.visuals[idx]
-        let wrap_w: Option[f32] = if st.multiline && float.lt(inner_avail_w, style.INF_SIZE * 0.5) {
+        let wrap_w: Option[
+            f32,
+        ] = if t.styles[idx].multiline && float.lt(inner_avail_w, style.INF_SIZE * 0.5) {
             Some(inner_avail_w)
         } else {
             None
         }
         let made = measure_text(mut t, mut fonts, idx, wrap_w)
-        let lh = ui_text.text.line_height_px(fonts, vis.font_id, vis.font_size)
+        let lh = ui_text.text.line_height_px(
+            fonts,
+            t.visuals[idx].font_id,
+            t.visuals[idx].font_size,
+        )
         let cw = std.float.max_f32(float.ceil(made.w), 80.0f32) + pad_h
         let ch = float.ceil(std.float.max_f32(made.h, lh)) + pad_v
         return geom.size(
-            resolve_axis(st.width, avail_w, cw, st.min_w, st.max_w),
-            resolve_axis(st.height, avail_h, ch, st.min_h, st.max_h),
+            resolve_axis(st_width, avail_w, cw, min_w, max_w),
+            resolve_axis(st_height, avail_h, ch, min_h, max_h),
         )
     }
 
@@ -516,8 +613,8 @@ fn measure_node_uncached[Msg](
             None => (0.0f32, 0.0f32),
         }
         return geom.size(
-            resolve_axis(st.width, avail_w, iw + pad_h, st.min_w, st.max_w),
-            resolve_axis(st.height, avail_h, ih + pad_v, st.min_h, st.max_h),
+            resolve_axis(st_width, avail_w, iw + pad_h, min_w, max_w),
+            resolve_axis(st_height, avail_h, ih + pad_v, min_h, max_h),
         )
     }
 
@@ -525,16 +622,28 @@ fn measure_node_uncached[Msg](
         let _ = ui_text.outline.ensure_builtin_icon(mut fonts.outlines, t.icon_ids[idx])
         let sz = std.float.max_f32(t.icon_sizes[idx], 1.0f32)
         return geom.size(
-            resolve_axis(st.width, avail_w, sz + pad_h, st.min_w, st.max_w),
-            resolve_axis(st.height, avail_h, sz + pad_v, st.min_h, st.max_h),
+            resolve_axis(st_width, avail_w, sz + pad_h, min_w, max_w),
+            resolve_axis(st_height, avail_h, sz + pad_v, min_h, max_h),
         )
     }
 
-    if st.grid_cols > 0 {
-        let cols_u64: u64 = int.widen(st.grid_cols)
-        let cols_f: f32 = float.from_int(st.grid_cols)
-        let gaps_w = if st.grid_cols > 1 {
-            st.gap * float.from_int(st.grid_cols - 1)
+    // Containers whose width and height are both definite (SizePx / SizePct) do not depend on
+    // their children's intrinsic sizes during measurement; their children will be measured once
+    // during final layout_node with exact resolved dimensions.
+    if axis_is_definite(st_width) && axis_is_definite(st_height) {
+        return geom.size(
+            resolve_axis(st_width, avail_w, 0.0f32, min_w, max_w),
+            resolve_axis(st_height, avail_h, 0.0f32, min_h, max_h),
+        )
+    }
+
+    let grid_cols = t.styles[idx].grid_cols
+    let gap = t.styles[idx].gap
+    if grid_cols > 0 {
+        let cols_u64: u64 = int.widen(grid_cols)
+        let cols_f: f32 = float.from_int(grid_cols)
+        let gaps_w = if grid_cols > 1 {
+            gap * float.from_int(grid_cols - 1)
         } else {
             0.0f32
         }
@@ -573,21 +682,21 @@ fn measure_node_uncached[Msg](
             rows += 1
         }
         let row_gaps = if rows > 1 {
-            st.gap * float.from_int(rows - 1)
+            gap * float.from_int(rows - 1)
         } else {
             0.0f32
         }
         return geom.size(
-            resolve_axis(st.width, avail_w, inner_avail_w + pad_h, st.min_w, st.max_w),
-            resolve_axis(st.height, avail_h, total_h + row_gaps + pad_v, st.min_h, st.max_h),
+            resolve_axis(st_width, avail_w, inner_avail_w + pad_h, min_w, max_w),
+            resolve_axis(st_height, avail_h, total_h + row_gaps + pad_v, min_h, max_h),
         )
     }
 
-    let is_row = st.dir == RowDir
-    if st.flex_wrap && is_row {
+    let is_row = t.styles[idx].dir == RowDir
+    if t.styles[idx].flex_wrap && is_row {
         let mut line_w: f32 = 0.0
         let mut line_h: f32 = 0.0
-        let mut max_w: f32 = 0.0
+        let mut max_w_seen: f32 = 0.0
         let mut total_h: f32 = 0.0
         let mut line_count: u32 = 0
         let mut ch = t.links[idx].first_child
@@ -604,15 +713,15 @@ fn measure_node_uncached[Msg](
                     inner_avail_h,
                     verify_purity,
                 )
-                if float.gt(line_w, 0.0f32) && float.gt(line_w + st.gap + csz.w, inner_avail_w) {
-                    max_w = std.float.max_f32(max_w, line_w)
+                if float.gt(line_w, 0.0f32) && float.gt(line_w + gap + csz.w, inner_avail_w) {
+                    max_w_seen = std.float.max_f32(max_w_seen, line_w)
                     total_h += line_h
                     line_count += 1
                     line_w = csz.w
                     line_h = csz.h
                 } else {
                     if float.gt(line_w, 0.0f32) {
-                        line_w += st.gap
+                        line_w += gap
                     }
                     line_w += csz.w
                     line_h = std.float.max_f32(line_h, csz.h)
@@ -621,18 +730,18 @@ fn measure_node_uncached[Msg](
             ch = next
         }
         if float.gt(line_w, 0.0f32) || float.gt(line_h, 0.0f32) {
-            max_w = std.float.max_f32(max_w, line_w)
+            max_w_seen = std.float.max_f32(max_w_seen, line_w)
             total_h += line_h
             line_count += 1
         }
         let line_gaps = if line_count > 1 {
-            st.gap * float.from_int(line_count - 1)
+            gap * float.from_int(line_count - 1)
         } else {
             0.0f32
         }
         return geom.size(
-            resolve_axis(st.width, avail_w, max_w + pad_h, st.min_w, st.max_w),
-            resolve_axis(st.height, avail_h, total_h + line_gaps + pad_v, st.min_h, st.max_h),
+            resolve_axis(st_width, avail_w, max_w_seen + pad_h, min_w, max_w),
+            resolve_axis(st_height, avail_h, total_h + line_gaps + pad_v, min_h, max_h),
         )
     }
 
@@ -656,7 +765,7 @@ fn measure_node_uncached[Msg](
                 verify_purity,
             )
             if is_row {
-                wrap_height = wrap_height || wraps_at_width(t.styles[cidx])
+                wrap_height = wrap_height || wraps_at_width(t, cidx)
                 main_sum += csz.w
                 cross_max = std.float.max_f32(cross_max, csz.h)
             } else {
@@ -669,7 +778,7 @@ fn measure_node_uncached[Msg](
     }
 
     let gap_total = if vis_count > 1 {
-        st.gap * float.from_int(vis_count - 1)
+        gap * float.from_int(vis_count - 1)
     } else {
         0.0f32
     }
@@ -677,7 +786,7 @@ fn measure_node_uncached[Msg](
     // grows or shrinks beside other children, its lines wrap at the width
     // that remains. Reserve that height before placing the following row.
     if wrap_height && float.lt(inner_avail_w, style.INF_SIZE * 0.5) {
-        if let SizeAuto = st.height {
+        if let SizeAuto = st_height {
             let n: u64 = int.widen(vis_count)
             let mut ids: List[u32] = list.with_capacity(n)
             let mut widths: List[f32] = list.with_capacity(n)
@@ -700,11 +809,20 @@ fn measure_node_uncached[Msg](
                 }
                 child = next
             }
-            let _ = distribute(t, idx, ids, inner_avail_w, gap_total, mut widths)
+            let _ = distribute_slice(
+                t.styles,
+                idx,
+                ids,
+                0,
+                n,
+                inner_avail_w,
+                gap_total,
+                mut widths,
+                0,
+            )
             cross_max = 0.0
             for i in 0 .. n {
-                let cst = t.styles[int.widen(ids[i])]
-                let width = if wraps_at_width(cst) {
+                let width = if wraps_at_width(t, int.widen(ids[i])) {
                     widths[i]
                 } else {
                     inner_avail_w
@@ -729,8 +847,8 @@ fn measure_node_uncached[Msg](
     }
 
     geom.size(
-        resolve_axis(st.width, avail_w, cw, st.min_w, st.max_w),
-        resolve_axis(st.height, avail_h, ch_out, st.min_h, st.max_h),
+        resolve_axis(st_width, avail_w, cw, min_w, max_w),
+        resolve_axis(st_height, avail_h, ch_out, min_h, max_h),
     )
 }
 
@@ -882,24 +1000,26 @@ pub fn layout_node[Msg](
     }
 
     let mut laid_out: u64 = 1
-    let st = t.styles[idx]
     let kind = t.links[idx].kind
-    let pad_h = st.pad.left + st.pad.right
-    let pad_v = st.pad.top + st.pad.bottom
+    let pad_l = t.styles[idx].pad.left
+    let pad_t = t.styles[idx].pad.top
+    let pad_h = pad_l + t.styles[idx].pad.right
+    let pad_v = pad_t + t.styles[idx].pad.bottom
     let inner_w = std.float.max_f32(0.0f32, snapped.w - pad_h)
     let inner_h = std.float.max_f32(0.0f32, snapped.h - pad_v)
 
     if kind == KindText {
-        let vis = t.visuals[idx]
-        let wrap_w: Option[f32] = if vis.no_wrap {
+        let no_wrap = t.visuals[idx].no_wrap
+        let wrap_w: Option[f32] = if no_wrap {
             None
         } else {
             Some(inner_w)
         }
-        if vis.ellipsis {
+        if t.visuals[idx].ellipsis {
             if label_fits(t, fonts, idx, inner_w) {
                 return laid_out
             }
+            let vis = t.visuals[idx]
             let full = placed_text(mut t, mut fonts, idx, None)
             let mut lay = fit_label(mut fonts, t.texts[idx], vis, inner_w, take full)
             if float.gt(vis.line_height, 0.0f32) {
@@ -909,8 +1029,15 @@ pub fn layout_node[Msg](
             return laid_out
         }
         if !lines_fit(t, fonts, idx, wrap_w) {
-            let lay = placed_text(mut t, mut fonts, idx, wrap_w)
-            t.text_layouts[idx] = Some(take lay)
+            if t.links[idx].key == 0
+                && float.le(t.visuals[idx].line_height, 0.0f32)
+                && string.byte_len(t.texts[idx]) <= 128 {
+                // Defer materializing `TextLayout` for unkeyed short labels until visible paint.
+                t.text_layouts[idx] = None
+            } else {
+                let lay = placed_text(mut t, mut fonts, idx, wrap_w)
+                t.text_layouts[idx] = Some(take lay)
+            }
         }
         return laid_out
     }
@@ -934,7 +1061,7 @@ pub fn layout_node[Msg](
     }
 
     if kind == KindTextInput {
-        let wrap_w: Option[f32] = if st.multiline {
+        let wrap_w: Option[f32] = if t.styles[idx].multiline {
             Some(inner_w)
         } else {
             None
@@ -947,37 +1074,43 @@ pub fn layout_node[Msg](
         return laid_out
     }
 
-    // Collect non-stashed flow children.
-    let mut kids: List[u32] = list.new()
-    let mut overlays: List[u32] = list.new()
+    // Collect non-stashed flow children into stack-reused scratch buffers (zero per-node allocs).
+    let kids_base = list.len(t.layout_kids)
+    let ov_base = list.len(t.layout_overlays)
     let mut ch = t.links[idx].first_child
     while ch != arena.NONE_NODE {
         let cidx: u64 = int.widen(ch)
         let next = t.links[cidx].next_sibling
         if !t.flags[cidx].stashed {
             if t.links[cidx].kind == KindOverlay {
-                list.push(mut overlays, ch)
+                list.push(mut t.layout_overlays, ch)
             } else {
-                list.push(mut kids, ch)
+                list.push(mut t.layout_kids, ch)
             }
         }
         ch = next
     }
 
-    let n = list.len(kids)
-    if n > 0 && st.grid_cols > 0 {
-        let cols_u64: u64 = int.widen(st.grid_cols)
-        let cols_f: f32 = float.from_int(st.grid_cols)
-        let gaps_w = if st.grid_cols > 1 {
-            st.gap * float.from_int(st.grid_cols - 1)
+    let n = list.len(t.layout_kids) - kids_base
+    let grid_cols = t.styles[idx].grid_cols
+    let gap = t.styles[idx].gap
+    let dir = t.styles[idx].dir
+    let justify = t.styles[idx].justify
+    let align = t.styles[idx].align
+    if n > 0 && grid_cols > 0 {
+        let cols_u64: u64 = int.widen(grid_cols)
+        let cols_f: f32 = float.from_int(grid_cols)
+        let gaps_w = if grid_cols > 1 {
+            gap * float.from_int(grid_cols - 1)
         } else {
             0.0f32
         }
         let col_w = std.float.max_f32(0.0f32, (inner_w - gaps_w) / cols_f)
-        let mut child_hs: List[f32] = list.with_capacity(n)
-        for cid in kids {
+        let main_base = list.len(t.layout_main)
+        for j in 0 .. n {
+            let cid = t.layout_kids[kids_base + j]
             let m = measure_node(mut t, mut fonts, images, cid, col_w, inner_h, verify_purity)
-            list.push(mut child_hs, m.h)
+            list.push(mut t.layout_main, m.h)
         }
         let mut y_cur: f32 = 0.0
         let mut row_start: u64 = 0
@@ -989,41 +1122,44 @@ pub fn layout_node[Msg](
             }
             let mut rh: f32 = 0.0
             for j in row_start .. row_end {
-                rh = std.float.max_f32(rh, child_hs[j])
+                rh = std.float.max_f32(rh, t.layout_main[main_base + j])
             }
             for j in row_start .. row_end {
                 let col_i: f32 = float.from_int(j - row_start)
-                let cx = st.pad.left + col_i * (col_w + st.gap)
-                let cy = st.pad.top + y_cur
+                let cx = pad_l + col_i * (col_w + gap)
+                let cy = pad_t + y_cur
+                let cid = t.layout_kids[kids_base + j]
                 laid_out += layout_node(
                     mut t,
                     mut fonts,
                     images,
-                    kids[j],
+                    cid,
                     geom.rect(cx, cy, col_w, rh),
                     scale,
                     verify_purity,
                 )
             }
-            y_cur += rh + st.gap
+            y_cur += rh + gap
             row_start = row_end
         }
+        list.truncate(mut t.layout_main, main_base)
         if kind == KindScroll {
-            let content_h = if float.gt(y_cur, st.gap) {
-                y_cur - st.gap + pad_v
+            let content_h = if float.gt(y_cur, gap) {
+                y_cur - gap + pad_v
             } else {
                 pad_v
             }
             t.scrolls[idx].content_w = snapped.w
             t.scrolls[idx].content_h = content_h
         }
-    } else if n > 0 && st.flex_wrap && st.dir == RowDir {
-        let mut cws: List[f32] = list.with_capacity(n)
-        let mut chs: List[f32] = list.with_capacity(n)
-        for cid in kids {
+    } else if n > 0 && t.styles[idx].flex_wrap && dir == RowDir {
+        let main_base = list.len(t.layout_main)
+        let cross_base = list.len(t.layout_cross)
+        for j in 0 .. n {
+            let cid = t.layout_kids[kids_base + j]
             let m = measure_node(mut t, mut fonts, images, cid, inner_w, inner_h, verify_purity)
-            list.push(mut cws, m.w)
-            list.push(mut chs, m.h)
+            list.push(mut t.layout_main, m.w)
+            list.push(mut t.layout_cross, m.h)
         }
         let mut y_cur: f32 = 0.0
         let mut i: u64 = 0
@@ -1032,13 +1168,13 @@ pub fn layout_node[Msg](
             let mut line_w: f32 = 0.0
             let mut line_h: f32 = 0.0
             while i < n {
-                let w = cws[i]
-                let h = chs[i]
-                if i > line_start && float.gt(line_w + st.gap + w, inner_w) {
+                let w = t.layout_main[main_base + i]
+                let h = t.layout_cross[cross_base + i]
+                if i > line_start && float.gt(line_w + gap + w, inner_w) {
                     break
                 }
                 if i > line_start {
-                    line_w += st.gap
+                    line_w += gap
                 }
                 line_w += w
                 line_h = std.float.max_f32(line_h, h)
@@ -1046,7 +1182,7 @@ pub fn layout_node[Msg](
             }
             let line_n = i - line_start
             let rem = std.float.max_f32(0.0f32, inner_w - line_w)
-            let (x0, extra) = match st.justify {
+            let (x0, extra) = match justify {
                 JustifyStart => (0.0f32, 0.0f32),
                 JustifyCenter => (rem * 0.5, 0.0f32),
                 JustifyEnd => (rem, 0.0f32),
@@ -1059,40 +1195,38 @@ pub fn layout_node[Msg](
             }
             let mut x_cur = x0
             for j in line_start .. i {
-                let cw = cws[j]
-                let ch_j = chs[j]
-                let y_off = match st.align {
+                let cw = t.layout_main[main_base + j]
+                let ch_j = t.layout_cross[cross_base + j]
+                let y_off = match align {
                     AlignStart => 0.0f32,
                     AlignStretch => 0.0f32,
                     AlignCenter => std.float.max_f32(0.0f32, (line_h - ch_j) * 0.5),
                     AlignEnd => std.float.max_f32(0.0f32, line_h - ch_j),
                 }
-                let final_h = match st.align {
+                let final_h = match align {
                     AlignStretch => line_h,
                     _ => ch_j,
                 }
-                let child_r = geom.rect(
-                    st.pad.left + x_cur,
-                    st.pad.top + y_cur + y_off,
-                    cw,
-                    final_h,
-                )
+                let child_r = geom.rect(pad_l + x_cur, pad_t + y_cur + y_off, cw, final_h)
+                let cid = t.layout_kids[kids_base + j]
                 laid_out += layout_node(
                     mut t,
                     mut fonts,
                     images,
-                    kids[j],
+                    cid,
                     child_r,
                     scale,
                     verify_purity,
                 )
-                x_cur += cw + st.gap + extra
+                x_cur += cw + gap + extra
             }
-            y_cur += line_h + st.gap
+            y_cur += line_h + gap
         }
+        list.truncate(mut t.layout_main, main_base)
+        list.truncate(mut t.layout_cross, cross_base)
         if kind == KindScroll {
-            let content_h = if float.gt(y_cur, st.gap) {
-                y_cur - st.gap + pad_v
+            let content_h = if float.gt(y_cur, gap) {
+                y_cur - gap + pad_v
             } else {
                 pad_v
             }
@@ -1100,7 +1234,7 @@ pub fn layout_node[Msg](
             t.scrolls[idx].content_h = content_h
         }
     } else if n > 0 {
-        let is_row = st.dir == RowDir
+        let is_row = dir == RowDir
         let main_avail = if is_row {
             inner_w
         } else {
@@ -1112,14 +1246,15 @@ pub fn layout_node[Msg](
             inner_w
         }
         let gap_total = if n > 1 {
-            st.gap * float.from_int(n - 1)
+            gap * float.from_int(n - 1)
         } else {
             0.0f32
         }
 
-        let mut final_main: List[f32] = list.with_capacity(n)
-        let mut base_cross: List[f32] = list.with_capacity(n)
-        for cid in kids {
+        let main_base = list.len(t.layout_main)
+        let cross_base = list.len(t.layout_cross)
+        for j in 0 .. n {
+            let cid = t.layout_kids[kids_base + j]
             let measured = measure_node(
                 mut t,
                 mut fonts,
@@ -1130,7 +1265,7 @@ pub fn layout_node[Msg](
                 verify_purity,
             )
             list.push(
-                mut final_main,
+                mut t.layout_main,
                 if is_row {
                     measured.w
                 } else {
@@ -1138,7 +1273,7 @@ pub fn layout_node[Msg](
                 },
             )
             list.push(
-                mut base_cross,
+                mut t.layout_cross,
                 if is_row {
                     measured.h
                 } else {
@@ -1146,21 +1281,24 @@ pub fn layout_node[Msg](
                 },
             )
         }
-        let used_main = distribute(t, idx, kids, main_avail, gap_total, mut final_main)
+        let used_main = distribute_slice(
+            t.styles,
+            idx,
+            t.layout_kids,
+            kids_base,
+            n,
+            main_avail,
+            gap_total,
+            mut t.layout_main,
+            main_base,
+        )
         if is_row {
             for i in 0 .. n {
-                let cid = kids[i]
-                if wraps_at_width(t.styles[int.widen(cid)]) && !float.eq(final_main[i], inner_w) {
-                    let sz = measure_node(
-                        mut t,
-                        mut fonts,
-                        images,
-                        cid,
-                        final_main[i],
-                        inner_h,
-                        verify_purity,
-                    )
-                    base_cross[i] = sz.h
+                let cid = t.layout_kids[kids_base + i]
+                let fm = t.layout_main[main_base + i]
+                if wraps_at_width(t, int.widen(cid)) && !float.eq(fm, inner_w) {
+                    let sz = measure_node(mut t, mut fonts, images, cid, fm, inner_h, verify_purity)
+                    t.layout_cross[cross_base + i] = sz.h
                 }
             }
         }
@@ -1170,9 +1308,10 @@ pub fn layout_node[Msg](
             // A container that scrolls both ways also extends across its flow, as far as its
             // widest (or tallest) child.
             let mut cross_extent: f32 = 0.0
-            if st.overflow_x == OverflowScroll && st.overflow_y == OverflowScroll {
-                for bc in base_cross {
-                    cross_extent = std.float.max_f32(cross_extent, bc)
+            if t.styles[idx].overflow_x == OverflowScroll
+                && t.styles[idx].overflow_y == OverflowScroll {
+                for i in 0 .. n {
+                    cross_extent = std.float.max_f32(cross_extent, t.layout_cross[cross_base + i])
                 }
             }
             if is_row {
@@ -1185,7 +1324,7 @@ pub fn layout_node[Msg](
         }
 
         let rem_main = std.float.max_f32(0.0f32, main_avail - used_main)
-        let (cursor0, step_extra) = match st.justify {
+        let (cursor0, step_extra) = match justify {
             JustifyStart => (0.0f32, 0.0f32),
             JustifyCenter => (rem_main * 0.5, 0.0f32),
             JustifyEnd => (rem_main, 0.0f32),
@@ -1199,88 +1338,97 @@ pub fn layout_node[Msg](
         let mut cursor = cursor0
 
         for i in 0 .. n {
-            let cid = kids[i]
-            let cst = t.styles[int.widen(cid)]
-            let cm = final_main[i]
-            let cc = match st.align {
+            let cid = t.layout_kids[kids_base + i]
+            let cidx: u64 = int.widen(cid)
+            let cm = t.layout_main[main_base + i]
+            let bc = t.layout_cross[cross_base + i]
+            let cc = match align {
                 AlignStretch => {
                     let cross_spec = if is_row {
-                        cst.height
+                        t.styles[cidx].height
                     } else {
-                        cst.width
+                        t.styles[cidx].width
                     }
                     match cross_spec {
                         SizeAuto => if is_row {
-                            std.float.clamp(cross_avail, cst.min_h, cst.max_h)
+                            std.float.clamp(cross_avail, t.styles[cidx].min_h, t.styles[cidx].max_h)
                         } else {
-                            std.float.clamp(cross_avail, cst.min_w, cst.max_w)
+                            std.float.clamp(cross_avail, t.styles[cidx].min_w, t.styles[cidx].max_w)
                         },
-                        _ => base_cross[i],
+                        _ => bc,
                     }
                 },
-                _ => base_cross[i],
+                _ => bc,
             }
-            let cross_off = match st.align {
+            let cross_off = match align {
                 AlignStart => 0.0f32,
                 AlignStretch => 0.0f32,
                 AlignCenter => std.float.max_f32(0.0f32, (cross_avail - cc) * 0.5),
                 AlignEnd => std.float.max_f32(0.0f32, cross_avail - cc),
             }
             let child_r = if is_row {
-                geom.rect(st.pad.left + cursor, st.pad.top + cross_off, cm, cc)
+                geom.rect(pad_l + cursor, pad_t + cross_off, cm, cc)
             } else {
-                geom.rect(st.pad.left + cross_off, st.pad.top + cursor, cc, cm)
+                geom.rect(pad_l + cross_off, pad_t + cursor, cc, cm)
             }
             laid_out += layout_node(mut t, mut fonts, images, cid, child_r, scale, verify_purity)
-            cursor += cm + st.gap + step_extra
+            cursor += cm + gap + step_extra
         }
+        list.truncate(mut t.layout_main, main_base)
+        list.truncate(mut t.layout_cross, cross_base)
     }
 
     // Size overlays and place them against the parent box. A top-layer overlay is placed
     // again in the compose pass, where the window's edges are known; a limit from there
     // bounds its size here. It is measured against the window, not the parent: it is drawn
     // over everything, so a tip hung off a small button must not wrap to the button's width.
-    let win = t.local_rects[int.widen(t.root)]
-    for oid in overlays {
-        let oidx: u64 = int.widen(oid)
-        let (room_w, room_h) = if arena.in_top_layer(t, oid) {
-            (win.w, win.h)
-        } else {
-            (snapped.w, snapped.h)
-        }
-        let natural = measure_node(mut t, mut fonts, images, oid, room_w, room_h, verify_purity)
-        t.overlay_naturals[oidx] = natural
-        let lim = t.overlay_limits[oidx]
-        let osz = geom.size(
-            if float.gt(lim.w, 0.0f32) {
-                std.float.min_f32(natural.w, lim.w)
+    let ov_end = list.len(t.layout_overlays)
+    if ov_end > ov_base {
+        let win = t.local_rects[int.widen(t.root)]
+        for oi in ov_base .. ov_end {
+            let oid = t.layout_overlays[oi]
+            let oidx: u64 = int.widen(oid)
+            let (room_w, room_h) = if arena.in_top_layer(t, oid) {
+                (win.w, win.h)
             } else {
-                natural.w
-            },
-            if float.gt(lim.h, 0.0f32) {
-                std.float.min_f32(natural.h, lim.h)
-            } else {
-                natural.h
-            },
-        )
-        let (ox, oy) = match t.overlays[oidx] {
-            Some(spec) => {
-                let tp = anchor_point(spec.target_anchor, snapped.w, snapped.h)
-                let sp = anchor_point(spec.self_anchor, osz.w, osz.h)
-                (tp.x - sp.x + spec.offset_x, tp.y - sp.y + spec.offset_y)
-            },
-            None => (0.0f32, 0.0f32),
+                (snapped.w, snapped.h)
+            }
+            let natural = measure_node(mut t, mut fonts, images, oid, room_w, room_h, verify_purity)
+            t.overlay_naturals[oidx] = natural
+            let lim = t.overlay_limits[oidx]
+            let osz = geom.size(
+                if float.gt(lim.w, 0.0f32) {
+                    std.float.min_f32(natural.w, lim.w)
+                } else {
+                    natural.w
+                },
+                if float.gt(lim.h, 0.0f32) {
+                    std.float.min_f32(natural.h, lim.h)
+                } else {
+                    natural.h
+                },
+            )
+            let (ox, oy) = match t.overlays[oidx] {
+                Some(spec) => {
+                    let tp = anchor_point(spec.target_anchor, snapped.w, snapped.h)
+                    let sp = anchor_point(spec.self_anchor, osz.w, osz.h)
+                    (tp.x - sp.x + spec.offset_x, tp.y - sp.y + spec.offset_y)
+                },
+                None => (0.0f32, 0.0f32),
+            }
+            laid_out += layout_node(
+                mut t,
+                mut fonts,
+                images,
+                oid,
+                geom.rect(ox, oy, osz.w, osz.h),
+                scale,
+                verify_purity,
+            )
         }
-        laid_out += layout_node(
-            mut t,
-            mut fonts,
-            images,
-            oid,
-            geom.rect(ox, oy, osz.w, osz.h),
-            scale,
-            verify_purity,
-        )
     }
+    list.truncate(mut t.layout_kids, kids_base)
+    list.truncate(mut t.layout_overlays, ov_base)
 
     laid_out
 }

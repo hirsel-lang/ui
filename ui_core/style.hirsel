@@ -70,8 +70,49 @@ pub fn cursor_to_u32(c: CursorStyle) -> u32 noalloc {
     }
 }
 
+// Bitmasks tracking which property groups were written on CompactStyle / VisualStyle so
+// equality checks and hot passes skip untouched default groups.
+pub const LAY_DIR_ALIGN: u32 = 1
+
+pub const LAY_SIZE: u32 = 2
+
+pub const LAY_BOUNDS: u32 = 4
+
+pub const LAY_SPACE: u32 = 8
+
+pub const LAY_OVERFLOW: u32 = 16
+
+pub const LAY_FLEX: u32 = 32
+
+pub const LAY_INPUT: u32 = 64
+
+pub const LAY_LAYER: u32 = 128
+
+pub const VIS_BG: u32 = 1
+
+pub const VIS_BORDER: u32 = 2
+
+pub const VIS_RADII: u32 = 4
+
+pub const VIS_TEXT: u32 = 8
+
+pub const VIS_STROKE: u32 = 16
+
+pub const VIS_ARC: u32 = 32
+
+pub const VIS_SHADOW: u32 = 64
+
+pub const VIS_EFFECT: u32 = 128
+
+pub const VIS_SCROLL: u32 = 256
+
+pub const VIS_EDIT: u32 = 512
+
+pub const VIS_CHROME: u32 = 1024
+
 // Hot layout fields kept compact and cache-friendly (plain, no heap pointers).
 pub type CompactStyle {
+    touched: u32,
     dir: FlexDir,
     align: Align,
     justify: Justify,
@@ -125,6 +166,7 @@ pub type CompactStyle {
 
 // Visual/paint properties stored in a parallel cold SoA table.
 pub type VisualStyle {
+    touched: u32,
     bg: geom.Color,
     bg_bottom: Option[geom.Color],
     scroll_fade: f32,
@@ -187,6 +229,7 @@ pub type SemState: key = SemNone | SemOff | SemOn | SemMixedState
 // What a node is and what state it is in, for assistive technology (ui_core.a11y). Nothing
 // here affects layout, paint or input.
 pub type SemStyle {
+    has_sem: bool,
     has_role: bool,
     role: a11y.A11yRole,
     checked: SemState,
@@ -214,6 +257,7 @@ pub type SemStyle {
 
 pub fn sem_default() -> SemStyle noalloc {
     SemStyle(
+        has_sem: false,
         has_role: false,
         role: RoleGroup,
         checked: SemNone,
@@ -249,6 +293,9 @@ fn sem_flag(on: bool) -> SemState noalloc {
 }
 
 pub fn sem_eq(a: SemStyle, b: SemStyle) -> bool noalloc {
+    if !a.has_sem && !b.has_sem {
+        return true
+    }
     a.has_role == b.has_role
         && a.role == b.role
         && a.checked == b.checked
@@ -450,8 +497,24 @@ pub type StyleOp =
 
 pub const INF_SIZE: f32 = 1.0e9
 
+pub const TRANSPARENT_COLOR: geom.Color = geom.Color(r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 0.0f32)
+
+pub const DEFAULT_TEXT_COLOR: geom.Color = geom.Color(
+    r: 230.0f32 / 255.0f32,
+    g: 233.0f32 / 255.0f32,
+    b: 239.0f32 / 255.0f32,
+    a: 1.0f32,
+)
+
+const ZERO_EDGES: geom.Edges = geom.Edges(top: 0.0f32, right: 0.0f32, bottom: 0.0f32, left: 0.0f32)
+
+const ZERO_CORNERS: geom.Corners = geom.Corners(tl: 0.0f32, tr: 0.0f32, br: 0.0f32, bl: 0.0f32)
+
+const ZERO_PT: geom.Point = geom.Point(x: 0.0f32, y: 0.0f32)
+
 pub fn compact_default() -> CompactStyle noalloc {
     CompactStyle(
+        touched: 0u32,
         dir: ColDir,
         align: AlignStretch,
         justify: JustifyStart,
@@ -463,13 +526,13 @@ pub fn compact_default() -> CompactStyle noalloc {
         min_h: 0.0,
         max_w: INF_SIZE,
         max_h: INF_SIZE,
-        pad: geom.edges_zero(),
+        pad: ZERO_EDGES,
         gap: 0.0,
         flex_shrink: 0.0,
         flex_wrap: false,
         grid_cols: 0u32,
         hit_behavior: HitNormal,
-        hit_slop: geom.pt(0.0, 0.0),
+        hit_slop: ZERO_PT,
         cursor: CursorDefault,
         draggable: false,
         release_inside: false,
@@ -494,33 +557,34 @@ pub fn compact_default() -> CompactStyle noalloc {
 
 pub fn visual_default() -> VisualStyle noalloc {
     VisualStyle(
-        bg: geom.transparent(),
+        touched: 0u32,
+        bg: TRANSPARENT_COLOR,
         bg_bottom: None,
         scroll_fade: 0.0,
-        scroll_surface: geom.transparent(),
+        scroll_surface: TRANSPARENT_COLOR,
         scroll_margin: 0.0,
-        border_color: geom.transparent(),
+        border_color: TRANSPARENT_COLOR,
         border_width: 0.0,
         border_dash: 0.0,
         border_gap: 0.0,
         stroke_y0: 0.0,
         stroke_y1: 0.0,
         stroke_width: 0.0,
-        stroke_color: geom.transparent(),
+        stroke_color: TRANSPARENT_COLOR,
         arc_from: 0.0,
         arc_sweep: 0.0,
         arc_width: 0.0,
-        arc_color: geom.transparent(),
-        radii: geom.corners_zero(),
+        arc_color: TRANSPARENT_COLOR,
+        radii: ZERO_CORNERS,
         squircle: false,
-        shadow_color: geom.transparent(),
+        shadow_color: TRANSPARENT_COLOR,
         shadow_blur: 0.0,
         shadow_offset_x: 0.0,
         shadow_offset_y: 0.0,
         shadow_inset: false,
         backdrop_blur: 0.0,
         opacity: 1.0,
-        text_color: geom.hex(0xE6E9EF),
+        text_color: DEFAULT_TEXT_COLOR,
         font_size: 14.0,
         font_id: 0,
         line_height: 0.0,
@@ -529,13 +593,13 @@ pub fn visual_default() -> VisualStyle noalloc {
         caret: false,
         caret_at: 0,
         caret_affinity: Downstream,
-        caret_color: geom.transparent(),
+        caret_color: TRANSPARENT_COLOR,
         sel_lo: 0,
         sel_hi: 0,
-        sel_color: geom.transparent(),
+        sel_color: TRANSPARENT_COLOR,
         focus_ring_inset: false,
         focus_ring_gap: 0.0,
-        scrim: geom.transparent(),
+        scrim: TRANSPARENT_COLOR,
     )
 }
 
@@ -547,304 +611,391 @@ pub fn apply_op(mut s: ResolvedStyle, op: StyleOp) noalloc {
     match op {
         Row => {
             s.layout.dir = RowDir
+            s.layout.touched |= LAY_DIR_ALIGN
         },
         Col => {
             s.layout.dir = ColDir
+            s.layout.touched |= LAY_DIR_ALIGN
         },
         AlignItems(a) => {
             s.layout.align = a
+            s.layout.touched |= LAY_DIR_ALIGN
         },
         JustifyContent(j) => {
             s.layout.justify = j
+            s.layout.touched |= LAY_DIR_ALIGN
         },
         W(v) => {
             s.layout.width = SizePx(v)
+            s.layout.touched |= LAY_SIZE
         },
         H(v) => {
             s.layout.height = SizePx(v)
+            s.layout.touched |= LAY_SIZE
         },
         WPct(v) => {
             s.layout.width = SizePct(v)
+            s.layout.touched |= LAY_SIZE
         },
         HPct(v) => {
             s.layout.height = SizePct(v)
+            s.layout.touched |= LAY_SIZE
         },
         WGrow(w) => {
             s.layout.width = SizeGrow(w)
+            s.layout.touched |= LAY_SIZE
         },
         HGrow(w) => {
             s.layout.height = SizeGrow(w)
+            s.layout.touched |= LAY_SIZE
         },
         Grow => {
             s.layout.width = SizeGrow(1.0)
             s.layout.height = SizeGrow(1.0)
+            s.layout.touched |= LAY_SIZE
         },
         MinW(v) => {
             s.layout.min_w = v
+            s.layout.touched |= LAY_BOUNDS
         },
         MinH(v) => {
             s.layout.min_h = v
+            s.layout.touched |= LAY_BOUNDS
         },
         MaxW(v) => {
             s.layout.max_w = v
+            s.layout.touched |= LAY_BOUNDS
         },
         MaxH(v) => {
             s.layout.max_h = v
+            s.layout.touched |= LAY_BOUNDS
         },
         Pad(v) => {
             s.layout.pad = geom.edges_all(v)
+            s.layout.touched |= LAY_SPACE
         },
         PadXY(x, y) => {
             s.layout.pad = geom.edges_xy(x, y)
+            s.layout.touched |= LAY_SPACE
         },
         PadEdges(e) => {
             s.layout.pad = e
+            s.layout.touched |= LAY_SPACE
         },
         Gap(v) => {
             s.layout.gap = v
+            s.layout.touched |= LAY_SPACE
         },
         Shrink(v) => {
             s.layout.flex_shrink = v
+            s.layout.touched |= LAY_FLEX
         },
         Wrap => {
             s.layout.flex_wrap = true
+            s.layout.touched |= LAY_FLEX
         },
         GridCols(c) => {
             s.layout.grid_cols = c
+            s.layout.touched |= LAY_FLEX
         },
         Clip => {
             s.layout.overflow_x = OverflowClip
             s.layout.overflow_y = OverflowClip
+            s.layout.touched |= LAY_OVERFLOW
         },
         ScrollY => {
             s.layout.overflow_x = OverflowClip
             s.layout.overflow_y = OverflowScroll
+            s.layout.touched |= LAY_OVERFLOW
         },
         ScrollXY => {
             s.layout.overflow_x = OverflowScroll
             s.layout.overflow_y = OverflowScroll
+            s.layout.touched |= LAY_OVERFLOW
         },
         ScrollEdgeFade(points, surface) => {
             s.visual.scroll_fade = std.float.max_f32(0.0f32, points)
             s.visual.scroll_surface = surface
+            s.visual.touched |= VIS_SCROLL
         },
         ScrollMargin(size) => {
             s.visual.scroll_margin = std.float.max_f32(0.0f32, size)
+            s.visual.touched |= VIS_SCROLL
         },
         Bg(c) => {
             s.visual.bg = c
+            s.visual.touched |= VIS_BG
         },
         BgGradient(top, bottom) => {
             s.visual.bg = top
             s.visual.bg_bottom = Some(bottom)
+            s.visual.touched |= VIS_BG
         },
         Border(width, color) => {
             s.visual.border_width = width
             s.visual.border_color = color
             s.visual.border_dash = 0.0
             s.visual.border_gap = 0.0
+            s.visual.touched |= VIS_BORDER
         },
         DashedBorder(width, dash, gap, color) => {
             s.visual.border_width = width
             s.visual.border_color = color
             s.visual.border_dash = dash
             s.visual.border_gap = gap
+            s.visual.touched |= VIS_BORDER
         },
         Stroke(y0, y1, width, color) => {
             s.visual.stroke_y0 = y0
             s.visual.stroke_y1 = y1
             s.visual.stroke_width = width
             s.visual.stroke_color = color
+            s.visual.touched |= VIS_STROKE
         },
         Arc(from, sweep, width, color) => {
             s.visual.arc_from = from
             s.visual.arc_sweep = sweep
             s.visual.arc_width = width
             s.visual.arc_color = color
+            s.visual.touched |= VIS_ARC
         },
         Radius(r) => {
             s.visual.radii = geom.corners_all(r)
             s.visual.squircle = false
+            s.visual.touched |= VIS_RADII
         },
         Squircle(r) => {
             s.visual.radii = geom.corners_all(r)
             s.visual.squircle = true
+            s.visual.touched |= VIS_RADII
         },
         Radii(c) => {
             s.visual.radii = c
+            s.visual.touched |= VIS_RADII
         },
         Shadow(blur, dy, color) => {
             s.visual.shadow_blur = blur
             s.visual.shadow_offset_y = dy
             s.visual.shadow_color = color
             s.visual.shadow_inset = false
+            s.visual.touched |= VIS_SHADOW
         },
         InsetShadow(blur, color) => {
             s.visual.shadow_blur = blur
             s.visual.shadow_color = color
             s.visual.shadow_inset = true
+            s.visual.touched |= VIS_SHADOW
         },
         BackdropBlur(sigma) => {
             s.visual.backdrop_blur = sigma
+            s.visual.touched |= VIS_EFFECT
         },
         Opacity(a) => {
             s.visual.opacity = std.float.clamp(a, 0.0f32, 1.0f32)
+            s.visual.touched |= VIS_EFFECT
         },
         TextColor(c) => {
             s.visual.text_color = c
+            s.visual.touched |= VIS_TEXT
         },
         FontSize(sz) => {
             s.visual.font_size = sz
+            s.visual.touched |= VIS_TEXT
         },
         FontId(id) => {
             s.visual.font_id = id
+            s.visual.touched |= VIS_TEXT
         },
         LineHeight(h) => {
             s.visual.line_height = h
+            s.visual.touched |= VIS_TEXT
         },
         NoWrap => {
             s.visual.no_wrap = true
+            s.visual.touched |= VIS_TEXT
         },
         Ellipsis => {
             s.visual.no_wrap = true
             s.visual.ellipsis = true
+            s.visual.touched |= VIS_TEXT
         },
         TextCaret(at, affinity, color) => {
             s.visual.caret = true
             s.visual.caret_at = at
             s.visual.caret_affinity = affinity
             s.visual.caret_color = color
+            s.visual.touched |= VIS_EDIT
         },
         TextSel(lo, hi, color) => {
             s.visual.sel_lo = lo
             s.visual.sel_hi = hi
             s.visual.sel_color = color
+            s.visual.touched |= VIS_EDIT
         },
         FocusRingInset => {
             s.visual.focus_ring_inset = true
+            s.visual.touched |= VIS_CHROME
         },
         Scrim(color) => {
             s.visual.scrim = color
+            s.visual.touched |= VIS_CHROME
         },
         FocusRingGap(gap) => {
             s.visual.focus_ring_gap = std.float.max_f32(gap, 0.0f32)
+            s.visual.touched |= VIS_CHROME
         },
         BlockMouse => {
             s.layout.hit_behavior = HitBlockMouse
+            s.layout.touched |= LAY_INPUT
         },
         BlockExceptScroll => {
             s.layout.hit_behavior = HitBlockExceptScroll
+            s.layout.touched |= LAY_INPUT
         },
         NoPointer => {
             s.layout.hit_behavior = HitNone
+            s.layout.touched |= LAY_INPUT
         },
         NoPointerSelf => {
             s.layout.hit_behavior = HitChildren
+            s.layout.touched |= LAY_INPUT
         },
         HitSlop(x, y) => {
             s.layout.hit_slop = geom.pt(std.float.max_f32(0.0f32, x), std.float.max_f32(0.0f32, y))
+            s.layout.touched |= LAY_INPUT
         },
         Cursor(c) => {
             s.layout.cursor = c
+            s.layout.touched |= LAY_INPUT
         },
         Draggable => {
             s.layout.draggable = true
+            s.layout.touched |= LAY_INPUT
         },
         TakesWheel => {
             s.layout.takes_wheel = true
+            s.layout.touched |= LAY_INPUT
         },
         Offset(x, y) => {
-            s.layout.offset_x = x;
+            s.layout.offset_x = x
             s.layout.offset_y = y
+            s.layout.touched |= LAY_LAYER
         },
         StickyTop(margin) => {
-            s.layout.sticky = true;
+            s.layout.sticky = true
             s.layout.sticky_top = margin
+            s.layout.touched |= LAY_LAYER
         },
         ThumbOf(scroll, horizontal) => {
-            s.layout.thumb_of = scroll;
+            s.layout.thumb_of = scroll
             s.layout.thumb_x = horizontal
+            s.layout.touched |= LAY_LAYER
         },
         ScrollSpan(before, after) => {
-            s.layout.span_before = before;
+            s.layout.span_before = before
             s.layout.span_after = after
+            s.layout.touched |= LAY_LAYER
         },
         Raise => {
             s.layout.raised = true
+            s.layout.touched |= LAY_LAYER
         },
         WindowDrag => {
             s.layout.window_drag = true
+            s.layout.touched |= LAY_INPUT
         },
         Multiline => {
             s.layout.multiline = true
+            s.layout.touched |= LAY_LAYER
         },
         EnterSubmits => {
             s.layout.enter_submits = true
+            s.layout.touched |= LAY_LAYER
         },
         CompositorLayer => {
             s.layout.compositor_layer = true
+            s.layout.touched |= LAY_LAYER
         },
         NoTabStop => {
             s.layout.tab_skip = true
+            s.layout.touched |= LAY_INPUT
         },
         SemRole(r) => {
-            s.sem.has_role = true;
+            s.sem.has_sem = true
+            s.sem.has_role = true
             s.sem.role = r
         },
         SemChecked(on) => {
+            s.sem.has_sem = true
             s.sem.checked = sem_flag(on)
         },
         SemMixed => {
+            s.sem.has_sem = true
             s.sem.checked = SemMixedState
         },
         SemSelected(on) => {
+            s.sem.has_sem = true
             s.sem.selected = sem_flag(on)
         },
         SemExpanded(on) => {
+            s.sem.has_sem = true
             s.sem.expanded = sem_flag(on)
         },
         SemPressed(on) => {
+            s.sem.has_sem = true
             s.sem.pressed = sem_flag(on)
         },
         SemDisabled => {
+            s.sem.has_sem = true
             s.sem.disabled = true
         },
         SemPopup => {
+            s.sem.has_sem = true
             s.sem.has_popup = true
         },
         SemModal => {
+            s.sem.has_sem = true
             s.sem.modal = true
         },
         SemReadOnly => {
+            s.sem.has_sem = true
             s.sem.read_only = true
         },
         SemHidden => {
+            s.sem.has_sem = true
             s.sem.hidden = true
         },
         SemActive => {
+            s.sem.has_sem = true
             s.sem.active = true
         },
         SemVertical => {
+            s.sem.has_sem = true
             s.sem.vertical = true
         },
         SemAdjust(decrement, increment) => {
+            s.sem.has_sem = true
             s.sem.decrement_key = decrement
             s.sem.increment_key = increment
         },
         SemRange(now, min, max) => {
+            s.sem.has_sem = true
             s.sem.has_range = true
             s.sem.val_now = now
             s.sem.val_min = min
             s.sem.val_max = max
         },
         SemLevel(n) => {
+            s.sem.has_sem = true
             s.sem.level = n
         },
         SemRevision(revision) => {
-            s.sem.revision = revision;
+            s.sem.has_sem = true
+            s.sem.revision = revision
         },
         SemPos(pos, count) => {
-            s.sem.pos = pos;
+            s.sem.has_sem = true
+            s.sem.pos = pos
             s.sem.count = count
         },
     }
@@ -864,4 +1015,149 @@ pub fn resolve_ops_base(base: ResolvedStyle, ops: List[StyleOp]) -> ResolvedStyl
         apply_op(mut s, op)
     }
     s
+}
+
+fn apply_visual_op(mut v: VisualStyle, op: StyleOp) noalloc {
+    match op {
+        ScrollEdgeFade(points, surface) => {
+            v.scroll_fade = std.float.max_f32(0.0f32, points)
+            v.scroll_surface = surface
+            v.touched |= VIS_SCROLL
+        },
+        ScrollMargin(size) => {
+            v.scroll_margin = std.float.max_f32(0.0f32, size)
+            v.touched |= VIS_SCROLL
+        },
+        Bg(c) => {
+            v.bg = c
+            v.touched |= VIS_BG
+        },
+        BgGradient(top, bottom) => {
+            v.bg = top
+            v.bg_bottom = Some(bottom)
+            v.touched |= VIS_BG
+        },
+        Border(width, color) => {
+            v.border_width = width
+            v.border_color = color
+            v.border_dash = 0.0
+            v.border_gap = 0.0
+            v.touched |= VIS_BORDER
+        },
+        DashedBorder(width, dash, gap, color) => {
+            v.border_width = width
+            v.border_color = color
+            v.border_dash = dash
+            v.border_gap = gap
+            v.touched |= VIS_BORDER
+        },
+        Stroke(y0, y1, width, color) => {
+            v.stroke_y0 = y0
+            v.stroke_y1 = y1
+            v.stroke_width = width
+            v.stroke_color = color
+            v.touched |= VIS_STROKE
+        },
+        Arc(from, sweep, width, color) => {
+            v.arc_from = from
+            v.arc_sweep = sweep
+            v.arc_width = width
+            v.arc_color = color
+            v.touched |= VIS_ARC
+        },
+        Radius(r) => {
+            v.radii = geom.corners_all(r)
+            v.squircle = false
+            v.touched |= VIS_RADII
+        },
+        Squircle(r) => {
+            v.radii = geom.corners_all(r)
+            v.squircle = true
+            v.touched |= VIS_RADII
+        },
+        Radii(c) => {
+            v.radii = c
+            v.touched |= VIS_RADII
+        },
+        Shadow(blur, dy, color) => {
+            v.shadow_blur = blur
+            v.shadow_offset_y = dy
+            v.shadow_color = color
+            v.shadow_inset = false
+            v.touched |= VIS_SHADOW
+        },
+        InsetShadow(blur, color) => {
+            v.shadow_blur = blur
+            v.shadow_color = color
+            v.shadow_inset = true
+            v.touched |= VIS_SHADOW
+        },
+        BackdropBlur(sigma) => {
+            v.backdrop_blur = sigma
+            v.touched |= VIS_EFFECT
+        },
+        Opacity(a) => {
+            v.opacity = std.float.clamp(a, 0.0f32, 1.0f32)
+            v.touched |= VIS_EFFECT
+        },
+        TextColor(c) => {
+            v.text_color = c
+            v.touched |= VIS_TEXT
+        },
+        FontSize(sz) => {
+            v.font_size = sz
+            v.touched |= VIS_TEXT
+        },
+        FontId(id) => {
+            v.font_id = id
+            v.touched |= VIS_TEXT
+        },
+        LineHeight(h) => {
+            v.line_height = h
+            v.touched |= VIS_TEXT
+        },
+        NoWrap => {
+            v.no_wrap = true
+            v.touched |= VIS_TEXT
+        },
+        Ellipsis => {
+            v.no_wrap = true
+            v.ellipsis = true
+            v.touched |= VIS_TEXT
+        },
+        TextCaret(at, affinity, color) => {
+            v.caret = true
+            v.caret_at = at
+            v.caret_affinity = affinity
+            v.caret_color = color
+            v.touched |= VIS_EDIT
+        },
+        TextSel(lo, hi, color) => {
+            v.sel_lo = lo
+            v.sel_hi = hi
+            v.sel_color = color
+            v.touched |= VIS_EDIT
+        },
+        FocusRingInset => {
+            v.focus_ring_inset = true
+            v.touched |= VIS_CHROME
+        },
+        Scrim(color) => {
+            v.scrim = color
+            v.touched |= VIS_CHROME
+        },
+        FocusRingGap(gap) => {
+            v.focus_ring_gap = std.float.max_f32(gap, 0.0f32)
+            v.touched |= VIS_CHROME
+        },
+        _ => {},
+    }
+}
+
+pub fn resolve_visual_base(base: VisualStyle, ops: List[StyleOp]) -> VisualStyle noalloc {
+    let mut v = base
+    for op in ops {
+        apply_visual_op(mut v, op)
+    }
+    v
 }
