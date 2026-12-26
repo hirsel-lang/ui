@@ -11,15 +11,29 @@ pub const MAX_BYTES: u32 = 67108864
 
 pub const MAX_CHUNK: u32 = 1048576
 
+pub const METHOD_READ_CHUNK: u32 = 1001
+
+pub const METHOD_RELEASE: u32 = 1002
+
+pub const TYPE_CAMERA: String = "public.jpeg"
+
+pub const TYPE_MICROPHONE: String = "com.apple.m4a-audio"
+
+pub const TYPE_SCREEN: String = "public.mpeg-4"
+
 fn valid(item: Item) -> bool noalloc {
     item.revision != 0
         && item.byte_count != 0
         && item.byte_count <= MAX_BYTES
         && (
-            item.type_identifier == "public.jpeg"
-                || item.type_identifier == "com.apple.m4a-audio"
-                || item.type_identifier == "public.mpeg-4"
+            item.type_identifier == TYPE_CAMERA
+                || item.type_identifier == TYPE_MICROPHONE
+                || item.type_identifier == TYPE_SCREEN
         )
+}
+
+pub fn valid_for(expected_type: String, media: Item) -> bool noalloc {
+    valid(media) && media.type_identifier == expected_type
 }
 
 pub fn item(take result: ui_core.desktop.PlatformResult) -> Result[Item, service.Failure] {
@@ -38,24 +52,124 @@ fn allowed(media: Item, offset: u32, count: u32) -> bool noalloc {
         && count <= media.byte_count - offset
 }
 
-// Chunk transport remains host-owned until DarwinWindow exposes the runtime
-// plugin queue. Camera and screen also expose the direct frame operation.
-pub fn read_chunk(
-    w: mac.host.DarwinWindow,
-    channel: u32,
-    id: u32,
-    media: Item,
-    offset: u32,
-    count: u32,
-) -> bool waits {
+pub fn read_chunk_args(media: Item, offset: u32, count: u32) -> Option[Bytes] {
     if !allowed(media, offset, count) {
-        return false
+        return None
     }
     let mut args: Bytes = list.new()
     mac.wire.put_u32(mut args, media.revision)
     mac.wire.put_u32(mut args, offset)
     mac.wire.put_u32(mut args, count)
-    mac.host.call_plugin(w, channel, id, 1001, args)
+    Some(take args)
+}
+
+pub fn read_chunk_args_for(
+    expected_type: String,
+    media: Item,
+    offset: u32,
+    count: u32,
+) -> Option[Bytes] {
+    if media.type_identifier != expected_type {
+        return None
+    }
+    read_chunk_args(media, offset, count)
+}
+
+pub fn release_args(media: Item) -> Option[Bytes] {
+    if !valid(media) {
+        return None
+    }
+    let mut args: Bytes = list.new()
+    mac.wire.put_u32(mut args, media.revision)
+    Some(take args)
+}
+
+pub fn release_args_for(expected_type: String, media: Item) -> Option[Bytes] {
+    if media.type_identifier != expected_type {
+        return None
+    }
+    release_args(media)
+}
+
+pub fn read_camera_chunk(
+    mut installed: camera.Installed,
+    id: u32,
+    media: Item,
+    offset: u32,
+    count: u32,
+) -> bool waits {
+    camera.read_chunk(mut installed, id, media, offset, count)
+}
+
+pub fn release_camera(mut installed: camera.Installed, id: u32, media: Item) -> bool waits {
+    camera.release(mut installed, id, media)
+}
+
+pub fn poll_camera(
+    mut installed: camera.Installed,
+) -> Result[Option[service.PollMessage], service.Failure] waits {
+    let mut meta: List[u64] = [0, 0, 0, 0]
+    let mut out: Bytes = list.new()
+    let mut rc = camera.poll(mut installed, mut out, mut meta)
+    if let Some(need) = service.poll_need(rc, meta, MAX_CHUNK)? {
+        list.fill(mut out, need, 0u8)
+        rc = camera.poll(mut installed, mut out, mut meta)
+    }
+    service.decode_poll(rc, meta, take out)
+}
+
+pub fn read_microphone_chunk(
+    mut installed: microphone.Installed,
+    id: u32,
+    media: Item,
+    offset: u32,
+    count: u32,
+) -> bool waits {
+    microphone.read_chunk(mut installed, id, media, offset, count)
+}
+
+pub fn release_microphone(mut installed: microphone.Installed, id: u32, media: Item) -> bool waits {
+    microphone.release(mut installed, id, media)
+}
+
+pub fn poll_microphone(
+    mut installed: microphone.Installed,
+) -> Result[Option[service.PollMessage], service.Failure] waits {
+    let mut meta: List[u64] = [0, 0, 0, 0]
+    let mut out: Bytes = list.new()
+    let mut rc = microphone.poll(mut installed, mut out, mut meta)
+    if let Some(need) = service.poll_need(rc, meta, MAX_CHUNK)? {
+        list.fill(mut out, need, 0u8)
+        rc = microphone.poll(mut installed, mut out, mut meta)
+    }
+    service.decode_poll(rc, meta, take out)
+}
+
+pub fn read_screen_chunk(
+    mut installed: screen.Installed,
+    id: u32,
+    media: Item,
+    offset: u32,
+    count: u32,
+) -> bool waits {
+    screen.read_chunk(mut installed, id, media, offset, count)
+}
+
+pub fn release_screen(mut installed: screen.Installed, id: u32, media: Item) -> bool waits {
+    screen.release(mut installed, id, media)
+}
+
+pub fn poll_screen(
+    mut installed: screen.Installed,
+) -> Result[Option[service.PollMessage], service.Failure] waits {
+    let mut meta: List[u64] = [0, 0, 0, 0]
+    let mut out: Bytes = list.new()
+    let mut rc = screen.poll(mut installed, mut out, mut meta)
+    if let Some(need) = service.poll_need(rc, meta, MAX_CHUNK)? {
+        list.fill(mut out, need, 0u8)
+        rc = screen.poll(mut installed, mut out, mut meta)
+    }
+    service.decode_poll(rc, meta, take out)
 }
 
 // Consume a chunk with service.payload for streaming, or append in order.
@@ -74,13 +188,4 @@ pub fn append_chunk(
     }
     list.append(mut dst, data)
     Ok(list.len(dst) == int.widen(media.byte_count))
-}
-
-pub fn release(w: mac.host.DarwinWindow, channel: u32, id: u32, media: Item) -> bool waits {
-    if !valid(media) {
-        return false
-    }
-    let mut args: Bytes = list.new()
-    mac.wire.put_u32(mut args, media.revision)
-    mac.host.call_plugin(w, channel, id, 1002, args)
 }

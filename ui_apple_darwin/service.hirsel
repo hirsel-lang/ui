@@ -103,6 +103,85 @@ pub fn access(take result: ui_core.desktop.PlatformResult) -> Result[Access, Fai
     }
 }
 
+pub const POLL_MAX_BYTES: u32 = 1048576
+
+pub type PollMessage =
+    PollReply(id: u32, result: ui_core.desktop.PlatformResult)
+    | PollEvent(topic: u32, data: Bytes)
+
+fn poll_meta_valid(kind: u64, id: u64, status: u64) -> bool noalloc {
+    if kind == 1 {
+        return id != 0 && id <= 4294967295 && status <= 4294967295
+    }
+    if kind == 2 {
+        return id <= 4294967295 && status == 0
+    }
+    false
+}
+
+pub fn poll_need(rc: i32, meta: List[u64], max_len: u32) -> Result[Option[u64], Failure] noalloc {
+    if rc != -3 {
+        return Ok(None)
+    }
+    if list.len(meta) != 4 || !poll_meta_valid(meta[0], meta[1], meta[2]) {
+        return Error(InvalidReply)
+    }
+    let need = meta[3]
+    if need == 0 {
+        return Error(InvalidReply)
+    }
+    if need > int.widen(max_len) || need > int.widen(POLL_MAX_BYTES) {
+        return Error(Overflow)
+    }
+    Ok(Some(need))
+}
+
+pub fn decode_poll(
+    rc: i32,
+    meta: List[u64],
+    take out: Bytes,
+) -> Result[Option[PollMessage], Failure] {
+    if list.len(meta) != 4 {
+        return Error(InvalidReply)
+    }
+    let kind = meta[0]
+    let id = meta[1]
+    let status = meta[2]
+    let need = meta[3]
+    if rc == 0 {
+        if kind != 0 || id != 0 || status != 0 || need != 0 {
+            return Error(InvalidReply)
+        }
+        return Ok(None)
+    }
+    if rc == -3 {
+        return Error(Overflow)
+    }
+    if !poll_meta_valid(kind, id, status) {
+        return Error(InvalidReply)
+    }
+    if need > int.widen(POLL_MAX_BYTES) || need > list.len(out) {
+        return Error(InvalidReply)
+    }
+    let mut body = take out
+    list.truncate(mut body, need)
+    if rc == 1 && kind == 1 {
+        let code: u32 = int.narrow(status)
+        let result: ui_core.desktop.PlatformResult = match code {
+            0 => PlatformSuccess(take body),
+            0xffffffff => PlatformUnsupported,
+            0xfffffffe => PlatformCancelled,
+            0xfffffffd => PlatformOverflow,
+            _ => PlatformError(code: code, details: take body),
+        }
+        return Ok(Some(PollReply(id: int.narrow(id), result: take result)))
+    }
+    if rc == 2 && kind == 2 {
+        return Ok(Some(PollEvent(topic: int.narrow(id), data: take body)))
+    }
+    Error(InvalidReply)
+}
+
 pub fn text_valid(value: String, limit: u64, empty: bool) -> bool noalloc {
     if (!empty && value == "") || string.byte_len(value) > limit {
         return false

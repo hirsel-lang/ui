@@ -401,3 +401,418 @@ fn contact_exchange_pages_reject_replays_and_invalid_offsets() -> Result[(), ()]
     }
     Ok(())
 }
+
+fn capture_type(index: u64) -> String {
+    match index {
+        0 => capture.TYPE_CAMERA,
+        1 => capture.TYPE_MICROPHONE,
+        _ => capture.TYPE_SCREEN,
+    }
+}
+
+fn capture_item_json(rev: u32, kind: String, byte_count: u32, duration_ms: u32) -> Bytes {
+    data(
+        "{\"revision\":\(rev),\"type_identifier\":\"\(kind)\",\"byte_count\":\(byte_count),\"duration_ms\":\(duration_ms)}",
+    )
+}
+
+fn check_capture_transfer(
+    type_idx: u64,
+    rev: u32,
+    duration_ms: u32,
+    ticket_base: u32,
+    payload: Bytes,
+    chunk_steps: List[u64],
+) -> Result[(), String] {
+    let expected = capture_type(type_idx)
+    let other = capture_type((type_idx + 1) % 3)
+    let total: u32 = int.narrow(list.len(payload))
+    let raw_meta = capture_item_json(rev, expected, total, duration_ms)
+    let Ok(media) = capture.item(PlatformSuccess(take raw_meta)) else {
+        return Error("valid capture metadata failed to parse")
+    }
+    if media.revision != rev
+        || media.type_identifier != expected
+        || media.byte_count != total
+        || media.duration_ms != duration_ms
+        || !capture.valid_for(expected, media)
+        || capture.valid_for(other, media) {
+        return Error("parsed capture metadata drifted from input")
+    }
+    let mut dst: Bytes = list.new()
+    let mut offset: u64 = 0
+    let mut step_idx: u64 = 0
+    let mut ticket: u32 = ticket_base
+    while offset < list.len(payload) {
+        let remaining = list.len(payload) - offset
+        let want = if step_idx < list.len(chunk_steps) {
+            chunk_steps[step_idx]
+        } else {
+            remaining
+        }
+        let count_u64 = if want == 0 {
+            1u64
+        } else if want > remaining {
+            remaining
+        } else {
+            want
+        }
+        let off32: u32 = int.narrow(offset)
+        let cnt32: u32 = int.narrow(count_u64)
+        let Some(args) = capture.read_chunk_args_for(expected, media, off32, cnt32) else {
+            return Error("valid read_chunk_args_for was rejected")
+        }
+        if let Some(_) = capture.read_chunk_args_for(other, media, off32, cnt32) {
+            return Error("cross-channel read_chunk_args_for was accepted")
+        }
+        if list.len(args) != 12 {
+            return Error("read_chunk wire args must be 12 bytes")
+        }
+        let mut at = 0u64
+        if mac.wire.get_u32(args, mut at) != Some(rev)
+            || mac.wire.get_u32(args, mut at) != Some(off32)
+            || mac.wire.get_u32(args, mut at) != Some(cnt32)
+            || at != 12 {
+            return Error("read_chunk wire args did not round-trip")
+        }
+        let probe_meta: List[u64] = [1, int.widen(ticket), 0, count_u64]
+        let Ok(Some(need)) = service.poll_need(-3, probe_meta, capture.MAX_CHUNK) else {
+            return Error("poll_need rejected valid chunk size")
+        }
+        if need != count_u64 {
+            return Error("poll_need returned wrong length")
+        }
+        let mut polled: Bytes = list.new()
+        list.append(mut polled, list.slice(payload, offset, offset + count_u64))
+        list.push(mut polled, 0xa5u8)
+        let Ok(
+            Some(PollReply(id, result: take reply)),
+        ) = service.decode_poll(1, probe_meta, take polled) else {
+            return Error("decode_poll rejected valid chunk reply")
+        }
+        if id != ticket {
+            return Error("decode_poll lost reply ticket id")
+        }
+        let Ok(done) = capture.append_chunk(mut dst, media, off32, cnt32, take reply) else {
+            return Error("append_chunk rejected valid in-order chunk")
+        }
+        offset += count_u64
+        if done != (offset == list.len(payload)) {
+            return Error("append_chunk completion flag disagreed with total length")
+        }
+        step_idx += 1
+        ticket = if ticket == 4294967295 {
+            1
+        } else {
+            ticket + 1
+        }
+    }
+    if dst != payload {
+        return Error("reassembled payload differed from original bytes")
+    }
+    let Some(rel_args) = capture.release_args_for(expected, media) else {
+        return Error("valid release_args_for was rejected")
+    }
+    if let Some(_) = capture.release_args_for(other, media) {
+        return Error("cross-channel release_args_for was accepted")
+    }
+    let mut rel_at = 0u64
+    if list.len(rel_args) != 4 || mac.wire.get_u32(rel_args, mut rel_at) != Some(rev) {
+        return Error("release wire args did not encode revision")
+    }
+    let rel_meta: List[u64] = [1, int.widen(ticket), 0, 0]
+    let Ok(None) = service.poll_need(1, rel_meta, capture.MAX_CHUNK) else {
+        return Error("poll_need requested resize for rc == 1")
+    }
+    let Ok(
+        Some(PollReply(id: rel_id, result: take rel_reply)),
+    ) = service.decode_poll(1, rel_meta, b"") else {
+        return Error("decode_poll rejected valid empty release reply")
+    }
+    if rel_id != ticket {
+        return Error("decode_poll lost release ticket id")
+    }
+    let Ok(()) = service.complete(take rel_reply) else {
+        return Error("service.complete rejected empty release reply")
+    }
+    Ok(())
+}
+
+fn check_capture_bounds_law(
+    type_idx: u64,
+    byte_count: u32,
+    offset: u32,
+    count: u32,
+) -> Result[(), String] {
+    let media = capture.Item(
+        revision: 9,
+        type_identifier: capture_type(type_idx),
+        byte_count: byte_count,
+        duration_ms: 0,
+    )
+    let expected_ok = count != 0
+        && count <= capture.MAX_CHUNK
+        && offset <= byte_count
+        && count <= byte_count - offset
+    let got_ok = match capture.read_chunk_args(media, offset, count) {
+        Some(_) => true,
+        None => false,
+    }
+    if got_ok != expected_ok {
+        return Error("read_chunk_args disagreed with bounded offset/count invariant")
+    }
+    Ok(())
+}
+
+@test
+fn capture_system_chunk_read_and_release_law() -> Result[(), ()] {
+    let mut cfg = std.prop.config()
+    cfg.cases = 80
+    cfg.gen_steps = 50000000
+    cfg.case_steps = 500000000
+    cfg.case_bytes = 33554432
+
+    let payload_gen = std.prop.list_of(std.prop.u64_in(0, 255), 1, 96)
+    let step_gen = std.prop.list_of(std.prop.u64_in(1, 32), 1, 16)
+    let meta_gen = std.prop.triple(
+        std.prop.u64_in(0, 2),
+        std.prop.u64_in(1, 4294967295),
+        std.prop.u64_in(0, 600000),
+    )
+    let transfer_gen = std.prop.triple(
+        take meta_gen,
+        std.prop.u64_in(1, 4294967295),
+        std.prop.pair(take payload_gen, take step_gen),
+    )
+    std.prop.check(
+        cfg,
+        transfer_gen,
+        fn(given: ((u64, u64, u64), u64, (List[u64], List[u64]))) -> Result[(), String] {
+            let mut raw: Bytes = list.with_capacity(list.len(given.2.0))
+            for b in given.2.0 {
+                list.push(mut raw, int.narrow(b))
+            }
+            check_capture_transfer(
+                given.0.0,
+                int.narrow(given.0.1),
+                int.narrow(given.0.2),
+                int.narrow(given.1),
+                raw,
+                given.2.1,
+            )
+        },
+    )?
+
+    let bounds_gen = std.prop.triple(
+        std.prop.u64_in(0, 2),
+        std.prop.u64_in(1, int.widen(capture.MAX_BYTES)),
+        std.prop.pair(std.prop.u64_in(0, 4294967295), std.prop.u64_in(0, 4294967295)),
+    )
+    std.prop.check(
+        cfg,
+        bounds_gen,
+        fn(given: (u64, u64, (u64, u64))) -> Result[(), String] {
+            check_capture_bounds_law(
+                given.0,
+                int.narrow(given.1),
+                int.narrow(given.2.0),
+                int.narrow(given.2.1),
+            )
+        },
+    )?
+
+    for byte_count in [1u32, capture.MAX_CHUNK, capture.MAX_BYTES] {
+        for offset in [0u32, 1u32, byte_count - 1, byte_count, 4294967295u32] {
+            for count in [
+                0u32,
+                1u32,
+                capture.MAX_CHUNK,
+                capture.MAX_CHUNK + 1,
+                byte_count,
+                4294967295u32,
+            ] {
+                let Ok(()) = check_capture_bounds_law(0, byte_count, offset, count) else {
+                    return Error(())
+                }
+            }
+        }
+    }
+
+    let bad_items: List[
+        capture.Item,
+    ] = [
+        capture.Item(
+            revision: 0,
+            type_identifier: capture.TYPE_CAMERA,
+            byte_count: 4,
+            duration_ms: 0,
+        ),
+        capture.Item(
+            revision: 1,
+            type_identifier: capture.TYPE_CAMERA,
+            byte_count: 0,
+            duration_ms: 0,
+        ),
+        capture.Item(
+            revision: 1,
+            type_identifier: capture.TYPE_SCREEN,
+            byte_count: capture.MAX_BYTES + 1,
+            duration_ms: 0,
+        ),
+        capture.Item(revision: 1, type_identifier: "public.png", byte_count: 4, duration_ms: 0),
+        capture.Item(revision: 1, type_identifier: "", byte_count: 4, duration_ms: 0),
+    ]
+    for bad in bad_items {
+        let None = capture.read_chunk_args(bad, 0, 1) else {
+            return Error(())
+        }
+        let None = capture.release_args(bad) else {
+            return Error(())
+        }
+        let Error(
+            InvalidReply,
+        ) = capture
+            .item(PlatformSuccess(capture_item_json(
+            bad.revision,
+            bad.type_identifier,
+            bad.byte_count,
+            bad.duration_ms,
+        ))) else {
+            return Error(())
+        }
+    }
+    let Error(InvalidReply) = capture.item(PlatformSuccess(data(
+        #|{"revision":1,"type_identifier":"public.jpeg","byte_count":4,"duration_ms":0,"extra":1}
+        ,
+    ))) else {
+        return Error(())
+    }
+    let Error(InvalidReply) = capture.item(PlatformSuccess([255u8])) else {
+        return Error(())
+    }
+
+    let mut dst: Bytes = b"ab"
+    let valid_media = capture.Item(
+        revision: 3,
+        type_identifier: capture.TYPE_MICROPHONE,
+        byte_count: 5,
+        duration_ms: 100,
+    )
+    let bad_chunks: List[
+        (u32, u32, ui_core.desktop.PlatformResult),
+    ] = [
+        (0, 1, PlatformSuccess(b"c")),
+        (1, 1, PlatformSuccess(b"c")),
+        (3, 1, PlatformSuccess(b"c")),
+        (2, 0, PlatformSuccess(b"")),
+        (2, 2, PlatformSuccess(b"c")),
+        (2, 2, PlatformSuccess(b"cde")),
+        (2, 4, PlatformSuccess(b"cdef")),
+        (2, 1, PlatformCancelled),
+        (2, 1, PlatformOverflow),
+        (2, 1, PlatformUnsupported),
+        (2, 1, PlatformError(code: 6, details: b"")),
+    ]
+    for take entry in take bad_chunks {
+        let (off, cnt, take res) = take entry
+        let Error(_) = capture.append_chunk(mut dst, valid_media, off, cnt, take res) else {
+            return Error(())
+        }
+        assert(dst == b"ab")
+    }
+
+    let Ok(None) = service.decode_poll(0, [0, 0, 0, 0], b"") else {
+        return Error(())
+    }
+    let Error(InvalidReply) = service.decode_poll(0, [1, 0, 0, 0], b"") else {
+        return Error(())
+    }
+    let Error(InvalidReply) = service.decode_poll(1, [1, 1, 0], b"") else {
+        return Error(())
+    }
+    let Error(InvalidReply) = service.decode_poll(1, [2, 1, 0, 0], b"") else {
+        return Error(())
+    }
+    let Error(InvalidReply) = service.decode_poll(1, [1, 0, 0, 0], b"") else {
+        return Error(())
+    }
+    let Error(InvalidReply) = service.decode_poll(1, [1, 4294967296, 0, 0], b"") else {
+        return Error(())
+    }
+    let Error(InvalidReply) = service.decode_poll(1, [1, 1, 4294967296, 0], b"") else {
+        return Error(())
+    }
+    let Error(InvalidReply) = service.decode_poll(1, [1, 1, 0, 2], b"a") else {
+        return Error(())
+    }
+    let Error(
+        InvalidReply,
+    ) = service.decode_poll(1, [1, 1, 0, int.widen(capture.MAX_CHUNK) + 1], b"") else {
+        return Error(())
+    }
+    let Error(InvalidReply) = service.decode_poll(2, [2, 1, 1, 0], b"") else {
+        return Error(())
+    }
+    let Error(Overflow) = service.decode_poll(-3, [1, 1, 0, 4], b"") else {
+        return Error(())
+    }
+    let Error(InvalidReply) = service.decode_poll(-2, [0, 0, 0, 0], b"") else {
+        return Error(())
+    }
+    let Error(InvalidReply) = service.poll_need(-3, [1, 1, 0, 0], capture.MAX_CHUNK) else {
+        return Error(())
+    }
+    let Error(InvalidReply) = service.poll_need(-3, [1, 0, 0, 4], capture.MAX_CHUNK) else {
+        return Error(())
+    }
+    let Error(
+        Overflow,
+    ) = service.poll_need(-3, [1, 1, 0, int.widen(capture.MAX_CHUNK) + 1], capture.MAX_CHUNK) else {
+        return Error(())
+    }
+    let Ok(
+        Some(PollReply(id: 5, result: PlatformCancelled)),
+    ) = service.decode_poll(1, [1, 5, 0xfffffffe, 0], b"") else {
+        return Error(())
+    }
+    let Ok(
+        Some(PollReply(id: 6, result: PlatformOverflow)),
+    ) = service.decode_poll(1, [1, 6, 0xfffffffd, 0], b"") else {
+        return Error(())
+    }
+    let Ok(
+        Some(PollReply(id: 7, result: PlatformUnsupported)),
+    ) = service.decode_poll(1, [1, 7, 0xffffffff, 0], b"") else {
+        return Error(())
+    }
+    let Ok(
+        Some(PollReply(id: 8, result: PlatformError(code: 6, details: b""))),
+    ) = service.decode_poll(1, [1, 8, 6, 0], b"") else {
+        return Error(())
+    }
+    let Ok(
+        Some(PollReply(id: 9, result: take non_empty_release)),
+    ) = service.decode_poll(1, [1, 9, 0, 1], b"x") else {
+        return Error(())
+    }
+    let Error(InvalidReply) = service.complete(take non_empty_release) else {
+        return Error(())
+    }
+
+    let first = capture.Item(
+        revision: 11,
+        type_identifier: capture.TYPE_CAMERA,
+        byte_count: 8,
+        duration_ms: 0,
+    )
+    let second = capture.Item(
+        revision: 12,
+        type_identifier: capture.TYPE_SCREEN,
+        byte_count: 16,
+        duration_ms: 500,
+    )
+    assert(capture.read_chunk_args(first, 0, 4) == capture.read_chunk_args(first, 0, 4))
+    assert(capture.read_chunk_args(second, 4, 8) != capture.read_chunk_args(first, 0, 4))
+    assert(capture.release_args(first) == capture.release_args(first))
+    Ok(())
+}
