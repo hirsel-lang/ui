@@ -1,3 +1,5 @@
+pub opaque type Session {}
+
 // OAuth authorization-code flow in the system browser. The app supplies
 // a trusted provider, exchanges the code and verifies its provider tokens.
 pub opaque type DarwinWebAuthentication {}
@@ -11,14 +13,26 @@ pub type Request {
     expected_issuer: String,
 }
 
-pub opaque type Pending {
-    channel: u32,
-    id: u32,
+pub type AuthState {
     state: String,
     verifier: String,
     redirect: String,
     issuer: String,
     oidc_nonce: String,
+}
+
+pub opaque resource type Installed {
+    cap: Foreign[DarwinWebAuthentication],
+    session_id: u64,
+    window_slot: u64
+}
+
+pub opaque resource type Pending {
+    cap: Foreign[DarwinWebAuthentication],
+    session: foreign.Ptr[login.Session],
+    state: AuthState
+} drop(p) {
+    login_native.release(p.cap, p.session)
 }
 
 pub type Code {
@@ -41,8 +55,15 @@ pub fn install(
     cap: Foreign[DarwinWebAuthentication],
     w: mac.host.DarwinWindow,
     channel: u32,
-) -> bool waits {
-    mac.host.install_plugin(w, login_native.register(cap), channel, b"")
+) -> Option[Installed] {
+    match Installed(
+        cap: cap,
+        session_id: int.widen(mac.host.window_id(w)),
+        window_slot: int.widen(channel),
+    ) {
+        Ok(take service) => Some(take service),
+        Error(_) => None,
+    }
 }
 
 fn nonce(r: Random) -> String {
@@ -145,26 +166,24 @@ fn valid(req: Request) -> bool noalloc {
     true
 }
 
-fn address(req: Request, pending: Pending) -> String {
+fn address(req: Request, state: AuthState) -> String {
     let mut scopes = string.new()
     std.string.join(mut scopes, req.scopes, " ")
     let mut url = "\(req.authorization_url)?response_type=code&client_id=\(encoded(req.client_id))"
     string.push(mut url, "&redirect_uri=\(encoded(req.redirect_uri))&scope=\(encoded(scopes))")
     string.push(
-        mut url, "&state=\(pending.state)&code_challenge=\(challenge(pending.verifier))&code_challenge_method=S256",
+        mut url, "&state=\(state.state)&code_challenge=\(challenge(state.verifier))&code_challenge_method=S256",
     )
-    if pending.oidc_nonce != "" {
-        string.push(mut url, "&nonce=\(pending.oidc_nonce)")
+    if state.oidc_nonce != "" {
+        string.push(mut url, "&nonce=\(state.oidc_nonce)")
     }
     take url
 }
 
-// Keep Pending private until the matching PlatformReply arrives. Use a
-// distinct registered redirect per provider or require an issuer (RFC 9207).
+// Start one browser session. The returned resource owns the runtime session
+// until poll completes, cancel is called, or the value is dropped.
 pub fn authorize(
-    w: mac.host.DarwinWindow,
-    channel: u32,
-    id: u32,
+    mut service: Installed,
     r: Random,
     req: Request,
 ) -> Result[Pending, Failure] waits {
@@ -177,9 +196,7 @@ pub fn authorize(
             openid = true
         }
     }
-    let pending = Pending(
-        channel,
-        id,
+    let state = AuthState(
         state: nonce(r),
         verifier: nonce(r),
         issuer: string.from(req.expected_issuer),
@@ -190,22 +207,70 @@ pub fn authorize(
             ""
         },
     )
-    let url = address(req, pending)
+    let url = address(req, state)
     if string.byte_len(url) > 16384 {
         return Error(InvalidRequest)
     }
-    let input = login_bridge.AuthorizeArgs(
-        ephemeral: req.ephemeral,
-        address: take url,
-        redirect_uri: string.from(req.redirect_uri),
-    )
-    if !login_bridge.send_authorize(w, channel, id, input) {
-        return Error(Unavailable)
+    let Ok(uri) = std.uri.parse(req.redirect_uri) else {
+        return Error(InvalidRequest)
     }
-    Ok(take pending)
+    let Some(scheme_range) = uri.scheme else {
+        return Error(InvalidRequest)
+    }
+    let scheme = string.slice(req.redirect_uri, scheme_range.start, scheme_range.end)
+    let (mode, callback_a, callback_b) = if scheme == "https" {
+        let Some(Name(host)) = uri.host else {
+            return Error(InvalidRequest)
+        }
+        let host_text = string.slice(req.redirect_uri, host.start, host.end)
+        let path = string.slice(req.redirect_uri, uri.path.start, uri.path.end)
+        let mut host_bytes: Bytes = list.new()
+        list.append(mut host_bytes, string.as_bytes(host_text))
+        let mut path_bytes: Bytes = list.new()
+        list.append(mut path_bytes, string.as_bytes(path))
+        (1u32, take host_bytes, take path_bytes)
+    } else {
+        let mut scheme_bytes: Bytes = list.new()
+        list.append(mut scheme_bytes, string.as_bytes(scheme))
+        (0u32, take scheme_bytes, b"")
+    }
+    let mut err: List[u64] = [0]
+    let Some(
+        take session,
+    ) = login_native.start(
+        service.cap,
+        service.session_id,
+        service.window_slot,
+        string.as_bytes(url),
+        mode,
+        callback_a,
+        callback_b,
+        if req.ephemeral {
+            1
+        } else {
+            0
+        },
+        mut err,
+    ) else {
+        return Error(
+            match err[0] {
+                1 => InvalidRequest,
+                2 => Busy,
+                3 | 4 => Unavailable,
+                _ => BrowserFailed,
+            },
+        )
+    }
+    match Pending(cap: service.cap, session: take session, state: take state) {
+        Ok(take pending) => Ok(take pending),
+        Error((_, (cap, session, _))) => {
+            login_native.release(cap, take session)
+            Error(BrowserFailed)
+        },
+    }
 }
 
-fn callback(text: String, p: Pending) -> Result[String, Failure] {
+fn callback(text: String, expected: AuthState) -> Result[String, Failure] {
     if string.byte_len(text) > 16384 {
         return Error(InvalidCallback)
     }
@@ -218,7 +283,7 @@ fn callback(text: String, p: Pending) -> Result[String, Failure] {
     let Some(q) = parts.query else {
         return Error(InvalidCallback)
     }
-    if q.start == 0 || string.slice(text, 0, q.start - 1) != p.redirect {
+    if q.start == 0 || string.slice(text, 0, q.start - 1) != expected.redirect {
         return Error(InvalidCallback)
     }
     let data = string.as_bytes(string.slice(text, q.start, q.end))
@@ -235,12 +300,12 @@ fn callback(text: String, p: Pending) -> Result[String, Failure] {
         }
         at = next
         if key == b"state" {
-            if state || val != string.as_bytes(p.state) {
+            if state || val != string.as_bytes(expected.state) {
                 return Error(InvalidCallback)
             }
             state = true
         } else if key == b"iss" {
-            if issuer || (p.issuer != "" && val != string.as_bytes(p.issuer)) {
+            if issuer || (expected.issuer != "" && val != string.as_bytes(expected.issuer)) {
                 return Error(InvalidCallback)
             }
             issuer = true
@@ -264,7 +329,7 @@ fn callback(text: String, p: Pending) -> Result[String, Failure] {
             return Error(InvalidCallback)
         }
     }
-    if !state || (p.issuer != "" && !issuer) {
+    if !state || (expected.issuer != "" && !issuer) {
         return Error(InvalidCallback)
     }
     if error != "" {
@@ -276,47 +341,53 @@ fn callback(text: String, p: Pending) -> Result[String, Failure] {
     Ok(take code)
 }
 
-// The code and verifier are short-lived secrets. Exchange them once via
-// the provider's token endpoint or a trusted backend. Never log the reply.
-pub fn finish(
-    take p: Pending,
-    channel: u32,
-    id: u32,
-    take result: ui_core.desktop.PlatformResult,
-) -> Result[Code, Failure] {
-    if channel != p.channel || id != p.id {
+// Poll the bounded callback slot. A pending result keeps ownership of the
+// ASWebAuthenticationSession. A completed result consumes the callback once.
+pub fn poll(mut pending: Pending, mut out: Bytes) -> Result[Option[Code], Failure] waits {
+    let mut meta: List[u64] = [0, 0]
+    let rc = login_native.poll(pending.cap, pending.session, mut out, mut meta)
+    if rc == 0 {
+        return Ok(None)
+    }
+    if rc == 2 {
+        return Error(Cancelled)
+    }
+    if rc == -3 || rc == -2 {
         return Error(InvalidCallback)
     }
-    let url = match take result {
-        PlatformSuccess(take data) => match login_bridge.decode_authorize(data) {
-            Some(login_bridge.AuthorizeResult(callback_url: take s)) => take s,
-            None => return Error(InvalidCallback),
-        },
-        PlatformCancelled => return Error(Cancelled),
-        PlatformError(code: 1, details: _) => return Error(InvalidRequest),
-        PlatformError(code: 2, details: _) => return Error(Busy),
-        PlatformUnsupported => return Error(Unavailable),
-        _ => return Error(BrowserFailed),
+    if rc < 0 {
+        return Error(
+            if meta[1] == 1 {
+                InvalidCallback
+            } else {
+                BrowserFailed
+            },
+        )
     }
-    let value = callback(url, p)?
-    let Pending(
-        verifier: take verifier,
-        redirect: take redirect,
-        oidc_nonce: take oidc_nonce,
-        ..,
-    ) = take p
-    Ok(Code(
+    if rc != 1 || meta[0] > 16384 || list.len(out) != meta[0] {
+        return Error(InvalidCallback)
+    }
+    let mut callback_bytes: Bytes = list.new()
+    list.append(mut callback_bytes, out)
+    let Ok(take text) = string.from_utf8(take callback_bytes) else {
+        return Error(InvalidCallback)
+    }
+    let value = callback(text, pending.state)?
+    Ok(Some(Code(
         value: take value,
-        verifier: take verifier,
-        redirect_uri: take redirect,
-        oidc_nonce: take oidc_nonce,
-    ))
+        verifier: string.from(pending.state.verifier),
+        redirect_uri: string.from(pending.state.redirect),
+        oidc_nonce: string.from(pending.state.oidc_nonce),
+    )))
 }
 
-fn test_pending() -> Pending {
-    Pending(
-        channel: 10,
-        id: 1,
+pub fn cancel(mut pending: Pending) -> bool waits {
+    let rc = login_native.cancel(pending.cap, pending.session)
+    rc == 0 || rc == 1
+}
+
+fn test_state() -> AuthState {
+    AuthState(
         state: "state-token",
         verifier: "private-verifier",
         redirect: "org.example.demo:/oauth",
@@ -340,7 +411,7 @@ fn pkce_matches_rfc7636_appendix_b() -> Result[(), ()] {
         expected_issuer: "https://provider.test",
     )
     assert(valid(req))
-    let url = address(req, test_pending())
+    let url = address(req, test_state())
     assert(std.string.contains(
         url,
         "client_id=app%26local&redirect_uri=org.example.demo%3A%2Foauth&scope=openid%20email",
@@ -373,7 +444,7 @@ fn pkce_matches_rfc7636_appendix_b() -> Result[(), ()] {
 
 @test
 fn callback_requires_matching_route_state_issuer_and_unique_code() -> Result[(), ()] {
-    let p = test_pending()
+    let p = test_state()
     let prefix = "org.example.demo:/oauth?"
     let issuer = "iss=https%3A%2F%2Fprovider.test"
     let good = "state=state-token&\(issuer)"
@@ -396,20 +467,5 @@ fn callback_requires_matching_route_state_issuer_and_unique_code() -> Result[(),
             return Error(())
         }
     }
-    let Error(InvalidCallback) = finish(test_pending(), 10, 2, PlatformCancelled) else {
-        return Error(())
-    }
-    let Error(Cancelled) = finish(test_pending(), 10, 1, PlatformCancelled) else {
-        return Error(())
-    }
-    let mut response: Bytes = list.new()
-    mac.wire.put_text(
-        mut response,
-        "org.example.demo:/oauth?state=state-token&iss=https://provider.test&code=test",
-    )
-    let Ok(code) = finish(test_pending(), 10, 1, PlatformSuccess(take response)) else {
-        return Error(())
-    }
-    assert(code.value == "test" && code.verifier == "private-verifier" && code.oidc_nonce == "oidc")
     Ok(())
 }

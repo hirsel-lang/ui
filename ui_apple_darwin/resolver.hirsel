@@ -1,7 +1,18 @@
+pub opaque type Plugin {}
+
 // Optional, one-shot queries using the macOS resolver. The caller grants
-// this service separately from window creation. No DNS server selection,
+// this installed separately from window creation. No DNS server selection,
 // address literals, URL opening or arbitrary record types.
 pub opaque type DarwinResolver {}
+
+pub opaque resource type Installed {
+    cap: Foreign[DarwinResolver],
+    plugin: foreign.Ptr[resolver.Plugin],
+    session_id: u64,
+    window_slot: u64
+} drop(installed) {
+    resolver_native.release(installed.cap, installed.plugin)
+}
 
 pub type Query: key = Mail | Service
 
@@ -16,8 +27,44 @@ pub fn install(
     cap: Foreign[DarwinResolver],
     win: mac.host.DarwinWindow,
     channel: u32,
-) -> bool waits {
-    mac.host.install_plugin(win, resolver_native.register(cap), channel, b"")
+) -> Option[Installed] waits {
+    let mut err: List[u64] = [0]
+    let Some(take plugin) = resolver_native.open(cap, mut err) else {
+        return None
+    }
+    match Installed(
+        cap: cap,
+        plugin: take plugin,
+        session_id: int.widen(mac.host.window_id(win)),
+        window_slot: int.widen(channel),
+    ) {
+        Ok(take installed) => Some(take installed),
+        Error((_, (cap, plugin, _, _))) => {
+            resolver_native.release(cap, take plugin)
+            None
+        },
+    }
+}
+
+pub fn cancel(mut installed: Installed, id: u32) -> bool waits {
+    resolver_native.cancel(installed.cap, installed.plugin, int.widen(id)) == 0
+}
+
+pub fn poll(mut installed: Installed, mut out: Bytes, mut meta: List[u64]) -> i32 waits {
+    resolver_native.poll(installed.cap, installed.plugin, mut out, mut meta)
+}
+
+fn call(mut installed: Installed, id: u32, method: u32, data: Bytes) -> bool waits {
+    resolver_native.invoke(
+        installed.cap,
+        installed.plugin,
+        method,
+        int.widen(id),
+        installed.session_id,
+        installed.window_slot,
+        data,
+    )
+        == 0
 }
 
 pub fn domain(name: String) -> bool {
@@ -74,11 +121,10 @@ pub fn service_name(name: String) -> bool {
     true
 }
 
-// Pass an empty service for Mail, or a label such as "_imaps._tcp" for
+// Pass an empty installed for Mail, or a label such as "_imaps._tcp" for
 // Service. The reply never contains a password, arbitrary TXT or URLs.
 pub fn request(
-    win: mac.host.DarwinWindow,
-    channel: u32,
+    mut installed: Installed,
     id: u32,
     kind: Query,
     name: String,
@@ -94,9 +140,8 @@ pub fn request(
     let mut args: Bytes = []
     mac.wire.put_text(mut args, name)
     mac.wire.put_text(mut args, label)
-    mac.host.call_plugin(
-        win,
-        channel,
+    call(
+        mut installed,
         id,
         if kind == Mail {
             1

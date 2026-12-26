@@ -1,21 +1,93 @@
+pub opaque type Plugin {}
+
 pub opaque type DarwinCamera {}
 
-pub fn install(cap: Foreign[DarwinCamera], win: mac.host.DarwinWindow, channel: u32) -> bool waits {
-    mac.host.install_plugin(win, camera_native.register(cap), channel, b"")
+pub opaque resource type Installed {
+    cap: Foreign[DarwinCamera],
+    plugin: foreign.Ptr[camera.Plugin],
+    session_id: u64,
+    window_slot: u64
+} drop(installed) {
+    camera_native.release(installed.cap, installed.plugin)
+}
+
+pub fn install(
+    cap: Foreign[DarwinCamera],
+    win: mac.host.DarwinWindow,
+    channel: u32,
+) -> Option[Installed] waits {
+    let mut err: List[u64] = [0]
+    let Some(take plugin) = camera_native.open(cap, mut err) else {
+        return None
+    }
+    match Installed(
+        cap: cap,
+        plugin: take plugin,
+        session_id: int.widen(mac.host.window_id(win)),
+        window_slot: int.widen(channel),
+    ) {
+        Ok(take installed) => Some(take installed),
+        Error((_, (cap, plugin, _, _))) => {
+            camera_native.release(cap, take plugin)
+            None
+        },
+    }
+}
+
+pub fn cancel(mut installed: Installed, id: u32) -> bool waits {
+    camera_native.cancel(installed.cap, installed.plugin, int.widen(id)) == 0
+}
+
+pub fn poll(mut installed: Installed, mut out: Bytes, mut meta: List[u64]) -> i32 waits {
+    camera_native.poll(installed.cap, installed.plugin, mut out, mut meta)
+}
+
+// Query, copy or clear the bounded camera frame owned by this installed.
+// Action 1001 reads a chunk at offset and 1002 releases a revision.
+pub fn frame(
+    mut installed: Installed,
+    action: u32,
+    revision: u32,
+    offset: u32,
+    mut out: Bytes,
+    mut meta: List[u64],
+) -> i32 waits {
+    camera_native.frame(
+        installed.cap,
+        installed.plugin,
+        action,
+        revision,
+        offset,
+        mut out,
+        mut meta,
+    )
+}
+
+fn call(mut installed: Installed, id: u32, method: u32, data: Bytes) -> bool waits {
+    camera_native.invoke(
+        installed.cap,
+        installed.plugin,
+        method,
+        int.widen(id),
+        installed.session_id,
+        installed.window_slot,
+        data,
+    )
+        == 0
 }
 
 // Decode both replies with service.access. Request access only from
 // an explicit user action. Installation and checking never prompt.
-pub fn check_access(win: mac.host.DarwinWindow, channel: u32, id: u32) -> bool waits {
-    mac.host.call_plugin(win, channel, id, 1, b"")
+pub fn check_access(mut installed: Installed, id: u32) -> bool waits {
+    call(mut installed, id, 1, b"")
 }
 
-pub fn request_access(win: mac.host.DarwinWindow, channel: u32, id: u32) -> bool waits {
-    mac.host.call_plugin(win, channel, id, 2, b"")
+pub fn request_access(mut installed: Installed, id: u32) -> bool waits {
+    call(mut installed, id, 2, b"")
 }
 
 // Capture one JPEG from the default camera after authorization. The
 // asynchronous reply is capture.item. Cancelling the call stops capture.
-pub fn photo(win: mac.host.DarwinWindow, channel: u32, id: u32) -> bool waits {
-    mac.host.call_plugin(win, channel, id, 3, b"")
+pub fn photo(mut installed: Installed, id: u32) -> bool waits {
+    call(mut installed, id, 3, b"")
 }

@@ -1,7 +1,58 @@
+pub opaque type Plugin {}
+
 pub opaque type DarwinICloud {}
 
-pub fn install(cap: Foreign[DarwinICloud], win: mac.host.DarwinWindow, channel: u32) -> bool waits {
-    mac.host.install_plugin(win, icloud_native.register(cap), channel, b"")
+pub opaque resource type Installed {
+    cap: Foreign[DarwinICloud],
+    plugin: foreign.Ptr[icloud.Plugin],
+    session_id: u64,
+    window_slot: u64
+} drop(installed) {
+    icloud_native.release(installed.cap, installed.plugin)
+}
+
+pub fn install(
+    cap: Foreign[DarwinICloud],
+    win: mac.host.DarwinWindow,
+    channel: u32,
+) -> Option[Installed] waits {
+    let mut err: List[u64] = [0]
+    let Some(take plugin) = icloud_native.open(cap, mut err) else {
+        return None
+    }
+    match Installed(
+        cap: cap,
+        plugin: take plugin,
+        session_id: int.widen(mac.host.window_id(win)),
+        window_slot: int.widen(channel),
+    ) {
+        Ok(take installed) => Some(take installed),
+        Error((_, (cap, plugin, _, _))) => {
+            icloud_native.release(cap, take plugin)
+            None
+        },
+    }
+}
+
+pub fn cancel(mut installed: Installed, id: u32) -> bool waits {
+    icloud_native.cancel(installed.cap, installed.plugin, int.widen(id)) == 0
+}
+
+pub fn poll(mut installed: Installed, mut out: Bytes, mut meta: List[u64]) -> i32 waits {
+    icloud_native.poll(installed.cap, installed.plugin, mut out, mut meta)
+}
+
+fn call(mut installed: Installed, id: u32, method: u32, data: Bytes) -> bool waits {
+    icloud_native.invoke(
+        installed.cap,
+        installed.plugin,
+        method,
+        int.widen(id),
+        installed.session_id,
+        installed.window_slot,
+        data,
+    )
+        == 0
 }
 
 // Small key-value settings are separate from CloudKit's private record
@@ -15,8 +66,8 @@ pub type Record {
 
 pub const CHANGED: u32 = 1
 
-pub fn check_store(win: mac.host.DarwinWindow, channel: u32, id: u32) -> bool waits {
-    mac.host.call_plugin(win, channel, id, 1, b"")
+pub fn check_store(mut installed: Installed, id: u32) -> bool waits {
+    call(mut installed, id, 1, b"")
 }
 
 pub fn store_configured(
@@ -29,61 +80,43 @@ pub fn store_configured(
     Ok(code[0] == 1)
 }
 
-fn kv(
-    win: mac.host.DarwinWindow,
-    ch: u32,
-    id: u32,
-    method: u32,
-    key: String,
-    data: Bytes,
-) -> bool waits {
+fn kv(mut installed: Installed, id: u32, method: u32, key: String, data: Bytes) -> bool waits {
     if !service.text_valid(key, 48, false) || list.len(data) > 65536 {
         return false
     }
     let mut args: Bytes = list.new()
     mac.wire.put_text(mut args, key)
     list.append(mut args, data)
-    mac.host.call_plugin(win, ch, id, method, args)
+    call(mut installed, id, method, args)
 }
 
 // Decode get with service.payload. Missing and empty values are distinct.
-pub fn get(win: mac.host.DarwinWindow, channel: u32, id: u32, key: String) -> bool waits {
-    kv(win, channel, id, 2, key, b"")
+pub fn get(mut installed: Installed, id: u32, key: String) -> bool waits {
+    kv(mut installed, id, 2, key, b"")
 }
 
-pub fn set(
-    win: mac.host.DarwinWindow,
-    channel: u32,
-    id: u32,
-    key: String,
-    data: Bytes,
-) -> bool waits {
-    kv(win, channel, id, 3, key, data)
+pub fn set(mut installed: Installed, id: u32, key: String, data: Bytes) -> bool waits {
+    kv(mut installed, id, 3, key, data)
 }
 
-pub fn remove(win: mac.host.DarwinWindow, channel: u32, id: u32, key: String) -> bool waits {
-    kv(win, channel, id, 4, key, b"")
+pub fn remove(mut installed: Installed, id: u32, key: String) -> bool waits {
+    kv(mut installed, id, 4, key, b"")
 }
 
 // Incoming changes send CHANGED with no payload. Re-read the keys of interest.
-pub fn watch(win: mac.host.DarwinWindow, channel: u32, id: u32, on: bool) -> bool waits {
+pub fn watch(mut installed: Installed, id: u32, on: bool) -> bool waits {
     let mut args: Bytes = list.new()
     mac.wire.put_bool(mut args, on)
-    mac.host.call_plugin(win, channel, id, 5, args)
+    call(mut installed, id, 5, args)
 }
 
-pub fn check_account(
-    win: mac.host.DarwinWindow,
-    channel: u32,
-    id: u32,
-    container: String,
-) -> bool waits {
+pub fn check_account(mut installed: Installed, id: u32, container: String) -> bool waits {
     if !service.valid_name(container) || !std.string.starts_with(container, "iCloud.") {
         return false
     }
     let mut args: Bytes = list.new()
     mac.wire.put_text(mut args, container)
-    mac.host.call_plugin(win, channel, id, 10, args)
+    call(mut installed, id, 10, args)
 }
 
 pub fn account(take result: ui_core.desktop.PlatformResult) -> Result[Account, service.Failure] {
@@ -113,24 +146,17 @@ fn address(container: String, name: String) -> Option[Bytes] {
     Some(take args)
 }
 
-pub fn fetch(
-    win: mac.host.DarwinWindow,
-    channel: u32,
-    id: u32,
-    container: String,
-    name: String,
-) -> bool waits {
+pub fn fetch(mut installed: Installed, id: u32, container: String, name: String) -> bool waits {
     let Some(take args) = address(container, name) else {
         return false
     }
-    mac.host.call_plugin(win, channel, id, 11, args)
+    call(mut installed, id, 11, args)
 }
 
 // An empty tag creates a new record. Pass the last observed change tag to
 // update it. On Conflict fetch the current record before merging edits.
 pub fn save(
-    win: mac.host.DarwinWindow,
-    channel: u32,
+    mut installed: Installed,
     id: u32,
     container: String,
     name: String,
@@ -146,21 +172,15 @@ pub fn save(
     let mut args = take header
     mac.wire.put_text(mut args, change_tag)
     list.append(mut args, data)
-    mac.host.call_plugin(win, channel, id, 12, args)
+    call(mut installed, id, 12, args)
 }
 
 // Delete by name after the user confirms. CloudKit deletes are unconditional.
-pub fn delete(
-    win: mac.host.DarwinWindow,
-    channel: u32,
-    id: u32,
-    container: String,
-    name: String,
-) -> bool waits {
+pub fn delete(mut installed: Installed, id: u32, container: String, name: String) -> bool waits {
     let Some(take args) = address(container, name) else {
         return false
     }
-    mac.host.call_plugin(win, channel, id, 13, args)
+    call(mut installed, id, 13, args)
 }
 
 // Both fetch and save return the server's value and change tag.

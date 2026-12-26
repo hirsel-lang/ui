@@ -1,7 +1,18 @@
+pub opaque type Plugin {}
+
 // PhotosUI picker and optional direct reads by local PhotoKit identifier.
 // One selection per window channel. A successful replacement retires
 // the previous revision. The host never returns a temporary file URL.
 pub opaque type DarwinPhotos {}
+
+pub opaque resource type Installed {
+    cap: Foreign[DarwinPhotos],
+    plugin: foreign.Ptr[photos.Plugin],
+    session_id: u64,
+    window_slot: u64
+} drop(installed) {
+    photos_native.release(installed.cap, installed.plugin)
+}
 
 pub type Access: key =
     NotLinked
@@ -24,15 +35,54 @@ pub const MAX_ITEM_BYTES: u32 = 67108864
 
 pub const MAX_CHUNK_BYTES: u32 = 1048576
 
-pub fn install(cap: Foreign[DarwinPhotos], win: mac.host.DarwinWindow, channel: u32) -> bool waits {
-    mac.host.install_plugin(win, photos_native.register(cap), channel, b"")
+pub fn install(
+    cap: Foreign[DarwinPhotos],
+    win: mac.host.DarwinWindow,
+    channel: u32,
+) -> Option[Installed] waits {
+    let mut err: List[u64] = [0]
+    let Some(take plugin) = photos_native.open(cap, mut err) else {
+        return None
+    }
+    match Installed(
+        cap: cap,
+        plugin: take plugin,
+        session_id: int.widen(mac.host.window_id(win)),
+        window_slot: int.widen(channel),
+    ) {
+        Ok(take installed) => Some(take installed),
+        Error((_, (cap, plugin, _, _))) => {
+            photos_native.release(cap, take plugin)
+            None
+        },
+    }
+}
+
+pub fn cancel(mut installed: Installed, id: u32) -> bool waits {
+    photos_native.cancel(installed.cap, installed.plugin, int.widen(id)) == 0
+}
+
+pub fn poll(mut installed: Installed, mut out: Bytes, mut meta: List[u64]) -> i32 waits {
+    photos_native.poll(installed.cap, installed.plugin, mut out, mut meta)
+}
+
+fn call(mut installed: Installed, id: u32, method: u32, data: Bytes) -> bool waits {
+    photos_native.invoke(
+        installed.cap,
+        installed.plugin,
+        method,
+        int.widen(id),
+        installed.session_id,
+        installed.window_slot,
+        data,
+    )
+        == 0
 }
 
 // A user action opens a one-item system picker. It needs no general
 // photo library permission. Decode the reply with item.
 pub fn pick(
-    w: mac.host.DarwinWindow,
-    channel: u32,
+    mut installed: Installed,
     id: u32,
     kind: ui_core.desktop.MediaKind,
     max_bytes: u32,
@@ -50,17 +100,17 @@ pub fn pick(
             ImagesAndMovies => 3
         },
     )
-    mac.host.call_plugin(w, channel, id, 1, args)
+    call(mut installed, id, 1, args)
 }
 
 // The two authorization queries concern open_asset only. Check status
 // before offering a request. Only request_access can trigger a prompt.
-pub fn check_access(w: mac.host.DarwinWindow, channel: u32, id: u32) -> bool waits {
-    mac.host.call_plugin(w, channel, id, 2, b"")
+pub fn check_access(mut installed: Installed, id: u32) -> bool waits {
+    call(mut installed, id, 2, b"")
 }
 
-pub fn request_access(w: mac.host.DarwinWindow, channel: u32, id: u32) -> bool waits {
-    mac.host.call_plugin(w, channel, id, 3, b"")
+pub fn request_access(mut installed: Installed, id: u32) -> bool waits {
+    call(mut installed, id, 3, b"")
 }
 
 pub fn access(take result: ui_core.desktop.PlatformResult) -> Result[Access, service.Failure] {
@@ -83,8 +133,7 @@ pub fn access(take result: ui_core.desktop.PlatformResult) -> Result[Access, ser
 // Read one authorized image or video original. Set allow_network only
 // to let PhotoKit download an iCloud resource that is missing locally.
 pub fn open_asset(
-    w: mac.host.DarwinWindow,
-    channel: u32,
+    mut installed: Installed,
     id: u32,
     local_identifier: String,
     max_bytes: u32,
@@ -105,7 +154,7 @@ pub fn open_asset(
     mac.wire.put_u32(mut args, max_bytes)
     mac.wire.put_bool(mut args, allow_network)
     mac.wire.put_text(mut args, local_identifier)
-    mac.host.call_plugin(w, channel, id, 4, args)
+    call(mut installed, id, 4, args)
 }
 
 pub fn item(take result: ui_core.desktop.PlatformResult) -> Result[Item, service.Failure] {
@@ -120,8 +169,7 @@ pub fn item(take result: ui_core.desktop.PlatformResult) -> Result[Item, service
 }
 
 pub fn read_chunk(
-    w: mac.host.DarwinWindow,
-    channel: u32,
+    mut installed: Installed,
     id: u32,
     selection: Item,
     offset: u32,
@@ -138,7 +186,7 @@ pub fn read_chunk(
     mac.wire.put_u32(mut args, selection.revision)
     mac.wire.put_u32(mut args, offset)
     mac.wire.put_u32(mut args, count)
-    mac.host.call_plugin(w, channel, id, 5, args)
+    call(mut installed, id, 5, args)
 }
 
 // For streaming, consume each reply with service.payload. To assemble
@@ -165,11 +213,11 @@ pub fn append_chunk(
     Ok(list.len(dst) == int.widen(selection.byte_count))
 }
 
-pub fn release(w: mac.host.DarwinWindow, channel: u32, id: u32, selection: Item) -> bool waits {
+pub fn release(mut installed: Installed, id: u32, selection: Item) -> bool waits {
     if selection.revision == 0 {
         return false
     }
     let mut args: Bytes = list.new()
     mac.wire.put_u32(mut args, selection.revision)
-    mac.host.call_plugin(w, channel, id, 6, args)
+    call(mut installed, id, 6, args)
 }

@@ -1,21 +1,68 @@
+pub opaque type Plugin {}
+
 pub opaque type DarwinCalendar {}
+
+pub opaque resource type Installed {
+    cap: Foreign[DarwinCalendar],
+    plugin: foreign.Ptr[calendar.Plugin],
+    session_id: u64,
+    window_slot: u64
+} drop(installed) {
+    calendar_native.release(installed.cap, installed.plugin)
+}
 
 pub fn install(
     cap: Foreign[DarwinCalendar],
     win: mac.host.DarwinWindow,
     channel: u32,
-) -> bool waits {
-    mac.host.install_plugin(win, calendar_native.register(cap), channel, b"")
+) -> Option[Installed] waits {
+    let mut err: List[u64] = [0]
+    let Some(take plugin) = calendar_native.open(cap, mut err) else {
+        return None
+    }
+    match Installed(
+        cap: cap,
+        plugin: take plugin,
+        session_id: int.widen(mac.host.window_id(win)),
+        window_slot: int.widen(channel),
+    ) {
+        Ok(take installed) => Some(take installed),
+        Error((_, (cap, plugin, _, _))) => {
+            calendar_native.release(cap, take plugin)
+            None
+        },
+    }
+}
+
+pub fn cancel(mut installed: Installed, id: u32) -> bool waits {
+    calendar_native.cancel(installed.cap, installed.plugin, int.widen(id)) == 0
+}
+
+pub fn poll(mut installed: Installed, mut out: Bytes, mut meta: List[u64]) -> i32 waits {
+    calendar_native.poll(installed.cap, installed.plugin, mut out, mut meta)
+}
+
+fn call(mut installed: Installed, id: u32, method: u32, data: Bytes) -> bool waits {
+    calendar_native.invoke(
+        installed.cap,
+        installed.plugin,
+        method,
+        int.widen(id),
+        installed.session_id,
+        installed.window_slot,
+        data,
+    )
+        == 0
 }
 
 // Decode both replies with service.access. Request access only from
 // an explicit user action. Installation and checking never prompt.
-pub fn check_access(win: mac.host.DarwinWindow, channel: u32, id: u32) -> bool waits {
-    mac.host.call_plugin(win, channel, id, 1, b"")
+pub fn check_access(mut installed: Installed, id: u32) -> bool waits {
+    call(mut installed, id, 1, b"")
 }
 
-pub fn request_access(win: mac.host.DarwinWindow, channel: u32, id: u32) -> bool waits {
-    mac.host.call_plugin(win, channel, id, 2, b"")
+pub fn request_access(mut installed: Installed, id: u32) -> bool waits {
+    call(mut installed, id, 2, b"")
 }
 
 pub type Appointment: codec {
@@ -28,12 +75,12 @@ pub type Appointment: codec {
 
 // Check or request only the ability to add events. Limited means write-only.
 // The full access requests above are for apps that also read calendar data.
-pub fn check_write(win: mac.host.DarwinWindow, channel: u32, id: u32) -> bool waits {
-    mac.host.call_plugin(win, channel, id, 5, b"")
+pub fn check_write(mut installed: Installed, id: u32) -> bool waits {
+    call(mut installed, id, 5, b"")
 }
 
-pub fn request_write(win: mac.host.DarwinWindow, channel: u32, id: u32) -> bool waits {
-    mac.host.call_plugin(win, channel, id, 6, b"")
+pub fn request_write(mut installed: Installed, id: u32) -> bool waits {
+    call(mut installed, id, 6, b"")
 }
 
 fn range(start_ms: u64, end_ms: u64) -> Option[Bytes] {
@@ -49,8 +96,7 @@ fn range(start_ms: u64, end_ms: u64) -> Option[Bytes] {
 // Unix milliseconds, at most 366 days. Returns a bounded sample ordered
 // by start time. A smaller time interval can be used to refine a full page.
 pub fn query(
-    win: mac.host.DarwinWindow,
-    channel: u32,
+    mut installed: Installed,
     id: u32,
     start_ms: u64,
     end_ms: u64,
@@ -64,7 +110,7 @@ pub fn query(
     }
     let mut args = take period
     mac.wire.put_u32(mut args, limit)
-    mac.host.call_plugin(win, channel, id, 3, args)
+    call(mut installed, id, 3, args)
 }
 
 pub fn events(
@@ -85,8 +131,7 @@ pub fn events(
 // Commit a timed, non-recurring event to the default calendar. Use only
 // after the user has reviewed and confirmed the event.
 pub fn create(
-    win: mac.host.DarwinWindow,
-    channel: u32,
+    mut installed: Installed,
     id: u32,
     start_ms: u64,
     end_ms: u64,
@@ -100,5 +145,5 @@ pub fn create(
     }
     let mut args = take period
     mac.wire.put_text(mut args, title)
-    mac.host.call_plugin(win, channel, id, 4, args)
+    call(mut installed, id, 4, args)
 }

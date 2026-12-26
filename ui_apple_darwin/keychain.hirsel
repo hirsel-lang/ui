@@ -1,51 +1,85 @@
+pub opaque type Plugin {}
+
 // Non-synchronizing generic passwords in this signed app's own access
 // group. Requires a provisioned application identifier. The returned
 // bytes are ordinary application memory. Never log replies or requests.
 pub opaque type DarwinKeychain {}
 
+pub opaque resource type Installed {
+    cap: Foreign[DarwinKeychain],
+    plugin: foreign.Ptr[keychain.Plugin],
+    session_id: u64,
+    window_slot: u64
+} drop(installed) {
+    keychain_native.release(installed.cap, installed.plugin)
+}
+
 pub fn install(
     cap: Foreign[DarwinKeychain],
     win: mac.host.DarwinWindow,
     channel: u32,
-) -> bool waits {
-    mac.host.install_plugin(win, keychain_native.register(cap), channel, b"")
+) -> Option[Installed] waits {
+    let mut err: List[u64] = [0]
+    let Some(take plugin) = keychain_native.open(cap, mut err) else {
+        return None
+    }
+    match Installed(
+        cap: cap,
+        plugin: take plugin,
+        session_id: int.widen(mac.host.window_id(win)),
+        window_slot: int.widen(channel),
+    ) {
+        Ok(take installed) => Some(take installed),
+        Error((_, (cap, plugin, _, _))) => {
+            keychain_native.release(cap, take plugin)
+            None
+        },
+    }
 }
 
-fn request(
-    win: mac.host.DarwinWindow,
-    channel: u32,
-    id: u32,
-    method: u32,
-    key: String,
-    data: Bytes,
-) -> bool waits {
+pub fn cancel(mut installed: Installed, id: u32) -> bool waits {
+    keychain_native.cancel(installed.cap, installed.plugin, int.widen(id)) == 0
+}
+
+pub fn poll(mut installed: Installed, mut out: Bytes, mut meta: List[u64]) -> i32 waits {
+    keychain_native.poll(installed.cap, installed.plugin, mut out, mut meta)
+}
+
+fn call(mut installed: Installed, id: u32, method: u32, data: Bytes) -> bool waits {
+    keychain_native.invoke(
+        installed.cap,
+        installed.plugin,
+        method,
+        int.widen(id),
+        installed.session_id,
+        installed.window_slot,
+        data,
+    )
+        == 0
+}
+
+fn request(mut installed: Installed, id: u32, method: u32, key: String, data: Bytes) -> bool waits {
     if !service.valid_name(key) || list.len(data) > 65536 {
         return false
     }
     let mut args: Bytes = list.new()
     mac.wire.put_text(mut args, key)
     list.append(mut args, data)
-    mac.host.call_plugin(win, channel, id, method, args)
+    call(mut installed, id, method, args)
 }
 
 // Use value on the matching PlatformReply.
-pub fn read(win: mac.host.DarwinWindow, channel: u32, id: u32, key: String) -> bool waits {
-    request(win, channel, id, 1, key, b"")
+pub fn read(mut installed: Installed, id: u32, key: String) -> bool waits {
+    request(mut installed, id, 1, key, b"")
 }
 
 // Write and remove return an empty success. Use service.complete.
-pub fn write(
-    win: mac.host.DarwinWindow,
-    channel: u32,
-    id: u32,
-    key: String,
-    data: Bytes,
-) -> bool waits {
-    request(win, channel, id, 2, key, data)
+pub fn write(mut installed: Installed, id: u32, key: String, data: Bytes) -> bool waits {
+    request(mut installed, id, 2, key, data)
 }
 
-pub fn remove(win: mac.host.DarwinWindow, channel: u32, id: u32, key: String) -> bool waits {
-    request(win, channel, id, 3, key, b"")
+pub fn remove(mut installed: Installed, id: u32, key: String) -> bool waits {
+    request(mut installed, id, 3, key, b"")
 }
 
 pub fn value(

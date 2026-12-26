@@ -1,7 +1,18 @@
+pub opaque type Plugin {}
+
 // Optional application registration for macOS. Reading never prompts.
 // Call SetLogin, MakeDefault and ManageLoginItems only in direct response
 // to the corresponding user choice. Only this app can be registered.
 pub opaque type DarwinRegistration {}
+
+pub opaque resource type Installed {
+    cap: Foreign[DarwinRegistration],
+    plugin: foreign.Ptr[registration.Plugin],
+    session_id: u64,
+    window_slot: u64
+} drop(installed) {
+    registration_native.release(installed.cap, installed.plugin)
+}
 
 pub type Login: key + codec = Off | On | NeedsApproval | Unavailable
 
@@ -18,8 +29,44 @@ pub fn install(
     cap: Foreign[DarwinRegistration],
     win: mac.host.DarwinWindow,
     channel: u32,
-) -> bool waits {
-    mac.host.install_plugin(win, registration_native.register(cap), channel, b"")
+) -> Option[Installed] waits {
+    let mut err: List[u64] = [0]
+    let Some(take plugin) = registration_native.open(cap, mut err) else {
+        return None
+    }
+    match Installed(
+        cap: cap,
+        plugin: take plugin,
+        session_id: int.widen(mac.host.window_id(win)),
+        window_slot: int.widen(channel),
+    ) {
+        Ok(take installed) => Some(take installed),
+        Error((_, (cap, plugin, _, _))) => {
+            registration_native.release(cap, take plugin)
+            None
+        },
+    }
+}
+
+pub fn cancel(mut installed: Installed, id: u32) -> bool waits {
+    registration_native.cancel(installed.cap, installed.plugin, int.widen(id)) == 0
+}
+
+pub fn poll(mut installed: Installed, mut out: Bytes, mut meta: List[u64]) -> i32 waits {
+    registration_native.poll(installed.cap, installed.plugin, mut out, mut meta)
+}
+
+fn call(mut installed: Installed, id: u32, method: u32, data: Bytes) -> bool waits {
+    registration_native.invoke(
+        installed.cap,
+        installed.plugin,
+        method,
+        int.widen(id),
+        installed.session_id,
+        installed.window_slot,
+        data,
+    )
+        == 0
 }
 
 pub fn scheme_valid(name: String) -> bool noalloc {
@@ -40,13 +87,7 @@ pub fn scheme_valid(name: String) -> bool noalloc {
 
 // Pass an empty scheme for login item status alone. URL handlers are
 // limited to the URL schemes declared by the application's Info.plist.
-pub fn request(
-    win: mac.host.DarwinWindow,
-    channel: u32,
-    id: u32,
-    action: Action,
-    scheme: String,
-) -> bool waits {
+pub fn request(mut installed: Installed, id: u32, action: Action, scheme: String) -> bool waits {
     if (scheme != "" || action == MakeDefault) && !scheme_valid(scheme) {
         return false
     }
@@ -59,7 +100,7 @@ pub fn request(
     }
     let mut args: Bytes = []
     mac.wire.put_text(mut args, scheme)
-    mac.host.call_plugin(win, channel, id, method, args)
+    call(mut installed, id, method, args)
 }
 
 pub fn reply(take result: ui_core.desktop.PlatformResult) -> Result[Status, service.Failure] {

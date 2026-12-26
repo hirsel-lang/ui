@@ -1,7 +1,18 @@
+pub opaque type Plugin {}
+
 // Google's native SDK for macOS. Requires the optional Google app host,
 // configured client ID, registered callback scheme and provisioned Keychain access group.
 // Never log these records. Verify ID tokens on the relying server.
 pub opaque type DarwinGoogleSignIn {}
+
+pub opaque resource type Installed {
+    cap: Foreign[DarwinGoogleSignIn],
+    plugin: foreign.Ptr[google.Plugin],
+    session_id: u64,
+    window_slot: u64
+} drop(installed) {
+    google_native.release(installed.cap, installed.plugin)
+}
 
 pub type Account: codec {
     user_id: String,
@@ -25,13 +36,74 @@ pub fn install(
     cap: Foreign[DarwinGoogleSignIn],
     win: mac.host.DarwinWindow,
     channel: u32,
-) -> bool waits {
-    mac.host.install_plugin(win, google_native.register(cap), channel, b"")
+) -> Option[Installed] waits {
+    let mut err: List[u64] = [0]
+    let Some(take plugin) = google_native.open(cap, mut err) else {
+        return None
+    }
+    match Installed(
+        cap: cap,
+        plugin: take plugin,
+        session_id: int.widen(mac.host.window_id(win)),
+        window_slot: int.widen(channel),
+    ) {
+        Ok(take installed) => Some(take installed),
+        Error((_, (cap, plugin, _, _))) => {
+            google_native.release(cap, take plugin)
+            None
+        },
+    }
+}
+
+pub fn cancel(mut installed: Installed, id: u32) -> bool waits {
+    google_native.cancel(installed.cap, installed.plugin, int.widen(id)) == 0
+}
+
+pub fn poll(mut installed: Installed, mut out: Bytes, mut meta: List[u64]) -> i32 waits {
+    google_native.poll(installed.cap, installed.plugin, mut out, mut meta)
+}
+
+// The signed host registers this scheme with the application bundle. The
+// caller supplies a buffer large enough for the configured scheme.
+pub fn callback_scheme(mut installed: Installed, mut out: Bytes) -> Option[String] waits {
+    let mut len_out: List[u64] = [0]
+    let rc = google_native.scheme(installed.cap, installed.plugin, mut out, mut len_out)
+    if rc != 1 || len_out[0] == 0 || len_out[0] != list.len(out) {
+        return None
+    }
+    let mut scheme_bytes: Bytes = list.new()
+    list.append(mut scheme_bytes, out)
+    match string.from_utf8(take scheme_bytes) {
+        Ok(take scheme) => Some(take scheme),
+        Error(_) => None,
+    }
+}
+
+// Forward an application URL received by the signed host to the Google SDK.
+// URL handling stays explicit and is never inferred from arbitrary input.
+pub fn handle_url(mut installed: Installed, url: String) -> bool waits {
+    if string.byte_len(url) == 0 || string.byte_len(url) > 16384 {
+        return false
+    }
+    google_native.handle_url(installed.cap, installed.plugin, string.as_bytes(url)) >= 0
+}
+
+fn call(mut installed: Installed, id: u32, method: u32, data: Bytes) -> bool waits {
+    google_native.invoke(
+        installed.cap,
+        installed.plugin,
+        method,
+        int.widen(id),
+        installed.session_id,
+        installed.window_slot,
+        data,
+    )
+        == 0
 }
 
 // Returns NotFound when there is no previous sign-in.
-pub fn restore(win: mac.host.DarwinWindow, channel: u32, id: u32) -> bool waits {
-    mac.host.call_plugin(win, channel, id, 1, b"")
+pub fn restore(mut installed: Installed, id: u32) -> bool waits {
+    call(mut installed, id, 1, b"")
 }
 
 fn valid_scopes(scopes: List[String]) -> bool noalloc {
@@ -54,8 +126,7 @@ fn valid_scopes(scopes: List[String]) -> bool noalloc {
 // Pass a fresh nonce from the relying server, or "" if the provider flow
 // omits it. The SDK handles state, presentation and redirect processing.
 pub fn sign_in(
-    win: mac.host.DarwinWindow,
-    channel: u32,
+    mut installed: Installed,
     id: u32,
     scopes: List[String],
     nonce: String,
@@ -66,14 +137,13 @@ pub fn sign_in(
     let mut args: Bytes = list.new()
     mac.wire.put_text(mut args, nonce)
     list.append(mut args, mac.wire.encode_strings(scopes))
-    mac.host.call_plugin(win, channel, id, 2, args)
+    call(mut installed, id, 2, args)
 }
 
 // The SDK shares the current user across the application. Match that
 // identity before authorizing more scopes, reading tokens or signing out.
 fn for_user(
-    win: mac.host.DarwinWindow,
-    channel: u32,
+    mut installed: Installed,
     id: u32,
     method: u32,
     user: String,
@@ -85,12 +155,11 @@ fn for_user(
     let mut args: Bytes = list.new()
     mac.wire.put_text(mut args, user)
     list.append(mut args, data)
-    mac.host.call_plugin(win, channel, id, method, args)
+    call(mut installed, id, method, args)
 }
 
 pub fn add_scopes(
-    win: mac.host.DarwinWindow,
-    channel: u32,
+    mut installed: Installed,
     id: u32,
     user: String,
     scopes: List[String],
@@ -98,7 +167,7 @@ pub fn add_scopes(
     if list.len(scopes) == 0 || !valid_scopes(scopes) {
         return false
     }
-    for_user(win, channel, id, 3, user, mac.wire.encode_strings(scopes))
+    for_user(mut installed, id, 3, user, mac.wire.encode_strings(scopes))
 }
 
 // For restore, sign_in and add_scopes.
@@ -110,13 +179,8 @@ pub fn account(take result: ui_core.desktop.PlatformResult) -> Result[Account, s
     Ok(take a)
 }
 
-pub fn refresh_tokens(
-    win: mac.host.DarwinWindow,
-    channel: u32,
-    id: u32,
-    user: String,
-) -> bool waits {
-    for_user(win, channel, id, 4, user, b"")
+pub fn refresh_tokens(mut installed: Installed, id: u32, user: String) -> bool waits {
+    for_user(mut installed, id, 4, user, b"")
 }
 
 pub fn tokens(take result: ui_core.desktop.PlatformResult) -> Result[Tokens, service.Failure] {
@@ -128,11 +192,11 @@ pub fn tokens(take result: ui_core.desktop.PlatformResult) -> Result[Tokens, ser
 }
 
 // Handle both with service.complete on the matching reply.
-pub fn sign_out(win: mac.host.DarwinWindow, channel: u32, id: u32, user: String) -> bool waits {
-    for_user(win, channel, id, 5, user, b"")
+pub fn sign_out(mut installed: Installed, id: u32, user: String) -> bool waits {
+    for_user(mut installed, id, 5, user, b"")
 }
 
 // Revoke grants and sign out. Only issue on an explicit disconnect action.
-pub fn disconnect(win: mac.host.DarwinWindow, channel: u32, id: u32, user: String) -> bool waits {
-    for_user(win, channel, id, 6, user, b"")
+pub fn disconnect(mut installed: Installed, id: u32, user: String) -> bool waits {
+    for_user(mut installed, id, 6, user, b"")
 }
