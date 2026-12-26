@@ -349,49 +349,66 @@ pub fn store_insert_glyph(
     let y_span = std.float.max_f32(y_max - y_min, 1.0e-5f32)
     let band_count_f: f32 = float.from_int(band_count)
 
-    // Reserve header texels first; we fill them once each band's curves are appended.
-    for _ in 0 .. band_count_u64 {
-        push_texel(mut store.texels, 0, 0, 0, 0)
+    let mut edges: Inline[f32, 9] = [0.0; 9]
+    for b in 0 .. band_count_u64 + 1 {
+        edges[b] = y_min + y_span * (float.from_int(b) / band_count_f)
     }
-
-    let base_texel64: u64 = int.widen(band_texel_base)
-    let base_word: u64 = base_texel64 * TEXEL_WORDS
-    for b in 0 .. band_count_u64 {
-        let bf: f32 = float.from_int(b)
-        let bnext: f32 = float.from_int(b + 1)
-        let band_lo = y_min + y_span * (bf / band_count_f)
-        let band_hi = y_min + y_span * (bnext / band_count_f)
-        let start_texel = store_texel_count(store)
-        let mut count: u32 = 0
-
-        for q in mono {
-            let q_lo = std.float.min_f32(q.p0y, q.p2y)
-            let q_hi = std.float.max_f32(q.p0y, q.p2y)
-            // Include curves overlapping [band_lo, band_hi] with a small margin for box filter.
-            let margin = y_span * 0.02
-            if float.ge(q_hi, band_lo - margin) && float.le(q_lo, band_hi + margin) {
-                let dir: u32 = if float.lt(q.p0y, q.p2y) {
-                    1
-                } else {
-                    0
-                }
-                push_texel(
-                    mut store.texels,
-                    float.to_bits32(q.p0x),
-                    float.to_bits32(q.p0y),
-                    float.to_bits32(q.p1x),
-                    float.to_bits32(q.p1y),
-                )
-                push_texel(mut store.texels, float.to_bits32(q.p2x), float.to_bits32(q.p2y), dir, 0)
-                count += 1
+    let margin = y_span * 0.02
+    let mut counts: Inline[u32, 8] = [0; 8]
+    let mut spans: List[(u64, u64)] = list.with_capacity(list.len(mono))
+    for q in mono {
+        let lo = std.float.min_f32(q.p0y, q.p2y)
+        let hi = std.float.max_f32(q.p0y, q.p2y)
+        let mut first_band = 0u64
+        let mut end = band_count_u64
+        while first_band < end {
+            let mid = (first_band + end) / 2
+            if float.gt(lo, edges[mid + 1] + margin) {
+                first_band = mid + 1
+            } else {
+                end = mid
             }
         }
-
-        let hw = base_word + b * TEXEL_WORDS
-        store.texels[hw] = start_texel
-        store.texels[hw + 1] = count
-        store.texels[hw + 2] = float.to_bits32(band_lo)
-        store.texels[hw + 3] = float.to_bits32(band_hi)
+        while end < band_count_u64 && float.ge(hi, edges[end] - margin) {
+            counts[end] += 1
+            end += 1
+        }
+        list.push(mut spans, (first_band, end))
+    }
+    let mut offsets: Inline[u64, 8] = [0; 8]
+    let mut next = list.len(store.texels) + band_count_u64 * TEXEL_WORDS
+    for b in 0 .. band_count_u64 {
+        offsets[b] = next
+        push_texel(
+            mut store.texels,
+            int.narrow(next / TEXEL_WORDS),
+            counts[b],
+            float.to_bits32(edges[b]),
+            float.to_bits32(edges[b + 1]),
+        )
+        next += int.widen(counts[b]) * 2 * TEXEL_WORDS
+    }
+    let words = next - list.len(store.texels)
+    list.fill(mut store.texels, words, 0)
+    for i in 0 .. list.len(mono) {
+        let q = mono[i]
+        let (lo, hi) = spans[i]
+        let dir: u32 = if float.lt(q.p0y, q.p2y) {
+            1
+        } else {
+            0
+        }
+        for b in lo .. hi {
+            let at = offsets[b]
+            store.texels[at] = float.to_bits32(q.p0x)
+            store.texels[at + 1] = float.to_bits32(q.p0y)
+            store.texels[at + 2] = float.to_bits32(q.p1x)
+            store.texels[at + 3] = float.to_bits32(q.p1y)
+            store.texels[at + 4] = float.to_bits32(q.p2x)
+            store.texels[at + 5] = float.to_bits32(q.p2y)
+            store.texels[at + 6] = dir
+            offsets[b] += 2 * TEXEL_WORDS
+        }
     }
 
     let rec = GlyphRecord(

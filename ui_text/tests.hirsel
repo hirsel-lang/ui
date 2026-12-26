@@ -1607,3 +1607,41 @@ fn an_edited_layout_is_the_layout_of_the_edited_text() -> Result[(), ()] {
         },
     )
 }
+
+@test
+fn outline_bands_keep_curve_order_and_include_both_margins() -> Result[(), ()] {
+    let mut store = outline.store_new()
+    let mut curves: List[outline.QuadCurve] = list.new()
+    outline.push_line_curve(mut curves, 0.1, 0.0, 0.1, 1.0)
+    for i in 1u32 .. outline.OUTLINE_BANDS {
+        let y: f32 = float.from_int(i) / float.from_int(outline.OUTLINE_BANDS)
+        outline.push_line_curve(mut curves, 0.2, y + 0.02, 0.2, y + 0.04)
+        outline.push_line_curve(mut curves, 0.3, y - 0.02, 0.3, y - 0.04)
+    }
+    for id in [1u32, 2u32] {
+        let rec = outline.store_insert_glyph(mut store, 0, id, curves, 1.0)
+        let base: u64 = int.widen(rec.band_texel_base)
+        let n: u64 = int.widen(rec.band_count)
+        let mut next = base + n
+        for b in 0 .. n {
+            let at = (base + b) * 4
+            assert(int.widen(store.texels[at]) == next)
+            let lo: f32 = float.from_int(b) / float.from_int(n)
+            let hi: f32 = float.from_int(b + 1) / float.from_int(n)
+            let mut count = 0u32
+            for q in curves {
+                if float.ge(std.float.max_f32(q.p0y, q.p2y), lo - 0.02)
+                    && float.le(std.float.min_f32(q.p0y, q.p2y), hi + 0.02) {
+                    assert(store.texels[next * 4] == float.to_bits32(q.p0x))
+                    assert(store.texels[next * 4 + 1] == float.to_bits32(q.p0y))
+                    assert(store.texels[next * 4 + 5] == float.to_bits32(q.p2y))
+                    next += 2
+                    count += 1
+                }
+            }
+            assert(store.texels[at + 1] == count)
+        }
+        assert(list.len(store.texels) == 4 * next)
+    }
+    Ok(())
+}
