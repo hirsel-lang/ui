@@ -132,3 +132,47 @@ fn sdf_rejects_oversized_dimensions_before_allocation() -> Result[(), ()] {
     }
     Ok(())
 }
+
+@test
+fn sdf_pair_deltas_match_full_latin_shaping() -> Result[(), ()] {
+    let data = build_opentype_gpos_gsub_ttf()
+    let font = result.unwrap(ttf.parse(clone(data)))
+    let layout = otl.layout_new(font)
+    let plan = shaper.plan_new(font, layout, shapedata.SC_LATIN, false)
+    let mut buf = otl.buffer_new()
+    let options = sdf.Options(
+        codepoints: [65, 86, 102, 105],
+        atlas_width: 64,
+        em_px: 24,
+        oversample: 2,
+        spread: 6,
+        min_ink_gap_em: 0.0,
+        tabular_digits: false,
+    )
+    let atlas = result.unwrap(sdf.build([take data], options))
+    let pairs = view atlas.faces[0].kerning
+    let mut next = 0u64
+    for a in options.codepoints {
+        for b in options.codepoints {
+            list.clear(mut buf.info)
+            list.push(mut buf.info, otl.info_new(a, 0, 0, 0))
+            list.push(mut buf.info, otl.info_new(b, 1, 0, 0))
+            shaper.shape(font, layout, plan, mut buf)
+            if list.len(buf.places) != 2 {
+                continue
+            }
+            let delta = buf.places[0].advance
+                + buf.places[1].gap -
+                ttf.advance(font, ttf.glyph_index(font, a))
+            if delta != 0 {
+                assert(pairs[next].left == a && pairs[next].right == b)
+                let expected: f64 = float.from_int(delta)
+                    / float.from_int(font.metrics.units_per_em)
+                assert(float.eq(pairs[next].delta_em, float.narrow(expected)))
+                next += 1
+            }
+        }
+    }
+    assert(next == list.len(pairs) && next > 0)
+    Ok(())
+}

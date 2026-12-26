@@ -122,6 +122,7 @@ fn kerning(
     plan: shaper.Plan,
     mut buf: otl.Buffer,
     profiles: List[Profile],
+    direct: List[Option[otl.Info]],
     options: Options,
 ) -> List[KernPair] {
     let units: f64 = float.from_int(font.metrics.units_per_em)
@@ -130,11 +131,19 @@ fn kerning(
         let a = options.codepoints[i]
         for j in 0 .. list.len(profiles) {
             let b = options.codepoints[j]
-            shape_label(font, layout, plan, mut buf, a, Some(b))
-            if list.len(buf.places) != 2 {
-                continue
+            let adjustment = match (direct[i], direct[j]) {
+                (
+                    Some(left),
+                    Some(right),
+                ) => otl.pair_gap(layout, font.data, plan.gpos, plan.kern, mut buf, left, right),
+                _ => {
+                    shape_label(font, layout, plan, mut buf, a, Some(b))
+                    if list.len(buf.places) != 2 {
+                        continue
+                    }
+                    buf.places[0].advance + buf.places[1].gap - profiles[i].advance
+                },
             }
-            let adjustment = buf.places[0].advance + buf.places[1].gap - profiles[i].advance
             if adjustment == 0 {
                 continue
             }
@@ -168,6 +177,7 @@ fn bake_face(take data: Bytes, options: Options, mut tiles: List[Tile]) -> Resul
     let units: f32 = float.from_int(font.metrics.units_per_em)
     let mut glyphs: List[Glyph] = list.with_capacity(list.len(options.codepoints))
     let mut profiles: List[Profile] = list.with_capacity(list.len(options.codepoints))
+    let mut direct: List[Option[otl.Info]] = list.with_capacity(list.len(options.codepoints))
     let mut digit: Option[i32] = None
     for cp in options.codepoints {
         shape_label(font, layout, plan, mut buf, cp, None)
@@ -183,7 +193,15 @@ fn bake_face(take data: Bytes, options: Options, mut tiles: List[Tile]) -> Resul
             }
             digit = Some(advance)
         }
-        let gid = buf.info[0].gid
+        let g = buf.info[0]
+        let gid = g.gid
+        if g.cp == cp
+            && gid == ttf.glyph_index(font, cp)
+            && otl.pair_only(layout, plan.gsub, plan.gpos, g) {
+            list.push(mut direct, Some(g))
+        } else {
+            list.push(mut direct, None)
+        }
         let (tile, profile) = rasterize(font, gid, options, advance)?
         list.push(
             mut glyphs,
@@ -204,7 +222,7 @@ fn bake_face(take data: Bytes, options: Options, mut tiles: List[Tile]) -> Resul
         cap_height_em: ttf.height_above_baseline_em(font, 72),
         x_height_em: ttf.height_above_baseline_em(font, 120),
         glyphs: take glyphs,
-        kerning: kerning(font, layout, plan, mut buf, profiles, options),
+        kerning: kerning(font, layout, plan, mut buf, profiles, direct, options),
     ))
 }
 

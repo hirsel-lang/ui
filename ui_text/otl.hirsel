@@ -1438,6 +1438,74 @@ fn find_pair(d: Bytes, at: u64, gid: u32, second: u32) -> u64 noalloc {
     0
 }
 
+// A single shaped glyph is reusable only when no substitution or non-pair
+// positioning lookup could start here, even with its neighbour present.
+pkg fn pair_only(l: Layout, gsub: List[Step], gpos: List[Step], g: Info) -> bool noalloc {
+    if g.mark != 0 || g.flags != 0 || g.props & (MARK | SUBSTITUTED) != 0 {
+        return false
+    }
+    for step in gsub {
+        if may_have(l.gsub.lookups[step.lookup].digest, g.gid) {
+            return false
+        }
+    }
+    for step in gpos {
+        let lookup = l.gpos.lookups[step.lookup]
+        if lookup.kind != 2 && may_have(lookup.digest, g.gid) {
+            return false
+        }
+    }
+    true
+}
+
+pkg fn pair_gap(
+    l: Layout,
+    d: Bytes,
+    gpos: List[Step],
+    kern: Option[u64],
+    mut b: Buffer,
+    left: Info,
+    right: Info,
+) -> i32 {
+    let mut gap = 0i32
+    for step in gpos {
+        let lookup = l.gpos.lookups[step.lookup]
+        if !may_have(lookup.digest, left.gid)
+            || left.mask & step.mask == 0
+            || right.mask & step.mask == 0
+            || !visible(l, d, left, lookup.props)
+            || !visible(l, d, right, lookup.props) {
+            continue
+        }
+        for i in lookup.first .. lookup.first + lookup.count {
+            let sub = l.gpos.subtables[i]
+            if !may_have(sub.digest, left.gid) {
+                continue
+            }
+            let values = find_pair(d, sub.at, left.gid, right.gid)
+            if values != 0 {
+                let format = read(d, sub.at + 4)
+                if format & 4 != 0 {
+                    gap += read_signed(d, values + value_size(format & 3))
+                }
+                break
+            }
+        }
+    }
+    if let Some(at) = kern {
+        list.clear(mut b.info)
+        list.push(mut b.info, left)
+        list.push(mut b.info, right)
+        list.clear(mut b.places)
+        let zero = Place(advance: 0, gap: 0, dx: 0, dy: 0, chain: 0, cursive: false)
+        list.push(mut b.places, zero)
+        list.push(mut b.places, zero)
+        apply_kern(l, d, mut b, false, at)
+        gap += b.places[1].gap
+    }
+    gap
+}
+
 fn apply_pair(p: Pass, l: Layout, d: Bytes, mut b: Buffer, at: u64) -> bool {
     let i = b.idx
     let Some(j) = step_on(p, l, d, b, i, 0, false, AnyGlyph, 0, 0) else {
