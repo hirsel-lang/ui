@@ -1,5 +1,10 @@
 //! Signed-distance atlases for static, left-to-right TrueType labels.
 
+const MAX_ATLAS_PIXELS: u64 = 67108864
+
+// Two squared sample offsets must sum to an i32.
+const MAX_SAMPLE_SPAN: i32 = 32767
+
 pub type Options {
     codepoints: List[u32],
     atlas_width: u64,
@@ -148,6 +153,9 @@ fn bake_face(take data: Bytes, options: Options, mut tiles: List[Tile]) -> Resul
     let Ok(font) = ttf.parse(take data) else {
         return Error("expected a static TrueType font with glyf outlines")
     }
+    if font.metrics.units_per_em == 0 {
+        return Error("invalid font scale")
+    }
     let layout = otl.layout_new(font)
     let plan = shaper.plan_with_digits(
         font,
@@ -226,11 +234,17 @@ fn pack_tiles(tiles: List[Tile], width: u64) -> (List[(u64, u64)], u64) {
     (take places, (y + shelf + 4) / 4 * 4)
 }
 
-fn finish(take baked: List[Face], tiles: List[Tile], options: Options) -> Atlas {
+fn finish(take baked: List[Face], tiles: List[Tile], options: Options) -> Result[Atlas, String] {
     let width = options.atlas_width
     let (places, height) = pack_tiles(tiles, width)
-    let mut pixels: Bytes = list.with_capacity(width * height)
-    list.fill(mut pixels, width * height, 0)
+    let Some(pixel_count) = int.checked_mul(width, height) else {
+        return Error("atlas dimensions overflow")
+    }
+    if pixel_count > MAX_ATLAS_PIXELS {
+        return Error("atlas dimensions are too large")
+    }
+    let mut pixels: Bytes = list.with_capacity(pixel_count)
+    list.fill(mut pixels, pixel_count, 0)
     let mut faces = take baked
     let mut index = 0u64
     for f in 0 .. list.len(faces) {
@@ -246,29 +260,36 @@ fn finish(take baked: List[Face], tiles: List[Tile], options: Options) -> Atlas 
             index += 1
         }
     }
-    Atlas(
+    Ok(Atlas(
         width: width,
         height: height,
         em_px: options.em_px,
         spread: options.spread,
         r8: take pixels,
         faces: take faces,
-    )
+    ))
 }
 
 /// Faces retain input order. Supply sorted, unique Unicode scalars. Each must
 /// shape to one glyph. Kerning is measured for each ordered pair.
+/// The atlas holds up to 64 Mi pixels. Oversampled em, spread and glyph sides
+/// are limited to 32767 samples and each glyph raster to 4194304 samples.
 pub fn build(take fonts: List[Bytes], options: Options) -> Result[Atlas, String] {
     if list.len(fonts) == 0 || list.len(options.codepoints) == 0 {
         return Error("expected fonts and codepoints")
     }
     if options.atlas_width == 0
+        || options.atlas_width > MAX_ATLAS_PIXELS
         || options.em_px < 1
         || options.spread < 1
         || options.oversample < 1
         || !std.float.is_finite(options.min_ink_gap_em)
         || float.lt(options.min_ink_gap_em, 0.0) {
         return Error("invalid atlas dimensions or ink gap")
+    }
+    if options.em_px > MAX_SAMPLE_SPAN / options.oversample
+        || options.spread > MAX_SAMPLE_SPAN / options.oversample {
+        return Error("raster scale is too large")
     }
     for i in 0 .. list.len(options.codepoints) {
         let cp = options.codepoints[i]
@@ -284,5 +305,5 @@ pub fn build(take fonts: List[Bytes], options: Options) -> Result[Atlas, String]
         let face = bake_face(take data, options, mut tiles)?
         list.push(mut faces, take face)
     }
-    Ok(finish(take faces, tiles, options))
+    finish(take faces, tiles, options)
 }
