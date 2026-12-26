@@ -1,0 +1,104 @@
+// The rectangle in testfont.minimal_ttf spans [0.1, 0.5] × [0.1, 0.7] em.
+// Compute the exact distance to the nearest opposite pixel on the integer lattice.
+fn rectangle_sample(x: i32, y: i32, tenth: i32, range: i32) -> i32 {
+    let dx = std.order.max(tenth - x, x - (5 * tenth - 1))
+    let dy = std.order.max(tenth - y, y - (7 * tenth - 1))
+    let distance: f64 = if dx <= 0 && dy <= 0 {
+        float.from_int(1 - std.order.max(dx, dy))
+    } else {
+        let a = std.order.max(0, dx)
+        let b = std.order.max(0, dy)
+        -float.sqrt(float.from_int(a * a + b * b))
+    }
+    let raw = float.round_even(127.5 + 255.0 * distance / float.from_int(range))
+    std.order.clamp(result.unwrap(float.to_int(raw)), 0, 255)
+}
+
+fn check_rectangle(em: i32, os: i32, gap: f64, expected_kern: f32) {
+    let options = sdf.Options(
+        codepoints: [65],
+        atlas_width: 24,
+        em_px: em,
+        oversample: os,
+        spread: 6,
+        min_ink_gap_em: gap,
+        tabular_digits: false,
+    )
+    let fonts: List[Bytes] = [testfont.minimal_ttf(), testfont.minimal_ttf()]
+    let atlas = result.unwrap(sdf.build(take fonts, options))
+    assert(atlas.width == 24 && atlas.height % 4 == 0)
+    assert(list.len(atlas.r8) == atlas.width * atlas.height)
+    assert(list.len(atlas.faces) == 2)
+    let mut next = 0u64
+    for face in atlas.faces {
+        assert(float.eq(face.line.ascent, 0.8) && float.eq(face.line.descent, -0.2))
+        let g = face.glyphs[0]
+        assert(g.codepoint == 65 && g.glyph_id == 1 && float.eq(g.advance_em, 0.6))
+        if float.eq(expected_kern, 0.0) {
+            assert(list.len(face.kerning) == 0)
+        } else {
+            assert(list.len(face.kerning) == 1)
+            let pair = face.kerning[0]
+            assert(pair.left == 65 && pair.right == 65)
+            assert(float.lt(float.abs(pair.delta_em - expected_kern), 1.0e-6f32))
+        }
+        let tile = g.tile
+        assert(tile.x == 0 && tile.y == next)
+        assert(g.left == em / 10 - 4 && g.top == 7 * em / 10 + 4)
+        assert(
+            tile.width == int.narrow(4 * em / 10 + 9) && tile.height == int.narrow(6 * em / 10 + 9),
+        )
+        next += tile.height + 1
+        for row in 0 .. tile.height {
+            let y = (g.top - int.narrow(row)) * os - os / 2 - 1
+            for col in 0 .. tile.width {
+                let x = (g.left + int.narrow(col)) * os + os / 2
+                let expected = rectangle_sample(x, y, em * os / 10, 6 * os)
+                let actual: i32 = int.widen(atlas.r8[(tile.y + row) * atlas.width + tile.x + col])
+                assert(int.abs(actual - expected) <= 1)
+            }
+        }
+        for col in 0 .. atlas.width {
+            assert(atlas.r8[(next - 1) * atlas.width + col] == 0)
+        }
+    }
+}
+
+@test
+fn sdf_atlas_preserves_distances_placement_and_ink_gaps() -> Result[(), ()] {
+    for em in [20i32, 30i32] {
+        for os in [1i32, 4i32, 8i32] {
+            check_rectangle(em, os, 0.03, -0.05)
+            check_rectangle(em, os, 0.18, -0.02)
+            check_rectangle(em, os, 0.22, 0.0)
+        }
+    }
+    let options = sdf.Options(
+        codepoints: [32, 65, 86, 102, 105],
+        atlas_width: 80,
+        em_px: 32,
+        oversample: 4,
+        spread: 6,
+        min_ink_gap_em: 0.0,
+        tabular_digits: false,
+    )
+    let data = result.unwrap(std.base64.decode_to_bytes(shape_cases.dejavu_font()))
+    let atlas = result.unwrap(sdf.build([take data], options))
+    let face = view atlas.faces[0]
+    assert(face.glyphs[0].tile.width == 0 && float.gt(face.glyphs[0].advance_em, 0.0))
+    let a = face.glyphs[1]
+    let v = face.glyphs[2]
+    assert(a.glyph_id == 3 && v.glyph_id == 4)
+    assert(a.tile.width > 0 && v.tile.width > 0)
+    assert(a.tile.y != v.tile.y || a.tile.x + a.tile.width < v.tile.x)
+    let mut found = false
+    for pair in face.kerning {
+        assert(pair.left != 102 || pair.right != 105)
+        if pair.left == 65 && pair.right == 86 {
+            assert(units((a.advance_em + pair.delta_em) * 2048.0) == 1270)
+            found = true
+        }
+    }
+    assert(found)
+    Ok(())
+}

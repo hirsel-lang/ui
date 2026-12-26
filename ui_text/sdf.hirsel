@@ -1,0 +1,288 @@
+//! Signed-distance atlases for static, left-to-right TrueType labels.
+
+pub type Options {
+    codepoints: List[u32],
+    atlas_width: u64,
+    em_px: i32,
+    spread: i32,
+    oversample: i32,
+    min_ink_gap_em: f64,
+    tabular_digits: bool,
+}
+
+/// Rectangle in R8 texels measured from the top left of the texture.
+pub type Placement {
+    x: u64,
+    y: u64,
+    width: u64,
+    height: u64,
+}
+
+/// The tile origin is left texels from the pen and top texels above the baseline.
+pub type Glyph {
+    codepoint: u32,
+    glyph_id: u32,
+    tile: Placement,
+    left: i32,
+    top: i32,
+    advance_em: f32,
+}
+
+pub type KernPair {
+    left: u32,
+    right: u32,
+    delta_em: f32,
+}
+
+pub type Face {
+    line: ttf.LineMetrics,
+    cap_height_em: f32,
+    x_height_em: f32,
+    glyphs: List[Glyph],
+    kerning: List[KernPair],
+}
+
+pub type Atlas {
+    width: u64,
+    height: u64,
+    em_px: i32,
+    spread: i32,
+    r8: Bytes,
+    faces: List[Face],
+}
+
+type Ink {
+    first: i32,
+    end: i32,
+}
+
+type Profile {
+    top: i32,
+    rows: List[Ink],
+    advance: i32,
+}
+
+fn eased_delta(a: Profile, b: Profile, delta: f64, units: f64, options: Options) -> f64 {
+    if float.ge(delta, 0.0) {
+        return delta
+    }
+    let top = std.order.min(a.top, b.top)
+    let bottom = std.order.max(
+        a.top - int.narrow(list.len(a.rows)),
+        b.top - int.narrow(list.len(b.rows)),
+    )
+    let mut gap = int.I32_MAX
+    for y in bottom .. top {
+        let left = a.rows[int.narrow(a.top - y - 1)]
+        let right = b.rows[int.narrow(b.top - y - 1)]
+        if left.first < left.end && right.first < right.end {
+            gap = std.order.min(gap, right.first - left.end)
+        }
+    }
+    if gap == int.I32_MAX {
+        return delta
+    }
+    let scale: f64 = float.from_int(options.em_px * options.oversample)
+    let advance: f64 = float.from_int(a.advance)
+    let unkerned = advance / units + float.from_int(gap) / scale
+    let limit = options.min_ink_gap_em - unkerned
+    if float.ge(limit, 0.0) {
+        0.0
+    } else if float.gt(limit, delta) {
+        limit
+    } else {
+        delta
+    }
+}
+
+fn shape_label(
+    font: ttf.TtfFont,
+    layout: otl.Layout,
+    plan: shaper.Plan,
+    mut buf: otl.Buffer,
+    left: u32,
+    right: Option[u32],
+) {
+    list.clear(mut buf.info)
+    list.push(mut buf.info, otl.info_new(left, 0, 0, 0))
+    if let Some(cp) = right {
+        list.push(mut buf.info, otl.info_new(cp, 1, 0, 0))
+    }
+    shaper.shape(font, layout, plan, mut buf)
+}
+
+fn kerning(
+    font: ttf.TtfFont,
+    layout: otl.Layout,
+    plan: shaper.Plan,
+    mut buf: otl.Buffer,
+    profiles: List[Profile],
+    options: Options,
+) -> List[KernPair] {
+    let units: f64 = float.from_int(font.metrics.units_per_em)
+    let mut out: List[KernPair] = list.new()
+    for i in 0 .. list.len(profiles) {
+        let a = options.codepoints[i]
+        for j in 0 .. list.len(profiles) {
+            let b = options.codepoints[j]
+            shape_label(font, layout, plan, mut buf, a, Some(b))
+            if list.len(buf.places) != 2 {
+                continue
+            }
+            let adjustment = buf.places[0].advance + buf.places[1].gap - profiles[i].advance
+            if adjustment == 0 {
+                continue
+            }
+            let delta: f64 = float.from_int(adjustment)
+            let value = float
+                .narrow(eased_delta(profiles[i], profiles[j], delta / units, units, options))
+            if !float.eq(value, 0.0) {
+                list.push(mut out, KernPair(left: a, right: b, delta_em: value))
+            }
+        }
+    }
+    take out
+}
+
+fn bake_face(take data: Bytes, options: Options, mut tiles: List[Tile]) -> Result[Face, String] {
+    let Ok(font) = ttf.parse(take data) else {
+        return Error("expected a static TrueType font with glyf outlines")
+    }
+    let layout = otl.layout_new(font)
+    let plan = shaper.plan_with_digits(
+        font,
+        layout,
+        shapedata.SC_LATIN,
+        false,
+        options.tabular_digits,
+    )
+    let mut buf = otl.buffer_new()
+    let units: f32 = float.from_int(font.metrics.units_per_em)
+    let mut glyphs: List[Glyph] = list.with_capacity(list.len(options.codepoints))
+    let mut profiles: List[Profile] = list.with_capacity(list.len(options.codepoints))
+    let mut digit: Option[i32] = None
+    for cp in options.codepoints {
+        shape_label(font, layout, plan, mut buf, cp, None)
+        if list.len(buf.info) != 1 || buf.info[0].gid == 0 {
+            return Error("missing or non-single glyph for codepoint \(cp)")
+        }
+        let advance = buf.places[0].advance
+        if options.tabular_digits && cp >= 48 && cp <= 57 {
+            if let Some(expected) = digit {
+                if advance != expected {
+                    return Error("font has no uniform tabular figures")
+                }
+            }
+            digit = Some(advance)
+        }
+        let gid = buf.info[0].gid
+        let (tile, profile) = rasterize(font, gid, options, advance)?
+        list.push(
+            mut glyphs,
+            Glyph(
+                codepoint: cp,
+                glyph_id: gid,
+                tile: Placement(x: 0, y: 0, width: tile.width, height: tile.height),
+                left: tile.left,
+                top: tile.top,
+                advance_em: float.from_int(advance) / units,
+            ),
+        )
+        list.push(mut tiles, take tile)
+        list.push(mut profiles, take profile)
+    }
+    Ok(Face(
+        line: ttf.line_metrics(font),
+        cap_height_em: ttf.height_above_baseline_em(font, 72),
+        x_height_em: ttf.height_above_baseline_em(font, 120),
+        glyphs: take glyphs,
+        kerning: kerning(font, layout, plan, mut buf, profiles, options),
+    ))
+}
+
+fn pack_tiles(tiles: List[Tile], width: u64) -> (List[(u64, u64)], u64) {
+    let mut order: List[(u64, u64)] = list.new()
+    let mut places: List[(u64, u64)] = list.new()
+    list.fill(mut places, list.len(tiles), (0, 0))
+    for i in 0 .. list.len(tiles) {
+        if tiles[i].height > 0 {
+            list.push(mut order, (int.U64_MAX - tiles[i].height, i))
+        }
+    }
+    list.sort_ordered(mut order)
+    let mut x = 0u64
+    let mut y = 0u64
+    let mut shelf = 0u64
+    for (_, i) in order {
+        if x + tiles[i].width + 1 > width {
+            x = 0
+            y += shelf + 1
+            shelf = 0
+        }
+        places[i] = (x, y)
+        shelf = std.order.max(shelf, tiles[i].height)
+        x += tiles[i].width + 1
+    }
+    (take places, (y + shelf + 4) / 4 * 4)
+}
+
+fn finish(take baked: List[Face], tiles: List[Tile], options: Options) -> Atlas {
+    let width = options.atlas_width
+    let (places, height) = pack_tiles(tiles, width)
+    let mut pixels: Bytes = list.with_capacity(width * height)
+    list.fill(mut pixels, width * height, 0)
+    let mut faces = take baked
+    let mut index = 0u64
+    for f in 0 .. list.len(faces) {
+        for i in 0 .. list.len(faces[f].glyphs) {
+            let (x, y) = places[index]
+            let tile = view tiles[index]
+            for row in 0 .. tile.height {
+                let line = list.slice(tile.pixels, row * tile.width, (row + 1) * tile.width)
+                list.copy_from_slice(mut pixels, (y + row) * width + x, line)
+            }
+            faces[f].glyphs[i].tile.x = x
+            faces[f].glyphs[i].tile.y = y
+            index += 1
+        }
+    }
+    Atlas(
+        width: width,
+        height: height,
+        em_px: options.em_px,
+        spread: options.spread,
+        r8: take pixels,
+        faces: take faces,
+    )
+}
+
+/// Faces retain input order. Supply sorted, unique Unicode scalars. Each must
+/// shape to one glyph. Kerning is measured for each ordered pair.
+pub fn build(take fonts: List[Bytes], options: Options) -> Result[Atlas, String] {
+    if list.len(fonts) == 0 || list.len(options.codepoints) == 0 {
+        return Error("expected fonts and codepoints")
+    }
+    if options.atlas_width == 0
+        || options.em_px < 1
+        || options.spread < 1
+        || options.oversample < 1
+        || !std.float.is_finite(options.min_ink_gap_em)
+        || float.lt(options.min_ink_gap_em, 0.0) {
+        return Error("invalid atlas dimensions or ink gap")
+    }
+    for i in 0 .. list.len(options.codepoints) {
+        let cp = options.codepoints[i]
+        if cp > 0x10ffff
+            || (cp >= 0xd800 && cp <= 0xdfff)
+            || (i > 0 && cp <= options.codepoints[i - 1]) {
+            return Error("expected sorted unique Unicode scalars")
+        }
+    }
+    let mut tiles: List[Tile] = list.new()
+    let mut faces: List[Face] = list.new()
+    for take data in take fonts {
+        let face = bake_face(take data, options, mut tiles)?
+        list.push(mut faces, take face)
+    }
+    Ok(finish(take faces, tiles, options))
+}
