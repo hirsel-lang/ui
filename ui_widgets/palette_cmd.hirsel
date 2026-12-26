@@ -134,18 +134,11 @@ fn max_i32(a: i32, b: i32) -> i32 noalloc {
 // ignored. None when some character of the query is missing; an empty query matches with
 // score 0.
 pub fn fuzzy_match(text: String, query: String) -> Option[Match] {
-    let raw = string.as_bytes(text)
-    // The text's characters as they compare, and the byte each starts at.
-    let mut tc: List[u32] = list.new()
-    let mut tb: List[u64] = list.new()
-    let mut tat: u64 = 0
-    while let Some((c, next)) = string.next_scalar(text, tat) {
-        list.push(mut tc, fold(c))
-        list.push(mut tb, tat)
-        tat = next
-    }
-    let n = list.len(tc)
-    let mut q: List[u32] = list.new()
+    match_folded(text, folded_query(query))
+}
+
+fn folded_query(query: String) -> List[u32] {
+    let mut q: List[u32] = list.with_capacity(string.byte_len(query))
     let mut qat: u64 = 0
     while let Some((c, next)) = string.next_scalar(query, qat) {
         if char.to_u32(c) != 32 {
@@ -153,23 +146,36 @@ pub fn fuzzy_match(text: String, query: String) -> Option[Match] {
         }
         qat = next
     }
+    q
+}
+
+fn match_folded(text: String, q: List[u32]) -> Option[Match] {
     let m = list.len(q)
     if m == 0 {
         return Some(Match(score: 0, hits: list.new()))
     }
-    if m > n {
+    let raw = string.as_bytes(text)
+    let size = string.byte_len(text)
+    if m > size {
         return None
     }
-    // Is it a subsequence at all?
+    let mut tc: List[u32] = list.with_capacity(size)
+    let mut tb: List[u64] = list.with_capacity(size)
     let mut qi: u64 = 0
-    for j in 0 .. n {
-        if qi < m && tc[j] == q[qi] {
+    let mut tat: u64 = 0
+    while let Some((c, next)) = string.next_scalar(text, tat) {
+        let cp = fold(c)
+        if qi < m && cp == q[qi] {
             qi += 1
         }
+        list.push(mut tc, cp)
+        list.push(mut tb, tat)
+        tat = next
     }
     if qi < m {
         return None
     }
+    let n = list.len(tc)
 
     // best_at[i*n+j]: the best score with query[i] matched at text[j].
     // best_to[i*n+j]: the best score with query[..=i] matched within text[..=j].
@@ -223,7 +229,7 @@ pub fn fuzzy_match(text: String, query: String) -> Option[Match] {
     }
 
     // Walk back from the end to find where each character matched.
-    let mut rev: List[u64] = list.with_capacity(m)
+    let mut hits: List[u64] = list.with_capacity(m)
     let mut j = n
     let mut need_match = false
     let mut i = m
@@ -240,17 +246,12 @@ pub fn fuzzy_match(text: String, query: String) -> Option[Match] {
                         == best_at[(i - 1) * n + (j - 1)]
                             + SCORE_MATCH
                             + max_i32(BONUS_RUN, place_bonus(raw, tb[j]))
-                list.push(mut rev, tb[j])
+                list.push(mut hits, tb[j])
                 break
             }
         }
     }
-    let mut hits: List[u64] = list.with_capacity(m)
-    let mut k = list.len(rev)
-    while k > 0 {
-        k -= 1
-        list.push(mut hits, rev[k])
-    }
+    std.list.reverse(mut hits)
     let len_cost: i32 = int.narrow(n / 4)
     Some(Match(score: top - len_cost, hits: take hits))
 }
@@ -379,9 +380,60 @@ fn index_of_id(cmds: List[Command], id: u32) -> Option[u64] noalloc {
     None
 }
 
-fn first_command_row(p: Palette, cmds: List[Command]) -> Option[u64] noalloc {
+type Ranked {
+    score: i32,
+    cmd: u64,
+    hits: List[u64],
+}
+
+fn heading_row(i: u64, recent: bool) -> PaletteRow noalloc {
+    PaletteRow(heading: true, recent: recent, cmd: i, live: false, hits: list.new())
+}
+
+fn command_row(i: u64, recent: bool, live: bool) -> PaletteRow noalloc {
+    PaletteRow(heading: false, recent: recent, cmd: i, live: live, hits: list.new())
+}
+
+fn grouped_rows(mut rows: List[PaletteRow], cmds: List[Command]) {
+    let n = list.len(cmds)
+    if n <= 64 {
+        let mut seen = 0u64
+        for i in 0 .. n {
+            if (seen & (1u64 << i)) != 0 {
+                continue
+            }
+            list.push(mut rows, heading_row(i, false))
+            list.push(mut rows, command_row(i, false, cmds[i].enabled))
+            for j in i + 1 .. n {
+                if cmds[j].group == cmds[i].group {
+                    seen |= 1u64 << j
+                    list.push(mut rows, command_row(j, false, cmds[j].enabled))
+                }
+            }
+        }
+        return
+    }
+    let mut ids: Map[String, u64] = map.new()
+    let mut groups: List[List[u64]] = list.new()
+    for i in 0 .. n {
+        let id = std.map.get_or(ids, cmds[i].group, list.len(groups))
+        if id == list.len(groups) {
+            map.insert(mut ids, string.from(cmds[i].group), id)
+            list.push(mut groups, list.new())
+        }
+        list.push(mut groups[id], i)
+    }
+    for group in groups {
+        list.push(mut rows, heading_row(group[0], false))
+        for i in group {
+            list.push(mut rows, command_row(i, false, cmds[i].enabled))
+        }
+    }
+}
+
+fn first_command_row(p: Palette) -> Option[u64] noalloc {
     for i in 0u64 .. list.len(p.rows) {
-        if !p.rows[i].heading && cmds[p.rows[i].cmd].enabled {
+        if p.rows[i].live {
             return Some(i)
         }
     }
@@ -390,108 +442,57 @@ fn first_command_row(p: Palette, cmds: List[Command]) -> Option[u64] noalloc {
 
 // Rebuilds the rows for the current query and puts the highlight on the first command.
 fn refill(mut p: Palette, cmds: List[Command]) {
-    let mut rows: List[PaletteRow] = list.new()
+    list.clear(mut p.rows)
     let n = list.len(cmds)
+    if n == 0 {
+        p.at = None
+        p.list = vlist.list_new(0, ROW_H, ROW_H, 2)
+        return
+    }
     if filtering(p) {
-        // Matches, the best first; equal scores stay in the commands' order.
-        let mut order: List[u64] = list.new()
-        let mut scores: List[i32] = list.new()
-        let mut found: List[List[u64]] = list.new()
+        let q = folded_query(p.query)
+        let mut found: List[Ranked] = list.new()
         for i in 0 .. n {
-            match fuzzy_match(cmds[i].title, p.query) {
-                Some(take mt) => {
-                    let Match(score, hits: take hits) = take mt
-                    let mut at = list.len(order)
-                    while at > 0 && scores[at - 1] < score {
-                        at -= 1
-                    }
-                    list.insert(mut order, at, i)
-                    list.insert(mut scores, at, score)
-                    list.insert(mut found, at, take hits)
-                },
-                None => {},
+            if let Some(take mt) = match_folded(cmds[i].title, q) {
+                let Match(score, hits: take hits) = take mt
+                list.push(mut found, Ranked(score: score, cmd: i, hits: take hits))
             }
         }
-        let mut k: u64 = 0
-        for take hits in take found {
+        list.sort_stable(
+            mut found,
+            fn(a: Ranked, b: Ranked) -> Order {
+                std.order.cmp(b.score, a.score)
+            },
+        )
+        list.reserve(mut p.rows, list.len(found))
+        for take item in take found {
+            let Ranked(score: _, cmd, hits: take hits) = take item
             list.push(
-                mut rows,
+                mut p.rows,
                 PaletteRow(
                     heading: false,
                     recent: false,
-                    cmd: order[k],
-                    live: cmds[order[k]].enabled,
+                    cmd: cmd,
+                    live: cmds[cmd].enabled,
                     hits: take hits,
                 ),
             )
-            k += 1
         }
     } else {
-        let mut any_recent = false
+        list.reserve(mut p.rows, n + 1)
         for id in p.recent {
-            match index_of_id(cmds, id) {
-                Some(i) => {
-                    if cmds[i].enabled {
-                        if !any_recent {
-                            list.push(
-                                mut rows,
-                                PaletteRow(
-                                    heading: true,
-                                    recent: true,
-                                    cmd: i,
-                                    live: false,
-                                    hits: list.new(),
-                                ),
-                            )
-                            any_recent = true
-                        }
-                        list.push(
-                            mut rows,
-                            PaletteRow(
-                                heading: false,
-                                recent: true,
-                                cmd: i,
-                                live: true,
-                                hits: list.new(),
-                            ),
-                        )
+            if let Some(i) = index_of_id(cmds, id) {
+                if cmds[i].enabled {
+                    if list.len(p.rows) == 0 {
+                        list.push(mut p.rows, heading_row(i, true))
                     }
-                },
-                None => {},
-            }
-        }
-        // Each group once, in the order its first command appears.
-        for i in 0 .. n {
-            let mut first = true
-            for j in 0 .. i {
-                if cmds[j].group == cmds[i].group {
-                    first = false
-                }
-            }
-            if first {
-                list.push(
-                    mut rows,
-                    PaletteRow(heading: true, recent: false, cmd: i, live: false, hits: list.new()),
-                )
-                for j in i .. n {
-                    if cmds[j].group == cmds[i].group {
-                        list.push(
-                            mut rows,
-                            PaletteRow(
-                                heading: false,
-                                recent: false,
-                                cmd: j,
-                                live: cmds[j].enabled,
-                                hits: list.new(),
-                            ),
-                        )
-                    }
+                    list.push(mut p.rows, command_row(i, true, true))
                 }
             }
         }
+        grouped_rows(mut p.rows, cmds)
     }
-    p.rows = take rows
-    p.at = first_command_row(p, cmds)
+    p.at = first_command_row(p)
     p.list = vlist.list_new(list.len(p.rows), ROW_H, list_height(p), 2)
 }
 
