@@ -61,9 +61,18 @@ fn axis_is_definite(spec: style.SizeSpec) -> bool noalloc {
     }
 }
 
+// Like max_f32(0, value), including for negative zero and NaN.
+fn nonnegative(value: f32) -> f32 noalloc {
+    if float.gt(value, 0.0f32) {
+        value
+    } else {
+        0.0f32
+    }
+}
+
 fn grow_weight(spec: style.SizeSpec) -> f32 noalloc {
     match spec {
-        SizeGrow(w) => std.float.max_f32(w, 0.0f32),
+        SizeGrow(w) => nonnegative(w),
         _ => 0.0,
     }
 }
@@ -488,19 +497,6 @@ fn flex_item[Msg](
     } else {
         t.styles[ci].pad.top + t.styles[ci].pad.bottom
     }
-    let lo = if float.gt(grow_weight(spec), 0.0f32) {
-        floor
-    } else {
-        std.float.max_f32(floor, pad)
-    }
-    let hi = std.float.max_f32(
-        lo,
-        if row {
-            t.styles[ci].max_w
-        } else {
-            t.styles[ci].max_h
-        },
-    )
     let axis_grow = grow_weight(spec)
     let grow = std.float.max_f32(axis_grow, t.styles[ci].flex_grow)
     let shrink = t.styles[ci].flex_shrink
@@ -511,14 +507,40 @@ fn flex_item[Msg](
     }
     let basis = t.styles[ci].flex_basis
     let explicit = has_basis(basis, definite)
-    let base = if explicit {
-        resolve_axis(basis, available, natural, pad, style.INF_SIZE)
-    } else if float.gt(axis_grow, 0.0f32) {
-        lo
+    let (
+        base,
+        size,
+        lo,
+        hi,
+    ) = if !explicit && !float.gt(grow, 0.0f32) && !float.gt(shrink, 0.0f32) {
+        // Measurement has already applied the axis limits. An inflexible
+        // item only needs its padding floor and cannot be redistributed.
+        let fixed = std.float.max_f32(natural, pad)
+        (fixed, fixed, fixed, fixed)
     } else {
-        resolve_axis(spec, available, natural, pad, style.INF_SIZE)
+        let lo = if float.gt(axis_grow, 0.0f32) {
+            floor
+        } else {
+            std.float.max_f32(floor, pad)
+        }
+        let hi = std.float.max_f32(
+            lo,
+            if row {
+                t.styles[ci].max_w
+            } else {
+                t.styles[ci].max_h
+            },
+        )
+        let base = if explicit {
+            resolve_axis(basis, available, natural, pad, style.INF_SIZE)
+        } else if float.gt(axis_grow, 0.0f32) {
+            lo
+        } else {
+            resolve_axis(spec, available, natural, pad, style.INF_SIZE)
+        }
+        let size = std.float.clamp(base, lo, hi)
+        (base, size, lo, hi)
     }
-    let size = std.float.clamp(base, lo, hi)
     // An intrinsic row includes the content a flexible item can grow or
     // shrink to. A column stacks the outer hypothetical heights.
     let contribution = if !explicit && float.gt(axis_grow, 0.0f32) {
@@ -730,7 +752,7 @@ fn flex_flow[Msg](
             } else {
                 cross
             }
-            let rem = std.float.max_f32(0.0f32, available - used)
+            let rem = nonnegative(available - used)
             let (origin, extra) = match justify {
                 JustifyStart => (0.0f32, 0.0f32),
                 JustifyCenter => (rem * 0.5, 0.0f32),
@@ -761,7 +783,7 @@ fn flex_flow[Msg](
                         }
                     }
                 }
-                let slack = std.float.max_f32(0.0f32, room - other)
+                let slack = nonnegative(room - other)
                 let off = offset
                     + match align {
                         AlignCenter => slack * 0.5,
@@ -890,8 +912,8 @@ fn measure_node_uncached[Msg](
         SizePct(pct) => std.float.clamp(avail_h * pct, min_h, max_h),
         _ => std.float.min_f32(avail_h, max_h),
     }
-    let inner_avail_w = std.float.max_f32(0.0f32, own_w - pad_h)
-    let inner_avail_h = std.float.max_f32(0.0f32, own_h - pad_v)
+    let inner_avail_w = nonnegative(own_w - pad_h)
+    let inner_avail_h = nonnegative(own_h - pad_v)
 
     let kind = t.links[idx].kind
     if kind == KindText {
@@ -995,7 +1017,7 @@ fn measure_node_uncached[Msg](
         } else {
             0.0f32
         }
-        let col_w = std.float.max_f32(0.0f32, (inner_avail_w - gaps_w) / cols_f)
+        let col_w = nonnegative((inner_avail_w - gaps_w) / cols_f)
         let mut total_h: f32 = 0.0
         let mut row_h: f32 = 0.0
         let mut col_idx: u64 = 0
@@ -1224,8 +1246,8 @@ pub fn layout_node[Msg](
     let pad_t = t.styles[idx].pad.top
     let pad_h = pad_l + t.styles[idx].pad.right
     let pad_v = pad_t + t.styles[idx].pad.bottom
-    let inner_w = std.float.max_f32(0.0f32, snapped.w - pad_h)
-    let inner_h = std.float.max_f32(0.0f32, snapped.h - pad_v)
+    let inner_w = nonnegative(snapped.w - pad_h)
+    let inner_h = nonnegative(snapped.h - pad_v)
 
     if kind == KindText {
         let no_wrap = t.visuals[idx].no_wrap
@@ -1322,7 +1344,7 @@ pub fn layout_node[Msg](
         } else {
             0.0f32
         }
-        let col_w = std.float.max_f32(0.0f32, (inner_w - gaps_w) / cols_f)
+        let col_w = nonnegative((inner_w - gaps_w) / cols_f)
         let main_base = list.len(t.layout_main)
         for j in 0 .. n {
             let cid = t.layout_kids[kids_base + j]
