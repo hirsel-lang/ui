@@ -670,6 +670,8 @@ fn flex_flow[Msg](
         let mut end = start
         let mut sum: f32 = 0.0
         let mut gaps: f32 = 0.0
+        let mut sole = last
+        let mut needs_freeze = false
         while end < last {
             let size = t.layout_flex[end].size
             if end > start {
@@ -678,15 +680,35 @@ fn flex_flow[Msg](
                 }
                 gaps += gap
             }
+            if float.gt(t.layout_flex[end].grow, 0.0f32) {
+                needs_freeze = needs_freeze
+                    || sole != last
+                    || !float.eq(size, t.layout_flex[end].base)
+                sole = end
+            }
             sum += size
             end += 1
         }
-        let used = gaps
-            + if flexible {
-                distribute_slice(mut t.layout_flex, start, end, available - gaps, sum, scrolls)
+        let room = available - gaps
+        let used = if !flexible || (float.ge(room, sum) && sole == last) {
+            gaps + sum
+        } else if float.gt(room, sum) && !needs_freeze {
+            // With a single grower there is nobody to receive an excess
+            // from clamping, so no freeze iterations are needed.
+            let weight = if t.layout_flex[sole].share {
+                1.0f32
             } else {
-                sum
+                std.float.min_f32(t.layout_flex[sole].grow, 1.0f32)
             }
+            let extra = std.float.min_f32(
+                t.layout_flex[sole].hi - t.layout_flex[sole].size,
+                (room - sum) * weight,
+            )
+            t.layout_flex[sole].size += extra
+            gaps + sum + extra
+        } else {
+            gaps + distribute_slice(mut t.layout_flex, start, end, room, sum, scrolls)
+        }
         extent = std.float.max_f32(extent, used)
         let mut line: f32 = 0.0
         for i in start .. end {
