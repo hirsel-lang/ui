@@ -83,7 +83,3 @@ After changing native code or shaders, rebuild with `ui_host_linux/native/build.
 - [Build a macOS app](docs/macos-apps.md), then the [window and event APIs](docs/macos.md), [plugins](docs/macos-plugins.md) and [verification](docs/macos-verification.md)
 - [Interaction lab](docs/interaction-lab.md): capture and replay slow frames
 - [Host protocol](hosts/PROTOCOL.md): how hosts talk to the engine
-
-## QR images
-
-`ui_qr` is an optional member. Call `ui_qr.register` with the host ImageStore and a `qr.Code`, then pass the returned image id to `ui_qr.element`. It uses `ui_core.vnode.image` and the existing ImageStore upload path. The image is generated at one whole pixel per module with a quiet zone and then scaled by the host, so module edges stay aligned and the same route works on Linux, macOS and the web. `vnode.named` supplies the accessible label, and dark themes still receive dark modules on a light image.
