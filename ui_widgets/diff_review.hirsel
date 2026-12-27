@@ -690,7 +690,7 @@ fn row_of(r: Review, file: u64, at: LineRef) -> Option[u64] noalloc {
                     return Some(i)
                 }
             },
-            _ => {},
+            RowNote(..) | RowHunk(..) | RowGap(..) | RowComment(..) => {},
         }
         i += 1
     }
@@ -703,20 +703,17 @@ fn place_selection(mut r: Review) noalloc {
     r.sel_hi = NO_ROW
     match r.selected {
         Some(s) => {
-            match (row_of(r, s.file, s.start), row_of(r, s.file, s.end)) {
-                (Some(a), Some(b)) => {
-                    r.sel_lo = if a < b {
-                        a
-                    } else {
-                        b
-                    }
-                    r.sel_hi = if a < b {
-                        b
-                    } else {
-                        a
-                    }
-                },
-                _ => {},
+            if let (Some(a), Some(b)) = (row_of(r, s.file, s.start), row_of(r, s.file, s.end)) {
+                r.sel_lo = if a < b {
+                    a
+                } else {
+                    b
+                }
+                r.sel_hi = if a < b {
+                    b
+                } else {
+                    a
+                }
             }
         },
         None => {},
@@ -968,7 +965,7 @@ fn line_of_row(r: Review, i: u64, side: Side) -> Option[(u64, LineRef)] noalloc 
                 },
             ))
         },
-        _ => None,
+        RowFile(..) | RowNote(..) | RowHunk(..) | RowGap(..) | RowComment(..) => None,
     }
 }
 
@@ -983,30 +980,31 @@ fn press_line(mut r: Review, file: u64, at: LineRef, shift: bool) noalloc {
             if shift && s.file == file {
                 // The end that stays is the one further from the press, by where the rows are.
                 let mut anchor = s.start
-                match (row_of(r, file, s.start), row_of(r, file, s.end), row_of(r, file, at)) {
-                    (Some(a), Some(b), Some(p)) => {
-                        let lo = if a < b {
-                            s.start
-                        } else {
-                            s.end
-                        }
-                        let hi = if a < b {
-                            s.end
-                        } else {
-                            s.start
-                        }
-                        let first = if a < b {
-                            a
-                        } else {
-                            b
-                        }
-                        anchor = if p < first {
-                            hi
-                        } else {
-                            lo
-                        }
-                    },
-                    _ => {},
+                if let (
+                    Some(a),
+                    Some(b),
+                    Some(p),
+                ) = (row_of(r, file, s.start), row_of(r, file, s.end), row_of(r, file, at)) {
+                    let lo = if a < b {
+                        s.start
+                    } else {
+                        s.end
+                    }
+                    let hi = if a < b {
+                        s.end
+                    } else {
+                        s.start
+                    }
+                    let first = if a < b {
+                        a
+                    } else {
+                        b
+                    }
+                    anchor = if p < first {
+                        hi
+                    } else {
+                        lo
+                    }
                 }
                 r.selected = Some(LineRange(file: file, start: anchor, end: at))
                 r.press = PressSelect
@@ -1113,7 +1111,7 @@ fn copied(r: Review, marked: bool) -> String {
                     )
                 }
             },
-            _ => {},
+            RowFile(..) | RowNote(..) | RowHunk(..) | RowGap(..) | RowComment(..) => {},
         }
     }
     s
@@ -1294,18 +1292,17 @@ fn press_span(r: Review, file: u64, line: u64, byte: u64, clicks: u32) -> (u64, 
 // The side of the cell a row shows `side`'s line in: in the unified layout a row has one
 // cell, on the old side for a removed line and the new side for any other.
 fn cell_side(r: Review, i: u64, side: Side) -> Side noalloc {
-    match r.rows[i] {
-        RowLine(file, line) => {
-            let halves = r.split && sole_side(r.files[file]) == None
-            if halves {
-                side
-            } else if r.files[file].diff.lines[line].kind == LineRemoved {
-                SideOld
-            } else {
-                SideNew
-            }
-        },
-        _ => side,
+    if let RowLine(file, line) = r.rows[i] {
+        let halves = r.split && sole_side(r.files[file]) == None
+        if halves {
+            side
+        } else if r.files[file].diff.lines[line].kind == LineRemoved {
+            SideOld
+        } else {
+            SideNew
+        }
+    } else {
+        side
     }
 }
 
@@ -1328,7 +1325,7 @@ fn line_at_row(r: Review, i: u64, side: Side) -> Option[(u64, u64)] noalloc {
                 add
             },
         )),
-        _ => None,
+        RowFile(..) | RowNote(..) | RowHunk(..) | RowGap(..) | RowComment(..) => None,
     }
 }
 
@@ -1598,23 +1595,20 @@ pub fn sync[Msg](mut r: Review, mut rr: ui_core.root.RenderRoot[Msg], key: u64, 
     let win = vrows.window(r.vr)
     // The comments' heights as they were laid out, for when the rows are worked out again.
     for i in win.start .. win.end {
-        match r.rows[i] {
-            RowComment(file: _, id) => {
-                if vrows.measured(r.vr, i) {
-                    let h = vrows.row_height(r.vr, i)
-                    let mut found = false
-                    for k in 0u64 .. list.len(r.note_sizes) {
-                        if r.note_sizes[k].id == id {
-                            r.note_sizes[k].h = h
-                            found = true
-                        }
-                    }
-                    if !found {
-                        list.push(mut r.note_sizes, NoteSize(id: id, h: h))
+        if let RowComment(file: _, id) = r.rows[i] {
+            if vrows.measured(r.vr, i) {
+                let h = vrows.row_height(r.vr, i)
+                let mut found = false
+                for k in 0u64 .. list.len(r.note_sizes) {
+                    if r.note_sizes[k].id == id {
+                        r.note_sizes[k].h = h
+                        found = true
                     }
                 }
-            },
-            _ => {},
+                if !found {
+                    list.push(mut r.note_sizes, NoteSize(id: id, h: h))
+                }
+            }
         }
     }
     if !r.cell_known && !r.wrap && read_cell_width(mut r, rr, key) {
@@ -1701,11 +1695,10 @@ pub fn sync[Msg](mut r: Review, mut rr: ui_core.root.RenderRoot[Msg], key: u64, 
 fn read_cell_width[Msg](mut r: Review, rr: ui_core.root.RenderRoot[Msg], key: u64) -> bool {
     let win = vrows.window(r.vr)
     for i in win.start .. win.end {
-        let (file, line) = match r.rows[i] {
-            RowLine(file, line) => (file, line),
-            _ => {
-                continue
-            },
+        let (file, line) = if let RowLine(file, line) = r.rows[i] {
+            (file, line)
+        } else {
+            continue
         }
         let l = r.files[file].diff.lines[line]
         let chars = string.byte_len(l.text)

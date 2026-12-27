@@ -468,7 +468,7 @@ pub fn is_active(s: Sortable) -> bool noalloc {
     match s.phase {
         SortDragging(..) => true,
         SortLifted(..) => true,
-        _ => false,
+        SortIdle | SortPressed(..) => false,
     }
 }
 
@@ -477,14 +477,15 @@ pub fn moving(s: Sortable) -> Option[SortSlot] noalloc {
     match s.phase {
         SortDragging(group, index, ..) => Some(SortSlot(group: group, index: index)),
         SortLifted(group, index, ..) => Some(SortSlot(group: group, index: index)),
-        _ => None,
+        SortIdle | SortPressed(..) => None,
     }
 }
 
 pub fn lifted_by_keyboard(s: Sortable) -> bool noalloc {
-    match s.phase {
-        SortLifted(..) => true,
-        _ => false,
+    if let SortLifted(..) = s.phase {
+        true
+    } else {
+        false
     }
 }
 
@@ -492,18 +493,19 @@ pub fn drop_target(s: Sortable) -> Option[SortTarget] noalloc {
     match s.phase {
         SortDragging(target, ..) => target,
         SortLifted(target, ..) => Some(target),
-        _ => None,
+        SortIdle | SortPressed(..) => None,
     }
 }
 
 // A drag near an edge keeps scrolling while the pointer rests there: call `tick` each frame.
 pub fn wants_ticks(s: Sortable) -> bool noalloc {
-    match s.phase {
-        SortDragging(pointer_y, ..) => match auto_scroll(s.layout, pointer_y, 0.016) {
+    if let SortDragging(pointer_y, ..) = s.phase {
+        match auto_scroll(s.layout, pointer_y, 0.016) {
             Some(_) => true,
             None => false,
-        },
-        _ => false,
+        }
+    } else {
+        false
     }
 }
 
@@ -558,7 +560,7 @@ pub fn dragged(mut s: Sortable, group: u64, index: u64, dx: f32, dy: f32, y: f32
         SortDragging(group: g, index: i, dx: px, dy: py, pointer_y: _, start_scroll, target: _) => {
             follow(mut s, g, i, px + dx, py + dy, y, start_scroll)
         },
-        _ => {
+        SortIdle | SortLifted(..) => {
             // A press, also one that replaces a keyboard lift.
             let was_lifted = lifted_by_keyboard(s)
             s.phase = SortPressed(group: group, index: index, dx: dx, dy: dy)
@@ -571,15 +573,14 @@ pub fn dragged(mut s: Sortable, group: u64, index: u64, dx: f32, dy: f32, y: f32
 
 // `dt` seconds passed: near an edge the list scrolls on under the drag.
 pub fn tick(mut s: Sortable, dt: f32) -> SortEffects {
-    match s.phase {
-        SortDragging(group, index, dx, dy, pointer_y, start_scroll, target: _) => {
-            let mut fx = follow(mut s, group, index, dx, dy, pointer_y, start_scroll)
-            if !outside(s, dx) {
-                fx.scroll_to = auto_scroll(s.layout, pointer_y, dt)
-            }
-            fx
-        },
-        _ => nothing(),
+    if let SortDragging(group, index, dx, dy, pointer_y, start_scroll, target: _) = s.phase {
+        let mut fx = follow(mut s, group, index, dx, dy, pointer_y, start_scroll)
+        if !outside(s, dx) {
+            fx.scroll_to = auto_scroll(s.layout, pointer_y, dt)
+        }
+        fx
+    } else {
+        nothing()
     }
 }
 
@@ -776,7 +777,7 @@ pub fn key_pressed(
             }
             fx
         },
-        _ => fx,
+        SortPressed(..) | SortDragging(..) => fx,
     }
 }
 
@@ -866,7 +867,7 @@ pub fn item_shift(s: Sortable, group: u64, index: u64) -> f32 noalloc {
         return match s.phase {
             SortDragging(dy, start_scroll, ..) => dy + (s.layout.scroll - start_scroll),
             SortLifted(target, ..) => slot_top(s, at, target) - item_span(s.layout, group, index).y,
-            _ => 0.0,
+            SortIdle | SortPressed(..) => 0.0,
         }
     }
     let t = match drop_target(s) {

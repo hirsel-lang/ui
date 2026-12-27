@@ -620,7 +620,12 @@ fn action(mut p: Preview, services: Services, channel: u32) waits {
             Error(NotFound) => {
                 p.status = "Enable Remember last photo before opening a photo"
             },
-            Error(_) => {
+            Error(
+                mac.document.InvalidName
+                    | mac.document.StoreUnavailable
+                    | mac.document.CannotRemember
+                    | mac.document.CannotReopen,
+            ) => {
                 p.status = "Open the photo again to renew access"
             },
         }
@@ -649,11 +654,9 @@ fn handle(mut p: Preview, services: Services, take event: ui_core.desktop.Event)
                     None => {},
                 }
             } else if key == int.widen(PAGE) && p.tab == 0 {
-                match mac.webview.navigation(topic, take data) {
-                    Some(Failed(..)) | Some(ProcessTerminated) => {
-                        p.status = "Could not display the guide"
-                    },
-                    _ => {},
+                if let Some(Failed(..))
+                    | Some(ProcessTerminated) = mac.webview.navigation(topic, take data) {
+                    p.status = "Could not display the guide"
                 }
             } else if key == int.widen(MAP) && p.tab == 3 {
                 match mac.maps.event(topic, data) {
@@ -667,7 +670,12 @@ fn handle(mut p: Preview, services: Services, take event: ui_core.desktop.Event)
                     Some(MapFailed) => {
                         p.status = "Map tiles could not be loaded"
                     },
-                    _ => {},
+                    None
+                        | Some(
+                            mac.maps.RegionChanged(..)
+                                | mac.maps.PinSelected(..)
+                                | mac.maps.MapFailed,
+                        ) => {},
                 }
             }
         },
@@ -688,7 +696,15 @@ fn handle(mut p: Preview, services: Services, take event: ui_core.desktop.Event)
                 p.status = match mac.auth.outcome(result) {
                     Authenticated => "macOS verified the device owner",
                     AuthCancelled | AuthInterrupted => "Verification cancelled",
-                    _ => "Verification was unavailable or unsuccessful",
+                    mac.auth.AuthFailed
+                        | mac.auth.AuthFallback
+                        | mac.auth.NoPasscode
+                        | mac.auth.AuthUnavailable
+                        | mac.auth.NotEnrolled
+                        | mac.auth.LockedOut
+                        | mac.auth.NotInteractive
+                        | mac.auth.AuthBusy
+                        | mac.auth.InvalidReason => "Verification was unavailable or unsuccessful",
                 }
                 let _ = mac.host.announce(p.window, p.status, Polite)
             }
@@ -717,7 +733,35 @@ fn handle(mut p: Preview, services: Services, take event: ui_core.desktop.Event)
         DialogFinished(id: _, result: DialogFailed) => {
             p.status = "Could not open the picker"
         },
-        _ => {},
+        ui_core.desktop.CloseRequested(..)
+            | ui_core.desktop.WindowChanged
+            | ui_core.desktop.AppStateChanged(..)
+            | ui_core.desktop.AppReopened
+            | ui_core.desktop.SettingsChanged
+            | ui_core.desktop.ClipboardChanged(..)
+            | ui_core.desktop.MenuAction(..)
+            | ui_core.desktop.DialogFinished(
+                id: _,
+                result: ui_core.desktop.FilesChosen(..)
+                    | ui_core.desktop.ButtonChosen(..)
+                    | ui_core.desktop.PrintFinished(..)
+                    | ui_core.desktop.DialogCancelled
+                    | ui_core.desktop.DialogFailed,
+            )
+            | ui_core.desktop.DragOver(..)
+            | ui_core.desktop.DragLeave
+            | ui_core.desktop.Drop(..)
+            | ui_core.desktop.DragFinished(..)
+            | ui_core.desktop.OpenFiles(..)
+            | ui_core.desktop.OpenUrl(..)
+            | ui_core.desktop.SpotlightItem(..)
+            | ui_core.desktop.Trackpad(..)
+            | ui_core.desktop.PhysicalKey(..)
+            | ui_core.desktop.PlatformReply(..)
+            | ui_core.desktop.PlatformEvent(..)
+            | ui_core.desktop.PlatformFrame(..)
+            | ui_core.desktop.SurfaceReply(..)
+            | ui_core.desktop.SurfaceEvent(..) => {},
     }
 }
 
@@ -749,7 +793,15 @@ fn check_layout(mut p: Preview) -> Result[(), smoke.Failure] waits {
                             ready = true
                         },
                         Some(Failed(..)) | Some(ProcessTerminated) => return Error(Navigation),
-                        _ => {},
+                        None
+                            | Some(
+                                mac.webview.Started(..)
+                                    | mac.webview.Finished(..)
+                                    | mac.webview.Failed(..)
+                                    | mac.webview.Blocked(..)
+                                    | mac.webview.ProcessTerminated
+                                    | mac.webview.ScriptMessage(..),
+                            ) => {},
                     }
                 }
             }
@@ -882,9 +934,10 @@ pub fn run(
         None => false
     }
     let remember = bundled
-        && match mac.preferences.get(services.prefs, "remember") {
-            Ok(Some(PrefBool(value))) => value,
-            _ => false,
+        && if let Ok(Some(PrefBool(value))) = mac.preferences.get(services.prefs, "remember") {
+            value
+        } else {
+            false
         }
     let locale = region_label(sys)
     let available = mac.host.native_services(window)
@@ -938,7 +991,32 @@ pub fn run(
                     tab_key(mut p, key_code, mods);
                     dirty = true
                 },
-                _ => {},
+                ui_core.root.SigKeyAction(..)
+                    | ui_core.root.SigEscape
+                    | ui_core.root.SigRightClick(..)
+                    | ui_core.root.SigTextChanged(..)
+                    | ui_core.root.SigPointerDrag(..)
+                    | ui_core.root.SigPointerDragEnd(..)
+                    | ui_core.root.SigWheel(..)
+                    | ui_core.root.SigSetCursor(..)
+                    | ui_core.root.SigSetTitle(..)
+                    | ui_core.root.SigStartIme
+                    | ui_core.root.SigEndIme
+                    | ui_core.root.SigImeMoved(..)
+                    | ui_core.root.SigImeInput(..)
+                    | ui_core.root.SigClipboardStore(..)
+                    | ui_core.root.SigClipboardRequest
+                    | ui_core.root.SigPaste(..)
+                    | ui_core.root.SigSyncCompositorLayer(..)
+                    | ui_core.root.SigWindowDrag(..)
+                    | ui_core.root.SigDoubleClick(..)
+                    | ui_core.root.SigMiddleClick(..)
+                    | ui_core.root.SigNotifyPost(..)
+                    | ui_core.root.SigNotifyRemove(..)
+                    | ui_core.root.SigNotifyPermission(..)
+                    | ui_core.root.SigWindowActivate(..)
+                    | ui_core.root.SigNotifyClick(..)
+                    | ui_core.root.SigNotifyPermissionIs(..) => {},
             }
         }
         if dirty && !mac.host.should_close(p.window) {

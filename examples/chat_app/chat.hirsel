@@ -2956,20 +2956,13 @@ fn char_start(s: String, at: u64) -> u64 noalloc {
 
 // Adds `piece` to the body of `row`, a reply that is arriving; `whole`: it is all there.
 fn add_to_body(mut row: Row, piece: String, whole: bool) {
-    match replace(mut row.turn, TurnFold(string.new())) {
-        TurnBody(take was) => {
-            let mut b = take was
-            if string.byte_len(piece) > 0 {
-                content.body_push(mut b, piece)
-            }
-            if whole {
-                content.body_finish(mut b)
-            }
-            row.turn = TurnBody(take b)
-        },
-        take other => {
-            row.turn = take other
-        },
+    if let TurnBody(mut b) = row.turn {
+        if string.byte_len(piece) > 0 {
+            content.body_push(mut b, piece)
+        }
+        if whole {
+            content.body_finish(mut b)
+        }
     }
 }
 
@@ -3028,11 +3021,8 @@ fn step_stream(mut st: State, now: f64) -> bool {
 
 fn search_rows(rows: List[Row], mut f: ui_widgets.md_find.Find) {
     for i in 0 .. list.len(rows) {
-        match rows[i].turn {
-            TurnBody(b) => {
-                content.body_search(b, mut f, i)
-            },
-            _ => {},
+        if let TurnBody(b) = rows[i].turn {
+            content.body_search(b, mut f, i)
         }
     }
 }
@@ -3068,11 +3058,8 @@ pub fn selected_text(st: State, as_markdown: bool) -> String {
         let n = list.len(st.threads[ti].rows)
         let mut i = from
         while i <= to && i < n {
-            match st.threads[ti].rows[i].turn {
-                TurnBody(b) => {
-                    content.body_copy(b, mut c, st.sel, i)
-                },
-                _ => {},
+            if let TurnBody(b) = st.threads[ti].rows[i].turn {
+                content.body_copy(b, mut c, st.sel, i)
             }
             i += 1
         }
@@ -3087,25 +3074,23 @@ fn select_thread(mut st: State) -> bool {
     let mut first = n
     let mut last = n
     for i in 0 .. n {
-        match st.threads[ti].rows[i].turn {
-            TurnBody(b) => {
-                if content.body_has_text(b) {
-                    if first == n {
-                        first = i
-                    }
-                    last = i
+        if let TurnBody(b) = st.threads[ti].rows[i].turn {
+            if content.body_has_text(b) {
+                if first == n {
+                    first = i
                 }
-            },
-            _ => {},
+                last = i
+            }
         }
     }
     if first == n {
         return false
     }
     let mut s = st.sel
-    let done = match st.threads[ti].rows[last].turn {
-        TurnBody(b) => content.body_select_to_end(b, mut s, first, last),
-        _ => false,
+    let done = if let TurnBody(b) = st.threads[ti].rows[last].turn {
+        content.body_select_to_end(b, mut s, first, last)
+    } else {
+        false
     }
     st.sel = s
     st.marked_thread = st.active
@@ -3123,9 +3108,10 @@ fn body_near(st: State, rr: ui_core.root.RenderRoot[Msg], y: f32, only: u64) -> 
         if i >= list.len(st.threads[ti].rows) {
             break
         }
-        let has = match st.threads[ti].rows[i].turn {
-            TurnBody(b) => content.body_has_text(b),
-            _ => false,
+        let has = if let TurnBody(b) = st.threads[ti].rows[i].turn {
+            content.body_has_text(b)
+        } else {
+            false
         }
         if !has {
             continue
@@ -3179,27 +3165,24 @@ fn drag_selection(
     let ti = active_index(st)
     let key = body_key(st.threads[ti].rows[i].uid)
     let mut s = st.sel
-    match st.threads[ti].rows[i].turn {
-        TurnBody(b) => {
-            if let Some(p) = content.body_locate(rr, key, b, i, d.x, d.y) {
-                if pressing {
-                    // A selection of another thread is not one to extend.
-                    if st.marked_thread != st.active {
-                        ui_widgets.md_select.clear(mut s)
-                    }
-                    content.body_press(
-                        b,
-                        mut s,
-                        p,
-                        ui_core.root.press_clicks(rr),
-                        (d.mods & ui_core.root.MOD_SHIFT) != 0,
-                    )
-                } else {
-                    content.body_drag(b, mut s, p)
+    if let TurnBody(b) = st.threads[ti].rows[i].turn {
+        if let Some(p) = content.body_locate(rr, key, b, i, d.x, d.y) {
+            if pressing {
+                // A selection of another thread is not one to extend.
+                if st.marked_thread != st.active {
+                    ui_widgets.md_select.clear(mut s)
                 }
+                content.body_press(
+                    b,
+                    mut s,
+                    p,
+                    ui_core.root.press_clicks(rr),
+                    (d.mods & ui_core.root.MOD_SHIFT) != 0,
+                )
+            } else {
+                content.body_drag(b, mut s, p)
             }
-        },
-        _ => {},
+        }
     }
     st.sel = s
     st.marked_thread = st.active
@@ -3606,7 +3589,8 @@ pub fn on_signal(
         let look = composer_look(st)
         let _ = ui_widgets.textarea.area_settle(mut st.composer, mut rr, composer_key(), look)
     }
-    match take sig {
+    let mut sig = take sig
+    match sig {
         SigAction(m) => {
             update(mut st, m, now)
             None
@@ -3658,11 +3642,11 @@ pub fn on_signal(
             }
             None
         },
-        SigTextChanged(key: k, value: take v, ..) => {
+        SigTextChanged(key: k, value: mut v, ..) => {
             if k == search_input_key() {
-                st.query = take v
+                st.query = replace(mut v, "")
             } else if k == find_input_key() {
-                st.find_query = take v
+                st.find_query = replace(mut v, "")
                 run_find(mut st, true)
             }
             None
@@ -3699,7 +3683,7 @@ pub fn on_signal(
             None
         },
         // Clipboard text for the composer: the answer to its paste request.
-        SigPaste(take t) => {
+        SigPaste(t) => {
             if ui_core.root.focused_key(rr) == composer_key() {
                 ui_widgets.textarea.textarea_paste(mut st.composer, t)
             }
@@ -3716,7 +3700,27 @@ pub fn on_signal(
             ui_core.root.window_activate(mut rr, c.token)
             None
         },
-        other => Some(other),
+        ui_core.root.SigKeyAction(..)
+            | ui_core.root.SigRightClick(..)
+            | ui_core.root.SigWheel(..)
+            | ui_core.root.SigSetCursor(..)
+            | ui_core.root.SigSetTitle(..)
+            | ui_core.root.SigStartIme
+            | ui_core.root.SigEndIme
+            | ui_core.root.SigImeMoved(..)
+            | ui_core.root.SigImeInput(..)
+            | ui_core.root.SigClipboardStore(..)
+            | ui_core.root.SigClipboardRequest
+            | ui_core.root.SigSyncCompositorLayer(..)
+            | ui_core.root.SigWindowDrag(..)
+            | ui_core.root.SigDoubleClick(..)
+            | ui_core.root.SigMiddleClick(..)
+            | ui_core.root.SigNotifyPost(..)
+            | ui_core.root.SigNotifyRemove(..)
+            | ui_core.root.SigNotifyPermission(..)
+            | ui_core.root.SigWindowActivate(..)
+            | ui_core.root.SigNotifyPermissionIs(..)
+            | ui_core.root.SigDesktop(..) => Some(take sig),
     }
 }
 

@@ -881,7 +881,24 @@ pub fn needs_input_sync[Msg](rr: RenderRoot[Msg], since: u64) -> bool noalloc {
                 | SigMiddleClick(..)
                 | SigDoubleClick(..)
                 | SigPointerDragEnd(..) => return true,
-            _ => {},
+            SigTextChanged(..)
+                | SigPointerDrag(..)
+                | SigWheel(..)
+                | SigSetCursor(..)
+                | SigSetTitle(..)
+                | SigStartIme
+                | SigEndIme
+                | SigImeMoved(..)
+                | SigClipboardStore(..)
+                | SigPaste(..)
+                | SigSyncCompositorLayer(..)
+                | SigWindowDrag(..)
+                | SigNotifyPost(..)
+                | SigNotifyRemove(..)
+                | SigNotifyPermission(..)
+                | SigWindowActivate(..)
+                | SigNotifyClick(..)
+                | SigNotifyPermissionIs(..) => {},
         }
     }
     false
@@ -1450,11 +1467,8 @@ fn modal_floor[Msg](rr: RenderRoot[Msg]) -> u64 noalloc {
     let mut i = list.len(rr.top_layers)
     while i > 0 {
         i -= 1
-        match rr.top_layers[i].dismiss {
-            DismissModal => {
-                return rr.top_layers[i].hit_start
-            },
-            _ => {},
+        if let DismissModal = rr.top_layers[i].dismiss {
+            return rr.top_layers[i].hit_start
         }
     }
     0
@@ -1465,11 +1479,8 @@ fn top_dismiss_layer[Msg](rr: RenderRoot[Msg]) -> Option[TopLayer] noalloc {
     let mut i = list.len(rr.top_layers)
     while i > 0 {
         i -= 1
-        match rr.top_layers[i].dismiss {
-            DismissNone => {},
-            _ => {
-                return Some(rr.top_layers[i])
-            },
+        let DismissNone = rr.top_layers[i].dismiss else {
+            return Some(rr.top_layers[i])
         }
     }
     None
@@ -1479,9 +1490,10 @@ fn top_dismiss_layer[Msg](rr: RenderRoot[Msg]) -> Option[TopLayer] noalloc {
 // The topmost dismissable overlay closes on Escape (all but `DismissOutside`).
 fn top_layer_takes_escape[Msg](rr: RenderRoot[Msg]) -> bool {
     match top_dismiss_layer(rr) {
-        Some(layer) => match layer.dismiss {
-            DismissOutside => false,
-            _ => true,
+        Some(layer) => if let DismissOutside = layer.dismiss {
+            false
+        } else {
+            true
         },
         None => false,
     }
@@ -1536,9 +1548,10 @@ fn sync_dismiss_stack[Msg](mut rr: RenderRoot[Msg]) {
     let mut next: List[DismissLayer] = list.new()
     let mut opened_modal = arena.NONE_NODE
     for tl in rr.top_layers {
-        let open = match tl.dismiss {
-            DismissNone => false,
-            _ => true,
+        let open = if let DismissNone = tl.dismiss {
+            false
+        } else {
+            true
         }
         if open {
             let key = rr.tree.links[int.widen(tl.node_id)].key
@@ -1567,11 +1580,8 @@ fn sync_dismiss_stack[Msg](mut rr: RenderRoot[Msg]) {
                             restore_key: restore_key,
                         ),
                     )
-                    match tl.dismiss {
-                        DismissModal => {
-                            opened_modal = tl.node_id
-                        },
-                        _ => {},
+                    if let DismissModal = tl.dismiss {
+                        opened_modal = tl.node_id
                     }
                 },
             }
@@ -2462,7 +2472,16 @@ fn read_only_text[Msg](rr: RenderRoot[Msg], i: u64) -> Option[String] {
     match rr.tree.links[i].kind {
         KindRichText => Some(rich_text_of(rr.tree.rich_spans[i])),
         KindText => Some(string.from(rr.tree.texts[i])),
-        _ => None,
+        arena.KindEmpty
+            | arena.KindBox
+            | arena.KindTextInput
+            | arena.KindImage
+            | arena.KindIcon
+            | arena.KindScroll
+            | arena.KindOverlay
+            | arena.KindFocusable
+            | arena.KindRegion
+            | arena.KindSurface => None,
     }
 }
 
@@ -2625,9 +2644,10 @@ fn relayout_text_input[Msg](mut rr: RenderRoot[Msg], id: u32) {
         let base_w = if float.gt(wr.w, 0.0f32) {
             wr.w
         } else {
-            match st.width {
-                SizePx(v) => v,
-                _ => rr.viewport.w,
+            if let SizePx(v) = st.width {
+                v
+            } else {
+                rr.viewport.w
             }
         }
         Some(std.float.max_f32(1.0f32, base_w - st.pad.left - st.pad.right))
@@ -2977,18 +2997,15 @@ pub fn handle_ime_event[Msg](mut rr: RenderRoot[Msg], take ev: ui_text.text.ImeE
                 return
             }
         }
-        match take ev {
-            ImeCommit(text: take s) => {
-                let mut at: u64 = 0
-                while let Some((ch, next_at)) = string.next_scalar(s, at) {
-                    let cp = char.to_u32(ch)
-                    if cp >= 32 && cp != 127 {
-                        list.push(mut rr.signals, SigKey(codepoint: cp, key_code: 0u32, mods: 0u32))
-                    }
-                    at = next_at
+        if let ImeCommit(text: take s) = take ev {
+            let mut at: u64 = 0
+            while let Some((ch, next_at)) = string.next_scalar(s, at) {
+                let cp = char.to_u32(ch)
+                if cp >= 32 && cp != 127 {
+                    list.push(mut rr.signals, SigKey(codepoint: cp, key_code: 0u32, mods: 0u32))
                 }
-            },
-            _ => {},
+                at = next_at
+            }
         }
         return
     }
@@ -3431,11 +3448,8 @@ fn is_covered[Msg](rr: RenderRoot[Msg], node: u32) -> bool noalloc {
         if is_inside(rr, node, rr.top_layers[i].node_id) {
             return false
         }
-        match rr.top_layers[i].dismiss {
-            DismissModal => {
-                return true
-            },
-            _ => {},
+        if let DismissModal = rr.top_layers[i].dismiss {
+            return true
         }
     }
     false
@@ -3886,11 +3900,8 @@ fn move_tab_focus[Msg: plain](mut rr: RenderRoot[Msg], source: u32, reverse: boo
     // Tab stays inside an open modal overlay.
     let mut scope = rr.tree.root
     for tl in rr.top_layers {
-        match tl.dismiss {
-            DismissModal => {
-                scope = tl.node_id
-            },
-            _ => {},
+        if let DismissModal = tl.dismiss {
+            scope = tl.node_id
         }
     }
     let mut foc: List[u32] = list.new()

@@ -60,7 +60,36 @@ fn drain_and_apply_headless(
                     changed = true
                 }
             },
-            RoutedHost(_) => {},
+            RoutedHost(
+                ui_core.root.SigAction(..)
+                    | ui_core.root.SigKey(..)
+                    | ui_core.root.SigEscape
+                    | ui_core.root.SigRightClick(..)
+                    | ui_core.root.SigTextChanged(..)
+                    | ui_core.root.SigPointerDrag(..)
+                    | ui_core.root.SigPointerDragEnd(..)
+                    | ui_core.root.SigWheel(..)
+                    | ui_core.root.SigSetCursor(..)
+                    | ui_core.root.SigSetTitle(..)
+                    | ui_core.root.SigStartIme
+                    | ui_core.root.SigEndIme
+                    | ui_core.root.SigImeMoved(..)
+                    | ui_core.root.SigImeInput(..)
+                    | ui_core.root.SigClipboardStore(..)
+                    | ui_core.root.SigClipboardRequest
+                    | ui_core.root.SigPaste(..)
+                    | ui_core.root.SigSyncCompositorLayer(..)
+                    | ui_core.root.SigWindowDrag(..)
+                    | ui_core.root.SigDoubleClick(..)
+                    | ui_core.root.SigMiddleClick(..)
+                    | ui_core.root.SigNotifyPost(..)
+                    | ui_core.root.SigNotifyRemove(..)
+                    | ui_core.root.SigNotifyPermission(..)
+                    | ui_core.root.SigWindowActivate(..)
+                    | ui_core.root.SigNotifyClick(..)
+                    | ui_core.root.SigNotifyPermissionIs(..)
+                    | ui_core.root.SigDesktop(..),
+            ) => {},
         }
     }
     if workbench_app.app.sync_from_root(mut rr, mut st, live) {
@@ -355,10 +384,12 @@ pub fn main(
     )
     let mut win = match win_res {
         Ok(take w) => take w,
-        Error(WindowOpenFailed) => {
-            return render_headless_workbench(out_dir, fonts_root)
+        Error(e) => {
+            if let WindowOpenFailed = e {
+                return render_headless_workbench(out_dir, fonts_root)
+            }
+            return Error(e)
         },
-        Error(e) => return Error(e),
     }
 
     let mut sess: ui_core.app.AppSession[
@@ -433,16 +464,17 @@ pub fn main(
                         changed = true
                     }
                 },
-                RoutedHost(SigKeyAction(aid)) => {
-                    if aid == workbench_app.app.ACTION_RUN_SUITE {
-                        workbench_app.app.apply_msg(mut st, RunSuite)
-                        changed = true
-                    } else if ui_core.app.handle_builtin_key_action(mut sess, aid) {
-                        changed = true
+                RoutedHost(take held) => {
+                    if let SigKeyAction(aid) = held {
+                        if aid == workbench_app.app.ACTION_RUN_SUITE {
+                            workbench_app.app.apply_msg(mut st, RunSuite)
+                            changed = true
+                        } else if ui_core.app.handle_builtin_key_action(mut sess, aid) {
+                            changed = true
+                        }
+                    } else {
+                        ui_host_linux.host.handle_host_signal(mut win, mut sess.root, held)
                     }
-                },
-                RoutedHost(other) => {
-                    ui_host_linux.host.handle_host_signal(mut win, mut sess.root, other)
                 },
             }
         }
@@ -489,14 +521,11 @@ pub fn main(
 
         let pending = ui_core.root.drain_signals(mut sess.root)
         for take s in take pending {
-            match take s {
-                SigAction(m) => {
-                    workbench_app.app.apply_msg(mut st, m);
-                    dirty = true
-                },
-                other => {
-                    ui_host_linux.host.handle_host_signal(mut win, mut sess.root, other)
-                },
+            if let SigAction(m) = s {
+                workbench_app.app.apply_msg(mut st, m);
+                dirty = true
+            } else {
+                ui_host_linux.host.handle_host_signal(mut win, mut sess.root, s)
             }
         }
         apply_window_request(mut win, workbench_app.app.take_window_request(mut st))

@@ -362,9 +362,10 @@ pub fn session(take job: SessionJob) waits {
             true
         },
     )
-    let upgraded = match take served {
-        Ok(Some(take u)) => take u,
-        _ => return,
+    let upgraded = if let Ok(Some(take u)) = take served {
+        take u
+    } else {
+        return
     }
     let std.wsock.Upgraded(
         reader: take input,
@@ -425,7 +426,7 @@ pub fn session(take job: SessionJob) waits {
                     peer_closed = true;
                     break
                 },
-                Wire(_) => {},
+                Wire(std.websocket.Need | std.websocket.Text(..) | std.websocket.Pong(..)) => {},
                 Push(take data) => {
                     if let Error(_) = wire.wire.write_message(mut writer, mut output, data, Never) {
                         break
@@ -504,18 +505,30 @@ pub fn accept_loop(
         let (socket, peer) = match take accepted {
             Ok(take pair) => take pair,
             Error(TimedOut) => continue,
-            Error(_) => return,
+            Error(
+                Denied
+                    | Refused
+                    | Unreachable
+                    | InUse
+                    | Reset
+                    | Aborted
+                    | Other(..)
+                    | Tls(..)
+                    | BoundNotListening(..)
+                    | Oversize(..)
+                    | Exhausted
+                    | NoSpace,
+            ) => return,
         }
-        let slot = match std.wsock.acquire(pool) {
-            Ok(Some(take lease)) => take lease,
-            _ => {
-                let _ = std.wsock.refuse_socket(
-                    take socket,
-                    503,
-                    At(clock, host.mono_ns(clock) + 1000000000),
-                )
-                continue
-            },
+        let slot = if let Ok(Some(take lease)) = std.wsock.acquire(pool) {
+            take lease
+        } else {
+            let _ = std.wsock.refuse_socket(
+                take socket,
+                503,
+                At(clock, host.mono_ns(clock) + 1000000000),
+            )
+            continue
         }
         let job = SessionJob(
             socket: take socket,
@@ -561,9 +574,10 @@ pub fn main(
 }
 
 fn next_push(rx: Receiver[wire.wire.Notice], c: Clock) -> Option[cards.sync.ServerMsg] waits {
-    match channel.receive_until(rx, At(c, host.mono_ns(c) + 5000000000)) {
-        Ok(Push(take data)) => cards.sync.decode_server(data),
-        _ => None,
+    if let Ok(Push(take data)) = channel.receive_until(rx, At(c, host.mono_ns(c) + 5000000000)) {
+        cards.sync.decode_server(data)
+    } else {
+        None
     }
 }
 

@@ -56,15 +56,16 @@ pub fn held(r: Reorder) -> bool noalloc {
     match r.lift {
         LiftNone => false,
         LiftCarried(..) => false,
-        _ => true,
+        LiftPressed(..) | LiftDragging(..) => true,
     }
 }
 
 // The row the keyboard has lifted, by its place before the lift.
 pub fn carried(r: Reorder) -> Option[u64] noalloc {
-    match r.lift {
-        LiftCarried(from, ..) => Some(from),
-        _ => None,
+    if let LiftCarried(from, ..) = r.lift {
+        Some(from)
+    } else {
+        None
     }
 }
 
@@ -73,15 +74,16 @@ pub fn lifted(r: Reorder) -> Option[u64] noalloc {
     match r.lift {
         LiftDragging(from, ..) => Some(from),
         LiftCarried(from, ..) => Some(from),
-        _ => None,
+        LiftNone | LiftPressed(..) => None,
     }
 }
 
 // The row being dragged, by its place before the drag.
 pub fn dragging(r: Reorder) -> Option[u64] noalloc {
-    match r.lift {
-        LiftDragging(from, ..) => Some(from),
-        _ => None,
+    if let LiftDragging(from, ..) = r.lift {
+        Some(from)
+    } else {
+        None
     }
 }
 
@@ -90,7 +92,7 @@ pub fn target(r: Reorder) -> Option[u64] noalloc {
     match r.lift {
         LiftDragging(to, ..) => to,
         LiftCarried(to, ..) => Some(to),
-        _ => None,
+        LiftNone | LiftPressed(..) => None,
     }
 }
 
@@ -155,35 +157,30 @@ pub fn dragged(
 // The drag ended. A move for a drop somewhere else; None for a cancel or a drop in place.
 pub fn ended(mut r: Reorder, cancelled: bool) -> Option[ReorderMove] noalloc {
     let was = r.lift
-    match was {
+    if let LiftCarried(..) = was {
         // Not a drag: the keyboard still carries its row.
-        LiftCarried(..) => {
-            return None
-        },
-        _ => {},
+        return None
     }
     r.lift = LiftNone
-    match was {
-        LiftDragging(from, to, ..) => match to {
+    if let LiftDragging(from, to, ..) = was {
+        match to {
             Some(t) => if !cancelled && t != from {
                 Some(ReorderMove(from: from, to: t))
             } else {
                 None
             },
             None => None,
-        },
-        _ => None,
+        }
+    } else {
+        None
     }
 }
 
 // Puts a carried row back where it was lifted, as Escape does. For when the list loses the
 // keyboard with a row still up.
 pub fn put_back(mut r: Reorder) noalloc {
-    match r.lift {
-        LiftCarried(..) => {
-            r.lift = LiftNone
-        },
-        _ => {},
+    if let LiftCarried(..) = r.lift {
+        r.lift = LiftNone
     }
 }
 
@@ -308,7 +305,7 @@ pub fn key_pressed(
             none
         },
         // A pointer drag is under way: the keys wait.
-        _ => none,
+        LiftPressed(..) | LiftDragging(..) => none,
     }
 }
 
@@ -348,7 +345,7 @@ pub fn shift(r: Reorder, index: u64) -> f32 noalloc {
                 None => 0.0,
             }
         },
-        _ => 0.0,
+        LiftNone | LiftPressed(..) => 0.0,
     }
 }
 
