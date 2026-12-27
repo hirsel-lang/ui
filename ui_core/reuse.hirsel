@@ -26,12 +26,22 @@ pub type Regions {
     inside: u64,
     // Content of regions on its way to another container.
     moving: List[Moving],
+    // Buffers of inputs that are done with, for the next ones.
+    spare: List[Bytes],
     kept: u64,
     built: u64,
 }
 
 pub fn regions_new() -> Regions {
-    Regions(live: map.new(), pass: 1, inside: 0, moving: list.new(), kept: 0, built: 0)
+    Regions(
+        live: map.new(),
+        pass: 1,
+        inside: 0,
+        moving: list.new(),
+        spare: list.new(),
+        kept: 0,
+        built: 0,
+    )
 }
 
 // What a region is built from, written down exactly: equal inputs have equal encodings and
@@ -41,9 +51,19 @@ pub type Input {
     exact: bool,
 }
 
-pub fn input() -> Input {
-    // Room for a small input whole.
-    Input(encoded: list.with_capacity(64), exact: true)
+// An empty input for a region of `held`.
+pub fn input(mut held: Regions) -> Input {
+    let encoded: Bytes = match list.pop(mut held.spare) {
+        Some(buf) => take buf,
+        // Room for a small input whole.
+        None => list.with_capacity(64),
+    }
+    Input(encoded: take encoded, exact: true)
+}
+
+fn done_with(mut held: Regions, take buf: Bytes) {
+    list.clear(mut buf)
+    list.push(mut held.spare, take buf)
 }
 
 pub fn add[T: codec](mut i: Input, x: T) {
@@ -53,8 +73,8 @@ pub fn add[T: codec](mut i: Input, x: T) {
     }
 }
 
-pub fn of[T: codec](x: T) -> Input {
-    let mut i = input()
+pub fn of[T: codec](mut held: Regions, x: T) -> Input {
+    let mut i = input(mut held)
     add(mut i, x)
     i
 }
@@ -79,6 +99,7 @@ pub fn keep[Msg](
     if exact {
         let node = claim(mut held, key, encoded)
         if node != arena.NONE_NODE {
+            done_with(mut held, take encoded)
             return KeptNode(key: key, node: node)
         }
     }
@@ -222,13 +243,16 @@ pub fn place_at(mut held: Regions, key: u64, node: u32) {
     )
 }
 
-pub fn set_input(mut held: Regions, key: u64, input: Bytes) {
+pub fn set_input(mut held: Regions, key: u64, take input: Bytes) {
+    let mut buf = take input
     let _ = map.update(
         mut held.live,
         key,
         fn(mut r: Region) {
-            list.clear(mut r.input)
-            list.append(mut r.input, input)
+            buf = replace(mut r.input, replace(mut buf, list.new()))
         },
     )
+    if list.capacity(buf) > 0 {
+        done_with(mut held, take buf)
+    }
 }
