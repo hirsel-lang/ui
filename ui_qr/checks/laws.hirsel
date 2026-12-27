@@ -1,0 +1,61 @@
+// What the element puts on screen is qr.gray's picture of the same code, pixel for pixel, with
+// light around it. The code sits on a dark page, a fraction of a pixel off the grid.
+@test
+fn modules_are_whole_pixels_at_every_scale() -> Result[(), ()] {
+    let code = result.unwrap(qr.encode_text("https://example.org/join/314159265", qr.DEFAULTS))
+    // Points asked for, pixels per point, then the pixels of the element and of a module.
+    let cases: List[
+        (f32, f32, u32, u32),
+    ] = [
+        (150.0, 1.0, 150, 4),
+        (150.0, 1.25, 188, 5),
+        (150.0, 1.5, 225, 6),
+        (99.7, 2.0, 199, 5),
+        (10.0, 1.0, 37, 1),
+        (nan(), 2.0, 37, 1),
+    ]
+    for (size, scale, pixels, module) in cases {
+        let mut h: ui_test.harness.TestHarness[
+            (),
+        ] = ui_test.harness.harness_new(200.0, 200.0, scale)
+        let shown = ui_qr.qr_code::[()](7, code, size, scale, string.from("Invitation"))
+        let page: List[ui_core.vnode.Element[()]] = [take shown]
+        ui_test.harness.set_view(
+            mut h,
+            ui_core.vnode.col(
+                [
+                    PadEdges(ui_core.geom.edges_xy(8.3, 5.6)),
+                    AlignItems(AlignStart),
+                    Bg(ui_core.geom.hex(0x11111B)),
+                ],
+                take page,
+            ),
+        )
+        let frame = ui_test.harness.render(mut h)
+        let found = option.unwrap(ui_test.harness.find_by_label(mut h, "Invitation"))
+        assert(found.role == RoleImage)
+        let left = whole(found.bounds.x * scale)
+        let top = whole(found.bounds.y * scale)
+        assert(whole(found.bounds.w * scale) == pixels && whole(found.bounds.h * scale) == pixels)
+        let picture = expected.picture(code, pixels, module)
+        for y in 0 .. pixels {
+            for x in 0 .. pixels {
+                let light = picture[int.widen(y * pixels + x)]
+                let (r, g, b, _) = ui_test.raster.fb_pixel_at(frame, left + x, top + y)
+                if r != light || g != light || b != light {
+                    fail("pixel (\(x), \(y)) at \(module) pixels a module")
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn nan() -> f32 {
+    0.0f32 / 0.0
+}
+
+fn whole(v: f32) -> u32 {
+    let found: Result[u32, FloatError] = float.to_int(float.round(v))
+    result.unwrap(found)
+}

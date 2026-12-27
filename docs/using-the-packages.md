@@ -51,6 +51,17 @@ They set `wire_bytes: 4194304`, over seven times the largest. Allow more for lar
 
 A box takes the pointer over its whole area even when it paints nothing. `NoPointerSelf` leaves the pointer to the box's children, so a press, hover or wheel beside them reaches what is underneath, like `pointer-events: none` on a parent with `auto` on its children. It covers one box, so give it to each unpainted box in a nest. `NoPointer` turns off the box and everything in it.
 
+## Showing a QR code
+
+`ui_qr` is optional and no other package needs it. Bind it and `hirsel.ai/qr`, then:
+
+```hirsel
+let code = qr.encode_text("https://example.org/join/314159265", qr.DEFAULTS)?
+let shown = ui_qr.qr_code(ui_core.vnode.key_str("invitation"), code, 200.0, rr.scale_factor, string.from("QR code to join"))
+```
+
+It is always dark on light with a quiet zone, also in a dark theme. Each run of dark modules is one shape: about 230 for a link of 40 characters and 7,900 for the largest code, which is 1 MB and over the web's default frame limit.
+
 ## Which compiler to use
 
 Every package here needs Hirsel 0.6.0, whose toolchain is written in Hirsel and which has no release yet. Hirsel 0.5.2-pre refuses them. Until 0.6.0 is out, use the compiler seed CI pins, [bootstrap-09acc7dd](https://github.com/hirsel-lang/hirsel/releases/tag/bootstrap-09acc7dd). The macOS packages need it or a later one, because earlier seeds cannot read their `bundle` rows. Unpack the seed, put its directory first on `PATH` and export `HIRSEL="$(command -v hirsel)"` for the build scripts. What was seen to work with the earlier bootstrap-ccd1dfb6 on 2026-12-22:

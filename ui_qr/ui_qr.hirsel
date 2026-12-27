@@ -1,0 +1,76 @@
+// Shows a QR code. Every module is a box of whole physical pixels, because a box's edges are
+// exact on every host. A picture would be blended between pixels wherever it isn't drawn at its
+// own size, and `ImageStore` keeps each one for good, so a code that changes would pile up.
+
+/// `code` in a square of `size` points, dark on light whatever the theme, with at least the
+/// four light modules around it that readers need. `scale` is the window's pixels per point
+/// (`rr.scale_factor`), and the element is rebuilt when it changes. Assistive technology reads
+/// `label`, which should say what the code is for.
+///
+/// Modules take the most whole pixels that fit and the rest widens the light border. A `size`
+/// below one pixel per module gives an element that is larger than asked, never a code that
+/// can't be read.
+pub fn qr_code[Msg](
+    key: u64,
+    code: qr.Code,
+    size: f32,
+    scale: f32,
+    take label: String,
+) -> ui_core.vnode.Element[Msg] {
+    let scale = if float.gt(scale, 0.0f32) {
+        scale
+    } else {
+        1.0f32
+    }
+    let side = qr.side(code)
+    let across = side + 2 * qr.QUIET_ZONE
+    let asked: Result[u32, FloatError] = float.to_int(float.round(size * scale))
+    let pixels = match asked {
+        Ok(found) if found > across => found,
+        Ok(_) | Error(_) => across,
+    }
+    let module = pixels / across
+    let margin = points((pixels - side * module) / 2, scale)
+    let mut rows: List[ui_core.vnode.Element[Msg]] = list.with_capacity(int.widen(side))
+    for y in 0 .. side {
+        list.push(mut rows, line(code, y, module, scale))
+    }
+    let length = points(pixels, scale)
+    let ops: List[
+        ui_core.style.StyleOp,
+    ] = [Col, W(length), H(length), Pad(margin), Bg(ui_core.geom.hex(0xFFFFFF)), SemRole(RoleImage)]
+    ui_core.vnode.named(ui_core.vnode.keyed_box(key, ops, take rows), take label)
+}
+
+// A row of modules: boxes in turn light, which show the background, and dark.
+fn line[Msg](code: qr.Code, y: u32, module: u32, scale: f32) -> ui_core.vnode.Element[Msg] {
+    let mut runs: List[ui_core.vnode.Element[Msg]] = list.new()
+    let mut dark = false
+    let mut from: u32 = 0
+    for x in 0 ..= qr.side(code) {
+        if x < qr.side(code) && qr.dark(code, x, y) == dark {
+            continue
+        }
+        let width = points((x - from) * module, scale)
+        let none: List[ui_core.vnode.Element[Msg]] = list.new()
+        list.push(
+            mut runs,
+            if dark {
+                ui_core.vnode.box_v(
+                    [W(width), HGrow(1.0), Bg(ui_core.geom.hex(0x000000))],
+                    take none,
+                )
+            } else {
+                ui_core.vnode.box_v([W(width)], take none)
+            },
+        )
+        dark = !dark
+        from = x
+    }
+    ui_core.vnode.row([H(points(module, scale))], take runs)
+}
+
+fn points(pixels: u32, scale: f32) -> f32 {
+    let whole: f32 = float.from_int(pixels)
+    whole / scale
+}
