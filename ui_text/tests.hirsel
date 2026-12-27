@@ -762,8 +762,8 @@ fn emoji_are_single_glyphs_with_the_original_selection_boundaries() -> Result[()
     let lay = text.layout_text(mut reg, sample, 0, 20.0, 0, None)
     assert(list.len(lay.glyphs) == 3)
     let key = lay.glyphs[1]
-    assert(key.font_id == text.EMOJI_FONT_ID && key.byte_index == 1)
-    assert(lay.glyphs[2].byte_index == 8)
+    assert(key.font_id == text.EMOJI_FONT_ID && key.offset == 1)
+    assert(lay.glyphs[2].offset == 8)
     let lo = byte_at(lay, key.x + key.advance * 0.25, 0.0)
     let hi = byte_at(lay, key.x + key.advance * 0.75, 0.0)
     assert(lo == 1 && hi == 8 && string.slice(sample, lo, hi) == "🗝️")
@@ -772,7 +772,7 @@ fn emoji_are_single_glyphs_with_the_original_selection_boundaries() -> Result[()
 
     let spans: List[text.StyledSpan] = [plain_span("A"), plain_span("🗝️B")]
     let rich = text.layout_rich_text(mut reg, spans, None, None)
-    assert(list.len(rich.glyphs) == 3 && rich.glyphs[2].byte_index == 8)
+    assert(list.len(rich.glyphs) == 3 && rich.glyphs[2].offset == 8)
     assert(rich.glyphs[1].glyph_id == key.glyph_id && list.len(reg.emoji_text) == 1)
     assert(reg.emoji_text[0] == "🗝️")
     Ok(())
@@ -790,8 +790,14 @@ fn emoji_sequences_wrap_together_and_text_symbols_stay_text() -> Result[(), ()] 
     let mut at: u64 = 0
     for i in 0u64 .. 6 {
         let end = grapheme.next_boundary(sample, at)
-        assert(lay.glyphs[i].font_id == text.EMOJI_FONT_ID && lay.glyphs[i].byte_index == at)
-        assert(rich.glyphs[i].font_id == text.EMOJI_FONT_ID && rich.glyphs[i].byte_index == at)
+        assert(
+            lay.glyphs[i].font_id == text.EMOJI_FONT_ID
+                && text.glyph_byte(lay, lay.lines[i], i) == at,
+        )
+        assert(
+            rich.glyphs[i].font_id == text.EMOJI_FONT_ID
+                && text.glyph_byte(rich, rich.lines[i], i) == at,
+        )
         assert(reg.emoji_text[i] == string.slice(sample, at, end))
         at = end
     }
@@ -816,7 +822,7 @@ fn oversized_joined_emoji_keep_one_glyph_and_a_complete_source_range() -> Result
     string.push(mut s, "💻!")
     let lay = text.layout_text(mut reg, s, 0, 14.0, 0, None)
     assert(list.len(lay.glyphs) == 2 && lay.glyphs[0].font_id == text.EMOJI_FONT_ID)
-    assert(reg.emoji_text[0] == "👩" && lay.glyphs[1].byte_index == string.byte_len(s) - 1)
+    assert(reg.emoji_text[0] == "👩" && int.widen(lay.glyphs[1].offset) == string.byte_len(s) - 1)
     Ok(())
 }
 
@@ -1221,7 +1227,6 @@ fn matches_reference(mut reg: text.FontRegistry, fid: u32, per_em: f32, rows: Li
         let lay = text.layout_text(mut reg, s, fid, per_em, 0, None)
         assert(list.len(lay.glyphs) * 4 == list.len(want))
         assert(units(lay.width) == numbers(cols[2])[0])
-        let baseline = lay.lines[0].baseline_y
         let mut used: List[bool] = std.list.filled(list.len(lay.glyphs), false)
         for k in 0 .. list.len(lay.glyphs) {
             let mut found = false
@@ -1230,9 +1235,9 @@ fn matches_reference(mut reg: text.FontRegistry, fid: u32, per_em: f32, rows: Li
                 if !found
                     && !used[i]
                     && int.narrow(g.glyph_id) == want[k * 4]
-                    && int.narrow(g.byte_index) == want[k * 4 + 1]
+                    && int.narrow(g.offset) == want[k * 4 + 1]
                     && units(g.x + g.dx) == want[k * 4 + 2]
-                    && units(baseline - g.y - g.dy) == want[k * 4 + 3] {
+                    && units(0.0 - g.dy) == want[k * 4 + 3] {
                     used[i] = true
                     found = true
                 }
@@ -1303,7 +1308,7 @@ fn a_line_of_two_directions_is_made_of_its_words() -> Result[(), ()] {
                 found = found
                     || h.glyph_id == g.glyph_id
                         && h.font_id == g.font_id
-                        && h.byte_index == start + g.byte_index
+                        && int.widen(h.offset) == start + int.widen(g.offset)
                         && near(h.x + h.dx, pen + g.x + g.dx)
                         && near(h.dy, g.dy)
             }
@@ -1538,10 +1543,9 @@ fn same_glyph(a: text.ShapedGlyph, b: text.ShapedGlyph) -> bool noalloc {
     a.glyph_id == b.glyph_id
         && a.font_id == b.font_id
         && a.brush_index == b.brush_index
-        && a.byte_index == b.byte_index
+        && a.offset == b.offset
         && a.level == b.level
         && float.eq(a.x, b.x)
-        && float.eq(a.y, b.y)
         && float.eq(a.advance, b.advance)
         && float.eq(a.size_px, b.size_px)
         && float.eq(a.dx, b.dx)

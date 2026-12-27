@@ -63,6 +63,8 @@ pub type FontRegistry {
     emoji_text: List[String],
     // Glyphs shaped so far: what text costs, whatever the frames that ask for it.
     shaped: u64,
+    // Lines made so far.
+    lines_made: u64,
     // How often the smoothing of a face was set: what was drawn before is drawn otherwise now.
     smoothings: u64,
     // What shaping works in, kept for its room.
@@ -117,6 +119,7 @@ pub fn registry_new() -> FontRegistry {
         emoji_ids: take emoji_ids,
         emoji_text: take emoji_text,
         shaped: 0,
+        lines_made: 0,
         smoothings: 0,
         buffer: otl.buffer_new(),
         layout_cache: list.new(),
@@ -497,15 +500,14 @@ pub type ShapedGlyph {
     font_id: u32,
     brush_index: u32,
     x: f32,
-    y: f32,
     advance: f32,
     size_px: f32,
     // How far from the pen to draw it, to the right and down: a mark finds its letter so.
     dx: f32,
     dy: f32,
-    // Where the characters it shows start. Several glyphs in a row may show the same ones.
-    // Glyphs stay in the order of the text; `x` alone says where each is drawn.
-    byte_index: u64,
+    // Where in its line the characters it shows start. Several glyphs in a row may show the
+    // same ones. Glyphs stay in the order of the text; `x` alone says where each is drawn.
+    offset: u32,
     // The bidi level it is drawn at. At an odd one it reads from right to left: the edge it
     // starts at is its right one. Neighbours of one level are drawn side by side.
     level: u32,
@@ -544,7 +546,11 @@ pub type FillRun {
     brush_index: u32,
 }
 
+// A line says where it is, in the text and on the page, for all its glyphs: when it moves they
+// stay as they are.
 pub type TextLine {
+    // Lines with the same one have the same glyphs. None is 0.
+    made: u64,
     glyph_start: u32,
     glyph_count: u32,
     baseline_y: f32,
@@ -1170,6 +1176,7 @@ fn close_line(
     list.push(
         mut lay.lines,
         TextLine(
+            made: 0,
             glyph_start: int.narrow(start),
             glyph_count: int.narrow(end - start),
             baseline_y: 0.0,
@@ -1302,14 +1309,14 @@ fn place(mut lay: TextLayout, s: Shaped, runs: List[Run], lh: f32, asc: f32) {
                 if i > start {
                     pen += g.kern
                 }
-                list.push(mut lay.glyphs, placed(g, runs, pen, y))
+                list.push(mut lay.glyphs, placed(g, runs, pen, ln.byte_start))
                 pen += g.advance
             }
             continue
         }
         let mut levels: List[u32] = list.with_capacity(end - start)
         for i in start .. end {
-            list.push(mut lay.glyphs, placed(s.glyphs[i], runs, 0.0, y))
+            list.push(mut lay.glyphs, placed(s.glyphs[i], runs, 0.0, ln.byte_start))
             list.push(mut levels, s.glyphs[i].level)
         }
         // Blanks at the end of a line stand at its end, whatever they follow.
@@ -1346,19 +1353,18 @@ fn place(mut lay: TextLayout, s: Shaped, runs: List[Run], lh: f32, asc: f32) {
     lay.height = rows * lh
 }
 
-fn placed(g: Glyph, runs: List[Run], x: f32, y: f32) -> ShapedGlyph noalloc {
+fn placed(g: Glyph, runs: List[Run], x: f32, line_start: u64) -> ShapedGlyph noalloc {
     let run = runs[int.widen(g.run)]
     ShapedGlyph(
         glyph_id: g.gid,
         font_id: g.font_id,
         brush_index: run.brush,
         x: x,
-        y: y,
         advance: g.advance,
         size_px: run.size_px,
         dx: g.dx,
         dy: g.dy,
-        byte_index: g.byte,
+        offset: int.narrow(g.byte - line_start),
         level: g.level,
     )
 }
@@ -1433,6 +1439,10 @@ fn lay_out(
         }
     }
     place(mut lay, s, runs, lh, asc)
+    for li in 0 .. list.len(lay.lines) {
+        reg.lines_made += 1
+        lay.lines[li].made = reg.lines_made
+    }
     lay
 }
 
@@ -1859,16 +1869,6 @@ fn splice_paragraphs(
         }
         ln.baseline_y = y
         lay.lines[li] = ln
-        let start: u64 = int.widen(ln.glyph_start)
-        for i in start .. start + int.widen(ln.glyph_count) {
-            let byte = lay.glyphs[i].byte_index
-            lay.glyphs[i].byte_index = if ours {
-                byte + from
-            } else {
-                byte - old_end + new_end
-            }
-            lay.glyphs[i].y = y
-        }
     }
     for i in stop_from .. list.len(lay.stops) {
         let mut st = lay.stops[i]
@@ -1894,11 +1894,6 @@ pub fn respace_lines(mut lay: TextLayout, line_h: f32) noalloc {
         let line = lay.lines[li]
         let li_f: f32 = float.from_int(li)
         let dy = li_f * (line_h - line.height) + (line_h - line.height) / 2.0
-        let first: u64 = int.widen(line.glyph_start)
-        let count: u64 = int.widen(line.glyph_count)
-        for gi in first .. first + count {
-            lay.glyphs[gi].y += dy
-        }
         lay.lines[li].baseline_y = line.baseline_y + dy
         lay.lines[li].height = line_h
     }
@@ -2058,12 +2053,17 @@ fn line_glyphs(ln: TextLine) -> (u64, u64) noalloc {
     (start, start + int.widen(ln.glyph_count))
 }
 
+// Where in the text the characters glyph `k` of `ln` shows start.
+pub fn glyph_byte(lay: TextLayout, ln: TextLine, k: u64) -> u64 noalloc {
+    ln.byte_start + int.widen(lay.glyphs[k].offset)
+}
+
 // The first glyph of `ln` that starts at or after `byte`, or the end of its glyphs.
 fn glyph_at(lay: TextLayout, ln: TextLine, byte: u64) -> u64 noalloc {
     let (mut lo, mut hi) = line_glyphs(ln)
     while lo < hi {
         let mid = (lo + hi) / 2
-        if lay.glyphs[mid].byte_index < byte {
+        if glyph_byte(lay, ln, mid) < byte {
             lo = mid + 1
         } else {
             hi = mid
@@ -2075,13 +2075,13 @@ fn glyph_at(lay: TextLayout, ln: TextLine, byte: u64) -> u64 noalloc {
 // The glyphs of a line that show the same characters as glyph `k`.
 fn group_of(lay: TextLayout, ln: TextLine, k: u64) -> (u64, u64) noalloc {
     let (start, end) = line_glyphs(ln)
-    let byte = lay.glyphs[k].byte_index
+    let offset = lay.glyphs[k].offset
     let mut from = k
-    while from > start && lay.glyphs[from - 1].byte_index == byte {
+    while from > start && lay.glyphs[from - 1].offset == offset {
         from -= 1
     }
     let mut to = k + 1
-    while to < end && lay.glyphs[to].byte_index == byte {
+    while to < end && lay.glyphs[to].offset == offset {
         to += 1
     }
     (from, to)
@@ -2140,7 +2140,7 @@ fn caret_x(lay: TextLayout, ln: TextLine, byte: u64, affinity: Affinity) -> f32 
         return ln.x
     }
     let k = glyph_at(lay, ln, byte)
-    let here = k < end && lay.glyphs[k].byte_index == byte
+    let here = k < end && glyph_byte(lay, ln, k) == byte
     let mut x = if k < end {
         into_glyph(lay.glyphs[k], 0.0)
     } else {
@@ -2254,7 +2254,7 @@ pub fn hit_test(lay: TextLayout, x: f32, y: f32) -> (u64, Affinity) noalloc {
     }
     // Between each two places a cursor may stand, the nearer one wins.
     let mut from: f32 = 0.0
-    let mut byte = g.byte_index
+    let mut byte = glyph_byte(lay, ln, first)
     let mut s = first_stop(lay, first)
     while s < list.len(lay.stops) && int.widen(lay.stops[s].glyph) == first {
         let stop = lay.stops[s]
@@ -2276,7 +2276,7 @@ pub fn hit_test(lay: TextLayout, x: f32, y: f32) -> (u64, Affinity) noalloc {
         return line_edge(lay, li, true)
     }
     (
-        lay.glyphs[next].byte_index,
+        glyph_byte(lay, ln, next),
         if lay.glyphs[next].level != g.level {
             Upstream
         } else {
@@ -2309,10 +2309,10 @@ fn line_steps(lay: TextLayout, ln: TextLine) -> List[Step] {
         }
         let n = list.len(out)
         if n > 0 {
-            out[n - 1].hi = g.byte_index
+            out[n - 1].hi = glyph_byte(lay, ln, first)
         }
         let mut from: f32 = 0.0
-        let mut lo = g.byte_index
+        let mut lo = glyph_byte(lay, ln, first)
         let mut s = first_stop(lay, first)
         while s < list.len(lay.stops) && int.widen(lay.stops[s].glyph) == first {
             let stop = lay.stops[s]
@@ -2586,14 +2586,15 @@ fn push_mixed_rects(
         let g = lay.glyphs[i]
         let wide = group_width(lay, i, to)
         let next = if to < end {
-            lay.glyphs[to].byte_index
+            glyph_byte(lay, ln, to)
         } else {
             ln.byte_end
         }
-        if next <= lo || g.byte_index >= hi || float.le(wide, 0.0) {
+        let byte = glyph_byte(lay, ln, i)
+        if next <= lo || byte >= hi || float.le(wide, 0.0) {
             continue
         }
-        let a = if lo > g.byte_index {
+        let a = if lo > byte {
             into_glyph(g, option.unwrap_or(inside_glyph(lay, i, lo), 0.0))
         } else {
             into_glyph(g, 0.0)

@@ -4336,13 +4336,14 @@ fn paint_glyph(
     mut images: image.ImageStore,
     g: ui_text.text.ShapedGlyph,
     ox: f32,
-    oy: f32,
+    // Where the baseline of its line is.
+    y: f32,
     col: geom.Color,
     id: u32,
 ) {
     if g.font_id == ui_text.text.EMOJI_FONT_ID {
         let rec = image.emoji_tile(mut images, g.glyph_id)
-        let bounds = geom.rect(ox + g.x, oy + g.y - g.size_px * 0.9, g.advance, g.advance)
+        let bounds = geom.rect(ox + g.x, y - g.size_px * 0.9, g.advance, g.advance)
         let tint = geom.rgba(1.0, 1.0, 1.0, col.a)
         scene.scene_push_image(mut sc, bounds, geom.corners_zero(), false, tint, rec, id)
     } else {
@@ -4359,18 +4360,18 @@ fn paint_glyph(
         let baseline = if idx < list.len(fonts.faces)
             && fonts.faces[idx].smooth
             && float.gt(scale, 0.0) {
-            float.round((oy + g.y) * scale) / scale
+            float.round(y * scale) / scale
         } else {
-            oy + g.y
+            y
         }
         scene.scene_push_glyph(mut sc, ox + g.x + g.dx, baseline + g.dy, g.size_px, rec, col, id)
     }
 }
 
-// Draws the visible glyphs of a text input directly into the frame scene. Those that stand as
-// they did on the previous frame under the same clip and space are copied straight from
+// Draws the lines `first .. end` of a text input directly into the frame scene. Those that stand
+// as they did on the previous frame under the same clip and space are copied straight from
 // `last_words` without touching `t.fragments`.
-fn paint_input_glyphs_direct(
+fn paint_input_lines(
     mut sc: scene.Scene,
     last_words: Option[List[u32]],
     frames: u64,
@@ -4378,9 +4379,9 @@ fn paint_input_glyphs_direct(
     mut images: image.ImageStore,
     mut was: drawn.DrawnText,
     look: drawn.Look,
-    glyphs: List[ui_text.text.ShapedGlyph],
-    g_start: u64,
-    g_end: u64,
+    lay: ui_text.text.TextLayout,
+    first: u64,
+    end: u64,
     id: u32,
 ) {
     let space_square = geom.corners_square(sc.frame.space.clip.radii)
@@ -4390,42 +4391,82 @@ fn paint_input_glyphs_direct(
         && was.space_square == space_square
         && geom.clip_eq(was.clip, sc.frame.clip)
         && geom.rect_eq(was.keep, sc.frame.space.keep)
+        && drawn.look_eq(was.look, look)
     let (head, tail) = if can_reuse {
-        drawn.unchanged_slice(was, look, glyphs, g_start, g_end)
+        drawn.same_lines(was, lay.lines, first, end)
     } else {
         (0u64, 0u64)
     }
     let start = scene.scene_instance_count(sc)
-    let head_recs = if head > 0 {
-        drawn.records_before(was, head)
-    } else {
-        0u32
-    }
-    if head_recs > 0 {
+    if head > 0 {
         if let Some(words) = last_words {
-            scene.scene_append_same(mut sc, words, was.from, head_recs, 0)
+            scene.scene_append_same(mut sc, words, was.from, drawn.records_before(was, head), 0)
         }
     }
-    let slice_len = g_end - g_start
-    let mut fresh: List[drawn.DrawnGlyph] = list.new()
-    for i in head .. slice_len - tail {
-        let g = glyphs[g_start + i]
-        list.push(mut fresh, drawn.drawn_glyph(g, scene.scene_instance_count(sc) - start))
-        paint_glyph(mut sc, mut fonts, look.scale, mut images, g, look.ox, look.oy, look.color, id)
-    }
-    let tail_from = drawn.records_before(was, list.len(was.glyphs) - tail)
-    let tail_recs = if tail > 0 {
-        was.count - tail_from
-    } else {
-        0u32
+    let was_end = list.len(was.lines) - tail
+    let mut lines: List[drawn.DrawnLine] = list.new()
+    let mut glyphs: List[drawn.DrawnGlyph] = list.new()
+    for li in first + head .. end - tail {
+        let ln = lay.lines[li]
+        let line_from = scene.scene_instance_count(sc)
+        let glyph = list.len(glyphs)
+        let mut k: u64 = 0
+        let old = li - first
+        if can_reuse && old < was_end {
+            k = drawn.same_start(was, old, lay, ln)
+            if k > 0 {
+                if let Some(words) = last_words {
+                    scene.scene_append_same(
+                        mut sc,
+                        words,
+                        was.from + was.lines[old].at,
+                        drawn.records_of(was, old, k),
+                        0,
+                    )
+                }
+                let from: u64 = int.widen(was.lines[old].glyph)
+                list.append(mut glyphs, list.slice(was.glyphs, from, from + k))
+            }
+        }
+        let glyph_start: u64 = int.widen(ln.glyph_start)
+        let mut made = ln.made
+        while k < int.widen(ln.glyph_count) {
+            let g = lay.glyphs[glyph_start + k]
+            if g.font_id == ui_text.text.EMOJI_FONT_ID {
+                made = 0
+            }
+            list.push(mut glyphs, drawn.drawn_glyph(g, scene.scene_instance_count(sc) - line_from))
+            paint_glyph(
+                mut sc,
+                mut fonts,
+                look.scale,
+                mut images,
+                g,
+                look.ox,
+                look.oy + ln.baseline_y,
+                look.color,
+                id,
+            )
+            k += 1
+        }
+        list.push(
+            mut lines,
+            drawn.DrawnLine(
+                made: made,
+                baseline_y: ln.baseline_y,
+                glyph: int.narrow(drawn.glyphs_before(was, head) + glyph),
+                at: line_from - start,
+            ),
+        )
     }
     let to = scene.scene_instance_count(sc) - start
-    if tail_recs > 0 {
+    if tail > 0 {
         if let Some(words) = last_words {
-            scene.scene_append_same(mut sc, words, was.from + tail_from, tail_recs, 0)
+            let from = drawn.records_before(was, was_end)
+            scene.scene_append_same(mut sc, words, was.from + from, was.count - from, 0)
         }
     }
-    drawn.put_between(mut was, head, tail, fresh, to)
+    drawn.put_between(mut was, head, tail, lines, glyphs, to)
     was.look = look
     was.from = start
     was.frame = frames
@@ -4435,19 +4476,11 @@ fn paint_input_glyphs_direct(
     was.space_square = space_square
 }
 
-// Finds the contiguous `[glyph_start, glyph_end)` slice of lines that can intersect `near`.
-fn visible_glyph_range(
-    lay: ui_text.text.TextLayout,
-    oy: f32,
-    near: geom.Rect,
-) -> (u64, u64) noalloc {
-    let ng = list.len(lay.glyphs)
+// Finds the contiguous `[first, end)` slice of lines that can intersect `near`.
+fn visible_lines(lay: ui_text.text.TextLayout, oy: f32, near: geom.Rect) -> (u64, u64) noalloc {
     let nl = list.len(lay.lines)
-    if ng == 0 || geom.rect_is_empty(near) {
+    if geom.rect_is_empty(near) {
         return (0, 0)
-    }
-    if nl == 0 {
-        return (0, ng)
     }
     let top_bound = near.y
     let bot_bound = near.y + near.h
@@ -4481,20 +4514,7 @@ fn visible_glyph_range(
             lo = mid + 1
         }
     }
-    let last = lo
-    if last <= first {
-        return (0, 0)
-    }
-    let g_start: u64 = int.widen(lay.lines[first].glyph_start)
-    let last_ln = lay.lines[last - 1]
-    let mut g_end: u64 = int.widen(last_ln.glyph_start) + int.widen(last_ln.glyph_count)
-    if g_end > ng {
-        g_end = ng
-    }
-    if g_start > g_end {
-        return (0, 0)
-    }
-    (g_start, g_end)
+    (first, lo)
 }
 
 // Paints a text input's selection, visible glyphs, underlines and caret directly into the frame
@@ -4577,8 +4597,8 @@ fn paint_text_input_content[Msg](
             None => drawn.nothing(with),
         }
         let near = geom.rect_intersect(sc.frame.clip.rect, sc.frame.space.keep)
-        let (g_start, g_end) = visible_glyph_range(lay, oy, near)
-        paint_input_glyphs_direct(
+        let (first, end) = visible_lines(lay, oy, near)
+        paint_input_lines(
             mut sc,
             last_words,
             frames,
@@ -4586,9 +4606,9 @@ fn paint_text_input_content[Msg](
             mut images,
             mut was,
             with,
-            lay.glyphs,
-            g_start,
-            g_end,
+            lay,
+            first,
+            end,
             id,
         )
         map.insert(mut t.drawn_inputs, id, take was)
@@ -4826,8 +4846,13 @@ fn paint_node_into_fragment[Msg](
             if vis.sel_hi > vis.sel_lo {
                 paint_text_sel(mut t.fragments, mut t.selected, lay, vis, ox, oy, eff_opacity, id)
             }
-            for g in lay.glyphs {
-                paint_glyph(mut t.fragments, mut fonts, scale, mut images, g, ox, oy, col, id)
+            for ln in lay.lines {
+                let from: u64 = int.widen(ln.glyph_start)
+                let y = oy + ln.baseline_y
+                for k in from .. from + int.widen(ln.glyph_count) {
+                    let g = lay.glyphs[k]
+                    paint_glyph(mut t.fragments, mut fonts, scale, mut images, g, ox, y, col, id)
+                }
             }
         }
     } else if kind == KindRichText {
@@ -4852,15 +4877,20 @@ fn paint_node_into_fragment[Msg](
                 eff_opacity,
                 id,
             )
-            for g in lay.glyphs {
-                let bi: u64 = int.widen(g.brush_index)
-                let base_col = if bi < span_n {
-                    t.rich_spans[idx][bi].color
-                } else {
-                    vis.text_color
+            for ln in lay.lines {
+                let from: u64 = int.widen(ln.glyph_start)
+                let y = oy + ln.baseline_y
+                for k in from .. from + int.widen(ln.glyph_count) {
+                    let g = lay.glyphs[k]
+                    let bi: u64 = int.widen(g.brush_index)
+                    let base_col = if bi < span_n {
+                        t.rich_spans[idx][bi].color
+                    } else {
+                        vis.text_color
+                    }
+                    let col = geom.color_scale_alpha(base_col, eff_opacity)
+                    paint_glyph(mut t.fragments, mut fonts, scale, mut images, g, ox, y, col, id)
                 }
-                let col = geom.color_scale_alpha(base_col, eff_opacity)
-                paint_glyph(mut t.fragments, mut fonts, scale, mut images, g, ox, oy, col, id)
             }
             for u in lay.underlines {
                 let bi: u64 = int.widen(u.brush_index)
