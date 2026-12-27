@@ -1,0 +1,188 @@
+// Where the pointer can land, bottom first, with an index of which stretch of it lies where.
+
+pub type Hitbox {
+    node_id: u32,
+    bounds: geom.Rect,
+    // Everything outside this is cut away, by the same clip the node is painted under.
+    clip: geom.Clip,
+    behavior: style.HitBehavior,
+}
+
+// Hitboxes in one entry of the index.
+const STRETCH: u64 = 32
+
+// Past every place in a window.
+const FAR: f32 = 1.0e30
+
+// What a stretch has around it until it is worth finding out: a look through one costs less
+// than finding that, so only one that is looked through again gets it.
+const ANYWHERE: Edges = Edges(left: -FAR, top: -FAR, right: FAR, bottom: FAR)
+
+// The smallest box around all a stretch of hitboxes can be hit in.
+type Edges {
+    left: f32,
+    top: f32,
+    right: f32,
+    bottom: f32,
+}
+
+// `count` hitboxes from `at`, taken over from the ones `was` on in the list before.
+type Kept {
+    at: u64,
+    was: u64,
+    count: u64,
+}
+
+// `push`, `keep` and `cut` build the list, `close` ends that and `below` searches it.
+pub type Hits {
+    boxes: List[Hitbox],
+    around: List[Edges],
+    kept: List[Kept],
+    // Whether the list has been searched as it is.
+    searched: bool,
+}
+
+pub fn none() -> Hits {
+    Hits(boxes: list.new(), around: list.new(), kept: list.new(), searched: false)
+}
+
+pub fn count(h: Hits) -> u64 noalloc {
+    list.len(h.boxes)
+}
+
+pub fn clear(mut h: Hits) {
+    list.clear(mut h.boxes)
+    list.clear(mut h.around)
+    list.clear(mut h.kept)
+    h.searched = false
+}
+
+pub fn push(mut h: Hits, take hit: Hitbox) {
+    list.push(mut h.boxes, take hit)
+}
+
+// Takes `count` hitboxes from `from` over as they were in `was`.
+pub fn keep(mut h: Hits, was: Hits, from: u64, count: u64) {
+    if count == 0 {
+        return
+    }
+    let at = list.len(h.boxes)
+    list.append(mut h.boxes, list.slice(was.boxes, from, from + count))
+    let runs = list.len(h.kept)
+    if runs > 0 {
+        let last = h.kept[runs - 1]
+        if last.at + last.count == at && last.was + last.count == from {
+            h.kept[runs - 1].count += count
+            return
+        }
+    }
+    list.push(mut h.kept, Kept(at: at, was: from, count: count))
+}
+
+// Gives up every hitbox from `len` on.
+pub fn cut(mut h: Hits, len: u64) {
+    while list.len(h.boxes) > len {
+        let _ = list.pop(mut h.boxes)
+    }
+    let mut runs = list.len(h.kept)
+    while runs > 0 && h.kept[runs - 1].at >= len {
+        let _ = list.pop(mut h.kept)
+        runs -= 1
+    }
+    if runs > 0 {
+        let last = h.kept[runs - 1]
+        if last.at + last.count > len {
+            h.kept[runs - 1].count = len - last.at
+        }
+    }
+}
+
+fn edges_of(boxes: List[Hitbox], from: u64, end: u64) -> Edges noalloc {
+    let mut e = Edges(left: FAR, top: FAR, right: -FAR, bottom: -FAR)
+    for i in from .. end {
+        if boxes[i].behavior == HitChildren {
+            continue
+        }
+        let b = boxes[i].bounds
+        let c = boxes[i].clip.rect
+        e.left = geom.smaller(e.left, geom.larger(b.x, c.x))
+        e.top = geom.smaller(e.top, geom.larger(b.y, c.y))
+        e.right = geom.larger(e.right, geom.smaller(b.x + b.w, c.x + c.w))
+        e.bottom = geom.larger(e.bottom, geom.smaller(b.y + b.h, c.y + c.h))
+    }
+    e
+}
+
+fn unknown(e: Edges) -> bool noalloc {
+    float.eq(e.left, -FAR)
+}
+
+// Ends the building. What was taken over from `was` is worth an index now.
+pub fn close(mut h: Hits, was: Hits) {
+    list.clear(mut h.around)
+    let len = list.len(h.boxes)
+    let runs = list.len(h.kept)
+    let mut run = 0u64
+    let mut from = 0u64
+    while from < len {
+        let end = std.order.min(from + STRETCH, len)
+        while run < runs && h.kept[run].at + h.kept[run].count < end {
+            run += 1
+        }
+        let mut e = ANYWHERE
+        if run < runs && h.kept[run].at <= from {
+            let at = h.kept[run].was + (from - h.kept[run].at)
+            if at % STRETCH == 0 {
+                e = was.around[at / STRETCH]
+                if unknown(e) {
+                    e = edges_of(h.boxes, from, end)
+                }
+            }
+        }
+        list.push(mut h.around, e)
+        from = end
+    }
+}
+
+// Call before a search that others like it may follow.
+pub fn ready(mut h: Hits) noalloc {
+    if !h.searched {
+        h.searched = true
+        return
+    }
+    for i in 0 .. list.len(h.around) {
+        if unknown(h.around[i]) {
+            let from = i * STRETCH
+            h.around[i] = edges_of(h.boxes, from, std.order.min(from + STRETCH, list.len(h.boxes)))
+        }
+    }
+}
+
+// The topmost of the hitboxes from `floor` up to `top` that `p` is in.
+pub fn below(h: Hits, floor: u64, top: u64, p: geom.Point) -> Option[u64] noalloc {
+    let mut i = top
+    while i > floor {
+        let stretch = (i - 1) / STRETCH
+        let end = std.order.max(stretch * STRETCH, floor)
+        let e = h.around[stretch]
+        if float.lt(p.y, e.top)
+            || float.ge(p.y, e.bottom)
+            || float.lt(p.x, e.left)
+            || float.ge(p.x, e.right) {
+            i = end
+            continue
+        }
+        while i > end {
+            i -= 1
+            if float.lt(p.y, h.boxes[i].bounds.y) || float.lt(p.x, h.boxes[i].bounds.x) {
+                continue
+            }
+            if geom.rect_contains(h.boxes[i].bounds, p)
+                && h.boxes[i].behavior != HitChildren
+                && geom.clip_contains(h.boxes[i].clip, p) {
+                return Some(i)
+            }
+        }
+    }
+    None
+}

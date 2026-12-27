@@ -5629,3 +5629,119 @@ fn nested_top_layers_join_pending_siblings_in_stable_z_order() -> Result[(), ()]
     assert(keys == [2, 3, 5, 1, 4, 6])
     Ok(())
 }
+
+// One of a group: what is composed together lies together.
+fn some_hitbox(group: u64, i: u64) -> hits.Hitbox {
+    let seed = group + i
+    let mixed = int.wrapping_mul(seed + 1, 0x9E3779B97F4A7C15u64)
+    let x: f32 = float.from_int((group >> 8) % 11 * 16)
+    let y: f32 = float.from_int((group >> 12) % 11 * 16)
+    let part = fn(shift: u64, below: u64) -> f32 {
+        float.from_int((mixed >> shift) % below)
+    }
+    let clip = geom.rect(part(3, 60), part(9, 60), 40.0 + part(15, 200), 40.0 + part(21, 200))
+    hits.Hitbox(
+        node_id: int.narrow(seed % 1000),
+        bounds: geom.rect(x + part(27, 12), y + part(33, 12), part(39, 40), part(45, 40)),
+        clip: if seed % 3 == 0 {
+            geom.clip_inset(clip, geom.corners_all(8.0), 0.0)
+        } else {
+            geom.clip_rect(clip)
+        },
+        behavior: if seed % 5 == 0 {
+            HitChildren
+        } else {
+            HitNormal
+        },
+    )
+}
+
+fn topmost(boxes: List[hits.Hitbox], floor: u64, top: u64, p: geom.Point) -> Option[u64] {
+    let mut found: Option[u64] = None
+    for i in floor .. top {
+        let b = boxes[i]
+        if b.behavior != HitChildren
+            && geom.rect_contains(b.bounds, p)
+            && geom.clip_contains(b.clip, p) {
+            found = Some(i)
+        }
+    }
+    found
+}
+
+// Builds list after list the way composing does, each from new hitboxes and stretches of the
+// one before, and asks what is under points all over the window.
+fn found_as_by_looking_at_each(steps: List[u64]) -> Result[(), String] {
+    let mut was = hits.none()
+    let mut now = hits.none()
+    let mut all: List[hits.Hitbox] = list.new()
+    let mut before: List[hits.Hitbox] = list.new()
+    for step in steps {
+        let many = (step >> 8) % 100
+        let len = list.len(all)
+        match step % 8 {
+            0 | 1 => {
+                for i in 0 .. many {
+                    hits.push(mut now, some_hitbox(step, i))
+                    list.push(mut all, some_hitbox(step, i))
+                }
+            },
+            2 | 3 | 4 | 5 => {
+                let from = if step % 8 == 5 {
+                    (step >> 20) % (list.len(before) + 1)
+                } else {
+                    std.order.min(len, list.len(before))
+                }
+                let count = std.order.min(many, list.len(before) - from)
+                hits.keep(mut now, was, from, count)
+                for i in from .. from + count {
+                    list.push(mut all, before[i])
+                }
+            },
+            6 => {
+                let to = len - std.order.min(len, many % 40)
+                hits.cut(mut now, to)
+                while list.len(all) > to {
+                    let _ = list.pop(mut all)
+                }
+                for i in 0 .. many / 2 {
+                    hits.push(mut now, some_hitbox(step, i))
+                    list.push(mut all, some_hitbox(step, i))
+                }
+            },
+            _ => {
+                hits.close(mut now, was)
+                for _ in 0 .. (step >> 28) % 3 {
+                    hits.ready(mut now)
+                }
+                for i in 0 .. 144u64 {
+                    let p = geom.Point(
+                        x: float.from_int(i % 12 * 18),
+                        y: float.from_int(i / 12 * 18),
+                    )
+                    let floor = (step >> 16) % 3 * (i % (len + 1)) / 2
+                    let top = len - (step >> 24) % 2 * ((len - floor) / 3)
+                    if hits.below(now, floor, top, p) != topmost(all, floor, top, p) {
+                        return Error("another at \(p.x), \(p.y) from \(floor) to \(top)")
+                    }
+                }
+                before = replace(mut all, list.new())
+                was = replace(mut now, hits.none())
+            },
+        }
+    }
+    Ok(())
+}
+
+@test
+fn the_index_finds_the_hitbox_that_looking_at_each_finds() -> Result[(), ()] {
+    let mut c = std.prop.config()
+    c.cases = 300
+    c.case_steps = 1000000000
+    c.case_bytes = 16777216
+    std.prop.check(
+        c,
+        std.prop.list_of(std.prop.u64_in(0, 0xFFFF_FFFF_FFFF), 0, 40),
+        found_as_by_looking_at_each,
+    )
+}
