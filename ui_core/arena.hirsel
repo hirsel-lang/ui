@@ -29,7 +29,21 @@ pub type TreeLinks {
     alive: bool,
 }
 
-// 4-slot linear-LRU measurement cache per node (Masonry pattern).
+pub type FlexItem {
+    base: f32,
+    size: f32,
+    lo: f32,
+    hi: f32,
+    grow: f32,
+    shrink: f32,
+    cross: f32,
+    contribution: f32,
+    violation: f32,
+    frozen: bool,
+    share: bool,
+}
+
+// Four measurements per node, evicted in insertion order.
 pub type MeasureEntry {
     valid: bool,
     avail_w_bits: u32,
@@ -231,7 +245,7 @@ pub type RetainedTree[Msg] {
     layout_kids: List[u32],
     layout_overlays: List[u32],
     layout_main: List[f32],
-    layout_cross: List[f32],
+    layout_flex: List[FlexItem],
     regions: reuse.Regions,
     // How many times a text or rich text node was shaped and broken into lines: what a
     // change of colour, selection or position must not add to.
@@ -376,7 +390,7 @@ pub fn tree_new[Msg]() -> RetainedTree[Msg] {
         layout_kids: list.new(),
         layout_overlays: list.new(),
         layout_main: list.new(),
-        layout_cross: list.new(),
+        layout_flex: list.new(),
         regions: reuse.regions_new(),
         text_shapes: 0,
         layout_pass: 0,
@@ -1065,6 +1079,7 @@ fn compact_style_eq(a: style.CompactStyle, b: style.CompactStyle) -> bool noallo
             || float.to_bits32(a.pad.right) != float.to_bits32(b.pad.right)
             || float.to_bits32(a.pad.bottom) != float.to_bits32(b.pad.bottom)
             || float.to_bits32(a.pad.left) != float.to_bits32(b.pad.left)
+            || !float.eq(a.gap_y, b.gap_y)
             || float.to_bits32(a.gap) != float.to_bits32(b.gap) {
             return false
         }
@@ -1084,6 +1099,8 @@ fn compact_style_eq(a: style.CompactStyle, b: style.CompactStyle) -> bool noallo
     }
     if (m & style.LAY_FLEX) != 0 {
         if float.to_bits32(a.flex_shrink) != float.to_bits32(b.flex_shrink)
+            || !size_spec_eq(a.flex_basis, b.flex_basis)
+            || !float.eq(a.flex_grow, b.flex_grow)
             || a.flex_wrap != b.flex_wrap
             || a.grid_cols != b.grid_cols {
             return false
@@ -1148,6 +1165,7 @@ fn compact_style_eq_rs(
             || float.to_bits32(styles[idx].pad.right) != float.to_bits32(rs.layout.pad.right)
             || float.to_bits32(styles[idx].pad.bottom) != float.to_bits32(rs.layout.pad.bottom)
             || float.to_bits32(styles[idx].pad.left) != float.to_bits32(rs.layout.pad.left)
+            || !float.eq(styles[idx].gap_y, rs.layout.gap_y)
             || float.to_bits32(styles[idx].gap) != float.to_bits32(rs.layout.gap) {
             return false
         }
@@ -1168,6 +1186,8 @@ fn compact_style_eq_rs(
     }
     if (m & style.LAY_FLEX) != 0 {
         if float.to_bits32(styles[idx].flex_shrink) != float.to_bits32(rs.layout.flex_shrink)
+            || !size_spec_eq(styles[idx].flex_basis, rs.layout.flex_basis)
+            || !float.eq(styles[idx].flex_grow, rs.layout.flex_grow)
             || styles[idx].flex_wrap != rs.layout.flex_wrap
             || styles[idx].grid_cols != rs.layout.grid_cols {
             return false
@@ -1728,6 +1748,7 @@ fn reconcile_node[Msg](
                         || float.to_bits32(t.styles[idx].pad.right) != float.to_bits32(pad_x)
                         || float.to_bits32(t.styles[idx].pad.bottom) != float.to_bits32(pad_y)
                         || float.to_bits32(t.styles[idx].pad.left) != float.to_bits32(pad_x)
+                        || !float.eq(t.styles[idx].gap_y, gap)
                         || float.to_bits32(t.styles[idx].gap) != float.to_bits32(gap) {
                         lay_dirty = true
                     }
@@ -1750,6 +1771,7 @@ fn reconcile_node[Msg](
                 t.styles[idx].height = height
                 t.styles[idx].pad = geom.Edges(top: pad_y, right: pad_x, bottom: pad_y, left: pad_x)
                 t.styles[idx].gap = gap
+                t.styles[idx].gap_y = gap
                 t.styles[idx].overflow_x = want_ov
                 t.styles[idx].overflow_y = want_ov
                 mark_dirty_layout(mut t, id)
@@ -1884,6 +1906,8 @@ fn reconcile_node[Msg](
                 }
                 if !lay_dirty && (lm & style.LAY_FLEX) != 0 {
                     if float.to_bits32(t.styles[idx].flex_shrink) != float.to_bits32(shrink)
+                        || !size_spec_eq(t.styles[idx].flex_basis, SizeAuto)
+                        || !float.eq(t.styles[idx].flex_grow, 0.0f32)
                         || t.styles[idx].flex_wrap
                         || t.styles[idx].grid_cols != 0 {
                         lay_dirty = true
@@ -1909,6 +1933,8 @@ fn reconcile_node[Msg](
                     t.styles[idx].min_h = 0.0
                     t.styles[idx].max_w = style.INF_SIZE
                     t.styles[idx].max_h = style.INF_SIZE
+                    t.styles[idx].flex_basis = SizeAuto
+                    t.styles[idx].flex_grow = 0.0
                     t.styles[idx].flex_shrink = shrink
                     t.styles[idx].flex_wrap = false
                     t.styles[idx].grid_cols = 0

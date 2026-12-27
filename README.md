@@ -18,6 +18,14 @@ Views are pure Hirsel values. One engine lays them out, handles input and access
 | `ui_host_linux`, `ui_host_darwin`, `ui_host_web` | Platform hosts |
 | `ui_apple_darwin`, `ui_login_darwin` | Optional [Apple services](docs/macos-apple-services.md), [device access](docs/macos-device-services.md) and [browser sign-in](docs/macos-plugins.md#authentication) |
 
+## Flexible layout
+
+Rows and columns place children in source order. `Gap(8.0)` separates adjacent items and lines. `GapXY(x: 8.0, y: 12.0)` sets horizontal and vertical spacing separately. `Wrap` starts a new line when the next item and its gap would exceed the available length. Each line distributes its own space. Stretch affects only automatic cross sizes.
+
+Use `WGrow` and `HGrow` to share remaining space by weight above each minimum. Use `FlexGrow` for growth from a preferred size along the parent’s direction. Its starting size is the item’s main size or content. `FlexBasis` overrides that size in points and `FlexBasisPct` takes a fraction of a definite length (0.5 means half). A total `FlexGrow` below one leaves some room unused. `Shrink` opts into giving up space by weight times starting size, except along a scrolling axis. Minimum and maximum sizes constrain the result.
+
+For example, two items with `[FlexBasis(50.0), FlexGrow(1.0)]` and `[FlexBasis(0.0), FlexGrow(1.0)]` in a row of width 108 with an 8 point gap receive 75 and 25 points. See the [fixture coverage](docs/flex-fixtures.md) for the subset shared with Yoga.
+
 ## Run the workbench
 
 Hirsel Studio shows every widget family and inspects its own UI. Build it from the repository root. You need a Hirsel toolchain that reads `.hdata` config files, which is newer than `0.5.2-pre` ([which one](docs/using-the-packages.md#which-compiler-to-use)).
