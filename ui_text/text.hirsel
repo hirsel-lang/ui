@@ -531,6 +531,7 @@ pub type StyledSpan {
 
 // A horizontal line under or through one span's glyphs on one line.
 pub type UnderlineRun {
+    line: u32,
     x0: f32,
     x1: f32,
     y: f32,
@@ -539,6 +540,7 @@ pub type UnderlineRun {
 
 // The box behind one span's glyphs on one line.
 pub type FillRun {
+    line: u32,
     x0: f32,
     x1: f32,
     y0: f32,
@@ -1284,16 +1286,25 @@ fn break_lines(content: String, mut s: Shaped, max: f32, mut hyphens: List[u64])
     cuts
 }
 
+fn baseline(row: u64, lh: f32, asc: f32) -> f32 noalloc {
+    let li: f32 = float.from_int(row)
+    li * lh + asc
+}
+
+// Where the baseline `y` of a line `lh` high goes when the lines come to stand `want` apart.
+fn respaced(row: u64, y: f32, lh: f32, want: f32) -> f32 noalloc {
+    let li: f32 = float.from_int(row)
+    y + (li * (want - lh) + (want - lh) / 2.0)
+}
+
 // Places every line's glyphs, `lh` apart with the first baseline `asc` down.
 fn place(mut lay: TextLayout, s: Shaped, runs: List[Run], lh: f32, asc: f32) {
     for ln in lay.lines {
         lay.width = std.float.max_f32(lay.width, ln.width)
     }
     for li in 0 .. list.len(lay.lines) {
-        let row: f32 = float.from_int(li)
-        let y = row * lh + asc
         let ln = lay.lines[li]
-        lay.lines[li].baseline_y = y
+        lay.lines[li].baseline_y = baseline(li, lh, asc)
         lay.lines[li].height = lh
         let start: u64 = int.widen(ln.glyph_start)
         let end: u64 = start + int.widen(ln.glyph_count)
@@ -1716,11 +1727,13 @@ pub fn relayout_text(
             || splice_paragraphs(
                 mut reg,
                 mut lay,
-                was,
                 string.slice(content, from, new_end),
+                [Run(end: new_end - from, font_id: font_id, size_px: size_px, brush: 0)],
                 from,
                 old_end,
-                max_width,
+                line_height_px(reg, font_id, size_px),
+                ascent_px(reg, font_id, size_px),
+                None,
             ) {
             string.truncate(mut was.content, from)
             string.push(mut was.content, string.slice(content, from, string.byte_len(content)))
@@ -1733,6 +1746,31 @@ pub fn relayout_text(
 
 const LINE_FEED: u8 = 10
 
+// How many bytes two texts start alike with.
+pub fn same_bytes(old: String, new: String) -> u64 noalloc {
+    let a = string.as_bytes(old)
+    let b = string.as_bytes(new)
+    let both = std.order.min(list.len(a), list.len(b))
+    let mut n: u64 = 0
+    while n + 8 <= both && list.word_le::[u64](a, n) == list.word_le::[u64](b, n) {
+        n += 8
+    }
+    while n < both && a[n] == b[n] {
+        n += 1
+    }
+    n
+}
+
+// Where the paragraph that byte `at` of a text is in starts.
+pub fn paragraph_start(text: String, at: u64) -> u64 noalloc {
+    let a = string.as_bytes(text)
+    let mut from = at
+    while from > 0 && a[from - 1] != LINE_FEED {
+        from -= 1
+    }
+    from
+}
+
 // The whole paragraphs two texts differ in: where they start in both, and where they end in the
 // old and in the new one. All three are the same when the texts are.
 fn changed_paragraphs(old: String, new: String) -> (u64, u64, u64) noalloc {
@@ -1741,13 +1779,7 @@ fn changed_paragraphs(old: String, new: String) -> (u64, u64, u64) noalloc {
     let n = list.len(a)
     let m = list.len(b)
     let both = std.order.min(n, m)
-    let mut from: u64 = 0
-    while from + 8 <= both && list.word_le::[u64](a, from) == list.word_le::[u64](b, from) {
-        from += 8
-    }
-    while from < both && a[from] == b[from] {
-        from += 1
-    }
+    let mut from = same_bytes(old, new)
     if from == n && from == m {
         return (n, n, n)
     }
@@ -1760,9 +1792,7 @@ fn changed_paragraphs(old: String, new: String) -> (u64, u64, u64) noalloc {
     while same < most && a[n - same - 1] == b[m - same - 1] {
         same += 1
     }
-    while from > 0 && a[from - 1] != LINE_FEED {
-        from -= 1
-    }
+    from = paragraph_start(old, from)
     let mut end = n - same
     while end < n && a[end] != LINE_FEED {
         end += 1
@@ -1783,16 +1813,19 @@ pub fn replace_range[T: plain](mut xs: List[T], lo: u64, hi: u64, by: List[T]) {
     list.copy_from_slice(mut xs, lo, by)
 }
 
-// Puts the paragraphs `middle` where bytes `from .. old_end` of the old text were. Says no, and
-// changes nothing, when text elsewhere that runs from right to left would have to move.
+// Puts the paragraphs `middle` where bytes `from .. old_end` of the old text were. `lh`, `asc`
+// and `want` space the lines as they did when `lay` was made. Says no, and changes nothing, when
+// text elsewhere that runs from right to left would have to move.
 fn splice_paragraphs(
     mut reg: FontRegistry,
     mut lay: TextLayout,
-    was: LaidText,
     middle: String,
+    runs: List[Run],
     from: u64,
     old_end: u64,
-    max_width: Option[f32],
+    lh: f32,
+    asc: f32,
+    want: Option[f32],
 ) -> bool {
     let rows = list.len(lay.lines)
     let mut first: u64 = 0
@@ -1811,12 +1844,7 @@ fn splice_paragraphs(
         room = std.float.max_f32(room, ln.width)
         backwards = backwards || ln.rtl
     }
-    let lh = line_height_px(reg, was.font_id, was.size_px)
-    let asc = ascent_px(reg, was.font_id, was.size_px)
-    let runs: List[
-        Run,
-    ] = [Run(end: string.byte_len(middle), font_id: was.font_id, size_px: was.size_px, brush: 0)]
-    let mut part = lay_out(mut reg, middle, runs, max_width, lh, asc, room)
+    let mut part = lay_out(mut reg, middle, runs, Some(lay.limit), lh, asc, room)
     if backwards && !float.eq(part.width, lay.width) {
         return false
     }
@@ -1853,8 +1881,6 @@ fn splice_paragraphs(
     for li in first .. list.len(lay.lines) {
         let ours = li < first + part_rows
         let mut ln = lay.lines[li]
-        let row: f32 = float.from_int(li)
-        let y = row * lh + asc
         if ours {
             ln.byte_start += from
             ln.byte_end += from
@@ -1867,7 +1893,9 @@ fn splice_paragraphs(
                 int.widen(ln.glyph_start) - glyph_end + glyph_from + part_glyphs,
             )
         }
+        let (y, height) = spaced(li, lh, asc, want)
         ln.baseline_y = y
+        ln.height = height
         lay.lines[li] = ln
     }
     for i in stop_from .. list.len(lay.stops) {
@@ -1883,8 +1911,17 @@ fn splice_paragraphs(
     }
     lay.width = part.width
     let count: f32 = float.from_int(list.len(lay.lines))
-    lay.height = count * lh
+    lay.height = count * option.unwrap_or(want, lh)
     true
+}
+
+// The baseline and the height of line `row`, once `respace_lines` has moved it for `want`.
+fn spaced(row: u64, lh: f32, asc: f32, want: Option[f32]) -> (f32, f32) noalloc {
+    let y = baseline(row, lh, asc)
+    match want {
+        Some(h) => (respaced(row, y, lh, h), h),
+        None => (y, lh),
+    }
 }
 
 // Moves the lines of a layout to `line_h` apart, each line's text centred in its slot.
@@ -1892,9 +1929,7 @@ pub fn respace_lines(mut lay: TextLayout, line_h: f32) noalloc {
     let n = list.len(lay.lines)
     for li in 0 .. n {
         let line = lay.lines[li]
-        let li_f: f32 = float.from_int(li)
-        let dy = li_f * (line_h - line.height) + (line_h - line.height) / 2.0
-        lay.lines[li].baseline_y = line.baseline_y + dy
+        lay.lines[li].baseline_y = respaced(li, line.baseline_y, line.height, line_h)
         lay.lines[li].height = line_h
     }
     let n_f: f32 = float.from_int(n)
@@ -1913,13 +1948,25 @@ pub fn layout_rich_text(
 ) -> TextLayout {
     let mut lh: f32 = 0.0
     let mut asc: f32 = 0.0
-    let mut marked = false
-    let mut content = string.new()
-    let mut runs: List[Run] = list.with_capacity(list.len(spans))
     for sp in spans {
         lh = std.float.max_f32(lh, line_height_px(reg, sp.font_id, sp.size_px))
         asc = std.float.max_f32(asc, ascent_px(reg, sp.font_id, sp.size_px))
-        marked = marked || sp.underline || sp.strike || sp.fill
+    }
+    let (content, runs) = joined(spans)
+    let mut lay = lay_out(mut reg, content, runs, max_width, lh, asc, 0.0)
+    if let Some(want) = line_height {
+        if float.gt(want, 0.0f32) {
+            respace_lines(mut lay, want)
+        }
+    }
+    rich_marks(mut lay, spans, 0)
+    lay
+}
+
+fn joined(spans: List[StyledSpan]) -> (String, List[Run]) {
+    let mut content = string.new()
+    let mut runs: List[Run] = list.with_capacity(list.len(spans))
+    for sp in spans {
         string.push(mut content, sp.text)
         list.push(
             mut runs,
@@ -1931,28 +1978,85 @@ pub fn layout_rich_text(
             ),
         )
     }
-    let mut lay = lay_out(mut reg, content, runs, max_width, lh, asc, 0.0)
-    if let Some(want) = line_height {
-        if float.gt(want, 0.0f32) {
-            respace_lines(mut lay, want)
+    (content, runs)
+}
+
+// Makes `lay` the layout of a text that has the same first `from` bytes, in the same fonts, and
+// `spans` after them. A paragraph starts at `from`. `lh` and `asc` are the largest line height
+// and ascent of all its spans, `line_height` as for `layout_rich_text`. Says no, and leaves
+// `lay` of no use, when the lines before `from` would have to change too.
+pub fn replace_end(
+    mut reg: FontRegistry,
+    mut lay: TextLayout,
+    from: u64,
+    spans: List[StyledSpan],
+    lh: f32,
+    asc: f32,
+    line_height: Option[f32],
+) -> bool {
+    let want = match line_height {
+        Some(h) => if float.gt(h, 0.0f32) {
+            Some(h)
+        } else {
+            None
+        },
+        None => None,
+    }
+    let rows = list.len(lay.lines)
+    if lay.fonts != fonts_state(reg) || rows == 0 {
+        return false
+    }
+    let mut kept: u64 = 0
+    while kept < rows && lay.lines[kept].byte_start < from {
+        let (y, height) = spaced(kept, lh, asc, want)
+        if !float.eq(lay.lines[kept].baseline_y, y) || !float.eq(lay.lines[kept].height, height) {
+            return false
         }
+        kept += 1
     }
-    if marked {
-        rich_marks(mut lay, spans)
+    let (content, runs) = joined(spans)
+    let old_end = lay.lines[rows - 1].byte_end
+    if !splice_paragraphs(mut reg, mut lay, content, runs, from, old_end, lh, asc, want) {
+        return false
     }
-    lay
+    keep_marks(mut lay.underlines, kept)
+    keep_marks(mut lay.strikes, kept)
+    let mut n = list.len(lay.fills)
+    while n > 0 && int.widen(lay.fills[n - 1].line) >= kept {
+        n -= 1
+    }
+    list.truncate(mut lay.fills, n)
+    rich_marks(mut lay, spans, kept)
+    true
+}
+
+fn keep_marks(mut marks: List[UnderlineRun], lines: u64) noalloc {
+    let mut n = list.len(marks)
+    while n > 0 && int.widen(marks[n - 1].line) >= lines {
+        n -= 1
+    }
+    list.truncate(mut marks, n)
 }
 
 // The decoration runs of a laid-out paragraph: for every line, one run per stretch of
-// glyphs that came from the same span and run the same way.
-fn rich_marks(mut lay: TextLayout, spans: List[StyledSpan]) {
+// glyphs that came from the same span and run the same way. `spans` are those of the lines from
+// `line` on.
+fn rich_marks(mut lay: TextLayout, spans: List[StyledSpan], line: u64) {
+    let mut marked = false
+    for sp in spans {
+        marked = marked || sp.underline || sp.strike || sp.fill
+    }
+    if !marked {
+        return
+    }
     // Spans are told apart by brush index, which need not be the span's position.
     let mut by_brush: Map[u32, u64] = map.new()
     for i in 0 .. list.len(spans) {
         let _ = map.insert(mut by_brush, spans[i].brush_index, i)
     }
-    for li in 0 .. list.len(lay.lines) {
+    for li in line .. list.len(lay.lines) {
         let line = lay.lines[li]
+        let row: u32 = int.narrow(li)
         let first: u64 = int.widen(line.glyph_start)
         let end: u64 = first + int.widen(line.glyph_count)
         let mut gi = first
@@ -1977,6 +2081,7 @@ fn rich_marks(mut lay: TextLayout, spans: List[StyledSpan]) {
                     list.push(
                         mut lay.fills,
                         FillRun(
+                            line: row,
                             x0: x0,
                             x1: x1,
                             y0: line.baseline_y - size * 0.95,
@@ -1988,13 +2093,20 @@ fn rich_marks(mut lay: TextLayout, spans: List[StyledSpan]) {
                 if sp.underline {
                     list.push(
                         mut lay.underlines,
-                        UnderlineRun(x0: x0, x1: x1, y: line.baseline_y + 2.0, brush_index: brush),
+                        UnderlineRun(
+                            line: row,
+                            x0: x0,
+                            x1: x1,
+                            y: line.baseline_y + 2.0,
+                            brush_index: brush,
+                        ),
                     )
                 }
                 if sp.strike {
                     list.push(
                         mut lay.strikes,
                         UnderlineRun(
+                            line: row,
                             x0: x0,
                             x1: x1,
                             y: line.baseline_y - size * 0.3,

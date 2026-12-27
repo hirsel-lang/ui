@@ -118,10 +118,13 @@ pub fn shape_text[Msg](
         Some(w) => Some(w + snap_room(t, idx)),
         None => None,
     }
+    if let Some(take lay) = grown_text(mut t, mut fonts, idx, wrap) {
+        return take lay
+    }
     if t.links[idx].kind == KindRichText {
         return ui_text.text.layout_rich_text(
             mut fonts,
-            build_styled_spans(t.rich_spans[idx]),
+            build_styled_spans(t.rich_spans[idx], 0),
             wrap,
             rich_line_height(vis),
         )
@@ -142,6 +145,76 @@ pub fn shape_text[Msg](
         ui_text.text.respace_lines(mut lay, vis.line_height)
     }
     take lay
+}
+
+// Lays a text out from the lines it had before it changed, where some of them still stand.
+fn grown_text[Msg](
+    mut t: arena.RetainedTree[Msg],
+    mut fonts: ui_text.text.FontRegistry,
+    idx: u64,
+    wrap: Option[f32],
+) -> Option[ui_text.text.TextLayout] {
+    let id: u32 = int.narrow(idx)
+    let vis = t.visuals[idx]
+    match map.get(t.old_lines, id) {
+        Some(old) => if !float.eq(old.layout.limit, option.unwrap_or(wrap, 1.0e30f32)) {
+            return None
+        },
+        None => return None,
+    }
+    let Some(take old) = map.remove(mut t.old_lines, id) else {
+        return None
+    }
+    let OldLines(keep: from, font_id, size_px, layout: take lay0) = take old
+    let mut lay = take lay0
+    if t.links[idx].kind == KindRichText {
+        let mut lh: f32 = 0.0
+        let mut asc: f32 = 0.0
+        let n = list.len(t.rich_spans[idx])
+        for i in 0 .. n {
+            let font = t.rich_spans[idx][i].font_id
+            let size = t.rich_spans[idx][i].size_px
+            if i > 0
+                && t.rich_spans[idx][i - 1].font_id == font
+                && float.eq(t.rich_spans[idx][i - 1].size_px, size) {
+                continue
+            }
+            lh = std.float.max_f32(lh, ui_text.text.line_height_px(fonts, font, size))
+            asc = std.float.max_f32(asc, ui_text.text.ascent_px(fonts, font, size))
+        }
+        let end = build_styled_spans(t.rich_spans[idx], from)
+        if ui_text.text.replace_end(mut fonts, mut lay, from, end, lh, asc, rich_line_height(vis)) {
+            return Some(take lay)
+        }
+        return None
+    }
+    if font_id != vis.font_id || !float.eq(size_px, vis.font_size) {
+        return None
+    }
+    let end = ui_text.text.StyledSpan(
+        text: string.from(string.slice(t.texts[idx], from, string.byte_len(t.texts[idx]))),
+        font_id: font_id,
+        size_px: size_px,
+        brush_index: 0,
+        underline: false,
+        strike: false,
+        fill: false,
+    )
+    let lh = ui_text.text.line_height_px(fonts, font_id, size_px)
+    let asc = ui_text.text.ascent_px(fonts, font_id, size_px)
+    if ui_text.text.replace_end(
+        mut fonts,
+        mut lay,
+        from,
+        [take end],
+        lh,
+        asc,
+        rich_line_height(vis),
+    ) {
+        Some(take lay)
+    } else {
+        None
+    }
 }
 
 fn input_text[Msg](t: arena.RetainedTree[Msg], idx: u64) -> String {
@@ -330,16 +403,28 @@ fn rich_line_height(vis: style.VisualStyle) -> Option[f32] noalloc {
     }
 }
 
-fn build_styled_spans(spans: List[vnode.RichSpan]) -> List[ui_text.text.StyledSpan] {
+// The spans of a text from byte `from` on.
+fn build_styled_spans(spans: List[vnode.RichSpan], from: u64) -> List[ui_text.text.StyledSpan] {
     let n = list.len(spans)
-    let mut out: List[ui_text.text.StyledSpan] = list.with_capacity(n)
-    for i in 0 .. n {
+    let mut first: u64 = 0
+    let mut skip = from
+    while first < n && skip >= string.byte_len(spans[first].text) && skip > 0 {
+        skip -= string.byte_len(spans[first].text)
+        first += 1
+    }
+    let mut out: List[ui_text.text.StyledSpan] = list.with_capacity(n - first)
+    for i in first .. n {
         let sp = spans[i]
+        let cut = if i == first {
+            skip
+        } else {
+            0
+        }
         let bi: u32 = int.narrow(i)
         list.push(
             mut out,
             ui_text.text.StyledSpan(
-                text: string.from(sp.text),
+                text: string.from(string.slice(sp.text, cut, string.byte_len(sp.text))),
                 font_id: sp.font_id,
                 size_px: sp.size_px,
                 brush_index: bi,

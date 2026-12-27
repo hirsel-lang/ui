@@ -4253,20 +4253,28 @@ fn paint_sel_rows(
 // colour that touch on a line are one rectangle: a tint across several spans must not
 // darken where its pieces would overlap. A chip stands a little past its text; any other
 // fill covers the text's own advance on the whole line box, so it reaches neither the next
-// glyph nor short of the line below.
+// glyph nor short of the line below. Only those of the lines `first .. end` are painted.
 fn paint_span_fills(
     mut scratch: scene.Scene,
     lay: ui_text.text.TextLayout,
     spans: List[vnode.RichSpan],
     chips: bool,
+    first: u64,
+    end: u64,
     ox: f32,
     oy: f32,
     opacity: f32,
     id: u32,
 ) {
     let span_n = list.len(spans)
-    let fill_n = list.len(lay.fills)
+    let mut fill_n = list.len(lay.fills)
     let mut fi: u64 = 0
+    while fi < fill_n && int.widen(lay.fills[fi].line) < first {
+        fi += 1
+    }
+    while fi < fill_n && int.widen(lay.fills[fill_n - 1].line) >= end {
+        fill_n -= 1
+    }
     while fi < fill_n {
         let f = lay.fills[fi]
         let bi: u64 = int.widen(f.brush_index)
@@ -4288,8 +4296,9 @@ fn paint_span_fills(
             let (r, radii) = if chips {
                 (geom.rect(ox + f.x0 - 3.0, oy + f.y0, w + 6.0, f.y1 - f.y0), geom.corners_all(4.0))
             } else {
-                let (top, h) = line_box_at(lay, (f.y0 + f.y1) * 0.5)
-                (geom.rect(ox + f.x0, oy + top, w, h), geom.corners_zero())
+                let row: f32 = float.from_int(f.line)
+                let h = lay.lines[int.widen(f.line)].height
+                (geom.rect(ox + f.x0, oy + row * h, w, h), geom.corners_zero())
             }
             scene.scene_push_rect(
                 mut scratch,
@@ -4304,20 +4313,6 @@ fn paint_span_fills(
         }
         fi = fj
     }
-}
-
-// The top and height of the line of `lay` that the point `y` below its top is on.
-fn line_box_at(lay: ui_text.text.TextLayout, y: f32) -> (f32, f32) noalloc {
-    let mut top: f32 = 0.0
-    let n = list.len(lay.lines)
-    for li in 0 .. n {
-        let h = lay.lines[li].height
-        if float.lt(y, top + h) || li + 1 == n {
-            return (top, h)
-        }
-        top += h
-    }
-    (0.0f32, 0.0f32)
 }
 
 fn paint_glyph(
@@ -4359,39 +4354,71 @@ fn paint_glyph(
     }
 }
 
-// Draws the lines `first .. end` of a text input directly into the frame scene. Those that stand
+// Where the records of the node being drawn start in this frame, and in the last one, or
+// `arena.NO_RUN` when it is not known to have any there.
+type Spot {
+    now: u32,
+    was: u32,
+}
+
+// Draws the lines `first .. end` of a text directly into the frame scene. Those that stand
 // as they did on the previous frame under the same clip and space are copied straight from
 // `last_words` without touching `t.fragments`.
-fn paint_input_lines(
+fn paint_lines(
     mut sc: scene.Scene,
     last_words: Option[List[u32]],
     frames: u64,
+    spot: Spot,
     mut fonts: ui_text.text.FontRegistry,
     mut images: image.ImageStore,
     mut was: drawn.DrawnText,
     look: drawn.Look,
     lay: ui_text.text.TextLayout,
+    spans: List[vnode.RichSpan],
     first: u64,
     end: u64,
     id: u32,
 ) {
+    // What was copied whole since it was drawn is still what it drew, elsewhere in the scene.
+    let node = if spot.was != arena.NO_RUN {
+        spot.was
+    } else if was.frame + 1 == frames {
+        was.node
+    } else {
+        arena.NO_RUN
+    }
     let space_square = geom.corners_square(sc.frame.space.clip.radii)
     let can_reuse = option.is_some(last_words)
-        && was.frame + 1 == frames
+        && node != arena.NO_RUN
+        && was.frame > 0
         && was.space_id == sc.frame.space.id
         && was.space_square == space_square
         && geom.clip_eq(was.clip, sc.frame.clip)
         && geom.rect_eq(was.keep, sc.frame.space.keep)
-        && drawn.look_eq(was.look, look)
-    let (head, tail) = if can_reuse {
-        drawn.same_lines(was, lay.lines, first, end)
-    } else {
-        (0u64, 0u64)
-    }
+        && drawn.look_fits(was, look)
+    let stands = drawn.stands(was, look)
+    let (dx, dy) = (look.ox - was.look.ox, look.oy - was.look.oy)
     let start = scene.scene_instance_count(sc)
+    let mut from: u32 = 0
+    let mut same: (u64, u64) = (0, 0)
+    if can_reuse {
+        from = node + was.before
+        same = drawn.same_lines(was, lay, spans, first, end)
+        if !stands {
+            if let Some(words) = last_words {
+                same = drawn.movable(was, look, sc, words, from, same.0, same.1)
+            }
+        }
+    }
+    let (head, tail) = same
     if head > 0 {
         if let Some(words) = last_words {
-            scene.scene_append_same(mut sc, words, was.from, drawn.records_before(was, head), 0)
+            let count = drawn.records_before(was, head)
+            if stands {
+                scene.scene_append_same(mut sc, words, from, count, 0)
+            } else {
+                scene.scene_append_moved(mut sc, words, from, count, dx, dy)
+            }
         }
     }
     let was_end = list.len(was.lines) - tail
@@ -4402,21 +4429,24 @@ fn paint_input_lines(
         let line_from = scene.scene_instance_count(sc)
         let glyph = list.len(glyphs)
         let mut k: u64 = 0
+        let left_out = sc.left_out
+        let mut cut = false
         let old = li - first
-        if can_reuse && old < was_end {
-            k = drawn.same_start(was, old, lay, ln)
+        if can_reuse && stands && old < was_end {
+            k = drawn.same_start(was, old, lay, ln, spans)
             if k > 0 {
+                cut = was.lines[old].cut
                 if let Some(words) = last_words {
                     scene.scene_append_same(
                         mut sc,
                         words,
-                        was.from + was.lines[old].at,
+                        from + was.lines[old].at,
                         drawn.records_of(was, old, k),
                         0,
                     )
                 }
-                let from: u64 = int.widen(was.lines[old].glyph)
-                list.append(mut glyphs, list.slice(was.glyphs, from, from + k))
+                let at: u64 = int.widen(was.lines[old].glyph)
+                list.append(mut glyphs, list.slice(was.glyphs, at, at + k))
             }
         }
         let glyph_start: u64 = int.widen(ln.glyph_start)
@@ -4426,7 +4456,11 @@ fn paint_input_lines(
             if g.font_id == ui_text.text.EMOJI_FONT_ID {
                 made = 0
             }
-            list.push(mut glyphs, drawn.drawn_glyph(g, scene.scene_instance_count(sc) - line_from))
+            let color = drawn.color_of(look, spans, g)
+            list.push(
+                mut glyphs,
+                drawn.drawn_glyph(g, color, scene.scene_instance_count(sc) - line_from),
+            )
             paint_glyph(
                 mut sc,
                 mut fonts,
@@ -4435,7 +4469,7 @@ fn paint_input_lines(
                 g,
                 look.ox,
                 look.oy + ln.baseline_y,
-                look.color,
+                geom.color_scale_alpha(color, look.opacity),
                 id,
             )
             k += 1
@@ -4447,19 +4481,33 @@ fn paint_input_lines(
                 baseline_y: ln.baseline_y,
                 glyph: int.narrow(drawn.glyphs_before(was, head) + glyph),
                 at: line_from - start,
+                cut: cut || sc.left_out != left_out,
             ),
         )
     }
     let to = scene.scene_instance_count(sc) - start
     if tail > 0 {
         if let Some(words) = last_words {
-            let from = drawn.records_before(was, was_end)
-            scene.scene_append_same(mut sc, words, was.from + from, was.count - from, 0)
+            let skip = drawn.records_before(was, was_end)
+            let count = was.count - skip
+            if stands {
+                scene.scene_append_same(mut sc, words, from + skip, count, 0)
+            } else {
+                scene.scene_append_moved(mut sc, words, from + skip, count, dx, dy)
+            }
         }
     }
     drawn.put_between(mut was, head, tail, lines, glyphs, to)
+    was.moves = if head + tail == 0 {
+        0
+    } else if stands {
+        was.moves
+    } else {
+        was.moves + 1
+    }
     was.look = look
-    was.from = start
+    was.node = spot.now
+    was.before = start - spot.now
     was.frame = frames
     was.space_id = sc.frame.space.id
     was.clip = sc.frame.clip
@@ -4467,8 +4515,14 @@ fn paint_input_lines(
     was.space_square = space_square
 }
 
-// Finds the contiguous `[first, end)` slice of lines that can intersect `near`.
-fn visible_lines(lay: ui_text.text.TextLayout, oy: f32, near: geom.Rect) -> (u64, u64) noalloc {
+// Finds the contiguous `[first, end)` slice of lines that can intersect `near`. The letters are
+// `size` tall, which may be more than their lines are.
+fn visible_lines(
+    lay: ui_text.text.TextLayout,
+    size: f32,
+    oy: f32,
+    near: geom.Rect,
+) -> (u64, u64) noalloc {
     let nl = list.len(lay.lines)
     if geom.rect_is_empty(near) {
         return (0, 0)
@@ -4481,7 +4535,7 @@ fn visible_lines(lay: ui_text.text.TextLayout, oy: f32, near: geom.Rect) -> (u64
     while lo < hi {
         let mid = lo + (hi - lo) / 2
         let ln = lay.lines[mid]
-        let bot = oy + ln.baseline_y + ln.height * 2.0 + 4.0
+        let bot = oy + ln.baseline_y + std.float.max_f32(ln.height, size) * 2.0 + 4.0
         if float.lt(bot, top_bound) {
             lo = mid + 1
         } else {
@@ -4498,7 +4552,7 @@ fn visible_lines(lay: ui_text.text.TextLayout, oy: f32, near: geom.Rect) -> (u64
     while lo < hi {
         let mid = lo + (hi - lo) / 2
         let ln = lay.lines[mid]
-        let top = oy + ln.baseline_y - ln.height * 2.0 - 4.0
+        let top = oy + ln.baseline_y - std.float.max_f32(ln.height, size) * 2.0 - 4.0
         if float.gt(top, bot_bound) {
             hi = mid
         } else {
@@ -4514,6 +4568,7 @@ fn paint_text_input_content[Msg](
     mut sc: scene.Scene,
     last_words: Option[List[u32]],
     frames: u64,
+    spot: Spot,
     mut t: arena.RetainedTree[Msg],
     mut fonts: ui_text.text.FontRegistry,
     scale: f32,
@@ -4539,7 +4594,7 @@ fn paint_text_input_content[Msg](
         here.y + pad_t + std.float.max_f32(0.0f32, (inner_h - lh) * 0.5)
     }
     let focused = t.flags[idx].focused
-    let last = map.remove(mut t.drawn_inputs, id)
+    let last = map.remove(mut t.drawn_texts, id)
 
     let (
         is_empty,
@@ -4577,32 +4632,40 @@ fn paint_text_input_content[Msg](
         }
 
         // 2. Visible shaped glyphs (incrementally copied from last frame's scene words).
-        let col = if is_empty {
-            geom.color_scale_alpha(look.placeholder, eff_opacity)
-        } else {
-            geom.color_scale_alpha(vis.text_color, eff_opacity)
-        }
-        let with = drawn.Look(ox: ox, oy: oy, scale: scale, color: col, smoothing: fonts.smoothings)
+        let with = drawn.Look(
+            ox: ox,
+            oy: oy,
+            scale: scale,
+            color: if is_empty {
+                look.placeholder
+            } else {
+                vis.text_color
+            },
+            opacity: eff_opacity,
+            smoothing: fonts.smoothings,
+        )
         let mut was = match last {
             Some(take d) => take d,
             None => drawn.nothing(with),
         }
         let near = geom.rect_intersect(sc.frame.clip.rect, sc.frame.space.keep)
-        let (first, end) = visible_lines(lay, oy, near)
-        paint_input_lines(
+        let (first, end) = visible_lines(lay, vis.font_size, oy, near)
+        paint_lines(
             mut sc,
             last_words,
             frames,
+            spot,
             mut fonts,
             mut images,
             mut was,
             with,
             lay,
+            [],
             first,
             end,
             id,
         )
-        map.insert(mut t.drawn_inputs, id, take was)
+        map.insert(mut t.drawn_texts, id, take was)
 
         // 3. Diagnostic underlines.
         if let Some(lines) = map.get(t.underlines, id) {
@@ -4670,6 +4733,195 @@ fn paint_text_input_content[Msg](
 
 // A selection of more rows than this gives its room back.
 const KEPT_ROWS: u64 = 1024
+
+// A text of more lines than this is painted into the frame scene line by line. A shorter one
+// has a fragment, which costs less to move and to clip.
+const FRAGMENT_LINES: u64 = 16
+
+fn paints_lines[Msg](t: arena.RetainedTree[Msg], idx: u64) -> bool noalloc {
+    let kind = t.links[idx].kind
+    if kind != KindText && kind != KindRichText {
+        return false
+    }
+    match t.text_layouts[idx] {
+        Some(lay) => list.len(lay.lines) > FRAGMENT_LINES,
+        None => false,
+    }
+}
+
+// Paints what can be seen of a long text, and copies the lines that stand as they did from the
+// last frame.
+fn paint_long_text[Msg](
+    mut sc: scene.Scene,
+    last_words: Option[List[u32]],
+    frames: u64,
+    spot: Spot,
+    mut t: arena.RetainedTree[Msg],
+    mut fonts: ui_text.text.FontRegistry,
+    scale: f32,
+    mut images: image.ImageStore,
+    id: u32,
+    here: geom.Rect,
+) {
+    let idx: u64 = int.widen(id)
+    let vis = arena.effective_visual(t, idx)
+    let ox = here.x + t.styles[idx].pad.left
+    let oy = here.y + t.styles[idx].pad.top
+    let look = drawn.Look(
+        ox: ox,
+        oy: oy,
+        scale: scale,
+        color: vis.text_color,
+        opacity: vis.opacity,
+        smoothing: fonts.smoothings,
+    )
+    let mut was = match map.remove(mut t.drawn_texts, id) {
+        Some(take d) => take d,
+        None => drawn.nothing(look),
+    }
+    let near = geom.rect_intersect(sc.frame.clip.rect, sc.frame.space.keep)
+    let none: List[vnode.RichSpan] = list.new()
+    let rich = t.links[idx].kind == KindRichText
+    if let Some(lay) = t.text_layouts[idx] {
+        let mut size = vis.font_size
+        for sp in t.rich_spans[idx] {
+            size = std.float.max_f32(size, sp.size_px)
+        }
+        let (first, end) = visible_lines(lay, size, oy, near)
+        let spans = if rich {
+            view t.rich_spans[idx]
+        } else {
+            view none
+        }
+        paint_text_back(
+            mut sc,
+            mut t.selected,
+            lay,
+            spans,
+            first,
+            end,
+            vis,
+            ox,
+            oy,
+            vis.opacity,
+            id,
+        )
+        paint_lines(
+            mut sc,
+            last_words,
+            frames,
+            spot,
+            mut fonts,
+            mut images,
+            mut was,
+            look,
+            lay,
+            spans,
+            first,
+            end,
+            id,
+        )
+        paint_text_front(mut sc, lay, rich, spans, first, end, vis, ox, oy, vis.opacity, id)
+    }
+    map.insert(mut t.drawn_texts, id, take was)
+    if list.len(t.selected) > KEPT_ROWS {
+        t.selected = list.new()
+    }
+}
+
+// What stands behind the glyphs of a text. Chips (inline code, pills) go under the selection,
+// which shows over them like over any text; search matches and other plain fills go over it, so
+// a match still shows inside a selection. All of them are under the text.
+fn paint_text_back(
+    mut sc: scene.Scene,
+    mut rows: List[ui_text.text.SelectionRect],
+    lay: ui_text.text.TextLayout,
+    spans: List[vnode.RichSpan],
+    first: u64,
+    end: u64,
+    vis: style.VisualStyle,
+    ox: f32,
+    oy: f32,
+    opacity: f32,
+    id: u32,
+) {
+    paint_span_fills(mut sc, lay, spans, true, first, end, ox, oy, opacity, id)
+    if vis.sel_hi > vis.sel_lo {
+        paint_text_sel(mut sc, mut rows, lay, vis, ox, oy, opacity, id)
+    }
+    paint_span_fills(mut sc, lay, spans, false, first, end, ox, oy, opacity, id)
+}
+
+// What stands over the glyphs of a text: underlines, strikes and, in a rich one, the caret.
+fn paint_text_front(
+    mut sc: scene.Scene,
+    lay: ui_text.text.TextLayout,
+    rich: bool,
+    spans: List[vnode.RichSpan],
+    first: u64,
+    end: u64,
+    vis: style.VisualStyle,
+    ox: f32,
+    oy: f32,
+    opacity: f32,
+    id: u32,
+) {
+    paint_text_rules(mut sc, lay.underlines, spans, first, end, vis.text_color, ox, oy, opacity, id)
+    paint_text_rules(mut sc, lay.strikes, spans, first, end, vis.text_color, ox, oy, opacity, id)
+    if rich && vis.caret {
+        let cp = ui_text.text.caret_pos(lay, vis.caret_at, vis.caret_affinity)
+        scene.scene_push_rect(
+            mut sc,
+            geom.rect(
+                ox + cp.x - 0.75,
+                oy + cp.y + 1.0,
+                1.5,
+                std.float.max_f32(cp.height - 2.0, 8.0f32),
+            ),
+            geom.corners_all(0.75),
+            false,
+            geom.color_scale_alpha(vis.caret_color, opacity),
+            geom.transparent(),
+            0.0,
+            id,
+        )
+    }
+}
+
+fn paint_text_rules(
+    mut sc: scene.Scene,
+    rules: List[ui_text.text.UnderlineRun],
+    spans: List[vnode.RichSpan],
+    first: u64,
+    end: u64,
+    color: geom.Color,
+    ox: f32,
+    oy: f32,
+    opacity: f32,
+    id: u32,
+) {
+    for u in rules {
+        if int.widen(u.line) < first || int.widen(u.line) >= end {
+            continue
+        }
+        let bi: u64 = int.widen(u.brush_index)
+        let base = if bi < list.len(spans) {
+            spans[bi].color
+        } else {
+            color
+        }
+        scene.scene_push_rect(
+            mut sc,
+            geom.rect(ox + u.x0, oy + u.y, std.float.max_f32(u.x1 - u.x0, 0.0f32), 1.2),
+            geom.corners_zero(),
+            false,
+            geom.color_scale_alpha(base, opacity),
+            geom.transparent(),
+            0.0,
+            id,
+        )
+    }
+}
 
 fn paint_node_into_fragment[Msg](
     mut t: arena.RetainedTree[Msg],
@@ -4817,7 +5069,14 @@ fn paint_node_into_fragment[Msg](
 
     // Content paint: shaped text glyphs (TextInput content is painted directly into the frame scene).
     let kind = t.links[idx].kind
-    if kind == KindText {
+    let by_line = paints_lines(t, idx)
+    if !by_line && kind != KindTextInput {
+        // Its records are the fragment's from here on.
+        let _ = map.remove(mut t.drawn_texts, id)
+    }
+    if by_line {
+        // `paint_long_text` paints it in `stitch_paint_tree`.
+    } else if kind == KindText {
         let pad_l = t.styles[idx].pad.left
         let pad_t = t.styles[idx].pad.top
         let pad_r = t.styles[idx].pad.right
@@ -4851,18 +5110,15 @@ fn paint_node_into_fragment[Msg](
         let oy = wr.y + t.styles[idx].pad.top
         let span_n = list.len(t.rich_spans[idx])
         if let Some(lay) = t.text_layouts[idx] {
-            // Chips (inline code, pills) go under the selection, which shows over them like
-            // over any text; search matches and other plain fills go over it, so a match
-            // still shows inside a selection. All of them are under the text.
-            paint_span_fills(mut t.fragments, lay, t.rich_spans[idx], true, ox, oy, eff_opacity, id)
-            if vis.sel_hi > vis.sel_lo {
-                paint_text_sel(mut t.fragments, mut t.selected, lay, vis, ox, oy, eff_opacity, id)
-            }
-            paint_span_fills(
+            let n = list.len(lay.lines)
+            paint_text_back(
                 mut t.fragments,
+                mut t.selected,
                 lay,
                 t.rich_spans[idx],
-                false,
+                0,
+                n,
+                vis,
                 ox,
                 oy,
                 eff_opacity,
@@ -4883,62 +5139,19 @@ fn paint_node_into_fragment[Msg](
                     paint_glyph(mut t.fragments, mut fonts, scale, mut images, g, ox, y, col, id)
                 }
             }
-            for u in lay.underlines {
-                let bi: u64 = int.widen(u.brush_index)
-                let base_col = if bi < span_n {
-                    t.rich_spans[idx][bi].color
-                } else {
-                    vis.text_color
-                }
-                let col = geom.color_scale_alpha(base_col, eff_opacity)
-                scene.scene_push_rect(
-                    mut t.fragments,
-                    geom.rect(ox + u.x0, oy + u.y, std.float.max_f32(u.x1 - u.x0, 0.0f32), 1.2),
-                    geom.corners_zero(),
-                    false,
-                    col,
-                    geom.transparent(),
-                    0.0,
-                    id,
-                )
-            }
-            for u in lay.strikes {
-                let bi: u64 = int.widen(u.brush_index)
-                let base_col = if bi < span_n {
-                    t.rich_spans[idx][bi].color
-                } else {
-                    vis.text_color
-                }
-                let col = geom.color_scale_alpha(base_col, eff_opacity)
-                scene.scene_push_rect(
-                    mut t.fragments,
-                    geom.rect(ox + u.x0, oy + u.y, std.float.max_f32(u.x1 - u.x0, 0.0f32), 1.2),
-                    geom.corners_zero(),
-                    false,
-                    col,
-                    geom.transparent(),
-                    0.0,
-                    id,
-                )
-            }
-            if vis.caret {
-                let cp = ui_text.text.caret_pos(lay, vis.caret_at, vis.caret_affinity)
-                scene.scene_push_rect(
-                    mut t.fragments,
-                    geom.rect(
-                        ox + cp.x - 0.75,
-                        oy + cp.y + 1.0,
-                        1.5,
-                        std.float.max_f32(cp.height - 2.0, 8.0f32),
-                    ),
-                    geom.corners_all(0.75),
-                    false,
-                    geom.color_scale_alpha(vis.caret_color, eff_opacity),
-                    geom.transparent(),
-                    0.0,
-                    id,
-                )
-            }
+            paint_text_front(
+                mut t.fragments,
+                lay,
+                true,
+                t.rich_spans[idx],
+                0,
+                n,
+                vis,
+                ox,
+                oy,
+                eff_opacity,
+                id,
+            )
         }
     } else if kind == KindTextInput {
         // TextInput content (selection, visible glyphs, underlines, caret) is painted directly
@@ -5252,11 +5465,25 @@ fn stitch_paint_tree[Msg](mut rr: RenderRoot[Msg], id: u32, x: f32, y: f32, arou
             mut rr.scene,
             rr.last_words,
             rr.frames,
+            Spot(now: from, was: was),
             mut rr.tree,
             mut rr.fonts,
             rr.scale_factor,
             mut rr.images,
             rr.focus_look,
+            id,
+            here,
+        )
+    } else if paints_lines(rr.tree, idx) {
+        paint_long_text(
+            mut rr.scene,
+            rr.last_words,
+            rr.frames,
+            Spot(now: from, was: was),
+            mut rr.tree,
+            mut rr.fonts,
+            rr.scale_factor,
+            mut rr.images,
             id,
             here,
         )
@@ -5274,6 +5501,7 @@ fn stitch_paint_tree[Msg](mut rr: RenderRoot[Msg], id: u32, x: f32, y: f32, arou
     if scrolls {
         let (sx, sy) = scroll_shift(rr.tree, idx, rr.scale_factor)
         let outer = rr.scene.frame.space
+        let vp = geom.rect(0.0, 0.0, rr.viewport.w, rr.viewport.h)
         let shown = !geom.rect_is_empty(here)
             && !geom.rect_is_empty(geom.rect_intersect(here, outer.keep))
         scene.scene_enter_space(
@@ -5281,7 +5509,23 @@ fn stitch_paint_tree[Msg](mut rr: RenderRoot[Msg], id: u32, x: f32, y: f32, arou
             outer.dx + sx,
             outer.dy + sy,
             if shown {
-                kept_part(here, sx, sy)
+                let sc = rr.tree.scrolls[idx]
+                let around_it = if outer.id == 0 {
+                    vp
+                } else {
+                    outer.keep
+                }
+                let mut keep = kept_part(here, sx, sy)
+                // Along an axis it does not move on it shows no more than what it is in does.
+                if float.eq(sx, 0.0f32) && float.le(sc.content_w, wr.w) {
+                    keep.x = around_it.x
+                    keep.w = around_it.w
+                }
+                if float.eq(sy, 0.0f32) && float.le(sc.content_h, wr.h) {
+                    keep.y = around_it.y
+                    keep.h = around_it.h
+                }
+                keep
             } else {
                 geom.rect_zero()
             },

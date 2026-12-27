@@ -1059,3 +1059,100 @@ fn a_long_text_typed_into_is_the_text_drawn_from_nothing() -> Result[(), ()] {
     assert(thrown > 1 || list.len(kept.tree.fragments.words) <= 4096)
     Ok(())
 }
+
+type Grown {
+    // The words of each span and what it looks like.
+    spans: List[(u64, u64)],
+    room: u64,
+    above: u64,
+    chosen: u64,
+}
+
+fn grown_text(g: Grown) -> ui_core.vnode.Element[Cmd] {
+    let words: List[String] = ["kestrel ", "lumen", "\n", " and nimbus\n", "/* ", "prism\n\nopal"]
+    let mut spans: List[ui_core.vnode.RichSpan] = list.new()
+    for (says, looks) in g.spans {
+        let text = clone(words[says])
+        let ink = shade(looks)
+        list.push(
+            mut spans,
+            match looks / 4 {
+                0 => ui_core.vnode.span(take text, 1, 8.0, ink, true),
+                1 => ui_core.vnode.span_on(take text, 1, 8.0, ink, shade(0)),
+                2 => ui_core.vnode.span(take text, 1, 11.0, ink, false),
+                _ => ui_core.vnode.span(take text, 1, 8.0, ink, false),
+            },
+        )
+    }
+    ui_core.vnode.scroll_free(
+        part("port"),
+        [W(260.0), H(120.0)],
+        ui_core.vnode.col(
+            [],
+            [
+                ui_core.vnode.box_v([H(px(g.above) * 7.3), W(20.0), Bg(shade(1))], []),
+                ui_core.vnode.rich_text(
+                    take spans,
+                    [
+                        W(140.0 + px(g.room) * 40.0),
+                        TextSel(lo: g.chosen, hi: g.chosen + 30, color: shade(0)),
+                    ],
+                ),
+            ],
+        ),
+    )
+}
+
+// A reply that comes in piece by piece: its end is added to, and now and then what stands
+// before it takes another look, its end goes, most of it does or it is moved.
+fn grown_texts_match(from: u64, steps: u64) {
+    let mut seed = from
+    let mut g = Grown(spans: list.new(), room: 0, above: 0, chosen: 0)
+    let mut kept = root()
+    for step in 0 .. steps {
+        let n = list.len(g.spans)
+        let what = next(mut seed, 13)
+        match what {
+            0 => if n > 0 {
+                g.spans[next(mut seed, n)].1 = next(mut seed, 24)
+            },
+            1 => list.truncate(mut g.spans, n - std.order.min(n, next(mut seed, 4))),
+            2 => if next(mut seed, 3) == 0 {
+                list.truncate(mut g.spans, std.order.min(n, 8))
+            },
+            3 => {
+                g.chosen = next(mut seed, 200)
+            },
+            4 => {
+                g.room = next(mut seed, 3)
+            },
+            6 => {
+                g.above = next(mut seed, 4)
+            },
+            5 => ui_core.root.handle_pointer_event(
+                mut kept,
+                PointerWheel(x: 60.0, y: 60.0, dx: 0.0, dy: 40.0 - px(next(mut seed, 100))),
+            ),
+            _ => for _ in 0 .. 1 + next(mut seed, 8) {
+                list.push(mut g.spans, (next(mut seed, 6), next(mut seed, 24)))
+            },
+        }
+        ui_core.root.set_view(mut kept, grown_text(g))
+        asked_frame(mut kept, "seed \(from) step \(step) after \(what)")
+        let mut anew = root()
+        ui_core.root.set_view(mut anew, grown_text(g))
+        fresh.follow(kept, mut anew)
+        if let Some(d) = fresh.drift(mut kept, mut anew, 13.0, same_cmd) {
+            let how = fresh.describe(d)
+            fail("seed \(from) step \(step) after \(what): \(how)")
+        }
+    }
+}
+
+@test
+fn a_text_that_grows_is_the_text_drawn_from_nothing() -> Result[(), ()] {
+    for seed in 1u64 .. 7 {
+        grown_texts_match(seed * 7919, 60)
+    }
+    Ok(())
+}

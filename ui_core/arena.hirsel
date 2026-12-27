@@ -63,6 +63,15 @@ pub type TextDraft {
     layout: ui_text.text.TextLayout,
 }
 
+// Lines a text had before it changed. Those of its first `keep` bytes, which are whole
+// paragraphs, are still right where nothing but the text after them is new.
+pub type OldLines {
+    keep: u64,
+    font_id: u32,
+    size_px: f32,
+    layout: ui_text.text.TextLayout,
+}
+
 // Lightweight POD measurement cache per text node so lazy text layout doesn't re-measure
 // or thrash the shared layout cache on repaints. `limit >= 1.0e29` means unwrapped.
 pub type TextMetrics {
@@ -204,9 +213,12 @@ pub type RetainedTree[Msg] {
     text_layouts: List[Option[ui_text.text.TextLayout]],
     // What the lines of each text input were made from, for an edit to change only some.
     laid_inputs: Map[u32, ui_text.text.LaidText],
-    // What the glyphs of each text input were last drawn from. While it is here, the input's
-    // fragment stays, valid or not.
-    drawn_inputs: Map[u32, drawn.DrawnText],
+    // What the glyphs of each text input and each long text were last drawn from. While it is
+    // here, the node's fragment stays, valid or not.
+    drawn_texts: Map[u32, drawn.DrawnText],
+    // The last lines of texts that have grown since, for `layout.shape_text` to add to. They
+    // are not in `text_layouts`: what is there is what the text is.
+    old_lines: Map[u32, OldLines],
     // What measuring laid out, for placing to take (`layout.draft_fits`).
     text_drafts: List[Option[TextDraft]],
     text_metrics: List[TextMetrics],
@@ -359,7 +371,8 @@ pub fn tree_new[Msg]() -> RetainedTree[Msg] {
         underlines: map.new(),
         text_layouts: take text_layouts,
         laid_inputs: map.new(),
-        drawn_inputs: map.new(),
+        drawn_texts: map.new(),
+        old_lines: map.new(),
         text_drafts: take text_drafts,
         text_metrics: take text_metrics,
         clicks: take clicks,
@@ -673,7 +686,8 @@ pub fn free_subtree[Msg](mut t: RetainedTree[Msg], id: u32) {
     }
     t.text_layouts[idx] = None
     let _ = map.remove(mut t.laid_inputs, id)
-    let _ = map.remove(mut t.drawn_inputs, id)
+    let _ = map.remove(mut t.drawn_texts, id)
+    let _ = map.remove(mut t.old_lines, id)
     t.text_drafts[idx] = None
     t.text_metrics[idx] = text_metrics_empty()
     let cleared_spans: List[vnode.RichSpan] = list.new()
@@ -1530,6 +1544,66 @@ fn rich_spans_layout_eq(a: List[vnode.RichSpan], b: List[vnode.RichSpan]) -> boo
     true
 }
 
+// Drops the lines of node `idx`, whose text or look changes. The first `keep` bytes of its text
+// stay as they are, in the same fonts.
+fn drop_lines[Msg](mut t: RetainedTree[Msg], idx: u64, keep: u64) {
+    let id: u32 = int.narrow(idx)
+    let last = replace(mut t.text_layouts[idx], None)
+    if keep == 0 || t.visuals[idx].ellipsis {
+        let _ = map.remove(mut t.old_lines, id)
+        return
+    }
+    match take last {
+        Some(take layout) => {
+            map.insert(
+                mut t.old_lines,
+                id,
+                OldLines(
+                    keep: keep,
+                    font_id: t.visuals[idx].font_id,
+                    size_px: t.visuals[idx].font_size,
+                    layout: take layout,
+                ),
+            )
+        },
+        None => {
+            // It changed again before it was laid out.
+            if let Some(take old0) = map.remove(mut t.old_lines, id) {
+                let mut old = take old0
+                old.keep = std.order.min(old.keep, keep)
+                map.insert(mut t.old_lines, id, take old)
+            }
+        },
+    }
+}
+
+// Where the last paragraph starts that begins in what both texts start alike with, laid out
+// alike.
+fn rich_spans_same(a: List[vnode.RichSpan], b: List[vnode.RichSpan]) -> u64 noalloc {
+    let both = std.order.min(list.len(a), list.len(b))
+    let mut at: u64 = 0
+    let mut start: u64 = 0
+    for i in 0 .. both {
+        if a[i].underline != b[i].underline
+            || a[i].strike != b[i].strike
+            || float.gt(a[i].bg.a, 0.0f32) != float.gt(b[i].bg.a, 0.0f32)
+            || a[i].font_id != b[i].font_id
+            || float.to_bits32(a[i].size_px) != float.to_bits32(b[i].size_px) {
+            break
+        }
+        let n = ui_text.text.same_bytes(a[i].text, b[i].text)
+        let from = ui_text.text.paragraph_start(b[i].text, n)
+        if from > 0 {
+            start = at + from
+        }
+        at += n
+        if n != string.byte_len(a[i].text) || n != string.byte_len(b[i].text) {
+            break
+        }
+    }
+    start
+}
+
 fn rich_spans_visual_eq(a: List[vnode.RichSpan], b: List[vnode.RichSpan]) -> bool noalloc {
     let n = list.len(a)
     if n != list.len(b) {
@@ -2101,10 +2175,16 @@ fn reconcile_node[Msg](
                     t.styles[idx] = rs.layout
                     mark_dirty_compose(mut t, id)
                 }
+                let keep = if font_changed {
+                    0
+                } else {
+                    let same = ui_text.text.same_bytes(t.texts[idx], content)
+                    ui_text.text.paragraph_start(content, same)
+                }
+                drop_lines(mut t, idx, keep)
                 if text_changed {
                     t.texts[idx] = take content
                 }
-                t.text_layouts[idx] = None
                 t.text_metrics[idx] = text_metrics_empty()
                 mark_dirty_layout(mut t, id)
             }
@@ -2125,8 +2205,13 @@ fn reconcile_node[Msg](
                     t.styles[idx] = rs.layout
                     mark_dirty_compose(mut t, id)
                 }
+                let keep = if rs.visual.ellipsis {
+                    0
+                } else {
+                    rich_spans_same(t.rich_spans[idx], spans)
+                }
+                drop_lines(mut t, idx, keep)
                 t.rich_spans[idx] = take spans
-                t.text_layouts[idx] = None
                 t.text_metrics[idx] = text_metrics_empty()
                 mark_dirty_layout(mut t, id)
                 std.bitset.set(mut t.dirty_a11y, idx)

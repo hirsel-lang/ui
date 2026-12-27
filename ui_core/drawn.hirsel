@@ -1,4 +1,4 @@
-// What a text input last drew its glyphs from, so that the next time only those that changed are
+// What a text last drew its glyphs from, so that the next time only those that changed are
 // drawn again: the records of the others are still in the last frame's scene.
 
 pub type DrawnGlyph {
@@ -8,6 +8,7 @@ pub type DrawnGlyph {
     dx: f32,
     dy: f32,
     size_px: f32,
+    color: geom.Color,
     // How many of its line's records stand before its own.
     at: u32,
 }
@@ -19,47 +20,73 @@ pub type DrawnLine {
     // Where its glyphs and its records start among the text's.
     glyph: u32,
     at: u32,
+    // Some of its glyphs were out of sight and have no record.
+    cut: bool,
 }
 
-// What all the glyphs of a text are drawn with.
+// What all the glyphs of a text are drawn with. `color` is for those no span gives one.
 pub type Look {
     ox: f32,
     oy: f32,
     scale: f32,
     color: geom.Color,
+    opacity: f32,
     smoothing: u64,
 }
 
 pub type DrawnText {
     look: Look,
-    // Where its records start in the scene of `frame`, and how many they are.
-    from: u32,
+    // Where the node's records started in the scene of `frame`, how many of them stood before
+    // its glyphs' and how many those are.
+    node: u32,
+    before: u32,
     count: u32,
     frame: u64,
     space_id: u32,
     clip: geom.Clip,
     keep: geom.Rect,
     space_square: bool,
+    // How often some of its records were moved since they were painted. Each time rounds where
+    // they are once more.
+    moves: u32,
     lines: List[DrawnLine],
     glyphs: List[DrawnGlyph],
 }
 
+const MOST_MOVES: u32 = 64
+
 pub fn nothing(look: Look) -> DrawnText {
     DrawnText(
         look: look,
-        from: 0,
+        node: 0,
+        before: 0,
         count: 0,
         frame: 0,
         space_id: 0,
         clip: geom.clip_rect(geom.rect_zero()),
         keep: geom.rect_zero(),
         space_square: true,
+        moves: 0,
         lines: list.new(),
         glyphs: list.new(),
     )
 }
 
-pub fn drawn_glyph(g: ui_text.text.ShapedGlyph, at: u32) -> DrawnGlyph noalloc {
+// The colour of a glyph of a text with the spans `spans`, or none.
+pub fn color_of(
+    look: Look,
+    spans: List[vnode.RichSpan],
+    g: ui_text.text.ShapedGlyph,
+) -> geom.Color noalloc {
+    let i: u64 = int.widen(g.brush_index)
+    if i < list.len(spans) {
+        spans[i].color
+    } else {
+        look.color
+    }
+}
+
+pub fn drawn_glyph(g: ui_text.text.ShapedGlyph, color: geom.Color, at: u32) -> DrawnGlyph noalloc {
     DrawnGlyph(
         font_id: g.font_id,
         glyph_id: g.glyph_id,
@@ -67,37 +94,119 @@ pub fn drawn_glyph(g: ui_text.text.ShapedGlyph, at: u32) -> DrawnGlyph noalloc {
         dx: g.dx,
         dy: g.dy,
         size_px: g.size_px,
+        color: color,
         at: at,
     )
 }
 
-pub fn look_eq(a: Look, b: Look) -> bool noalloc {
-    float.eq(a.ox, b.ox)
-        && float.eq(a.oy, b.oy)
-        && float.eq(a.scale, b.scale)
-        && arena.color_eq(a.color, b.color)
-        && a.smoothing == b.smoothing
+pub fn stands(was: DrawnText, look: Look) -> bool noalloc {
+    float.eq(was.look.ox, look.ox) && float.eq(was.look.oy, look.oy)
 }
 
-fn same_line(was: DrawnLine, ln: ui_text.text.TextLine) -> bool noalloc {
-    was.made == ln.made && float.eq(was.baseline_y, ln.baseline_y)
+// Whether what was drawn is right for `look`, there or moved to where that is. A smooth face
+// stands on whole pixels, so it moves by whole ones.
+pub fn look_fits(was: DrawnText, look: Look) -> bool noalloc {
+    let a = was.look
+    let down = (look.oy - a.oy) * look.scale
+    float.eq(a.scale, look.scale)
+        && arena.color_eq(a.color, look.color)
+        && float.eq(a.opacity, look.opacity)
+        && a.smoothing == look.smoothing
+        && (
+            stands(was, look)
+                || (
+                    was.moves < MOST_MOVES
+                        && float.lt(float.abs(down - float.round(down)), 0.001f32)
+                )
+        )
 }
 
-// How many lines at the start and at the end of `lines[first..end]` are drawn as they were.
+// Whether the records of line `i`, which start at `from`, can be moved: all its glyphs have one
+// and still will.
+fn can_move(
+    was: DrawnText,
+    i: u64,
+    look: Look,
+    sc: scene.Scene,
+    words: List[u32],
+    from: u32,
+) -> bool noalloc {
+    let at = was.lines[i].at
+    !was.lines[i].cut
+        && scene.scene_shows_moved(
+            sc,
+            words,
+            from + at,
+            records_before(was, i + 1) - at,
+            look.ox - was.look.ox,
+            look.oy - was.look.oy,
+        )
+}
+
+// How many of the first `head` and the last `tail` lines can be moved to where `look` has them.
+pub fn movable(
+    was: DrawnText,
+    look: Look,
+    sc: scene.Scene,
+    words: List[u32],
+    from: u32,
+    head: u64,
+    tail: u64,
+) -> (u64, u64) noalloc {
+    let n = list.len(was.lines)
+    let mut top: u64 = 0
+    while top < head && can_move(was, top, look, sc, words, from) {
+        top += 1
+    }
+    let mut bottom: u64 = 0
+    while bottom < tail && can_move(was, n - bottom - 1, look, sc, words, from) {
+        bottom += 1
+    }
+    (top, bottom)
+}
+
+fn same_line(
+    was: DrawnText,
+    i: u64,
+    lay: ui_text.text.TextLayout,
+    ln: ui_text.text.TextLine,
+    spans: List[vnode.RichSpan],
+) -> bool noalloc {
+    let old = was.lines[i]
+    if old.made != ln.made || !float.eq(old.baseline_y, ln.baseline_y) {
+        return false
+    }
+    if list.len(spans) > 0 {
+        let from: u64 = int.widen(old.glyph)
+        let start: u64 = int.widen(ln.glyph_start)
+        let n: u64 = int.widen(ln.glyph_count)
+        for k in 0 .. n {
+            let color = color_of(was.look, spans, lay.glyphs[start + k])
+            if !arena.color_eq(was.glyphs[from + k].color, color) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+// How many lines at the start and at the end of the lines `first .. end` are drawn as they were.
 pub fn same_lines(
     was: DrawnText,
-    lines: List[ui_text.text.TextLine],
+    lay: ui_text.text.TextLayout,
+    spans: List[vnode.RichSpan],
     first: u64,
     end: u64,
 ) -> (u64, u64) noalloc {
     let n = list.len(was.lines)
     let both = std.order.min(n, end - first)
     let mut head: u64 = 0
-    while head < both && same_line(was.lines[head], lines[first + head]) {
+    while head < both && same_line(was, head, lay, lay.lines[first + head], spans) {
         head += 1
     }
     let mut tail: u64 = 0
-    while tail < both - head && same_line(was.lines[n - tail - 1], lines[end - tail - 1]) {
+    while tail < both - head
+        && same_line(was, n - tail - 1, lay, lay.lines[end - tail - 1], spans) {
         tail += 1
     }
     (head, tail)
@@ -110,6 +219,7 @@ pub fn same_start(
     i: u64,
     lay: ui_text.text.TextLayout,
     ln: ui_text.text.TextLine,
+    spans: List[vnode.RichSpan],
 ) -> u64 noalloc {
     if !float.eq(was.lines[i].baseline_y, ln.baseline_y) {
         return 0
@@ -127,6 +237,7 @@ pub fn same_start(
             || !float.eq(a.dx, g.dx)
             || !float.eq(a.dy, g.dy)
             || !float.eq(a.size_px, g.size_px)
+            || !arena.color_eq(a.color, color_of(was.look, spans, g))
             || g.font_id == ui_text.text.EMOJI_FONT_ID {
             break
         }

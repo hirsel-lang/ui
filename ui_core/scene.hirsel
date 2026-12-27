@@ -187,6 +187,8 @@ pub type Scene {
     opaque_count: u32,
     // Goes up with every record that depends on where its space is in the window.
     bound: u64,
+    // Goes up with every record that is left out because it is out of sight.
+    left_out: u64,
     // The records that are what the frame before had in the same place, as (first, end), in order.
     kept: List[(u32, u32)],
 }
@@ -208,6 +210,7 @@ pub fn scene_new(viewport: geom.Rect) -> Scene {
         current_clip_radii: 0,
         opaque_count: 0,
         bound: 0,
+        left_out: 0,
         kept: take kept,
     )
 }
@@ -383,6 +386,7 @@ pub fn scene_push_raw(
 ) {
     let kept = geom.rects_meet(r, sc.frame.clip.rect) && geom.rects_meet(r, sc.frame.space.keep)
     if !kept && kind != KIND_LAYER && kind != KIND_LAYER_END {
+        sc.left_out += 1
         return
     }
     let r_sign = if squircle {
@@ -1231,6 +1235,44 @@ pub fn scene_append_same(mut dst: Scene, src_words: List[u32], from: u32, count:
         return
     }
     copy_records(mut dst, src_words, from, to)
+}
+
+// Whether `count` records of the last frame, moved by (`dx`, `dy`), are all in sight here.
+pub fn scene_shows_moved(
+    sc: Scene,
+    words: List[u32],
+    from: u32,
+    count: u32,
+    dx: f32,
+    dy: f32,
+) -> bool noalloc {
+    let near = geom.rect_intersect(sc.frame.clip.rect, sc.frame.space.keep)
+    let any = !geom.rect_is_empty(near)
+    let mut at = word_of(from)
+    let end = word_of(from + count)
+    while at < end && shows_moved(words, at, dx, dy, near, any) {
+        at += INSTANCE_WORDS
+    }
+    at >= end
+}
+
+// Adds `count` glyphs or images of the last frame, moved by (`dx`, `dy`) in the space and under
+// the clip they stood in.
+pub fn scene_append_moved(
+    mut dst: Scene,
+    src_words: List[u32],
+    from: u32,
+    count: u32,
+    dx: f32,
+    dy: f32,
+) {
+    let mut at = dst.end
+    copy_records(mut dst, src_words, from, from + count)
+    while at < dst.end {
+        shift_word(mut dst.words, at, dx)
+        shift_word(mut dst.words, at + 1, dy)
+        at += INSTANCE_WORDS
+    }
 }
 
 fn word_of(record: u32) -> u64 noalloc {
