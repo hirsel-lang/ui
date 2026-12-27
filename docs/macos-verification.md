@@ -15,7 +15,7 @@ The [macOS CI job](../.github/workflows/ci.yml) runs on an [Apple Silicon macos-
 
 | Check | Coverage |
 | --- | --- |
-| [Archive verification](../tools/ci/verify-darwin.sh) | Verify `ui_host_darwin` against its manifest. Rebuild its 20 native archives with Zig 0.16.0 in a temporary workspace and require a byte match. |
+| [Archive verification](../tools/ci/verify-darwin.sh) | Verify all three Darwin packages against their manifests. Rebuild the 39 native archives with Zig 0.16.0 in a temporary workspace and require a byte match. |
 | [App bundle tests](../tools/pyra/test-macos.sh) | Inspect linked symbols in Preview, Atlas and Notes. The AppKit control wrappers must appear only in the opt-in test fixture. Atlas must link MapKit, PDFKit and Quick Look. Notes must link none of the specialized frameworks. |
 | [AppKit harness](../ui_host_darwin/native/test-desktop.sh) | Hidden windows, input, menus, accessibility, sheet and document lifetimes, scoped selections, native views and event routing. Run the linked archives and the C sources instrumented with AddressSanitizer and UndefinedBehaviorSanitizer. |
 | [Swift service fixtures](../ui_apple_darwin/tests/test-services.sh) | Request validation, permission configuration, cancellation, service replies and packaging. With Google enabled, build the manual test app and exercise its synthetic checks on a Metal Mac. |

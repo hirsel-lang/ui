@@ -14,9 +14,11 @@ export HIRSEL_NO_RESIDENT=1
 "$root/tools/pyra/install.sh" --with-apple-services=audio,hotkeys
 pyra="$PREFIX/bin/pyra"
 # What each generated app may reach on this Mac: the window, GPU and text archives, then also maps and viewer.
+# The playback app adds the audio and hotkeys services with their bundle library.
 starter=sha256:f79b9173482f2f7c042e2732f6d52a7a22ef914d804a7675530cac790f93ebc2
 plugged=sha256:327b9a11809953b9237ce12c310b4673b60c7eeb88b35e1ade68e2426f722960
 sandboxed=sha256:4e0e8063bd98e4c1ee971c5e4f0b351493a4e261ab9052b89a08b2502ee61da9
+playback=sha256:fefc9e57b528ed77cdc6723a01e1721d0196d82190aa9334df511cf8cd2c5c34
 mkdir -p "$stage/work space"
 cd "$stage/work space"
 
@@ -115,14 +117,14 @@ grep -q NSPrivacyAccessedAPICategoryUserDefaults everything/PrivacyInfo.xcprivac
 reject 'iCloud' "$pyra" doctor everything
 "$pyra" create playback --features audio,hotkeys
 "$pyra" doctor playback
-if [ "${HIRSEL_TEST_NO_METAL:-0}" != 1 ]; then "$pyra" run playback --smoke; fi
+if [ "${HIRSEL_TEST_NO_METAL:-0}" != 1 ]; then "$pyra" run playback --smoke --approve "$playback"; fi
 reject 'Developer ID' "$pyra" distribute playback
 reject 'keychain-profile' "$pyra" distribute playback --notarize
 reject 'keychain-profile' "$pyra" distribute playback --keychain-profile test
 reject 'not allowed' "$pyra" distribute playback --ad-hoc --notarize --keychain-profile test
 "$pyra" distribute playback --ad-hoc --dry-run
 test ! -e target/distribution
-"$pyra" distribute playback --ad-hoc
+"$pyra" distribute playback --ad-hoc --approve "$playback"
 (
     cd target/distribution
     shasum -c Playback-local.zip.sha256

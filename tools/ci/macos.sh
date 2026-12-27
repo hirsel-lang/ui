@@ -71,6 +71,7 @@ workspace_tests() {
 }
 macos_check "Workspace tests" workspace_tests
 macos_check "Native services" ui_host_darwin/native/test-services.sh
+macos_check "Browser authentication" ui_login_darwin/native/test-login.sh
 macos_check "Fonts and emoji" ui_host_darwin/native/test-text.sh
 macos_check "Pointer build" ui_host_darwin/native/test-pointer.sh --build-only
 macos_check "Trace build" ui_host_darwin/native/test-trace.sh --build-only
