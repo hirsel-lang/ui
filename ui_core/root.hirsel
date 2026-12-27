@@ -236,6 +236,8 @@ pub type RenderRoot[Msg] {
     fonts: ui_text.text.FontRegistry,
     images: image.ImageStore,
     drawn_images: u64,
+    // The `fonts_version` the text on screen was laid out with, 0 before there was any.
+    laid_out_fonts: u64,
     a11y: a11y.A11yTree,
     springs: List[SpringTrack],
     fling: Option[Fling],
@@ -401,6 +403,7 @@ pub fn root_new[Msg](width: f32, height: f32, scale_factor: f32) -> RenderRoot[M
         fonts: ui_text.text.registry_new(),
         images: image.store_new(),
         drawn_images: 0,
+        laid_out_fonts: 0,
         a11y: a11y.tree_new(),
         springs: take springs,
         fling: None,
@@ -541,7 +544,9 @@ pub fn set_reduce_motion[Msg](mut rr: RenderRoot[Msg], on: bool) {
 
 // Whether the picture is out of date. A host that is told no leaves the last frame up.
 pub fn wants_frame[Msg](rr: RenderRoot[Msg]) -> bool noalloc {
-    if rr.needs_redraw || rr.images.version != rr.drawn_images {
+    if rr.needs_redraw
+        || rr.images.version != rr.drawn_images
+        || fonts_version(rr.fonts) != rr.laid_out_fonts {
         return true
     }
     if rr.tree.root == arena.NONE_NODE {
@@ -661,7 +666,7 @@ fn follow_sessions[Msg](mut rr: RenderRoot[Msg], held: u32, generation: u32) -> 
         if m.from == rr.focused_node && m.generation == rr.focused_gen {
             rr.focused_node = m.to
             rr.focused_gen = rr.tree.links[int.widen(m.to)].generation
-            rr.tree.flags[int.widen(m.to)].focused = rr.window_focused
+            arena.set_focused(mut rr.tree, m.to, rr.window_focused)
         }
         if m.from == held && m.generation == generation && rr.captured_node == held {
             rr.captured_node = m.to
@@ -1752,9 +1757,31 @@ fn run_hit_test[Msg](mut rr: RenderRoot[Msg]) {
     }
 }
 
+// Goes up whenever text may look otherwise than before.
+fn fonts_version(reg: ui_text.text.FontRegistry) -> u64 noalloc {
+    ui_text.text.fonts_state(reg) + reg.smoothings
+}
+
+fn unsettled[Msg](rr: RenderRoot[Msg]) -> bool noalloc {
+    if rr.tree.root == arena.NONE_NODE {
+        return false
+    }
+    let at: u64 = int.widen(rr.tree.root)
+    std.bitset.get(rr.tree.needs_layout, at)
+        || std.bitset.get(rr.tree.dirty_layout, at)
+        || std.bitset.get(rr.tree.needs_compose, at)
+        || std.bitset.get(rr.tree.dirty_compose, at)
+        || fonts_version(rr.fonts) != rr.laid_out_fonts
+}
+
 pub fn run_rewrite_passes[Msg](mut rr: RenderRoot[Msg]) {
     if rr.tree.root == arena.NONE_NODE {
         return
+    }
+    let fonts = fonts_version(rr.fonts)
+    let had = replace(mut rr.laid_out_fonts, fonts)
+    if had != fonts && had != 0 {
+        arena.mark_refonted(mut rr.tree)
     }
     let root_id = rr.tree.root
     let root_idx: u64 = int.widen(root_id)
@@ -1823,14 +1850,12 @@ pub fn run_rewrite_passes[Msg](mut rr: RenderRoot[Msg]) {
         round += 1
     }
 
-    sync_dismiss_stack(mut rr)
-
     let still_dirty = std.bitset.get(rr.tree.needs_layout, root_idx)
         || std.bitset.get(rr.tree.needs_compose, root_idx)
     if still_dirty && rr.panic_on_saturation {
         fail("RenderRoot rewrite passes did not converge within REWRITE_PASSES_MAX")
     }
-
+    sync_dismiss_stack(mut rr)
 }
 
 // ============================================================================
@@ -1960,7 +1985,7 @@ pub fn set_focus[Msg](mut rr: RenderRoot[Msg], next_focus: u32) {
         if oidx < list.len(rr.tree.flags)
             && rr.tree.links[oidx].alive
             && rr.tree.links[oidx].generation == rr.focused_gen {
-            rr.tree.flags[oidx].focused = false
+            arena.set_focused(mut rr.tree, old, false)
             // The input method stays on when the app takes text itself.
             if rr.tree.links[oidx].kind == KindTextInput {
                 abandon_composition(mut rr, old)
@@ -1968,7 +1993,6 @@ pub fn set_focus[Msg](mut rr: RenderRoot[Msg], next_focus: u32) {
                     list.push(mut rr.signals, SigEndIme)
                 }
             }
-            arena.mark_dirty_paint_only(mut rr.tree, old)
         } else if let Some(_) = rr.last_ime_rect {
             // The focused input was removed during reconciliation. Its
             // former slot may now belong to a different editor.
@@ -1983,12 +2007,11 @@ pub fn set_focus[Msg](mut rr: RenderRoot[Msg], next_focus: u32) {
         let nidx: u64 = int.widen(next_focus)
         if nidx < list.len(rr.tree.flags) {
             rr.focused_gen = rr.tree.links[nidx].generation
-            rr.tree.flags[nidx].focused = rr.window_focused
+            arena.set_focused(mut rr.tree, next_focus, rr.window_focused)
             if rr.window_focused && rr.tree.links[nidx].kind == KindTextInput {
                 list.push(mut rr.signals, SigStartIme)
                 sync_text_input_ime(mut rr, next_focus)
             }
-            arena.mark_dirty_paint_only(mut rr.tree, next_focus)
         }
     }
 }
@@ -2583,7 +2606,7 @@ pub fn handle_window_focus[Msg](mut rr: RenderRoot[Msg], focused: bool) {
         || rr.tree.links[idx].generation != rr.focused_gen {
         return
     }
-    rr.tree.flags[idx].focused = focused
+    arena.set_focused(mut rr.tree, rr.focused_node, focused)
     if rr.tree.links[idx].kind == KindTextInput {
         if focused {
             sync_text_input_ime(mut rr, rr.focused_node)
@@ -2591,7 +2614,6 @@ pub fn handle_window_focus[Msg](mut rr: RenderRoot[Msg], focused: bool) {
             abandon_composition(mut rr, rr.focused_node)
         }
     }
-    arena.mark_dirty_paint_only(mut rr.tree, rr.focused_node)
     run_rewrite_passes(mut rr)
 }
 
@@ -5566,6 +5588,10 @@ fn replay_frame(mut sc: scene.Scene, frame: Transition) {
 }
 
 pub fn redraw[Msg](mut rr: RenderRoot[Msg]) {
+    // Focus moves without a new view, and fonts arrive without one.
+    if unsettled(rr) {
+        run_rewrite_passes(mut rr)
+    }
     let vp = geom.rect(0.0, 0.0, rr.viewport.w, rr.viewport.h)
     // The slab holds roughly one scene's worth of live fragments; well past that, or once
     // freed subtrees account for half the slab, compact it down to live fragments.

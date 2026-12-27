@@ -71,7 +71,14 @@ fn page(l: Look) -> ui_core.vnode.Element[Cmd] {
         part("input"),
         "typed",
         "Search",
-        [W(110.0), H(22.0), Pad(2.0), FontSize(12.0), Border(width: 1.0, color: shade(k[8]))],
+        [
+            W(110.0),
+            H(22.0),
+            Pad(2.0),
+            FontId(1),
+            FontSize(12.0),
+            Border(width: 1.0, color: shade(k[8])),
+        ],
         [Border(width: 2.0, color: shade(k[9]))],
         None,
     )
@@ -92,7 +99,7 @@ fn page(l: Look) -> ui_core.vnode.Element[Cmd] {
                 [H(20.0), Bg(shade(s + k[10])), StickyTop(px(k[11]) * 3.0)],
                 [Bg(shade(s + 2))],
                 Press(100 + s),
-                [ui_core.vnode.text_v("Section \(s)", [FontSize(11.0)])],
+                [ui_core.vnode.text_v("Section \(s)", [FontId(1), FontSize(11.0)])],
             ),
         )
         for i in 0u64 .. 2 + k[12] {
@@ -154,7 +161,7 @@ fn page(l: Look) -> ui_core.vnode.Element[Cmd] {
         part("badge"),
         place,
         [],
-        ui_core.vnode.text_v("New", [FontSize(9.0)]),
+        ui_core.vnode.text_v("New", [FontId(1), FontSize(9.0)]),
     )
     ui_core.vnode.row(
         [W(260.0), H(130.0), Pad(6.0), Gap(6.0)],
@@ -165,7 +172,7 @@ fn page(l: Look) -> ui_core.vnode.Element[Cmd] {
                     take control,
                     ui_core.vnode.rich_text(
                         [
-                            ui_core.vnode.span("a long line ", 0, 12.0, shade(k[15]), false),
+                            ui_core.vnode.span("a long line ", 1, 12.0, shade(k[15]), false),
                             ui_core.vnode.span("that is cut", 0, 12.0, shade(1), k[1] == 0),
                         ],
                         words,
@@ -206,13 +213,65 @@ fn asked_frame(mut rr: ui_core.root.RenderRoot[Cmd], when: String) {
     }
 }
 
+// Letters `wide` across, some of the alphabet.
+fn letters(wide: f32, of: String) -> Map[u32, ui_text.text.VectorGlyph] {
+    let mut out: Map[u32, ui_text.text.VectorGlyph] = map.new()
+    for c in string.as_bytes(of) {
+        let top = 0.3 + px(int.widen(c) % 5) * 0.1
+        let curves: List[
+            ui_text.outline.QuadCurve,
+        ] = [
+            ui_text.outline.QuadCurve(p0x: 0.1, p0y: 0.0, p1x: 0.3, p1y: top, p2x: wide, p2y: top),
+            ui_text.outline.QuadCurve(p0x: wide, p0y: top, p1x: wide, p1y: 0.1, p2x: 0.1, p2y: 0.0),
+        ]
+        map.insert(
+            mut out,
+            int.widen(c),
+            ui_text.text.VectorGlyph(advance: wide, curves: take curves),
+        )
+    }
+    out
+}
+
+const FONT_STEPS: u64 = 3
+
+// What an app does with its fonts while a view is up: the face a text asks for arrives, then
+// one for the letters it lacks, then the smoothing the system asks for.
+fn font_step(mut reg: ui_text.text.FontRegistry, n: u64) {
+    match n {
+        0 => {
+            let _ = ui_text.text.register_vectors(
+                mut reg,
+                1.1,
+                -0.4,
+                0.0,
+                letters(0.8, "aegilnotNSe "),
+                map.new(),
+            )
+        },
+        1 => {
+            let id = ui_text.text.register_vectors(
+                mut reg,
+                0.8,
+                -0.2,
+                0.0,
+                letters(0.4, "cdpwy"),
+                map.new(),
+            )
+            ui_text.text.register_fallback(mut reg, id)
+        },
+        _ => ui_text.text.set_smoothing(mut reg, 1, true),
+    }
+}
+
 fn changed_views_match(from: u64, steps: u64) {
     let mut seed = from
+    let mut fonts = 0u64
     let mut look = Look(knobs: [0u64; 24])
     let mut kept = root()
     ui_core.root.set_view(mut kept, page(look))
     for step in 0 .. steps {
-        let what = next(mut seed, 11)
+        let what = next(mut seed, 12)
         match what {
             0 => {
                 ui_core.root.handle_pointer_event(
@@ -259,6 +318,12 @@ fn changed_views_match(from: u64, steps: u64) {
                     PointerUp(x: x, y: y, button: held, mods: 0),
                 )
             },
+            6 => {
+                if fonts < FONT_STEPS {
+                    font_step(mut kept.fonts, fonts)
+                    fonts += 1
+                }
+            },
             _ => {
                 look.knobs[next(mut seed, KNOBS)] = next(mut seed, 3)
                 ui_core.root.set_view(mut kept, page(look))
@@ -269,6 +334,9 @@ fn changed_views_match(from: u64, steps: u64) {
             ui_core.root.redraw(mut kept)
         }
         let mut anew = root()
+        for n in 0 .. fonts {
+            font_step(mut anew.fonts, n)
+        }
         ui_core.root.set_view(mut anew, page(look))
         fresh.follow(kept, mut anew)
         if let Some(d) = fresh.drift(mut kept, mut anew, 7.0, same_cmd) {
@@ -772,6 +840,55 @@ fn words_reach_into_sight_from_a_box_that_is_out_of_it() -> Result[(), ()] {
         let tall = label_at(above, ui_core.geom.size(70.0, 25.0), pad, true)
         assert(tall != blank)
         assert(tall == label_at(above, ui_core.geom.size(70.0, 120.0), pad, true))
+    }
+    Ok(())
+}
+
+// A large view with a field in it at `y`, out of sight, that shows where the focus is by a glow
+// that reaches into sight.
+fn far_field(y: f32) -> ui_core.vnode.Element[Cmd] {
+    let mut held: List[
+        ui_core.vnode.Element[Cmd],
+    ] = [
+        ui_core.vnode.text_input(
+            part("far"),
+            "",
+            "",
+            [W(40.0), H(12.0), Shrink(0.0), FontSize(8.0), Offset(x: 20.0, y: y)],
+            [Shadow(blur: 4.0, dy: 60.0 - y, color: shade(1))],
+            None,
+        ),
+    ]
+    for _ in 0u64 .. 300 {
+        list.push(mut held, ui_core.vnode.box_v([], []))
+    }
+    ui_core.vnode.col([W(260.0), H(130.0)], take held)
+}
+
+// The focus comes to a node, leaves it and comes back with the window.
+@test
+fn a_focus_look_reaches_into_sight_from_a_field_that_is_out_of_it() -> Result[(), ()] {
+    let y = 300.0f32
+    let mut kept = root()
+    ui_core.root.set_view(mut kept, far_field(y))
+    ui_core.root.redraw(mut kept)
+    let field = ui_core.root.node_of_key(kept, part("far"))
+    for step in 0u64 .. 4 {
+        match step {
+            0 => ui_core.root.set_focus(mut kept, field),
+            1 => ui_core.root.handle_window_focus(mut kept, false),
+            2 => ui_core.root.handle_window_focus(mut kept, true),
+            _ => ui_core.root.set_focus(mut kept, ui_core.arena.NONE_NODE),
+        }
+        asked_frame(mut kept, "step \(step)")
+        ui_core.root.redraw(mut kept)
+        let mut anew = root()
+        ui_core.root.set_view(mut anew, far_field(y))
+        fresh.follow(kept, mut anew)
+        if let Some(d) = fresh.drift(mut kept, mut anew, 5.0, same_cmd) {
+            let how = fresh.describe(d)
+            fail("step \(step): \(how)")
+        }
     }
     Ok(())
 }
