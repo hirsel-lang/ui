@@ -20,25 +20,39 @@ mkdir -p target
 stage="$(mktemp -d "$root/target/macos-ci.XXXXXX")"
 trap 'rm -rf "$stage"' EXIT
 
-# Preserve the exit code and identify the failed check in the Actions summary.
-# Only publish a source location or exception class, never arbitrary log text.
+# Run one check and record how it ended. A failure does not stop the checks after it.
+# --needs NAME, repeatable, names an earlier check whose output this one uses.
+# In Actions the failure is also an annotation. Only publish a source location or
+# exception class there, never arbitrary log text.
+passed=$'\n'
+failed=()
+not_run=()
 macos_check() {
-    local name="$1" code=0 site
+    local name code=0 site needs=() need
+    while [ "$1" = --needs ]; do needs+=("$2"); shift 2; done
+    name="$1"
     shift
-    if [ "${GITHUB_ACTIONS:-}" != true ]; then "$@"; return; fi
-    echo "::group::$name"
+    for need in ${needs[@]+"${needs[@]}"}; do
+        case "$passed" in *$'\n'"$need"$'\n'*) continue ;; esac
+        not_run+=("$name (needs $need)")
+        echo "== $name: not run, needs $need"
+        return 0
+    done
+    if [ "${GITHUB_ACTIONS:-}" = true ]; then echo "::group::$name"; else echo "== $name"; fi
     "$@" 2>&1 | tee "$stage/check.log" || code=$?
-    echo "::endgroup::"
-    if [ "$code" -ne 0 ]; then
-        site="$(sed -En \
-            -e 's/.*Assertion failed: .*, function ([[:alnum:]_]+), file ([[:alnum:]_.-]+), line ([0-9]+).*/\1 (\2:\3)/p' \
-            -e 's#^(.*/)?([[:alnum:]_.-]+\.swift:[0-9]+:[0-9]+): error:.*#\2#p' \
-            -e 's/^.*[/ ]([[:alnum:]_.-]+\.swift:[0-9]+): (Fatal error|Assertion failed|Precondition failed).*/\1/p' \
-            -e "s/.*uncaught exception '([[:alnum:]_]+)'.*/\\1/p" \
-            "$stage/check.log" | tail -1)"
-        echo "::error title=$name::Exit $code${site:+ at $site}"
-        return "$code"
+    if [ "${GITHUB_ACTIONS:-}" = true ]; then echo "::endgroup::"; fi
+    if [ "$code" -eq 0 ]; then
+        passed+="$name"$'\n'
+        return 0
     fi
+    site="$(sed -En \
+        -e 's/.*Assertion failed: .*, function ([[:alnum:]_]+), file ([[:alnum:]_.-]+), line ([0-9]+).*/\1 (\2:\3)/p' \
+        -e 's#^(.*/)?([[:alnum:]_.-]+\.swift:[0-9]+:[0-9]+): error:.*#\2#p' \
+        -e 's/^.*[/ ]([[:alnum:]_.-]+\.swift:[0-9]+): (Fatal error|Assertion failed|Precondition failed).*/\1/p' \
+        -e "s/.*uncaught exception '([[:alnum:]_]+)'.*/\\1/p" \
+        "$stage/check.log" | tail -1)"
+    failed+=("$name (exit $code${site:+ at $site})")
+    if [ "${GITHUB_ACTIONS:-}" = true ]; then echo "::error title=$name::Exit $code${site:+ at $site}"; fi
 }
 
 "$HIRSEL" --version
@@ -60,16 +74,14 @@ fi
 macos_check "Locked dependencies" "$HIRSEL" fetch . --locked
 macos_check "Darwin archives" tools/ci/verify-darwin.sh
 # A package without an archive for this system stops a --workspace run before its first test.
-workspace_tests() {
-    local member
-    for member in $(grep -oE '"[a-z_]+(/[a-z_]+)*"' hirsel.hdata | tr -d '"'); do
-        if grep -q ui_host_linux "$member/hirsel.hdata"; then continue; fi
-        if [ -z "$(find "$member" -mindepth 1 -type d -name checks -prune -o -name '*.hirsel' -exec grep -q '^@test' {} ';' -print)" ]; then continue; fi
+members="$(grep -oE '"[a-z_]+(/[a-z_]+)*"' hirsel.hdata | tr -d '"')"
+for member in $members; do
+    if grep -q ui_host_linux "$member/hirsel.hdata"; then continue; fi
+    if [ -z "$(find "$member" -mindepth 1 -type d -name checks -prune -o -name '*.hirsel' -exec grep -q '^@test' {} ';' -print)" ]; then continue; fi
+    macos_check --needs "Locked dependencies" "Tests in $member" \
         "$HIRSEL" test "$member" --all --frozen -j 2 --grant Fs --grant Tasks --grant Clock --grant Random \
-            --grant 'Net=Listen 127.0.0.1/32 0-65535;Connect 127.0.0.1/32 1-65535' || return
-    done
-}
-macos_check "Workspace tests" workspace_tests
+        --grant 'Net=Listen 127.0.0.1/32 0-65535;Connect 127.0.0.1/32 1-65535'
+done
 macos_check "Native services" ui_host_darwin/native/test-services.sh
 macos_check "Browser authentication" ui_login_darwin/native/test-login.sh
 macos_check "Fonts and emoji" ui_host_darwin/native/test-text.sh
@@ -88,7 +100,6 @@ screenshots="$(cd "$screenshots" && pwd -P)"
 macos_check "Build visual fixtures" "$HIRSEL" build --release examples/gpu_diff_darwin -o "$stage/render" \
     --approve sha256:7177605bd51d3496fe9c096e0a8ebb989852811ae506adfd4ee358829a33e483
 macos_check "Build image comparator" xcrun swiftc -O -swift-version 6 -warnings-as-errors tools/ci/compare-notes.swift -o "$stage/compare-notes"
-cd "$stage"
 save_results() {
     if [ "$stage/out" != "$screenshots" ]; then
         cp -R "$stage/out/." "$screenshots/"
@@ -96,18 +107,29 @@ save_results() {
     rm -rf "$stage"
 }
 trap save_results EXIT
+in_stage() { (cd "$stage" && "$@"); }
 if [ "$HIRSEL_TEST_NO_METAL" = 0 ]; then
-    macos_check "Metal renderer" ./render
-    macos_check "Notes Metal comparison" ./render --notes
-    cat out/*_status.txt
+    notes="Notes Metal comparison"
+    macos_check --needs "Build visual fixtures" "Metal renderer" in_stage ./render
+    macos_check --needs "Build visual fixtures" "$notes" in_stage ./render --notes
+    find "$stage/out" -name '*_status.txt' -exec cat {} +
 else
-    macos_check "Notes CPU renderer" ./render --notes-cpu
+    notes="Notes CPU renderer"
+    macos_check --needs "Build visual fixtures" "$notes" in_stage ./render --notes-cpu
 fi
-macos_check "Notes reference images" ./compare-notes "$root/tools/ci/goldens" out
-cd "$root"
+macos_check --needs "Build image comparator" --needs "$notes" "Notes reference images" \
+    in_stage ./compare-notes "$root/tools/ci/goldens" out
 macos_check "Pyra projects" tools/pyra/test-project.sh
 macos_check "Swift services" ui_apple_darwin/tests/test-services.sh
 flags=(--with-device-services --with-photo-library)
 if "$google"; then flags+=(--with-google-sign-in); fi
 macos_check "Optional Apple services" ui_apple_darwin/tests/test-services.sh "${flags[@]}"
-echo "macOS checks passed."
+
+if [ "${#failed[@]}" -eq 0 ] && [ "${#not_run[@]}" -eq 0 ]; then
+    echo "macOS checks passed."
+    exit 0
+fi
+echo "macOS checks failed:"
+for name in ${failed[@]+"${failed[@]}"}; do echo "  failed   $name"; done
+for name in ${not_run[@]+"${not_run[@]}"}; do echo "  not run  $name"; done
+exit 1
