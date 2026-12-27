@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readTrace, summary, perfetto } from './timing.mjs';
-import { partition, key, commit, type } from '../../ui_test/replay.mjs';
+import { partition, key, commit, type, move, down, up, click, wheel } from '../../ui_test/replay.mjs';
 import { record } from './record.mjs';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -68,6 +68,23 @@ test('split a gesture stream at every poll boundary without splitting a key pair
     shapes.add(polls.map(p => p.length).join(','));
   }
   assert.equal(shapes.size,8);
+});
+
+test('replay event helpers emit named WebEvent field objects', () => {
+  assert.deepEqual(key(65, 2, 0), [
+    { tag: 'EvKeyDown', value: { codepoint: 0, key_code: 65, mods: 2 } },
+    { tag: 'EvKeyUp', value: { key_code: 65, mods: 2 } },
+  ]);
+  assert.deepEqual(commit('é'), [{ tag: 'EvImeCommit', value: { text: 'é' } }]);
+  assert.deepEqual(move(12, 34), [{ tag: 'EvPointerMove', value: { x: 12, y: 34 } }]);
+  assert.deepEqual(down(12, 34), [{ tag: 'EvPointerDown', value: { x: 12, y: 34, button: 0, mods: 0, clicks: 1 } }]);
+  assert.deepEqual(up(12, 34), [{ tag: 'EvPointerUp', value: { x: 12, y: 34, button: 0, mods: 0 } }]);
+  assert.deepEqual(click(12, 34), [...move(12, 34), ...down(12, 34), ...up(12, 34)]);
+  assert.deepEqual(wheel(12, 34, -20, 5), [{ tag: 'EvWheel', value: { x: 12, y: 34, dx: 5, dy: -20, mods: 0 } }]);
+  for (const ev of [...key(65, 0, 65), ...commit('x'), ...click(1, 2), ...wheel(1, 2, 3)]) {
+    assert.equal(Object.hasOwn(ev, 'values'), false);
+    assert.equal(typeof ev.value, 'object');
+  }
 });
 
 test('failed assertions still produce an inspectable run and release the machine', async () => {

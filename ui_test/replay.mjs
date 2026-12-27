@@ -12,16 +12,16 @@ export function returned(out) {
 }
 
 export const key = (code, mods = 0, cp = 0) => [
-  { tag: 'EvKeyDown', values: [cp, code, mods] },
-  { tag: 'EvKeyUp', values: [code, mods] }
+  { tag: 'EvKeyDown', value: { codepoint: cp, key_code: code, mods } },
+  { tag: 'EvKeyUp', value: { key_code: code, mods } }
 ];
-export const commit = value => [{ tag: 'EvImeCommit', value }];
+export const commit = text => [{ tag: 'EvImeCommit', value: { text } }];
 export const type = text => Array.from(text).flatMap(c => key(c.toUpperCase().codePointAt(0), 0, c.codePointAt(0)));
-export const move = (x, y) => [{ tag: 'EvPointerMove', values: [x, y] }];
-export const down = (x, y) => [{ tag: 'EvPointerDown', values: [x, y, 0, 0, 1] }];
-export const up = (x, y) => [{ tag: 'EvPointerUp', values: [x, y, 0, 0] }];
+export const move = (x, y) => [{ tag: 'EvPointerMove', value: { x, y } }];
+export const down = (x, y) => [{ tag: 'EvPointerDown', value: { x, y, button: 0, mods: 0, clicks: 1 } }];
+export const up = (x, y) => [{ tag: 'EvPointerUp', value: { x, y, button: 0, mods: 0 } }];
 export const click = (x, y) => [...move(x, y), ...down(x, y), ...up(x, y)];
-export const wheel = (x, y, dy, dx = 0) => [{ tag: 'EvWheel', values: [x, y, dx, dy, 0] }];
+export const wheel = (x, y, dy, dx = 0) => [{ tag: 'EvWheel', value: { x, y, dx, dy, mods: 0 } }];
 
 // Bit i starts a new poll after gesture i. A key press is a down/up pair.
 export function partition(gestures, mask) {

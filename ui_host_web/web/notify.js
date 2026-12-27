@@ -57,7 +57,7 @@ export function createNotifier({ api, pushEvent, focus }) {
     live.set(n.id, shown);
     shown.onclick = () => {
       if (live.get(n.id) !== shown) return;
-      pushEvent({ tag: 'EvNotifyClick', values: [n.id, '', n.info] });
+      pushEvent({ tag: 'EvNotifyClick', value: { id: n.id, action: '', info: n.info } });
       focus();
     };
     shown.onclose = () => {
@@ -84,7 +84,7 @@ export function createNotifier({ api, pushEvent, focus }) {
   }
 
   function answer(question) {
-    const report = () => pushEvent({ tag: 'EvNotifyPermission', value: permissionCode(api) });
+    const report = () => pushEvent({ tag: 'EvNotifyPermission', value: { code: permissionCode(api) } });
     if (question === QUESTION_ASK && api && api.permission === 'default') {
       ask().then(report);
     } else {

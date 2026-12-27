@@ -1,9 +1,91 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { getEventListeners } from 'node:events';
+import { readFileSync } from 'node:fs';
 import { mountHirselApp } from './host.js';
 import { A11Y_WORDS, FLAG, ROLE } from './a11y_dom.js';
 import { createPresenter } from './presenter.js';
+
+function parseWebEventSchema() {
+  const src = readFileSync(new URL('../protocol.hirsel', import.meta.url), 'utf8');
+  const match = src.match(/pub type WebEvent:\s*codec\s*=([\s\S]*?)\n\npub type /);
+  assert.ok(match, 'WebEvent definition must exist in ui_host_web/protocol.hirsel');
+  const cleaned = match[1].replace(/\/\/[^\n]*/g, '');
+  const schema = new Map();
+  for (const raw of cleaned.split('|')) {
+    const item = raw.trim();
+    if (!item) continue;
+    const named = item.match(/^([A-Za-z0-9_]+)\s*\(([\s\S]*)\)$/);
+    if (named) {
+      const fields = named[2].split(',').map((f) => f.trim()).filter(Boolean).map((f) => {
+        const pair = f.match(/^([a-z0-9_]+)\s*:\s*(.+)$/);
+        assert.ok(pair, `unrecognized WebEvent field: ${f}`);
+        return [pair[1], pair[2].trim()];
+      });
+      schema.set(named[1], fields);
+    } else {
+      assert.match(item, /^[A-Za-z0-9_]+$/, `unrecognized WebEvent variant: ${item}`);
+      schema.set(item, []);
+    }
+  }
+  assert.ok(schema.size > 0, 'WebEvent schema must not be empty');
+  return schema;
+}
+
+const WEB_EVENT_SCHEMA = parseWebEventSchema();
+
+function assertFieldType(val, type, ctx) {
+  switch (type) {
+    case 'f32':
+      assert.equal(typeof val, 'number', `${ctx}: expected f32 number`);
+      assert.ok(Number.isFinite(val), `${ctx}: expected finite f32`);
+      return;
+    case 'u32':
+      assert.ok(Number.isInteger(val) && val >= 0 && val <= 0xffffffff, `${ctx}: expected u32 integer, got ${val}`);
+      return;
+    case 'bool':
+      assert.equal(typeof val, 'boolean', `${ctx}: expected bool`);
+      return;
+    case 'String':
+      assert.equal(typeof val, 'string', `${ctx}: expected String`);
+      return;
+    case 'List[WebPair]':
+      assert.ok(Array.isArray(val), `${ctx}: expected List[WebPair]`);
+      for (const pair of val) {
+        assert.ok(pair && typeof pair === 'object' && !Array.isArray(pair), `${ctx}: expected WebPair object`);
+        assert.deepEqual(Object.keys(pair).sort(), ['key', 'value'], `${ctx}: WebPair keys`);
+        assert.equal(typeof pair.key, 'string', `${ctx}: WebPair.key`);
+        assert.equal(typeof pair.value, 'string', `${ctx}: WebPair.value`);
+      }
+      return;
+    default:
+      assert.fail(`${ctx}: unsupported WebEvent field type ${type}`);
+  }
+}
+
+function assertWebEventShape(ev) {
+  assert.ok(ev && typeof ev === 'object' && !Array.isArray(ev), 'WebEvent must be an object');
+  assert.ok(WEB_EVENT_SCHEMA.has(ev.tag), `unknown WebEvent tag: ${ev.tag}`);
+  assert.equal(Object.hasOwn(ev, 'values'), false, `${ev.tag}: positional values array is forbidden`);
+  const fields = WEB_EVENT_SCHEMA.get(ev.tag);
+  if (fields.length === 0) {
+    assert.equal(Object.hasOwn(ev, 'value'), false, `${ev.tag}: unit variant must not carry value`);
+    assert.deepEqual(Object.keys(ev), ['tag'], `${ev.tag}: unit variant keys`);
+    return;
+  }
+  assert.equal(Object.hasOwn(ev, 'value'), true, `${ev.tag}: named variant must carry value object`);
+  assert.deepEqual(Object.keys(ev).sort(), ['tag', 'value'], `${ev.tag}: named variant outer keys`);
+  assert.ok(ev.value && typeof ev.value === 'object' && !Array.isArray(ev.value), `${ev.tag}: value must be an object`);
+  assert.deepEqual(
+    Object.keys(ev.value).sort(),
+    fields.map(([name]) => name).sort(),
+    `${ev.tag}: named field keys must match protocol.hirsel`,
+  );
+  for (const [name, type] of fields) {
+    assert.equal(Object.hasOwn(ev.value, name), true, `${ev.tag}.${name}: missing own property`);
+    assertFieldType(ev.value[name], type, `${ev.tag}.${name}`);
+  }
+}
 
 const returned = value => ({ tag: 'Returned', value });
 const section = Buffer.from('\x11hirsel.compute.v2{"descriptor":{"wireBytes":5000}}');
@@ -28,8 +110,9 @@ class Element extends EventTarget {
 class Canvas extends Element {
   width = 640;
   height = 480;
+  rect = { left: 10, top: 20, width: 640, height: 480 };
   capture = null;
-  getBoundingClientRect() { return { left: 10, top: 20, width: 640, height: 480 }; }
+  getBoundingClientRect() { return this.rect; }
   getContext() { return new Proxy({}, { get: () => () => true }); }
   setPointerCapture(id) { this.capture = id; }
   hasPointerCapture(id) { return this.capture === id; }
@@ -58,7 +141,9 @@ function page() {
   const imeInput = new Element();
   const a11yRoot = new Element();
   const win = Object.assign(new Element(), {
-    location: { search: '?renderer=webgl2' }, matchMedia: () => media,
+    location: { search: '?renderer=webgl2' },
+    matchMedia: () => media,
+    focus() {},
   });
   Object.assign(globalThis, {
     window: win, document: { createElement: () => new Element() },
@@ -81,7 +166,13 @@ function page() {
     const canvas = new Canvas();
     const batches = [];
     const output = frame();
-    const web = { step(batch) { batches.push(batch); return returned(output); } };
+    const web = {
+      step(batch) {
+        for (const ev of batch) assertWebEventShape(ev);
+        batches.push(batch);
+        return returned(output);
+      },
+    };
     const machine = {
       step: { web }, held: 0, closes: 0,
       close() {
@@ -143,9 +234,12 @@ test('dispose, replace the canvas and reuse the window, IME and accessibility ro
   flush();
   assert.equal(first.batches.length, 1);
   assert.deepEqual(live.batches[1], [
-    { tag: 'EvKeyDown', values: [66, 66, 0] }, { tag: 'EvKeyUp', values: [66, 0] },
-    { tag: 'EvPaste', value: 'pasted' }, { tag: 'EvImeCommit', value: '字' },
-    { tag: 'EvAccessible', values: [7, 1, 2, 3, 0] }, { tag: 'EvReduceMotion', value: true },
+    { tag: 'EvKeyDown', value: { codepoint: 66, key_code: 66, mods: 0 } },
+    { tag: 'EvKeyUp', value: { key_code: 66, mods: 0 } },
+    { tag: 'EvPaste', value: { text: 'pasted' } },
+    { tag: 'EvImeCommit', value: { text: '字' } },
+    { tag: 'EvAccessible', value: { node: 7, incarnation: 1, revision_low: 2, revision_high: 3, action: 0 } },
+    { tag: 'EvReduceMotion', value: { on: true } },
   ]);
   live.schedule();
   win.emit('beforeunload');
@@ -172,10 +266,10 @@ test('the first terminal event wins for each captured gesture, including reused 
       canvas.emit('lostpointercapture', touch);
       flush();
       const expected = [
-        { tag: 'EvPointerDown', values: [10, 20, 0, 0, 1] },
-        { tag: 'EvPointerMove', values: [16, 20] },
+        { tag: 'EvPointerDown', value: { x: 10, y: 20, button: 0, mods: 0, clicks: 1 } },
+        { tag: 'EvPointerMove', value: { x: 16, y: 20 } },
       ];
-      if (first === 'pointerup') expected.push({ tag: 'EvPointerUp', values: [10, 20, 0, 0] });
+      if (first === 'pointerup') expected.push({ tag: 'EvPointerUp', value: { x: 10, y: 20, button: 0, mods: 0 } });
       if (first !== 'pointerup' || second === 'pointerleave') expected.push({ tag: 'EvPointerLeave' });
       assert.deepEqual(batches.at(-1), expected, [first, second].join(' then '));
       assert.equal(canvas.capture, null);
@@ -257,4 +351,138 @@ test('GPU recovery stops if the mount closes during its retry delay', async () =
   resume();
   await timer;
   assert.equal(opens, 1);
+});
+
+test('every WebEvent variant declared in protocol.hirsel is emitted with exact named fields', async () => {
+  const { win, imeInput, a11yRoot, media, flush, mount } = page();
+  const shown = [];
+  win.Notification = class {
+    static permission = 'granted';
+    static requestPermission() { return Promise.resolve('granted'); }
+    constructor(title, options) { this.title = title; this.options = options; shown.push(this); }
+    close() { this.closed = true; }
+  };
+  const app = await mount();
+  const info = [{ key: 'session', value: 'ses_42' }];
+  app.output.notify_posts = [{ id: 'note-1', title: 'Ready', body: 'Done', sound: true, info }];
+  app.output.notify_permission = 1;
+  flush();
+
+  assert.deepEqual(app.batches[0], [
+    { tag: 'EvWireLimit', value: { bytes: 5000 } },
+    { tag: 'EvReduceMotion', value: { on: false } },
+  ]);
+  assert.equal(shown.length, 1);
+
+  // Resize
+  app.canvas.rect = { left: 10, top: 20, width: 900, height: 600 };
+  win.devicePixelRatio = 2;
+  app.canvas.observer.resize();
+
+  // Pointer move, down, up, leave, wheel
+  app.canvas.emit('pointermove', { pointerId: 1, clientX: 35, clientY: 50 });
+  app.canvas.emit('pointerdown', { pointerId: 1, button: 2, shiftKey: true, ctrlKey: true, detail: 2, clientX: 35, clientY: 50 });
+  app.canvas.emit('pointerup', { pointerId: 1, button: 2, shiftKey: true, clientX: 40, clientY: 55 });
+  app.canvas.emit('pointerleave', { pointerId: 1 });
+  app.canvas.emit('wheel', { clientX: 50, clientY: 60, deltaX: 2, deltaY: -3, deltaMode: 1, altKey: true });
+
+  // Keyboard down/up (printable + command shortcut + navigation)
+  win.emit('keydown', { key: 'a', shiftKey: false });
+  win.emit('keyup', { key: 'a', shiftKey: false });
+  win.emit('keydown', { key: 'f', ctrlKey: true });
+  win.emit('keyup', { key: 'f', ctrlKey: true });
+
+  // Accessibility activation
+  a11yRoot.children[0].emit('click');
+
+  // Clipboard paste
+  win.emit('paste', { clipboardData: { getData: () => 'hello world' } });
+
+  // IME preedit + commit (compositionend and direct insertText)
+  imeInput.emit('compositionstart');
+  imeInput.emit('compositionupdate', { data: '漢字' });
+  imeInput.emit('compositionend', { data: '漢字' });
+  imeInput.emit('input', { inputType: 'insertText', data: '🎉' });
+
+  // Notification click (permission was already queued on first flush)
+  shown[0].onclick();
+
+  // Reduced motion change
+  media.matches = true;
+  media.emit('change');
+
+  flush();
+
+  assert.deepEqual(app.batches[1], [
+    { tag: 'EvNotifyPermission', value: { code: 0 } },
+    { tag: 'EvResize', value: { width: 900, height: 600, scale: 2 } },
+    { tag: 'EvPointerMove', value: { x: 25, y: 30 } },
+    { tag: 'EvPointerDown', value: { x: 25, y: 30, button: 1, mods: 3, clicks: 2 } },
+    { tag: 'EvPointerUp', value: { x: 30, y: 35, button: 1, mods: 1 } },
+    { tag: 'EvPointerLeave' },
+    { tag: 'EvWheel', value: { x: 40, y: 40, dx: -48, dy: 72, mods: 4 } },
+    { tag: 'EvKeyDown', value: { codepoint: 97, key_code: 65, mods: 0 } },
+    { tag: 'EvKeyUp', value: { key_code: 65, mods: 0 } },
+    { tag: 'EvKeyDown', value: { codepoint: 0, key_code: 70, mods: 2 } },
+    { tag: 'EvKeyUp', value: { key_code: 70, mods: 2 } },
+    { tag: 'EvAccessible', value: { node: 7, incarnation: 1, revision_low: 2, revision_high: 3, action: 0 } },
+    { tag: 'EvPaste', value: { text: 'hello world' } },
+    { tag: 'EvImePreedit', value: { text: '漢字', cursor_start: 6, cursor_end: 6 } },
+    { tag: 'EvImeCommit', value: { text: '漢字' } },
+    { tag: 'EvImeCommit', value: { text: '🎉' } },
+    { tag: 'EvNotifyClick', value: { id: 'note-1', action: '', info } },
+    { tag: 'EvReduceMotion', value: { on: true } },
+  ]);
+
+  const seenTags = new Set(app.batches.flat().map((ev) => ev.tag));
+  assert.deepEqual(
+    [...seenTags].sort(),
+    [...WEB_EVENT_SCHEMA.keys()].sort(),
+    'every WebEvent variant in protocol.hirsel must be covered by browser producers',
+  );
+  app.dispose();
+});
+
+test('queue coalescing preserves named fields for pointer move, wheel, and resize', async () => {
+  const { win, flush, mount } = page();
+  const app = await mount();
+  flush();
+
+  // Consecutive pointer moves coalesce to latest (x, y); intervening key splits them.
+  app.canvas.emit('pointermove', { pointerId: 1, clientX: 20, clientY: 30 });
+  app.canvas.emit('pointermove', { pointerId: 1, clientX: 55, clientY: 95 });
+  win.emit('keydown', { key: 'x' });
+  app.canvas.emit('pointermove', { pointerId: 1, clientX: 70, clientY: 110 });
+
+  // Consecutive wheels with identical mods accumulate dx/dy and take latest (x, y).
+  // A wheel with different mods starts a separate event, which coalesces with matching follow-ups.
+  app.canvas.emit('wheel', { clientX: 30, clientY: 40, deltaX: 5, deltaY: 10, deltaMode: 0 });
+  app.canvas.emit('wheel', { clientX: 35, clientY: 45, deltaX: -2, deltaY: 15, deltaMode: 0 });
+  app.canvas.emit('wheel', { clientX: 40, clientY: 50, deltaX: 0, deltaY: 4, deltaMode: 0, ctrlKey: true });
+  app.canvas.emit('wheel', { clientX: 42, clientY: 52, deltaX: 1, deltaY: 6, deltaMode: 0, ctrlKey: true });
+
+  // Consecutive resizes coalesce to latest (width, height, scale); intervening key splits them.
+  app.canvas.rect = { left: 10, top: 20, width: 700, height: 500 };
+  win.devicePixelRatio = 1.5;
+  app.canvas.observer.resize();
+  app.canvas.rect = { left: 10, top: 20, width: 1024, height: 768 };
+  win.devicePixelRatio = 2;
+  app.canvas.observer.resize();
+  win.emit('keyup', { key: 'x' });
+  app.canvas.rect = { left: 10, top: 20, width: 1280, height: 720 };
+  win.devicePixelRatio = 2.5;
+  app.canvas.observer.resize();
+
+  flush();
+  assert.deepEqual(app.batches[1], [
+    { tag: 'EvPointerMove', value: { x: 45, y: 75 } },
+    { tag: 'EvKeyDown', value: { codepoint: 120, key_code: 88, mods: 0 } },
+    { tag: 'EvPointerMove', value: { x: 60, y: 90 } },
+    { tag: 'EvWheel', value: { x: 25, y: 25, dx: -3, dy: -25, mods: 0 } },
+    { tag: 'EvWheel', value: { x: 32, y: 32, dx: -1, dy: -10, mods: 2 } },
+    { tag: 'EvResize', value: { width: 1024, height: 768, scale: 2 } },
+    { tag: 'EvKeyUp', value: { key_code: 88, mods: 0 } },
+    { tag: 'EvResize', value: { width: 1280, height: 720, scale: 2.5 } },
+  ]);
+  app.dispose();
 });

@@ -53,7 +53,7 @@ test('a granted page shows a post, reports its click and closes it on remove', (
   assert.equal(api.shown[1].options.silent, false);
 
   api.shown[0].onclick();
-  assert.deepEqual(h.events, [{ tag: 'EvNotifyClick', values: ['a', '', [{ key: 'session', value: 'ses_1' }]] }]);
+  assert.deepEqual(h.events, [{ tag: 'EvNotifyClick', value: { id: 'a', action: '', info: [{ key: 'session', value: 'ses_1' }] } }]);
   assert.equal(h.focused(), 1);
 
   h.notifier.apply(frame({ notify_removes: ['b', 'never-posted'] }));
@@ -82,7 +82,7 @@ test('a denied page and a browser without the API drop posts', async () => {
   assert.equal(denied.shown.length, 0);
   assert.equal(denied.asked, 0);
   assert.equal(refused.shown.length, 0);
-  assert.deepEqual(none.events, [{ tag: 'EvNotifyPermission', value: PERMISSION.UNAVAILABLE }]);
+  assert.deepEqual(none.events, [{ tag: 'EvNotifyPermission', value: { code: PERMISSION.UNAVAILABLE } }]);
 });
 
 test('the permission question reports, and with ask puts it to the user first', async () => {
@@ -94,12 +94,12 @@ test('the permission question reports, and with ask puts it to the user first', 
   const h = harness(api);
   h.notifier.apply(frame({ notify_permission: 1 }));
   assert.equal(api.asked, 0);
-  assert.deepEqual(h.events, [{ tag: 'EvNotifyPermission', value: PERMISSION.NOT_DETERMINED }]);
+  assert.deepEqual(h.events, [{ tag: 'EvNotifyPermission', value: { code: PERMISSION.NOT_DETERMINED } }]);
 
   h.notifier.apply(frame({ notify_permission: 2 }));
   await settle();
   assert.equal(api.asked, 1);
-  assert.deepEqual(h.events[1], { tag: 'EvNotifyPermission', value: PERMISSION.ALLOWED });
+  assert.deepEqual(h.events[1], { tag: 'EvNotifyPermission', value: { code: PERMISSION.ALLOWED } });
 
   // Already decided: no second question.
   h.notifier.apply(frame({ notify_permission: 2 }));

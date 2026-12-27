@@ -178,7 +178,7 @@ async function start({
   }
 
   const trace = onCapture ? createFrameTrace() : null;
-  const queue = [{ tag: 'EvWireLimit', value: limit }];
+  const queue = [{ tag: 'EvWireLimit', value: { bytes: limit } }];
   let ticking = false;
   let consecutive = false;
   let wantsFrames = true;
@@ -199,23 +199,23 @@ async function start({
     if (len > 0) {
       const prev = queue[len - 1];
       if (ev.tag === 'EvPointerMove' && prev.tag === 'EvPointerMove') {
-        prev.values[0] = ev.values[0];
-        prev.values[1] = ev.values[1];
+        prev.value.x = ev.value.x;
+        prev.value.y = ev.value.y;
         schedule();
         return;
       }
-      if (ev.tag === 'EvWheel' && prev.tag === 'EvWheel' && prev.values[4] === ev.values[4]) {
-        prev.values[0] = ev.values[0];
-        prev.values[1] = ev.values[1];
-        prev.values[2] += ev.values[2];
-        prev.values[3] += ev.values[3];
+      if (ev.tag === 'EvWheel' && prev.tag === 'EvWheel' && prev.value.mods === ev.value.mods) {
+        prev.value.x = ev.value.x;
+        prev.value.y = ev.value.y;
+        prev.value.dx += ev.value.dx;
+        prev.value.dy += ev.value.dy;
         schedule();
         return;
       }
       if (ev.tag === 'EvResize' && prev.tag === 'EvResize') {
-        prev.values[0] = ev.values[0];
-        prev.values[1] = ev.values[1];
-        prev.values[2] = ev.values[2];
+        prev.value.width = ev.value.width;
+        prev.value.height = ev.value.height;
+        prev.value.scale = ev.value.scale;
         schedule();
         return;
       }
@@ -270,7 +270,16 @@ async function start({
     if (signal.aborted) return;
     if (frame.a11y_dirty) {
       syncA11yDom(a11yRoot, frame, (node) => {
-        pushEvent({ tag: 'EvAccessible', values: [node.id, node.incarnation, ...node.revision, 0] });
+        pushEvent({
+          tag: 'EvAccessible',
+          value: {
+            node: node.id,
+            incarnation: node.incarnation,
+            revision_low: node.revision[0],
+            revision_high: node.revision[1],
+            action: 0,
+          },
+        });
       }, [canvas, imeInput]);
     }
 
@@ -336,7 +345,7 @@ async function start({
     for (const merged of trace ? (e.getCoalescedEvents?.() ?? []).slice(0, -1) : []) {
       trace.input('EvPointerMove', merged.timeStamp);
     }
-    pushEvent({ tag: 'EvPointerMove', values: [x, y] }, e.timeStamp);
+    pushEvent({ tag: 'EvPointerMove', value: { x, y } }, e.timeStamp);
   }, { signal });
 
   canvas.addEventListener('pointerdown', (e) => {
@@ -345,14 +354,20 @@ async function start({
     captured = e.pointerId;
     inside = true;
     const [x, y] = canvasCoords(e);
-    pushEvent({ tag: 'EvPointerDown', values: [x, y, mapButton(e.button), mapMods(e), Math.max(1, e.detail | 0)] }, e.timeStamp);
+    pushEvent({
+      tag: 'EvPointerDown',
+      value: { x, y, button: mapButton(e.button), mods: mapMods(e), clicks: Math.max(1, e.detail | 0) },
+    }, e.timeStamp);
   }, { signal });
 
   canvas.addEventListener('pointerup', (e) => {
     if (e.pointerId !== captured) return;
     release(e.pointerId);
     const [x, y] = canvasCoords(e);
-    pushEvent({ tag: 'EvPointerUp', values: [x, y, mapButton(e.button), mapMods(e)] }, e.timeStamp);
+    pushEvent({
+      tag: 'EvPointerUp',
+      value: { x, y, button: mapButton(e.button), mods: mapMods(e) },
+    }, e.timeStamp);
   }, { signal });
 
   canvas.addEventListener('pointercancel', cancel, { signal });
@@ -373,7 +388,10 @@ async function start({
     const scale = e.deltaMode === 1 ? 24 : (e.deltaMode === 2 ? dims.cssH : 1);
     // ui_core moves content by the delta (positive dy shows what is above), the opposite of a DOM wheel delta.
     // A trackpad pinch arrives as a wheel with ctrlKey set.
-    pushEvent({ tag: 'EvWheel', values: [x, y, -e.deltaX * scale, -e.deltaY * scale, mapMods(e)] }, e.timeStamp);
+    pushEvent({
+      tag: 'EvWheel',
+      value: { x, y, dx: -e.deltaX * scale, dy: -e.deltaY * scale, mods: mapMods(e) },
+    }, e.timeStamp);
   }, { passive: false, signal });
 
   let composing = false;
@@ -385,21 +403,21 @@ async function start({
     imeInput.addEventListener('compositionupdate', (e) => {
       const txt = e.data || '';
       const end = utf8.encode(txt).length;
-      pushEvent({ tag: 'EvImePreedit', values: [txt, end, end] }, e.timeStamp);
+      pushEvent({ tag: 'EvImePreedit', value: { text: txt, cursor_start: end, cursor_end: end } }, e.timeStamp);
     }, { signal });
     imeInput.addEventListener('compositionend', (e) => {
       composing = false;
       const txt = e.data || '';
       imeInput.value = '';
       if (txt.length > 0) {
-        pushEvent({ tag: 'EvImeCommit', value: txt }, e.timeStamp);
+        pushEvent({ tag: 'EvImeCommit', value: { text: txt } }, e.timeStamp);
       }
     }, { signal });
     // Text no key typed: from the emoji picker, dictation or a handwriting panel.
     imeInput.addEventListener('input', (e) => {
       if (composing || e.isComposing) return;
       if (e.inputType === 'insertText' && e.data && !keyTypes) {
-        pushEvent({ tag: 'EvImeCommit', value: e.data }, e.timeStamp);
+        pushEvent({ tag: 'EvImeCommit', value: { text: e.data } }, e.timeStamp);
       }
       keyTypes = false;
       imeInput.value = '';
@@ -433,21 +451,27 @@ async function start({
       e.preventDefault();
     }
     keyTypes = !e.defaultPrevented;
-    pushEvent({ tag: 'EvKeyDown', values: [mapped.cp, mapped.kc, mapped.mods] }, e.timeStamp);
+    pushEvent({
+      tag: 'EvKeyDown',
+      value: { codepoint: mapped.cp, key_code: mapped.kc, mods: mapped.mods },
+    }, e.timeStamp);
   }, { signal });
 
   window.addEventListener('keyup', (e) => {
     keyTypes = false;
     const mapped = mapKey(e);
     if (!mapped) return;
-    pushEvent({ tag: 'EvKeyUp', values: [mapped.kc, mapped.mods] });
+    pushEvent({
+      tag: 'EvKeyUp',
+      value: { key_code: mapped.kc, mods: mapped.mods },
+    });
   }, { signal });
 
   window.addEventListener('paste', (e) => {
     const text = e.clipboardData ? e.clipboardData.getData('text/plain') : '';
     if (text) {
       e.preventDefault();
-      pushEvent({ tag: 'EvPaste', value: text }, e.timeStamp);
+      pushEvent({ tag: 'EvPaste', value: { text } }, e.timeStamp);
     }
   }, { signal });
 
@@ -456,13 +480,13 @@ async function start({
     const next = readSize();
     if (next.cssW !== dims.cssW || next.cssH !== dims.cssH || next.dpr !== dims.dpr) {
       dims = next;
-      pushEvent({ tag: 'EvResize', values: [dims.cssW, dims.cssH, dims.dpr] });
+      pushEvent({ tag: 'EvResize', value: { width: dims.cssW, height: dims.cssH, scale: dims.dpr } });
     }
   });
   ro.observe(canvas);
 
   const calm = window.matchMedia('(prefers-reduced-motion: reduce)');
-  const reportMotion = () => pushEvent({ tag: 'EvReduceMotion', value: calm.matches });
+  const reportMotion = () => pushEvent({ tag: 'EvReduceMotion', value: { on: Boolean(calm.matches) } });
   calm.addEventListener('change', reportMotion, { signal });
   reportMotion();
 
