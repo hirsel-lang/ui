@@ -197,7 +197,7 @@ pub type RetainedTree[Msg] {
     pressed_visuals: List[Option[Box[style.VisualStyle]]],
     focus_visuals: List[Option[Box[style.VisualStyle]]],
     texts: List[String],
-    rich_spans: List[List[vnode.RichSpan]],
+    riches: List[vnode.RichText],
     placeholders: List[String],
     // Accessibility: role and state from the style, and the name and value text given with
     // `vnode.named` / `vnode.described`.
@@ -322,7 +322,7 @@ pub fn tree_new[Msg]() -> RetainedTree[Msg] {
     let pressed_visuals: List[Option[Box[style.VisualStyle]]] = list.new()
     let focus_visuals: List[Option[Box[style.VisualStyle]]] = list.new()
     let texts: List[String] = list.new()
-    let rich_spans: List[List[vnode.RichSpan]] = list.new()
+    let riches: List[vnode.RichText] = list.new()
     let placeholders: List[String] = list.new()
     let sems: List[style.SemStyle] = list.new()
     let labels: List[String] = list.new()
@@ -360,7 +360,7 @@ pub fn tree_new[Msg]() -> RetainedTree[Msg] {
         pressed_visuals: take pressed_visuals,
         focus_visuals: take focus_visuals,
         texts: take texts,
-        rich_spans: take rich_spans,
+        riches: take riches,
         placeholders: take placeholders,
         sems: take sems,
         labels: take labels,
@@ -522,9 +522,9 @@ fn add_slots[Msg](mut t: RetainedTree[Msg], n: u64) {
     add_empty(mut t.placeholders, n)
     add_empty(mut t.labels, n)
     add_empty(mut t.values, n)
-    list.reserve(mut t.rich_spans, n)
+    list.reserve(mut t.riches, n)
     for _ in 0 .. n {
-        list.push(mut t.rich_spans, list.new())
+        list.push(mut t.riches, vnode.rich_new())
     }
     // The lowest is taken first.
     list.reserve(mut t.free_list, n)
@@ -570,8 +570,9 @@ fn reset_slot[Msg](mut t: RetainedTree[Msg], idx: u64) {
     t.placeholders[idx] = string.new()
     t.labels[idx] = string.new()
     t.values[idx] = string.new()
-    let spans: List[vnode.RichSpan] = list.new()
-    t.rich_spans[idx] = take spans
+    if !list.is_empty(t.riches[idx].runs) {
+        t.riches[idx] = vnode.rich_new()
+    }
 }
 
 pub fn alloc_node[Msg](mut t: RetainedTree[Msg], kind: NodeKind, key: u64, parent: u32) -> u32 {
@@ -690,8 +691,9 @@ pub fn free_subtree[Msg](mut t: RetainedTree[Msg], id: u32) {
     let _ = map.remove(mut t.old_lines, id)
     t.text_drafts[idx] = None
     t.text_metrics[idx] = text_metrics_empty()
-    let cleared_spans: List[vnode.RichSpan] = list.new()
-    t.rich_spans[idx] = take cleared_spans
+    if !list.is_empty(t.riches[idx].runs) {
+        t.riches[idx] = vnode.rich_new()
+    }
     list.push(mut t.free_list, id)
 }
 
@@ -1526,22 +1528,72 @@ fn visual_style_eq_rs(
     true
 }
 
-fn rich_spans_layout_eq(a: List[vnode.RichSpan], b: List[vnode.RichSpan]) -> bool noalloc {
-    let n = list.len(a)
-    if n != list.len(b) {
-        return false
+// How many runs two texts start with that end at the same bytes and are laid out alike.
+fn runs_alike(a: vnode.RichText, b: vnode.RichText) -> u64 noalloc {
+    let both = std.order.min(list.len(a.runs), list.len(b.runs))
+    let shared = std.order.min(list.len(a.looks), list.len(b.looks))
+    let mut k: u64 = 0
+    while k < shared && vnode.laid_out_alike(a.looks[k], b.looks[k]) {
+        k += 1
     }
-    for i in 0 .. n {
-        if a[i].text != b[i].text
-            || a[i].underline != b[i].underline
-            || a[i].strike != b[i].strike
-            || (float.gt(a[i].bg.a, 0.0f32) != float.gt(b[i].bg.a, 0.0f32))
-            || a[i].font_id != b[i].font_id
-            || float.to_bits32(a[i].size_px) != float.to_bits32(b[i].size_px) {
+    let mut n: u64 = 0
+    // Where the looks agree, equal runs are laid out alike, and many are compared in one go.
+    while k == shared
+        && n + RUNS_AT_ONCE <= both
+        && list.slice(a.runs, n, n + RUNS_AT_ONCE) == list.slice(b.runs, n, n + RUNS_AT_ONCE) {
+        n += RUNS_AT_ONCE
+    }
+    while n < both
+        && a.runs[n].end == b.runs[n].end
+        && (
+            k == shared && a.runs[n].look == b.runs[n].look
+                || vnode.laid_out_alike(vnode.look_of(a, n), vnode.look_of(b, n))
+        ) {
+        n += 1
+    }
+    n
+}
+
+const RUNS_AT_ONCE: u64 = 64
+
+fn rich_laid_out_eq(a: vnode.RichText, b: vnode.RichText) -> bool noalloc {
+    let n = list.len(a.runs)
+    n == list.len(b.runs) && a.text == b.text && runs_alike(a, b) == n
+}
+
+// Whether two texts that are laid out alike are coloured alike.
+fn rich_coloured_eq(a: vnode.RichText, b: vnode.RichText) -> bool noalloc {
+    let n = list.len(a.looks)
+    let mut k: u64 = 0
+    while k < n && k < list.len(b.looks) && vnode.coloured_alike(a.looks[k], b.looks[k]) {
+        k += 1
+    }
+    if k == n && a.runs == b.runs {
+        return true
+    }
+    for i in 0 .. list.len(a.runs) {
+        if !vnode.coloured_alike(vnode.look_of(a, i), vnode.look_of(b, i)) {
             return false
         }
     }
     true
+}
+
+// Where the last paragraph starts that begins in what both texts start alike with, laid out
+// alike.
+fn rich_same(a: vnode.RichText, b: vnode.RichText) -> u64 noalloc {
+    let n = runs_alike(a, b)
+    let alike = if n < list.len(a.runs)
+        && n < list.len(b.runs)
+        && vnode.laid_out_alike(vnode.look_of(a, n), vnode.look_of(b, n)) {
+        std.order.min(a.runs[n].end, b.runs[n].end)
+    } else if n > 0 {
+        a.runs[n - 1].end
+    } else {
+        0
+    }
+    let same = std.order.min(ui_text.text.same_bytes(a.text, b.text), int.widen(alike))
+    ui_text.text.paragraph_start(b.text, same)
 }
 
 // Drops the lines of node `idx`, whose text or look changes. The first `keep` bytes of its text
@@ -1575,48 +1627,6 @@ fn drop_lines[Msg](mut t: RetainedTree[Msg], idx: u64, keep: u64) {
             }
         },
     }
-}
-
-// Where the last paragraph starts that begins in what both texts start alike with, laid out
-// alike.
-fn rich_spans_same(a: List[vnode.RichSpan], b: List[vnode.RichSpan]) -> u64 noalloc {
-    let both = std.order.min(list.len(a), list.len(b))
-    let mut at: u64 = 0
-    let mut start: u64 = 0
-    for i in 0 .. both {
-        if a[i].underline != b[i].underline
-            || a[i].strike != b[i].strike
-            || float.gt(a[i].bg.a, 0.0f32) != float.gt(b[i].bg.a, 0.0f32)
-            || a[i].font_id != b[i].font_id
-            || float.to_bits32(a[i].size_px) != float.to_bits32(b[i].size_px) {
-            break
-        }
-        let n = ui_text.text.same_bytes(a[i].text, b[i].text)
-        let from = ui_text.text.paragraph_start(b[i].text, n)
-        if from > 0 {
-            start = at + from
-        }
-        at += n
-        if n != string.byte_len(a[i].text) || n != string.byte_len(b[i].text) {
-            break
-        }
-    }
-    start
-}
-
-fn rich_spans_visual_eq(a: List[vnode.RichSpan], b: List[vnode.RichSpan]) -> bool noalloc {
-    let n = list.len(a)
-    if n != list.len(b) {
-        return false
-    }
-    for i in 0 .. n {
-        if !color_eq(a[i].color, b[i].color)
-            || !color_eq(a[i].bg, b[i].bg)
-            || a[i].chip != b[i].chip {
-            return false
-        }
-    }
-    true
 }
 
 fn view_kind[Msg](v: vnode.Element[Msg]) -> NodeKind noalloc {
@@ -2191,14 +2201,14 @@ fn reconcile_node[Msg](
             // BrushIndex indirection: color-only changes repaint without re-shaping text!
             set_looks_rs(mut t, id, rs, None, None, None)
         },
-        RichTextNode(key: _, spans: take spans, style: rs) => {
+        RichTextNode(key: _, text: take rich, style: rs) => {
             set_sem_rs_empty(mut t, id, rs)
-            let lay_changed = !rich_spans_layout_eq(t.rich_spans[idx], spans)
+            let lay_changed = !rich_laid_out_eq(t.riches[idx], rich)
                 || float.to_bits32(t.visuals[idx].line_height)
                     != float.to_bits32(rs.visual.line_height)
                 || t.visuals[idx].no_wrap != rs.visual.no_wrap
                 || t.visuals[idx].ellipsis != rs.visual.ellipsis
-            let vis_changed = lay_changed || !rich_spans_visual_eq(t.rich_spans[idx], spans)
+            let vis_changed = lay_changed || !rich_coloured_eq(t.riches[idx], rich)
             let restyled = !compact_style_eq_rs(t.styles, idx, rs)
             if restyled || lay_changed {
                 if restyled {
@@ -2208,15 +2218,15 @@ fn reconcile_node[Msg](
                 let keep = if rs.visual.ellipsis {
                     0
                 } else {
-                    rich_spans_same(t.rich_spans[idx], spans)
+                    rich_same(t.riches[idx], rich)
                 }
                 drop_lines(mut t, idx, keep)
-                t.rich_spans[idx] = take spans
+                t.riches[idx] = take rich
                 t.text_metrics[idx] = text_metrics_empty()
                 mark_dirty_layout(mut t, id)
                 std.bitset.set(mut t.dirty_a11y, idx)
             } else if vis_changed {
-                t.rich_spans[idx] = take spans
+                t.riches[idx] = take rich
                 mark_dirty_paint_only(mut t, id)
             }
             set_looks_rs(mut t, id, rs, None, None, None)

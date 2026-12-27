@@ -231,13 +231,8 @@ type Ink {
     bold: bool,
 }
 
-fn span_of(
-    look: Look,
-    ink: Ink,
-    r: markdown.Run,
-    take text: String,
-    found: u32,
-) -> ui_core.vnode.RichSpan {
+// How a run looks. `found`: 1 for a search match, 2 for the one stood on, else 0.
+fn run_look(look: Look, ink: Ink, r: markdown.Run, found: u32) -> ui_core.vnode.SpanLook noalloc {
     let mut font = look.regular
     let mut color = ink.color
     let mut size = ink.size
@@ -269,7 +264,7 @@ fn span_of(
     } else {
         ui_core.geom.transparent()
     }
-    // A match tints whatever the text was: 1 found, 2 the one stood on.
+    // A match tints whatever the text was.
     if found != 0 {
         bg = if found == 2 {
             look.found_active
@@ -278,8 +273,7 @@ fn span_of(
         }
     }
     // Inline code is a chip; a match covers just its own text.
-    ui_core.vnode.RichSpan(
-        text: take text,
+    ui_core.vnode.SpanLook(
         font_id: font,
         size_px: size,
         color: color,
@@ -353,67 +347,54 @@ fn sel_ops(look: Look, draw: Draw, leaf: u64, mut ops: List[ui_core.style.StyleO
     }
 }
 
-// Runs as spans, cut where the matches `marks[a..b]` start and end.
-fn spans_of(
+// Runs as one text, cut where the matches `marks[a..b]` start and end.
+fn text_of_runs(
     look: Look,
     ink: Ink,
     runs: List[markdown.Run],
     marks: List[markdown.Mark],
     a: u64,
     b: u64,
-) -> List[ui_core.vnode.RichSpan] {
-    let mut spans: List[ui_core.vnode.RichSpan] = list.with_capacity(list.len(runs) + 2 * (b - a))
+) -> ui_core.vnode.RichText {
+    let mut size: u64 = 0
+    for r in runs {
+        size += string.byte_len(r.text)
+    }
+    let mut text = ui_core.vnode.rich_with_room(size, list.len(runs) + 2 * (b - a))
     let mut at: u64 = 0
     let mut mi = a
     for r in runs {
-        let len = string.byte_len(r.text)
-        if mi >= b || marks[mi].lo >= at + len {
-            list.push(mut spans, span_of(look, ink, r, string.from(r.text), 0))
-            at += len
+        string.push(mut text.text, r.text)
+        let end = at + string.byte_len(r.text)
+        if mi >= b || marks[mi].lo >= end {
+            ui_core.vnode.rich_run(mut text, end, run_look(look, ink, r, 0))
+            at = end
             continue
         }
-        let mut pos: u64 = 0
-        while pos < len {
-            while mi < b && marks[mi].hi <= at + pos {
+        while at < end {
+            while mi < b && marks[mi].hi <= at {
                 mi += 1
             }
-            if mi < b && marks[mi].lo <= at + pos {
-                let stop = if marks[mi].hi - at < len {
-                    marks[mi].hi - at
-                } else {
-                    len
-                }
-                list.push(
-                    mut spans,
-                    span_of(
-                        look,
-                        ink,
-                        r,
-                        string.from(string.slice(r.text, pos, stop)),
-                        if marks[mi].active {
-                            2
-                        } else {
-                            1
-                        },
-                    ),
-                )
-                pos = stop
+            let inside = mi < b && marks[mi].lo <= at
+            let edge = if inside {
+                marks[mi].hi
+            } else if mi < b {
+                marks[mi].lo
             } else {
-                let stop = if mi < b && marks[mi].lo - at < len {
-                    marks[mi].lo - at
-                } else {
-                    len
-                }
-                list.push(
-                    mut spans,
-                    span_of(look, ink, r, string.from(string.slice(r.text, pos, stop)), 0),
-                )
-                pos = stop
+                end
             }
+            let found: u32 = if !inside {
+                0
+            } else if marks[mi].active {
+                2
+            } else {
+                1
+            }
+            at = std.order.min(edge, end)
+            ui_core.vnode.rich_run(mut text, at, run_look(look, ink, r, found))
         }
-        at += len
     }
-    spans
+    text
 }
 
 // Runs laid out a word at a time in a wrapping row, each link that has a message one node
@@ -433,14 +414,13 @@ fn runs_flow[Msg: plain](
         let nth: u64 = int.widen(r.link)
         if nth != 0 && nth <= list.len(links) {
             // The runs of one link stay together, with the space that follows them.
-            let mut spans: List[ui_core.vnode.RichSpan] = list.new()
+            let mut text = ui_core.vnode.rich_new()
             let link = r.link
-            let mut name = string.new()
             while i < n && runs[i].link == link {
-                string.push(mut name, runs[i].text)
-                list.push(mut spans, span_of(look, ink, runs[i], string.from(runs[i].text), 0))
+                ui_core.vnode.rich_push(mut text, runs[i].text, run_look(look, ink, runs[i], 0))
                 i += 1
             }
+            let name = string.from(text.text)
             list.push(
                 mut kids,
                 ui_core.vnode.named(
@@ -449,7 +429,13 @@ fn runs_flow[Msg: plain](
                         [Cursor(CursorPointer), SemRole(RoleLink)],
                         [],
                         links[nth - 1],
-                        [ui_core.vnode.rich_text(take spans, [LineHeight(ink.line_h), SemHidden])],
+                        [
+                            ui_core.vnode.rich_text_keyed(
+                                0,
+                                take text,
+                                [LineHeight(ink.line_h), SemHidden],
+                            ),
+                        ],
                     ),
                     take name,
                 ),
@@ -471,12 +457,15 @@ fn runs_flow[Msg: plain](
                 b += 1
             }
             if b > a {
-                let one: List[
-                    ui_core.vnode.RichSpan,
-                ] = [span_of(look, ink, r, string.from(string.slice(r.text, a, b)), 0)]
+                let mut one = ui_core.vnode.rich_with_room(b - a, 1)
+                ui_core.vnode.rich_push(
+                    mut one,
+                    string.slice(r.text, a, b),
+                    run_look(look, ink, r, 0),
+                )
                 list.push(
                     mut kids,
-                    ui_core.vnode.rich_text(take one, [LineHeight(ink.line_h), SemHidden]),
+                    ui_core.vnode.rich_text_keyed(0, take one, [LineHeight(ink.line_h), SemHidden]),
                 )
             }
             if broke {
@@ -520,7 +509,7 @@ fn leaf_view[Msg: plain](
     }
     ui_core.vnode.rich_text_keyed(
         leaf_key(walk.key, leaf),
-        spans_of(look, ink, runs, draw.marks, a, b),
+        text_of_runs(look, ink, runs, draw.marks, a, b),
         all,
     )
 }
@@ -1253,20 +1242,33 @@ pub fn doc_view_with[Msg: plain](
         }
         let mut input = ui_core.reuse.input(mut held)
         ui_core.reuse.add_input(mut input, shared)
-        ui_core.reuse.add(mut input, (i == 0, at, mark - first))
+        let sel = draw.sel
+        let selected = sel.on && leaf > at && sel.lo_leaf < leaf && sel.hi_leaf >= at
+        // What of the following there is, so that nothing reads as something else.
+        let mut has: u64 = 0
+        if i == 0 {
+            has |= 1
+        }
+        if selected {
+            has |= 2
+        }
+        if let MdCode(..) = doc.blocks[i] {
+            has |= 4
+        }
+        ui_core.reuse.add_word(mut input, has)
+        ui_core.reuse.add_word(mut input, at)
+        ui_core.reuse.add_word(mut input, mark - first)
         for m in first .. mark {
             ui_core.reuse.add(mut input, draw.marks[m])
         }
-        let sel = draw.sel
-        ui_core.reuse.add(
-            mut input,
-            if sel.on && leaf > at && sel.lo_leaf < leaf && sel.hi_leaf >= at {
-                sel
-            } else {
-                markdown.span_none()
-            },
-        )
-        ui_core.reuse.add(mut input, doc.blocks[i])
+        if selected {
+            ui_core.reuse.add(mut input, sel)
+        }
+        if let MdCode(code: c) = doc.blocks[i] {
+            code.add_code(mut input, c)
+        } else {
+            ui_core.reuse.add(mut input, doc.blocks[i])
+        }
         let block: ui_core.vnode.Element[
             Msg,
         ] = ui_core.reuse.keep(

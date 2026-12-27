@@ -124,7 +124,7 @@ pub fn shape_text[Msg](
     if t.links[idx].kind == KindRichText {
         return ui_text.text.layout_rich_text(
             mut fonts,
-            build_styled_spans(t.rich_spans[idx], 0),
+            build_styled_spans(t.riches[idx], 0),
             wrap,
             rich_line_height(vis),
         )
@@ -170,19 +170,15 @@ fn grown_text[Msg](
     if t.links[idx].kind == KindRichText {
         let mut lh: f32 = 0.0
         let mut asc: f32 = 0.0
-        let n = list.len(t.rich_spans[idx])
-        for i in 0 .. n {
-            let font = t.rich_spans[idx][i].font_id
-            let size = t.rich_spans[idx][i].size_px
-            if i > 0
-                && t.rich_spans[idx][i - 1].font_id == font
-                && float.eq(t.rich_spans[idx][i - 1].size_px, size) {
-                continue
-            }
-            lh = std.float.max_f32(lh, ui_text.text.line_height_px(fonts, font, size))
-            asc = std.float.max_f32(asc, ui_text.text.ascent_px(fonts, font, size))
+        // Each look is that of some run.
+        for look in t.riches[idx].looks {
+            lh = std.float.max_f32(
+                lh,
+                ui_text.text.line_height_px(fonts, look.font_id, look.size_px),
+            )
+            asc = std.float.max_f32(asc, ui_text.text.ascent_px(fonts, look.font_id, look.size_px))
         }
-        let end = build_styled_spans(t.rich_spans[idx], from)
+        let end = build_styled_spans(t.riches[idx], from)
         if ui_text.text.replace_end(mut fonts, mut lay, from, end, lh, asc, rich_line_height(vis)) {
             return Some(take lay)
         }
@@ -404,35 +400,38 @@ fn rich_line_height(vis: style.VisualStyle) -> Option[f32] noalloc {
 }
 
 // The spans of a text from byte `from` on.
-fn build_styled_spans(spans: List[vnode.RichSpan], from: u64) -> List[ui_text.text.StyledSpan] {
-    let n = list.len(spans)
+fn build_styled_spans(t: vnode.RichText, from: u64) -> List[ui_text.text.StyledSpan] {
+    let n = list.len(t.runs)
+    // The run that byte is in, or the first that starts there. Most often it is a late one.
     let mut first: u64 = 0
-    let mut skip = from
-    while first < n && skip >= string.byte_len(spans[first].text) && skip > 0 {
-        skip -= string.byte_len(spans[first].text)
-        first += 1
+    if from > 0 {
+        first = n
+        while first > 0 && int.widen(t.runs[first - 1].end) >= from {
+            first -= 1
+        }
+        if first < n && int.widen(t.runs[first].end) == from {
+            first += 1
+        }
     }
     let mut out: List[ui_text.text.StyledSpan] = list.with_capacity(n - first)
+    let mut at = from
     for i in first .. n {
-        let sp = spans[i]
-        let cut = if i == first {
-            skip
-        } else {
-            0
-        }
+        let look = vnode.look_of(t, i)
+        let end: u64 = int.widen(t.runs[i].end)
         let bi: u32 = int.narrow(i)
         list.push(
             mut out,
             ui_text.text.StyledSpan(
-                text: string.from(string.slice(sp.text, cut, string.byte_len(sp.text))),
-                font_id: sp.font_id,
-                size_px: sp.size_px,
+                text: string.from(string.slice(t.text, at, end)),
+                font_id: look.font_id,
+                size_px: look.size_px,
                 brush_index: bi,
-                underline: sp.underline,
-                strike: sp.strike,
-                fill: float.gt(sp.bg.a, 0.0f32),
+                underline: look.underline,
+                strike: look.strike,
+                fill: float.gt(look.bg.a, 0.0f32),
             ),
         )
+        at = end
     }
     out
 }

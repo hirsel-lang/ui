@@ -116,8 +116,8 @@ pub fn spec_popup(
     )
 }
 
-pub type RichSpan {
-    text: String,
+// How a stretch of a rich text is drawn.
+pub type SpanLook {
     font_id: u32,
     size_px: f32,
     color: geom.Color,
@@ -130,6 +130,27 @@ pub type RichSpan {
     // Otherwise it covers exactly the text's advance and the whole line box: a selection or
     // a search match, which must neither cover the next glyph nor leave gaps between lines.
     chip: bool,
+}
+
+// A stretch of a rich text in one look, from where the one before it ends to byte `end`.
+pub type TextRun: key + codec {
+    end: u32,
+    // Its place in `RichText.looks`.
+    look: u32,
+}
+
+// A text in several looks. The runs cover the text from its start to its end. Each look is that
+// of some run, in the order the runs use them.
+pub type RichText {
+    text: String,
+    runs: List[TextRun],
+    looks: List[SpanLook],
+}
+
+// A piece of a rich text written out as a list (`rich_text`).
+pub type RichSpan {
+    text: String,
+    look: SpanLook,
 }
 
 // Declarative content for a specialized OS view. This is data only. Each
@@ -267,7 +288,7 @@ pub type Element[
         children: List[Element[Msg]],
     )
     | TextNode(key: u64, content: String, style: Box[style.ResolvedStyle])
-    | RichTextNode(key: u64, spans: List[RichSpan], style: Box[style.ResolvedStyle])
+    | RichTextNode(key: u64, text: RichText, style: Box[style.ResolvedStyle])
     | TextInputNode(
         key: u64,
         value: String,
@@ -298,7 +319,7 @@ pub type Element[
     )
     | FocusableNode(key: u64, tab_index: i32, focus_context: u64, child: Box[Element[Msg]])
     // `reuse.keep` makes these: one built from `input`, and one the window has already.
-    | RegionNode(key: u64, input: Bytes, child: Box[Element[Msg]])
+    | RegionNode(key: u64, input: reuse.Input, child: Box[Element[Msg]])
     | KeptNode(key: u64, node: u32)
     | SurfaceNode(key: u64, style: Box[style.ResolvedStyle], content: Surface)
 
@@ -769,6 +790,39 @@ pub fn text_v[Msg](take content: String, ops: List[style.StyleOp]) -> Element[Ms
     text_from_ops(0, take content, ops)
 }
 
+// Plain letters: no line, no fill.
+pub fn span_look(font_id: u32, size_px: f32, color: geom.Color) -> SpanLook noalloc {
+    SpanLook(
+        font_id: font_id,
+        size_px: size_px,
+        color: color,
+        underline: false,
+        strike: false,
+        bg: geom.transparent(),
+        chip: false,
+    )
+}
+
+// Letters on a fill of `bg` that covers just their own advance and line box: a selection, a
+// search match, a changed stretch of a diff line.
+pub fn look_on(font_id: u32, size_px: f32, color: geom.Color, bg: geom.Color) -> SpanLook noalloc {
+    let mut look = span_look(font_id, size_px, color)
+    look.bg = bg
+    look
+}
+
+// Letters on a rounded box of `bg`: inline code.
+pub fn look_boxed(
+    font_id: u32,
+    size_px: f32,
+    color: geom.Color,
+    bg: geom.Color,
+) -> SpanLook noalloc {
+    let mut look = look_on(font_id, size_px, color, bg)
+    look.chip = true
+    look
+}
+
 pub fn span(
     take text: String,
     font_id: u32,
@@ -776,16 +830,9 @@ pub fn span(
     color: geom.Color,
     underline: bool,
 ) -> RichSpan noalloc {
-    RichSpan(
-        text: take text,
-        font_id: font_id,
-        size_px: size_px,
-        color: color,
-        underline: underline,
-        strike: false,
-        bg: geom.transparent(),
-        chip: false,
-    )
+    let mut look = span_look(font_id, size_px, color)
+    look.underline = underline
+    RichSpan(text: take text, look: look)
 }
 
 // A span struck through.
@@ -795,19 +842,12 @@ pub fn span_struck(
     size_px: f32,
     color: geom.Color,
 ) -> RichSpan noalloc {
-    RichSpan(
-        text: take text,
-        font_id: font_id,
-        size_px: size_px,
-        color: color,
-        underline: false,
-        strike: true,
-        bg: geom.transparent(),
-        chip: false,
-    )
+    let mut look = span_look(font_id, size_px, color)
+    look.strike = true
+    RichSpan(text: take text, look: look)
 }
 
-// A span on a rounded box of `bg`: inline code.
+// A span in `look_boxed`.
 pub fn span_boxed(
     take text: String,
     font_id: u32,
@@ -815,20 +855,10 @@ pub fn span_boxed(
     color: geom.Color,
     bg: geom.Color,
 ) -> RichSpan noalloc {
-    RichSpan(
-        text: take text,
-        font_id: font_id,
-        size_px: size_px,
-        color: color,
-        underline: false,
-        strike: false,
-        bg: bg,
-        chip: true,
-    )
+    RichSpan(text: take text, look: look_boxed(font_id, size_px, color, bg))
 }
 
-// A span on a fill of `bg` that covers just its own advance and line box: a selection, a
-// search match, a changed stretch of a diff line.
+// A span in `look_on`.
 pub fn span_on(
     take text: String,
     font_id: u32,
@@ -836,34 +866,108 @@ pub fn span_on(
     color: geom.Color,
     bg: geom.Color,
 ) -> RichSpan noalloc {
-    RichSpan(
-        text: take text,
-        font_id: font_id,
-        size_px: size_px,
-        color: color,
-        underline: false,
-        strike: false,
-        bg: bg,
-        chip: false,
+    RichSpan(text: take text, look: look_on(font_id, size_px, color, bg))
+}
+
+// Whether text in these two looks is laid out the same.
+pub fn laid_out_alike(a: SpanLook, b: SpanLook) -> bool noalloc {
+    a.font_id == b.font_id
+        && float.to_bits32(a.size_px) == float.to_bits32(b.size_px)
+        && a.underline == b.underline
+        && a.strike == b.strike
+        && float.gt(a.bg.a, 0.0f32) == float.gt(b.bg.a, 0.0f32)
+}
+
+// Whether text laid out in one of these looks is coloured the same in the other.
+pub fn coloured_alike(a: SpanLook, b: SpanLook) -> bool noalloc {
+    arena.color_eq(a.color, b.color) && arena.color_eq(a.bg, b.bg) && a.chip == b.chip
+}
+
+pub fn rich_new() -> RichText noalloc {
+    RichText(text: string.new(), runs: list.new(), looks: list.new())
+}
+
+// An empty text with room for `runs` runs of `size` bytes together.
+pub fn rich_with_room(size: u64, runs: u64) -> RichText {
+    RichText(
+        text: string.with_capacity(size),
+        runs: list.with_capacity(runs),
+        looks: list.with_capacity(std.order.min(runs, 8)),
     )
 }
 
+// How many looks `rich_run` compares with a new one. A text with more has some of them twice.
+const LOOKS_COMPARED: u64 = 32
+
+// Ends a run in `look` at byte `end` of the text, which starts where the last one ends. An
+// empty one takes part in the height of its line.
+pub fn rich_run(mut t: RichText, end: u64, look: SpanLook) {
+    let n = list.len(t.looks)
+    let compared = std.order.min(n, LOOKS_COMPARED)
+    let mut at: u64 = 0
+    while at < compared
+        && !(coloured_alike(t.looks[at], look) && laid_out_alike(t.looks[at], look)) {
+        at += 1
+    }
+    if at == compared {
+        at = n
+        list.push(mut t.looks, look)
+    }
+    list.push(mut t.runs, TextRun(end: int.narrow(end), look: int.narrow(at)))
+}
+
+// Adds a run of `piece` in `look`.
+pub fn rich_push(mut t: RichText, piece: String, look: SpanLook) {
+    string.push(mut t.text, piece)
+    let end = string.byte_len(t.text)
+    rich_run(mut t, end, look)
+}
+
+// The spans one after the other as one text.
+pub fn rich_of(spans: List[RichSpan]) -> RichText {
+    let mut size: u64 = 0
+    for s in spans {
+        size += string.byte_len(s.text)
+    }
+    let mut t = rich_with_room(size, list.len(spans))
+    for s in spans {
+        rich_push(mut t, s.text, s.look)
+    }
+    t
+}
+
+// How run `i` looks.
+pub fn look_of(t: RichText, i: u64) -> SpanLook noalloc {
+    t.looks[int.widen(t.runs[i].look)]
+}
+
+// The text of run `i`.
+pub fn run_text(t: RichText, i: u64) -> String {
+    let from: u64 = if i == 0 {
+        0
+    } else {
+        int.widen(t.runs[i - 1].end)
+    }
+    string.from(string.slice(t.text, from, int.widen(t.runs[i].end)))
+}
+
 pub fn rich_text[Msg](take spans: List[RichSpan], ops: List[style.StyleOp]) -> Element[Msg] {
-    RichTextNode(key: 0, spans: take spans, style: box.new(style.resolve_ops(ops)))
+    rich_text_keyed(0, rich_of(spans), ops)
+}
+
+// A rich text with a key: 0 for none, or for one that is looked up later (`root.text_hit`,
+// `rect_of_key`).
+pub fn rich_text_keyed[Msg](
+    key: u64,
+    take text: RichText,
+    ops: List[style.StyleOp],
+) -> Element[Msg] {
+    RichTextNode(key: key, text: take text, style: box.new(style.resolve_ops(ops)))
 }
 
 // `text_v` with a key: for text that is looked up later (`root.text_hit`, `rect_of_key`).
 pub fn text_keyed[Msg](key: u64, take content: String, ops: List[style.StyleOp]) -> Element[Msg] {
     text_from_ops(key, take content, ops)
-}
-
-// `rich_text` with a key: for text that is looked up later (`root.text_hit`, `rect_of_key`).
-pub fn rich_text_keyed[Msg](
-    key: u64,
-    take spans: List[RichSpan],
-    ops: List[style.StyleOp],
-) -> Element[Msg] {
-    RichTextNode(key: key, spans: take spans, style: box.new(style.resolve_ops(ops)))
 }
 
 pub fn image[Msg](key: u64, image_id: u32, ops: List[style.StyleOp]) -> Element[Msg] {
@@ -1356,9 +1460,9 @@ pub fn described[Msg](take v: Element[Msg], take name: String, take val: String)
         ) => TextNode(key, content: take c, style: take rs),
         RichTextNode(
             key,
-            spans: take sp,
+            text: take t,
             style: take rs,
-        ) => RichTextNode(key, spans: take sp, style: take rs),
+        ) => RichTextNode(key, text: take t, style: take rs),
         RegionNode(
             key,
             input: take i,
@@ -1468,9 +1572,9 @@ pub fn map_msg[A, B](take v: Element[A], f: fn(take A) -> B) -> Element[B] {
         ) => TextNode(key: key, content: take c, style: take rs),
         RichTextNode(
             key,
-            spans: take sp,
+            text: take t,
             style: take rs,
-        ) => RichTextNode(key: key, spans: take sp, style: take rs),
+        ) => RichTextNode(key: key, text: take t, style: take rs),
         TextInputNode(
             key,
             value: take val,

@@ -2238,15 +2238,6 @@ pub fn rest_rect_of_key[Msg](rr: RenderRoot[Msg], key: u64) -> Option[geom.Rect]
     ))
 }
 
-// The text a rich text node shows: its spans one after the other.
-fn rich_text_of(spans: List[vnode.RichSpan]) -> String {
-    let mut out = string.new()
-    for sp in spans {
-        string.push(mut out, sp.text)
-    }
-    out
-}
-
 // The rich text node that the node with `key` is, or has as its first child.
 fn rich_text_under[Msg](rr: RenderRoot[Msg], key: u64) -> u32 {
     let id = node_of_key(rr, key)
@@ -2470,7 +2461,7 @@ pub fn text_value[Msg](rr: RenderRoot[Msg], key: u64) -> Option[String] {
 
 fn read_only_text[Msg](rr: RenderRoot[Msg], i: u64) -> Option[String] {
     match rr.tree.links[i].kind {
-        KindRichText => Some(rich_text_of(rr.tree.rich_spans[i])),
+        KindRichText => Some(string.from(rr.tree.riches[i].text)),
         KindText => Some(string.from(rr.tree.texts[i])),
         arena.KindEmpty
             | arena.KindBox
@@ -4249,7 +4240,7 @@ fn paint_sel_rows(
     }
 }
 
-// The fills behind the spans of a rich text node, the chips or the others. Fills of one
+// The fills behind the runs of a rich text node, the chips or the others. Fills of one
 // colour that touch on a line are one rectangle: a tint across several spans must not
 // darken where its pieces would overlap. A chip stands a little past its text; any other
 // fill covers the text's own advance on the whole line box, so it reaches neither the next
@@ -4257,7 +4248,7 @@ fn paint_sel_rows(
 fn paint_span_fills(
     mut scratch: scene.Scene,
     lay: ui_text.text.TextLayout,
-    spans: List[vnode.RichSpan],
+    text: vnode.RichText,
     chips: bool,
     first: u64,
     end: u64,
@@ -4266,7 +4257,7 @@ fn paint_span_fills(
     opacity: f32,
     id: u32,
 ) {
-    let span_n = list.len(spans)
+    let run_n = list.len(text.runs)
     let mut fill_n = list.len(lay.fills)
     let mut fi: u64 = 0
     while fi < fill_n && int.widen(lay.fills[fi].line) < first {
@@ -4279,14 +4270,15 @@ fn paint_span_fills(
         let f = lay.fills[fi]
         let bi: u64 = int.widen(f.brush_index)
         let mut fj = fi + 1
-        if bi < span_n && spans[bi].chip == chips {
+        if bi < run_n && vnode.look_of(text, bi).chip == chips {
+            let bg = vnode.look_of(text, bi).bg
             let mut x1 = f.x1
             while fj < fill_n {
                 let g = lay.fills[fj]
                 let gi: u64 = int.widen(g.brush_index)
-                if gi >= span_n
-                    || spans[gi].chip != chips
-                    || !fill_joins(f, x1, spans[bi].bg, g, spans[gi].bg) {
+                if gi >= run_n
+                    || vnode.look_of(text, gi).chip != chips
+                    || !fill_joins(f, x1, bg, g, vnode.look_of(text, gi).bg) {
                     break
                 }
                 x1 = g.x1
@@ -4305,7 +4297,7 @@ fn paint_span_fills(
                 r,
                 radii,
                 false,
-                geom.color_scale_alpha(spans[bi].bg, opacity),
+                geom.color_scale_alpha(bg, opacity),
                 geom.transparent(),
                 0.0,
                 id,
@@ -4374,7 +4366,7 @@ fn paint_lines(
     mut was: drawn.DrawnText,
     look: drawn.Look,
     lay: ui_text.text.TextLayout,
-    spans: List[vnode.RichSpan],
+    text: vnode.RichText,
     first: u64,
     end: u64,
     id: u32,
@@ -4403,7 +4395,7 @@ fn paint_lines(
     let mut same: (u64, u64) = (0, 0)
     if can_reuse {
         from = node + was.before
-        same = drawn.same_lines(was, lay, spans, first, end)
+        same = drawn.same_lines(was, lay, text, first, end)
         if !stands {
             if let Some(words) = last_words {
                 same = drawn.movable(was, look, sc, words, from, same.0, same.1)
@@ -4433,7 +4425,7 @@ fn paint_lines(
         let mut cut = false
         let old = li - first
         if can_reuse && stands && old < was_end {
-            k = drawn.same_start(was, old, lay, ln, spans)
+            k = drawn.same_start(was, old, lay, ln, text)
             if k > 0 {
                 cut = was.lines[old].cut
                 if let Some(words) = last_words {
@@ -4456,7 +4448,7 @@ fn paint_lines(
             if g.font_id == ui_text.text.EMOJI_FONT_ID {
                 made = 0
             }
-            let color = drawn.color_of(look, spans, g)
+            let color = drawn.color_of(look, text, g)
             list.push(
                 mut glyphs,
                 drawn.drawn_glyph(g, color, scene.scene_instance_count(sc) - line_from),
@@ -4660,7 +4652,7 @@ fn paint_text_input_content[Msg](
             mut was,
             with,
             lay,
-            [],
+            t.riches[idx],
             first,
             end,
             id,
@@ -4780,32 +4772,15 @@ fn paint_long_text[Msg](
         None => drawn.nothing(look),
     }
     let near = geom.rect_intersect(sc.frame.clip.rect, sc.frame.space.keep)
-    let none: List[vnode.RichSpan] = list.new()
     let rich = t.links[idx].kind == KindRichText
     if let Some(lay) = t.text_layouts[idx] {
         let mut size = vis.font_size
-        for sp in t.rich_spans[idx] {
-            size = std.float.max_f32(size, sp.size_px)
+        for l in t.riches[idx].looks {
+            size = std.float.max_f32(size, l.size_px)
         }
         let (first, end) = visible_lines(lay, size, oy, near)
-        let spans = if rich {
-            view t.rich_spans[idx]
-        } else {
-            view none
-        }
-        paint_text_back(
-            mut sc,
-            mut t.selected,
-            lay,
-            spans,
-            first,
-            end,
-            vis,
-            ox,
-            oy,
-            vis.opacity,
-            id,
-        )
+        let text = view t.riches[idx]
+        paint_text_back(mut sc, mut t.selected, lay, text, first, end, vis, ox, oy, vis.opacity, id)
         paint_lines(
             mut sc,
             last_words,
@@ -4816,12 +4791,12 @@ fn paint_long_text[Msg](
             mut was,
             look,
             lay,
-            spans,
+            text,
             first,
             end,
             id,
         )
-        paint_text_front(mut sc, lay, rich, spans, first, end, vis, ox, oy, vis.opacity, id)
+        paint_text_front(mut sc, lay, rich, text, first, end, vis, ox, oy, vis.opacity, id)
     }
     map.insert(mut t.drawn_texts, id, take was)
     if list.len(t.selected) > KEPT_ROWS {
@@ -4836,7 +4811,7 @@ fn paint_text_back(
     mut sc: scene.Scene,
     mut rows: List[ui_text.text.SelectionRect],
     lay: ui_text.text.TextLayout,
-    spans: List[vnode.RichSpan],
+    text: vnode.RichText,
     first: u64,
     end: u64,
     vis: style.VisualStyle,
@@ -4845,11 +4820,11 @@ fn paint_text_back(
     opacity: f32,
     id: u32,
 ) {
-    paint_span_fills(mut sc, lay, spans, true, first, end, ox, oy, opacity, id)
+    paint_span_fills(mut sc, lay, text, true, first, end, ox, oy, opacity, id)
     if vis.sel_hi > vis.sel_lo {
         paint_text_sel(mut sc, mut rows, lay, vis, ox, oy, opacity, id)
     }
-    paint_span_fills(mut sc, lay, spans, false, first, end, ox, oy, opacity, id)
+    paint_span_fills(mut sc, lay, text, false, first, end, ox, oy, opacity, id)
 }
 
 // What stands over the glyphs of a text: underlines, strikes and, in a rich one, the caret.
@@ -4857,7 +4832,7 @@ fn paint_text_front(
     mut sc: scene.Scene,
     lay: ui_text.text.TextLayout,
     rich: bool,
-    spans: List[vnode.RichSpan],
+    text: vnode.RichText,
     first: u64,
     end: u64,
     vis: style.VisualStyle,
@@ -4866,8 +4841,8 @@ fn paint_text_front(
     opacity: f32,
     id: u32,
 ) {
-    paint_text_rules(mut sc, lay.underlines, spans, first, end, vis.text_color, ox, oy, opacity, id)
-    paint_text_rules(mut sc, lay.strikes, spans, first, end, vis.text_color, ox, oy, opacity, id)
+    paint_text_rules(mut sc, lay.underlines, text, first, end, vis.text_color, ox, oy, opacity, id)
+    paint_text_rules(mut sc, lay.strikes, text, first, end, vis.text_color, ox, oy, opacity, id)
     if rich && vis.caret {
         let cp = ui_text.text.caret_pos(lay, vis.caret_at, vis.caret_affinity)
         scene.scene_push_rect(
@@ -4891,7 +4866,7 @@ fn paint_text_front(
 fn paint_text_rules(
     mut sc: scene.Scene,
     rules: List[ui_text.text.UnderlineRun],
-    spans: List[vnode.RichSpan],
+    text: vnode.RichText,
     first: u64,
     end: u64,
     color: geom.Color,
@@ -4905,8 +4880,8 @@ fn paint_text_rules(
             continue
         }
         let bi: u64 = int.widen(u.brush_index)
-        let base = if bi < list.len(spans) {
-            spans[bi].color
+        let base = if bi < list.len(text.runs) {
+            vnode.look_of(text, bi).color
         } else {
             color
         }
@@ -5108,14 +5083,14 @@ fn paint_node_into_fragment[Msg](
     } else if kind == KindRichText {
         let ox = wr.x + t.styles[idx].pad.left
         let oy = wr.y + t.styles[idx].pad.top
-        let span_n = list.len(t.rich_spans[idx])
+        let run_n = list.len(t.riches[idx].runs)
         if let Some(lay) = t.text_layouts[idx] {
             let n = list.len(lay.lines)
             paint_text_back(
                 mut t.fragments,
                 mut t.selected,
                 lay,
-                t.rich_spans[idx],
+                t.riches[idx],
                 0,
                 n,
                 vis,
@@ -5130,8 +5105,8 @@ fn paint_node_into_fragment[Msg](
                 for k in from .. from + int.widen(ln.glyph_count) {
                     let g = lay.glyphs[k]
                     let bi: u64 = int.widen(g.brush_index)
-                    let base_col = if bi < span_n {
-                        t.rich_spans[idx][bi].color
+                    let base_col = if bi < run_n {
+                        vnode.look_of(t.riches[idx], bi).color
                     } else {
                         vis.text_color
                     }
@@ -5143,7 +5118,7 @@ fn paint_node_into_fragment[Msg](
                 mut t.fragments,
                 lay,
                 true,
-                t.rich_spans[idx],
+                t.riches[idx],
                 0,
                 n,
                 vis,

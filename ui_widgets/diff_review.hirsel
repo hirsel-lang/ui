@@ -273,13 +273,16 @@ fn colour_run(
     let mut k: u64 = 0
     // Bytes of the line `run[k]` passed so far.
     let mut at: u64 = 0
-    for t in c.tokens {
-        let raw = string.as_bytes(t.text)
+    let raw = string.as_bytes(c.text)
+    let mut from: u64 = 0
+    for i in 0 .. list.len(c.runs) {
+        let class = code.class_of(c, i)
+        let end: u64 = int.widen(c.runs[i].end)
         let mut seg: u64 = 0
-        for b in raw {
-            if b == 0x0A {
+        for j in from .. end {
+            if raw[j] == 0x0A {
                 if seg > 0 && k < n {
-                    list.push(mut per[run[k]], (at, t.class))
+                    list.push(mut per[run[k]], (at, class))
                 }
                 k += 1
                 at = 0
@@ -290,8 +293,9 @@ fn colour_run(
             }
         }
         if seg > 0 && k < n {
-            list.push(mut per[run[k]], (at, t.class))
+            list.push(mut per[run[k]], (at, class))
         }
+        from = end
     }
 }
 
@@ -2172,9 +2176,10 @@ fn line_spans(
     line: u64,
     paints: List[SourcePaint],
     deco: Deco,
-) -> List[ui_core.vnode.RichSpan] {
-    let mut out: List[ui_core.vnode.RichSpan] = list.new()
+) -> ui_core.vnode.RichText {
     let n = string.byte_len(l.text)
+    let mut out = ui_core.vnode.rich_with_room(n, 8)
+    string.push(mut out.text, l.text)
     let mark = tint_for(t, l.kind).word
     let (c_start, c_end) = match l.change {
         Some(c) => (c.start, c.end),
@@ -2240,39 +2245,25 @@ fn line_spans(
                 next = lo
             }
         }
-        let text = string.from(string.slice(l.text, at, next))
-        if painted {
-            list.push(
-                mut out,
-                ui_core.vnode.span_on(
-                    take text,
-                    th.font_mono,
-                    FONT,
-                    paints[pi].text,
-                    paints[pi].bg,
-                ),
-            )
+        let look = if painted {
+            ui_core.vnode.look_on(th.font_mono, FONT, paints[pi].text, paints[pi].bg)
         } else if inside {
-            list.push(mut out, ui_core.vnode.span_boxed(take text, th.font_mono, FONT, color, mark))
+            ui_core.vnode.look_boxed(th.font_mono, FONT, color, mark)
         } else {
-            list.push(mut out, ui_core.vnode.span(take text, th.font_mono, FONT, color, false))
+            ui_core.vnode.span_look(th.font_mono, FONT, color)
         }
+        ui_core.vnode.rich_run(mut out, next, look)
         at = next
     }
     if l.no_newline {
-        list.push(
+        ui_core.vnode.rich_push(
             mut out,
-            ui_core.vnode.span(
-                "  \\ No newline at end of file",
-                th.font_mono,
-                FONT,
-                th.text_muted,
-                false,
-            ),
+            "  \\ No newline at end of file",
+            ui_core.vnode.span_look(th.font_mono, FONT, th.text_muted),
         )
     }
-    if list.len(out) == 0 {
-        list.push(mut out, ui_core.vnode.span(" ", th.font_mono, FONT, th.text, false))
+    if list.is_empty(out.runs) {
+        ui_core.vnode.rich_push(mut out, " ", ui_core.vnode.span_look(th.font_mono, FONT, th.text))
     }
     out
 }

@@ -696,10 +696,10 @@ fn row_byte(ed: ui_edit.edit.TextEdit, line: u64, shown: u64) -> u64 noalloc {
     std.order.min(byte, ui_edit.edit.line_end(ed, line))
 }
 
-// The spans of line `line` and, when the caret is to be drawn on it, the byte of the
+// The text of line `line` and, when the caret is to be drawn on it, the byte of the
 // row's text it stands before.
 type LineSpans {
-    spans: List[ui_core.vnode.RichSpan],
+    text: ui_core.vnode.RichText,
     caret: Option[u64],
 }
 
@@ -756,13 +756,13 @@ fn line_spans(
                 let mut seg = base
                 seg.a = at
                 seg.b = at + n
-                seg.color = sp.color
-                seg.bg = sp.bg
-                seg.chip = sp.chip
-                seg.font = sp.font_id
-                seg.size = sp.size_px
-                seg.underline = sp.underline
-                seg.strike = sp.strike
+                seg.color = sp.look.color
+                seg.bg = sp.look.bg
+                seg.chip = sp.look.chip
+                seg.font = sp.look.font_id
+                seg.size = sp.look.size_px
+                seg.underline = sp.look.underline
+                seg.strike = sp.look.strike
                 seg.fixed = true
                 list.push(mut segs, seg)
                 at += n
@@ -883,7 +883,16 @@ fn line_spans(
         }
     }
 
-    let mut out: List[ui_core.vnode.RichSpan] = list.with_capacity(list.len(segs) + 1)
+    let mut out = ui_core.vnode.rich_with_room(len + string.byte_len(comp_text), list.len(segs))
+    match comp_range {
+        Some((a, b)) => {
+            string.push(mut out.text, string.slice(text, 0, a))
+            string.push(mut out.text, comp_text)
+            string.push(mut out.text, string.slice(text, b, len))
+        },
+        None => string.push(mut out.text, text),
+    }
+    let mut to: u64 = 0
     for s in segs {
         let font = if s.fixed {
             s.font
@@ -905,65 +914,54 @@ fn line_spans(
         } else {
             s.color
         }
-        let piece = if s.composing {
-            string.from(comp_text)
-        } else {
-            ui_edit.model.sub(text, s.a, s.b)
-        }
-        list.push(
-            mut out,
-            ui_core.vnode.RichSpan(
-                text: take piece,
-                font_id: font,
-                size_px: s.size,
-                color: color,
-                underline: s.underline,
-                strike: s.strike,
-                bg: s.bg,
-                chip: s.chip,
-            ),
+        let shown = ui_core.vnode.SpanLook(
+            font_id: font,
+            size_px: s.size,
+            color: color,
+            underline: s.underline,
+            strike: s.strike,
+            bg: s.bg,
+            chip: s.chip,
         )
+        to += if s.composing {
+            string.byte_len(comp_text)
+        } else {
+            s.b - s.a
+        }
+        ui_core.vnode.rich_run(mut out, to, shown)
     }
     // An empty row still has a line's height and a place for the caret; a selected line
     // break shows as a sliver past the text. The placeholder stands in an empty document.
     let break_selected = selected && !composing && lo <= end && hi > end
-    if list.len(out) == 0 {
+    if list.is_empty(out.runs) {
         let empty_doc = string.byte_len(ed.text) == 0 && string.byte_len(extras.placeholder) > 0
         if empty_doc {
-            list.push(
+            ui_core.vnode.rich_push(
                 mut out,
-                ui_core.vnode.span(
-                    string.from(extras.placeholder),
-                    look.font,
-                    size,
-                    look.muted,
-                    false,
-                ),
+                extras.placeholder,
+                ui_core.vnode.span_look(look.font, size, look.muted),
             )
         } else {
-            list.push(
+            let bg = if break_selected {
+                look.selection
+            } else {
+                ui_core.geom.transparent()
+            }
+            ui_core.vnode.rich_push(
                 mut out,
-                ui_core.vnode.span_on(
-                    " ",
-                    base_font(base, look),
-                    size,
-                    look.text,
-                    if break_selected {
-                        look.selection
-                    } else {
-                        ui_core.geom.transparent()
-                    },
-                ),
+                " ",
+                ui_core.vnode.look_on(base_font(base, look), size, look.text, bg),
             )
         }
     } else if break_selected {
-        list.push(
+        ui_core.vnode.rich_push(
             mut out,
-            ui_core.vnode.span_on(" ", base_font(base, look), size, look.text, look.selection),
+            " ",
+            ui_core.vnode.look_on(base_font(base, look), size, look.text, look.selection),
         )
     }
     LineSpans(
-        spans: take out,
+        text: take out,
         caret: if selected && caret_line == line {
             Some(caret_at)
         } else {
@@ -1168,7 +1166,7 @@ fn line_text[Msg](
 ) -> ui_core.vnode.Element[Msg] {
     let line_h = block_line_h(look, ui_edit.edit.block_of(st.edit, line))
     let LineSpans(
-        spans: take spans,
+        text: take text,
         caret,
     ) = line_spans(st.edit, line, look, extras, focused, hl, hl_spans)
     let mut text_ops: List[ui_core.style.StyleOp] = [LineHeight(line_h)]
@@ -1186,7 +1184,7 @@ fn line_text[Msg](
         },
         None => {},
     }
-    ui_core.vnode.rich_text(take spans, text_ops)
+    ui_core.vnode.rich_text_keyed(0, take text, text_ops)
 }
 
 // The text of line `line` alone, for a widget that lays out its own rows round it (a code
@@ -1482,18 +1480,19 @@ fn shaped[Msg](
     look: AreaLook,
 ) -> ui_text.text.TextLayout {
     let LineSpans(
-        spans: take spans,
+        text: take text,
         ..,
     ) = line_spans(st.edit, line, look, no_extras(), false, None, plain_spans)
-    let mut styled: List[ui_text.text.StyledSpan] = list.with_capacity(list.len(spans))
-    for i in 0u64 .. list.len(spans) {
+    let mut styled: List[ui_text.text.StyledSpan] = list.with_capacity(list.len(text.runs))
+    for i in 0u64 .. list.len(text.runs) {
         let bi: u32 = int.narrow(i)
+        let with = ui_core.vnode.look_of(text, i)
         list.push(
             mut styled,
             ui_text.text.StyledSpan(
-                text: string.from(spans[i].text),
-                font_id: spans[i].font_id,
-                size_px: spans[i].size_px,
+                text: ui_core.vnode.run_text(text, i),
+                font_id: with.font_id,
+                size_px: with.size_px,
                 brush_index: bi,
                 underline: false,
                 strike: false,

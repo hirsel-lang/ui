@@ -27,17 +27,17 @@ pub type TokenClass: key + codec =
     | TokComment
     | TokPunct
 
-// A stretch of the text in one colour. White space belongs to the token before it, and
-// neighbours of one class are one token, so a token may run over several lines.
-pub type Token: codec {
-    class: TokenClass,
-    text: String,
-}
-
 pub type Code: codec {
     // The language as the caller named it; empty for none.
     lang: String,
-    tokens: List[Token],
+    // The text, less a final line break: what a copy button copies.
+    text: String,
+    // Where each stretch of one class ends, and the place of the class in `classes`. White space
+    // belongs to the stretch before it, and neighbours of one class are one stretch, so one may
+    // run over several lines.
+    runs: List[ui_core.vnode.TextRun],
+    // The classes of the runs, in the order they first come.
+    classes: List[TokenClass],
     lines: u64,
     // Characters in the longest line.
     widest: u64,
@@ -1891,7 +1891,9 @@ pub fn highlight(lang: String, src: String) -> Code {
 fn code_empty(lang: String) -> Code {
     Code(
         lang: string.from(lang),
-        tokens: list.new(),
+        text: string.new(),
+        runs: list.new(),
+        classes: list.new(),
         lines: 0u64,
         widest: 0u64,
         numbers: string.new(),
@@ -1902,17 +1904,27 @@ fn code_empty(lang: String) -> Code {
 type Reach {
     // The end of the last cut that later text cannot change.
     at: u64,
-    // The token open there: its class, where it started and how many tokens are before it.
+    // The run open there: its class, where it started and how many runs and classes are before
+    // it.
     class: TokenClass,
     open_at: u64,
-    tokens: u64,
+    runs: u64,
+    classes: u64,
     // Bytes whose lines are counted, and the characters of the last line among them.
     counted: u64,
     run: u64,
 }
 
 fn reach_none() -> Reach noalloc {
-    Reach(at: 0u64, class: TokPlain, open_at: 0u64, tokens: 0u64, counted: 0u64, run: 0u64)
+    Reach(
+        at: 0u64,
+        class: TokPlain,
+        open_at: 0u64,
+        runs: 0u64,
+        classes: 0u64,
+        counted: 0u64,
+        run: 0u64,
+    )
 }
 
 // Source that is still arriving.
@@ -1938,13 +1950,33 @@ pub fn grow(mut g: Growing, mut c: Code, piece: String) {
     read_on(g.lx, g.src, mut g.far, mut c)
 }
 
-// `text`, which is left empty, and `src[from..to]` after it.
-fn gathered(mut text: String, src: String, from: u64, to: u64) -> String {
-    if string.is_empty(text) {
-        return string.from(string.slice(src, from, to))
+// The class of run `i`.
+pub fn class_of(c: Code, i: u64) -> TokenClass noalloc {
+    c.classes[int.widen(c.runs[i].look)]
+}
+
+// Adds `c` to what a region is built from, its long parts in one go.
+pub fn add_code(mut i: ui_core.reuse.Input, c: Code) {
+    ui_core.reuse.add(mut i, c.lang)
+    ui_core.reuse.add(mut i, c.text)
+    ui_core.reuse.add_runs(mut i, c.runs)
+    ui_core.reuse.add(mut i, c.classes)
+    ui_core.reuse.add_word(mut i, c.lines)
+    ui_core.reuse.add_word(mut i, c.widest)
+    ui_core.reuse.add(mut i, c.numbers)
+}
+
+// Adds the run of `class` that ends at byte `end`.
+fn push_run(mut c: Code, class: TokenClass, end: u64) {
+    let n = list.len(c.classes)
+    let mut i: u64 = 0
+    while i < n && c.classes[i] != class {
+        i += 1
     }
-    string.push(mut text, string.slice(src, from, to))
-    replace(mut text, string.new())
+    if i == n {
+        list.push(mut c.classes, class)
+    }
+    list.push(mut c.runs, ui_core.vnode.TextRun(end: int.narrow(end), look: int.narrow(i)))
 }
 
 // Reads `src` on from `far`, which `c` was read to when `src` was shorter.
@@ -1970,17 +2002,13 @@ fn read_on(lx: Lexer, src: String, mut far: Reach, mut c: Code) {
         n
     }
     let mut at = far.at
-    // The token being gathered: its class, where it started, and its text up to `from`.
+    // The run being gathered: its class and where it started.
     let mut open_class = far.class
     let mut open_at = far.open_at
-    let mut text = string.new()
-    let mut from = at
-    list.truncate(mut c.tokens, far.tokens + 1)
-    if let Some(take last) = list.pop(mut c.tokens) {
-        let Token(class: _, text: take kept) = take last
-        text = take kept
-        string.truncate(mut text, at - open_at)
-    }
+    string.truncate(mut c.text, at)
+    string.push(mut c.text, string.slice(src, at, n))
+    list.truncate(mut c.runs, far.runs)
+    list.truncate(mut c.classes, far.classes)
     let mut marked = false
     while at < n {
         let mut end = at
@@ -2044,15 +2072,12 @@ fn read_on(lx: Lexer, src: String, mut far: Reach, mut c: Code) {
             far.at = at
             far.class = open_class
             far.open_at = open_at
-            far.tokens = list.len(c.tokens)
+            far.runs = list.len(c.runs)
+            far.classes = list.len(c.classes)
         }
         if class != open_class && at > open_at {
-            list.push(
-                mut c.tokens,
-                Token(class: open_class, text: gathered(mut text, src, from, at)),
-            )
+            push_run(mut c, open_class, at)
             open_at = at
-            from = at
         }
         open_class = class
         at = end
@@ -2061,10 +2086,11 @@ fn read_on(lx: Lexer, src: String, mut far: Reach, mut c: Code) {
         far.at = n
         far.class = open_class
         far.open_at = open_at
-        far.tokens = list.len(c.tokens)
+        far.runs = list.len(c.runs)
+        far.classes = list.len(c.classes)
     }
     if n > open_at {
-        list.push(mut c.tokens, Token(class: open_class, text: gathered(mut text, src, from, n)))
+        push_run(mut c, open_class, n)
     }
 
     let numbered = c.lines
@@ -2459,15 +2485,6 @@ pub fn class_colour(look: Look, class: TokenClass) -> ui_core.geom.Color noalloc
     colour_of(look, class)
 }
 
-// The text of the block, as it was given less a final line break: what a copy button copies.
-pub fn text_of(c: Code) -> String {
-    let mut out = string.new()
-    for t in c.tokens {
-        string.push(mut out, t.text)
-    }
-    out
-}
-
 // ============================================================================
 // Views
 // ============================================================================
@@ -2587,12 +2604,63 @@ pub fn block_height(c: Code, line_h: f32) -> f32 noalloc {
 }
 
 // A stretch of a block's text drawn in colours of its own: a search match. `lo .. hi` are
-// bytes of `text_of`.
+// bytes of `Code.text`.
 pub type Paint {
     lo: u64,
     hi: u64,
     bg: ui_core.geom.Color,
     text: ui_core.geom.Color,
+}
+
+fn look_in(look: Look, class: TokenClass) -> ui_core.vnode.SpanLook noalloc {
+    ui_core.vnode.span_look(look.font, look.size, colour_of(look, class))
+}
+
+// The text of `c`, copied whole with its runs.
+fn unpainted(look: Look, c: Code) -> ui_core.vnode.RichText {
+    let mut looks: List[ui_core.vnode.SpanLook] = list.with_capacity(list.len(c.classes))
+    for class in c.classes {
+        list.push(mut looks, look_in(look, class))
+    }
+    ui_core.vnode.RichText(text: string.from(c.text), runs: clone(c.runs), looks: take looks)
+}
+
+// The text of `c`, its runs cut where a paint starts and ends.
+fn painted(look: Look, c: Code, paints: List[Paint]) -> ui_core.vnode.RichText {
+    let mut t = ui_core.vnode.rich_with_room(
+        string.byte_len(c.text),
+        list.len(c.runs) + 2 * list.len(paints),
+    )
+    string.push(mut t.text, c.text)
+    let mut pi: u64 = 0
+    let pn = list.len(paints)
+    let mut at: u64 = 0
+    for i in 0 .. list.len(c.runs) {
+        let end: u64 = int.widen(c.runs[i].end)
+        let own = look_in(look, class_of(c, i))
+        while at < end {
+            while pi < pn && paints[pi].hi <= at {
+                pi += 1
+            }
+            let inside = pi < pn && paints[pi].lo <= at
+            let edge = if inside {
+                paints[pi].hi
+            } else if pi < pn {
+                paints[pi].lo
+            } else {
+                end
+            }
+            let stop = std.order.min(edge, end)
+            let with = if inside {
+                ui_core.vnode.look_on(look.font, look.size, paints[pi].text, paints[pi].bg)
+            } else {
+                own
+            }
+            ui_core.vnode.rich_run(mut t, stop, with)
+            at = stop
+        }
+    }
+    t
 }
 
 // `code_text` whose text node has `key` (for `ui_core.root.text_hit`) and the style `ops`
@@ -2605,73 +2673,17 @@ pub fn code_text_with[Msg](
     ops: List[ui_core.style.StyleOp],
     paints: List[Paint],
 ) -> ui_core.vnode.Element[Msg] {
-    let mut spans: List[
-        ui_core.vnode.RichSpan,
-    ] = list.with_capacity(list.len(c.tokens) + 2 * list.len(paints))
-    let mut at: u64 = 0
-    let mut pi: u64 = 0
-    let pn = list.len(paints)
-    for t in c.tokens {
-        let len = string.byte_len(t.text)
-        let colour = colour_of(look, t.class)
-        if pi >= pn || paints[pi].lo >= at + len {
-            list.push(
-                mut spans,
-                ui_core.vnode.span(string.from(t.text), look.font, look.size, colour, false),
-            )
-            at += len
-            continue
-        }
-        // The token is cut where a paint starts and ends.
-        let mut pos: u64 = 0
-        while pos < len {
-            while pi < pn && paints[pi].hi <= at + pos {
-                pi += 1
-            }
-            if pi < pn && paints[pi].lo <= at + pos {
-                let stop = if paints[pi].hi - at < len {
-                    paints[pi].hi - at
-                } else {
-                    len
-                }
-                list.push(
-                    mut spans,
-                    ui_core.vnode.span_on(
-                        string.from(string.slice(t.text, pos, stop)),
-                        look.font,
-                        look.size,
-                        paints[pi].text,
-                        paints[pi].bg,
-                    ),
-                )
-                pos = stop
-            } else {
-                let stop = if pi < pn && paints[pi].lo - at < len {
-                    paints[pi].lo - at
-                } else {
-                    len
-                }
-                list.push(
-                    mut spans,
-                    ui_core.vnode.span(
-                        string.from(string.slice(t.text, pos, stop)),
-                        look.font,
-                        look.size,
-                        colour,
-                        false,
-                    ),
-                )
-                pos = stop
-            }
-        }
-        at += len
+    let shown = if list.is_empty(paints) {
+        unpainted(look, c)
+    } else {
+        painted(look, c, paints)
     }
     let h = text_height(c, look.line_h)
     let mut all: List[ui_core.style.StyleOp] = [LineHeight(look.line_h), NoWrap, H(h), Shrink(0.0)]
     for op in ops {
         list.push(mut all, op)
     }
-    let text: ui_core.vnode.Element[Msg] = ui_core.vnode.rich_text_keyed(key, take spans, all)
+    let text: ui_core.vnode.Element[Msg] = ui_core.vnode.rich_text_keyed(key, take shown, all)
     if !numbered {
         return take text
     }

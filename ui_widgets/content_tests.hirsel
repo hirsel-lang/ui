@@ -65,9 +65,23 @@ fn scroll_of(rr: ui_core.root.RenderRoot[CMsg], key: u64) -> ui_core.geom.Point 
 // code
 // ============================================================================
 
+// The runs of `c` that are of `class`.
+fn of_class(c: code.Code, class: code.TokenClass) -> List[String] {
+    let mut out: List[String] = list.new()
+    let mut from: u64 = 0
+    for i in 0 .. list.len(c.runs) {
+        let end: u64 = int.widen(c.runs[i].end)
+        if code.class_of(c, i) == class {
+            list.push(mut out, string.from(string.slice(c.text, from, end)))
+        }
+        from = end
+    }
+    out
+}
+
 fn has_token(c: code.Code, class: code.TokenClass, text: String) -> bool {
-    for t in c.tokens {
-        if t.class == class && t.text == text {
+    for t in of_class(c, class) {
+        if t == text {
             return true
         }
     }
@@ -79,7 +93,7 @@ fn word_buckets_preserve_case_types_calls_and_misses() -> Result[(), ()] {
     for word in ["select", "SeLeCt", "SELECT", "sElEcT"] {
         let src = "\(word) account, iNtEgEr, custom_fn(x) FrOm records"
         let c = code.highlight("sql", src)
-        assert(code.text_of(c) == src)
+        assert(c.text == src)
         assert(has_token(c, TokKeyword, "\(word) "))
         assert(has_token(c, TokType, "iNtEgEr"))
         assert(has_token(c, TokFunction, "custom_fn"))
@@ -88,7 +102,7 @@ fn word_buckets_preserve_case_types_calls_and_misses() -> Result[(), ()] {
     }
     for word in ["selectx", "selecx", "integes", "intege", "selec", "élect"] {
         let c = code.highlight("sql", word)
-        assert(list.len(c.tokens) == 1 && has_token(c, TokPlain, word))
+        assert(list.len(c.runs) == 1 && has_token(c, TokPlain, word))
     }
     let rs = code.highlight("rust", "fn FN(foo: u32) {}")
     assert(has_token(rs, TokKeyword, "fn "))
@@ -116,7 +130,7 @@ fn rust_is_cut_into_keywords_types_calls_strings_numbers_and_comments() -> Resul
     // A macro is called like a function.
     assert(has_token(c, TokFunction, "println"))
     // The text reads back whole, less the final line break.
-    assert(code.text_of(c) == string.from(string.slice(src, 0u64, string.byte_len(src) - 1)))
+    assert(c.text == string.from(string.slice(src, 0u64, string.byte_len(src) - 1)))
     assert(c.lines == 7)
     assert(c.widest == 45)
     assert(c.numbers == "1\n2\n3\n4\n5\n6\n7")
@@ -164,8 +178,8 @@ fn each_language_has_its_own_comments_strings_and_words() -> Result[(), ()] {
 
     // A language it does not know is left as it is, one token, numbered all the same.
     let other = code.highlight("cobol", "MOVE 1 TO X.\nSTOP RUN.")
-    assert(list.len(other.tokens) == 1)
-    assert(other.tokens[0].class == TokPlain)
+    assert(list.len(other.runs) == 1)
+    assert(code.class_of(other, 0) == TokPlain)
     assert(other.lines == 2)
     // Ten lines and more are numbered in a column two wide.
     let long = code.highlight("", "a\nb\nc\nd\ne\nf\ng\nh\ni\nj")
@@ -174,8 +188,8 @@ fn each_language_has_its_own_comments_strings_and_words() -> Result[(), ()] {
 }
 
 fn has_part(c: code.Code, class: code.TokenClass, part: String) -> bool {
-    for t in c.tokens {
-        if t.class == class && string.contains(t.text, part) {
+    for t in of_class(c, class) {
+        if string.contains(t, part) {
             return true
         }
     }
@@ -462,7 +476,7 @@ fn blocks_are_read_headings_quotes_lists_code_tables_rules_and_callouts() -> Res
     }
     if let MdCode(code: c) = d.blocks[7] {
         assert(c.lang == "ts")
-        assert(code.text_of(c) == "const a = 1\n\n  indented")
+        assert(c.text == "const a = 1\n\n  indented")
     } else {
         assert(false)
     }
@@ -498,7 +512,7 @@ fn blocks_are_read_headings_quotes_lists_code_tables_rules_and_callouts() -> Res
     // A fence left open runs to the end.
     let open = markdown.parse("~~~\nx\n```\ny")
     if let MdCode(code: c) = open.blocks[0] {
-        assert(code.text_of(c) == "x\n```\ny")
+        assert(c.text == "x\n```\ny")
     } else {
         assert(false)
     }
