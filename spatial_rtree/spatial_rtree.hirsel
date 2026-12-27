@@ -1,0 +1,401 @@
+// A packed k-d tree over points in the plane or in space: the points nearest a place, and the
+// points within a radius of one.
+//
+// `plane` and `space` build an index from coordinates; an id is a point's place in them. An
+// index does not change: build another when the points move.
+//
+// Distances are squared, and are exactly the f64 sum of the squared differences in x, y, z
+// order. Every answer is the one that measuring each point would give, bit for bit: a part of
+// the tree is passed over by a sum made with the same operations in the same order, and rounding
+// never makes that more than the distance of a point in it. Points at one distance rank by id.
+const LEAF: u64 = 8
+
+const INFINITY: f64 = float.from_bits64(0x7ff0_0000_0000_0000u64)
+
+// Fills the unused lanes of the last leaf, and the far side of a node that has only one. No
+// comparison with it holds, so a search never takes either.
+const ABSENT: f64 = float.from_bits64(0x7ff8_0000_0000_0000u64)
+
+pub type Point {
+    x: f64,
+    y: f64,
+    z: f64,
+}
+
+pub fn xy(x: f64, y: f64) -> Point noalloc {
+    Point(x: x, y: y, z: 0.0f64)
+}
+
+pub fn xyz(x: f64, y: f64, z: f64) -> Point noalloc {
+    Point(x: x, y: y, z: z)
+}
+
+pub type Hit {
+    // Squared.
+    distance: f64,
+    id: u32,
+}
+
+type Placed {
+    at: Inline[f64, 4],
+    id: u32,
+}
+
+// Below a node, no point of its first side is past `low` on `axis` and none of its second is
+// before `high`.
+type Cut {
+    low: f64,
+    high: f64,
+    axis: u64,
+}
+
+pub opaque type Index {
+    count: u64,
+    axes: u64,
+    // Node 1 is the root and node i has the sides 2i and 2i + 1. Those past the last cut are
+    // the leaves in order.
+    cuts: List[Cut],
+    // Each leaf is eight x, then eight y, then eight z.
+    points: List[f64],
+    ids: List[u32],
+}
+
+pub fn len(index: Index) -> u64 noalloc {
+    index.count
+}
+
+// None when the lists differ in length or a coordinate is not finite.
+pub fn plane(xs: List[f64], ys: List[f64]) -> Option[Index] {
+    build(xs, ys, ys, 2)
+}
+
+// None when the lists differ in length or a coordinate is not finite.
+pub fn space(xs: List[f64], ys: List[f64], zs: List[f64]) -> Option[Index] {
+    build(xs, ys, zs, 3)
+}
+
+fn finite(values: List[f64]) -> bool noalloc {
+    for v in values {
+        if !float.lt(float.abs(v), INFINITY) {
+            return false
+        }
+    }
+    true
+}
+
+fn build(xs: List[f64], ys: List[f64], zs: List[f64], axes: u64) -> Option[Index] {
+    let count = list.len(xs)
+    if list.len(ys) != count || list.len(zs) != count || count >= 0xffff_ffff {
+        return None
+    }
+    if !finite(xs) || !finite(ys) || !finite(zs) {
+        return None
+    }
+    let mut order: List[Placed] = list.with_capacity(count)
+    for i in 0u64 .. count {
+        list.push(mut order, Placed(at: [xs[i], ys[i], zs[i], 0.0], id: int.truncate(i)))
+    }
+    let leaves = (count + LEAF - 1) / LEAF
+    let mut width = LEAF
+    while width < count {
+        width *= 2
+    }
+    let mut cuts: List[Cut] = list.filled(width / LEAF, Cut(low: 0.0, high: ABSENT, axis: 0))
+    let mut row: u64 = 1
+    while width > LEAF {
+        let half = width / 2
+        let mut node = row
+        let mut start: u64 = 0
+        while start + half < count {
+            cuts[
+                node
+            ] = split(mut order, axes, start, std.order.min(start + width, count), start + half)
+            node += 1
+            start += width
+        }
+        row *= 2
+        width = half
+    }
+    let mut ids: List[u32] = list.filled(leaves * LEAF, 0xffff_ffffu32)
+    let mut points: List[f64] = list.filled(leaves * LEAF * axes, ABSENT)
+    for i in 0u64 .. count {
+        ids[i] = order[i].id
+        for axis in 0u64 .. axes {
+            points[(i / LEAF * axes + axis) * LEAF + i % LEAF] = order[i].at[axis]
+        }
+    }
+    Some(Index(count: count, axes: axes, cuts: take cuts, points: take points, ids: take ids))
+}
+
+// Reorder `order[start .. end]` so that nothing before `middle` lies beyond anything after it on
+// the axis where those points spread the widest.
+fn split(mut order: List[Placed], axes: u64, start: u64, end: u64, middle: u64) -> Cut noalloc {
+    let mut least = order[start].at
+    let mut most = least
+    for p in list.slice(order, start, end) {
+        for axis in 0u64 .. 3 {
+            if float.lt(p.at[axis], least[axis]) {
+                least[axis] = p.at[axis]
+            }
+            if float.gt(p.at[axis], most[axis]) {
+                most[axis] = p.at[axis]
+            }
+        }
+    }
+    let mut axis: u64 = 0
+    for a in 1u64 .. axes {
+        if float.gt(most[a] - least[a], most[axis] - least[axis]) {
+            axis = a
+        }
+    }
+    let mut from = start
+    let mut to = end
+    while from + 1 < to {
+        let pivot = order[(from + to) / 2].at[axis % 4]
+        let mut i = from
+        let mut j = to
+        while i < j {
+            while float.lt(order[i].at[axis % 4], pivot) {
+                i += 1
+            }
+            while float.lt(pivot, order[j - 1].at[axis % 4]) {
+                j -= 1
+            }
+            if i < j {
+                j -= 1
+                list.swap(mut order, i, j)
+                if i < j {
+                    i += 1
+                }
+            }
+        }
+        if middle < j {
+            to = j
+        } else if middle > j {
+            from = j
+        } else {
+            break
+        }
+    }
+    let mut cut = Cut(low: least[axis % 4], high: most[axis % 4], axis: axis)
+    for p in list.slice(order, start, middle) {
+        if float.gt(p.at[axis % 4], cut.low) {
+            cut.low = p.at[axis % 4]
+        }
+    }
+    for p in list.slice(order, middle, end) {
+        if float.lt(p.at[axis % 4], cut.high) {
+            cut.high = p.at[axis % 4]
+        }
+    }
+    cut
+}
+
+fn nearer(a: Hit, distance: f64, id: u32) -> bool noalloc {
+    float.lt(a.distance, distance) || float.eq(a.distance, distance) && a.id < id
+}
+
+// Order hits nearest first, and by id at one distance.
+pub fn sort(mut hits: List[Hit]) {
+    list.sort_stable(
+        mut hits,
+        scoped fn(a: Hit, b: Hit) -> Order {
+            if nearer(a, b.distance, b.id) {
+                Less
+            } else if nearer(b, a.distance, a.id) {
+                Greater
+            } else {
+                Equal
+            }
+        },
+    )
+}
+
+// The next leaf that may hold a point no farther than `limit`, nearer sides first, or None.
+// `waiting` holds `depth` sides of nodes that were passed by, the last one last, and `far` how
+// far each is from the place: a sum and then its three parts. There are fewer than 32 rows of nodes.
+fn next_leaf(
+    index: Index,
+    at: Inline[f64, 4],
+    limit: f64,
+    mut depth: u64,
+    mut waiting: Inline[u64, 32],
+    mut far: Inline[f64, 128],
+) -> Option[u64] noalloc {
+    let first = list.len(index.cuts)
+    while depth > 0 {
+        depth -= 1
+        let top = depth % 32
+        if float.gt(far[top * 4], limit) {
+            continue
+        }
+        let mut node = waiting[top]
+        let x = far[top * 4 + 1]
+        let y = far[top * 4 + 2]
+        let z = far[top * 4 + 3]
+        while node < first {
+            let cut = index.cuts[node]
+            let place = at[cut.axis % 4]
+            let past_low = place - cut.low
+            let past_high = place - cut.high
+            let second = float.ge(past_low + past_high, 0.0f64)
+            let gap = if second {
+                past_low
+            } else {
+                past_high
+            }
+            let far_x = if cut.axis == 0 {
+                gap * gap
+            } else {
+                x
+            }
+            let far_y = if cut.axis == 1 {
+                gap * gap
+            } else {
+                y
+            }
+            let far_z = if cut.axis == 2 {
+                gap * gap
+            } else {
+                z
+            }
+            let sum = far_x + far_y + far_z
+            node *= 2
+            if second {
+                node += 1
+            }
+            if float.le(sum, limit) {
+                let next = depth % 32
+                waiting[next] = node ^ 1
+                far[next * 4] = sum
+                far[next * 4 + 1] = far_x
+                far[next * 4 + 2] = far_y
+                far[next * 4 + 3] = far_z
+                depth += 1
+            }
+        }
+        return Some(node - first)
+    }
+    None
+}
+
+// Put how far each of a leaf's eight points is from the place in `far`, when any is no farther
+// than `limit`. Answer which are, one bit each.
+fn points_within(
+    index: Index,
+    leaf: u64,
+    at: Inline[f64, 4],
+    limit: f64,
+    mut far: Inline[f64, 8],
+) -> u64 noalloc {
+    let block = int.wrapping_mul(leaf, LEAF * index.axes)
+    let x: Simd[f64, 4] = simd.splat(at[0])
+    let y: Simd[f64, 4] = simd.splat(at[1])
+    let limits: Simd[f64, 4] = simd.splat(limit)
+    let x0 = simd.sub((list.lanes(index.points, block) : Simd[f64, 4]), x)
+    let x1 = simd.sub((list.lanes(index.points, block + 4) : Simd[f64, 4]), x)
+    let y0 = simd.sub((list.lanes(index.points, block + 8) : Simd[f64, 4]), y)
+    let y1 = simd.sub((list.lanes(index.points, block + 12) : Simd[f64, 4]), y)
+    let mut sum0 = simd.add(simd.mul(x0, x0), simd.mul(y0, y0))
+    let mut sum1 = simd.add(simd.mul(x1, x1), simd.mul(y1, y1))
+    if index.axes == 3 {
+        let z: Simd[f64, 4] = simd.splat(at[2])
+        let z0 = simd.sub((list.lanes(index.points, block + 16) : Simd[f64, 4]), z)
+        let z1 = simd.sub((list.lanes(index.points, block + 20) : Simd[f64, 4]), z)
+        sum0 = simd.add(sum0, simd.mul(z0, z0))
+        sum1 = simd.add(sum1, simd.mul(z1, z1))
+    }
+    let near = simd.bitmask(simd.le(sum0, limits)) | simd.bitmask(simd.le(sum1, limits)) << 4
+    if near != 0 {
+        inline.set_lanes(mut far, 0, sum0)
+        inline.set_lanes(mut far, 4, sum1)
+    }
+    near
+}
+
+// Put the `k` points nearest `at` in `hits`, nearest first; all of them when there are fewer.
+// A place that is not a number is near nothing.
+pub fn nearest(index: Index, at: Point, k: u64, mut hits: List[Hit]) {
+    list.clear(mut hits)
+    let wanted = std.order.min(k, index.count)
+    if wanted > 0 {
+        list.reserve(mut hits, wanted)
+        search_nearest(index, [at.x, at.y, at.z, 0.0], wanted, mut hits)
+    }
+}
+
+fn search_nearest(index: Index, at: Inline[f64, 4], wanted: u64, mut hits: List[Hit]) noalloc {
+    let mut depth: u64 = 1
+    let mut waiting = [1u64; 32]
+    let mut sides = [0.0f64; 128]
+    let mut far = [0.0f64; 8]
+    // The last hit's distance once `wanted` are held.
+    let mut worst = INFINITY
+    while let Some(leaf) = next_leaf(index, at, worst, mut depth, mut waiting, mut sides) {
+        let mut near = points_within(index, leaf, at, worst, mut far)
+        while near != 0 {
+            let lane: u64 = int.widen(int.trailing_zeros(near))
+            near = near & (near - 1)
+            if float.gt(far[lane % 8], worst) {
+                continue
+            }
+            keep(mut hits, wanted, far[lane % 8], index.ids[leaf << 3 | lane])
+            if list.len(hits) == wanted {
+                worst = hits[wanted - 1].distance
+            }
+        }
+    }
+}
+
+fn keep(mut hits: List[Hit], wanted: u64, distance: f64, id: u32) noalloc {
+    let hit = Hit(distance: distance, id: id)
+    let mut to = list.len(hits)
+    if to < wanted {
+        let _ = list.push_within(mut hits, hit)
+    } else {
+        to -= 1
+        if nearer(hits[to], distance, id) {
+            return
+        }
+    }
+    // Eight at a time while a whole block is farther, then one at a time.
+    while to >= 8 && float.gt(hits[to - 8].distance, distance) {
+        list.copy_within(mut hits, to - 8, to - 7, 8)
+        to -= 8
+    }
+    while to > 0 && float.gt(hits[to - 1].distance, distance) {
+        hits[to] = hits[to - 1]
+        to -= 1
+    }
+    while to > 0 && float.eq(hits[to - 1].distance, distance) && hits[to - 1].id > id {
+        hits[to] = hits[to - 1]
+        to -= 1
+    }
+    hits[to] = hit
+}
+
+// Put every point whose squared distance from `at` is less than `squared_radius` in `hits`, in
+// no order that means anything: `sort` ranks them.
+pub fn within(index: Index, at: Point, squared_radius: f64, mut hits: List[Hit]) {
+    list.clear(mut hits)
+    if index.count == 0 {
+        return
+    }
+    let place = [at.x, at.y, at.z, 0.0f64]
+    let mut depth: u64 = 1
+    let mut waiting = [1u64; 32]
+    let mut sides = [0.0f64; 128]
+    let mut far = [0.0f64; 8]
+    while let Some(
+        leaf,
+    ) = next_leaf(index, place, squared_radius, mut depth, mut waiting, mut sides) {
+        let mut near = points_within(index, leaf, place, squared_radius, mut far)
+        while near != 0 {
+            let lane: u64 = int.widen(int.trailing_zeros(near))
+            near = near & (near - 1)
+            if float.lt(far[lane % 8], squared_radius) {
+                list.push(mut hits, Hit(distance: far[lane % 8], id: index.ids[leaf << 3 | lane]))
+            }
+        }
+    }
+}

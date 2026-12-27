@@ -1,0 +1,140 @@
+// Every search against measuring each point: random clouds of up to 23 leaves, thick
+// with equal coordinates, equal distances, both zeros, tiny, huge and overflowing values.
+
+fn value(word: u64) -> f64 {
+    let part = word >> 4
+    match word % 16 {
+        0 => 0.0f64,
+        1 => -0.0f64,
+        2 => 1.0f64,
+        3 => float.from_bits64(0x3fef_ffff_ffff_ffff),
+        4 => float.from_bits64(1),
+        5 => float.from_bits64(0x9e30_0000_0000_0000),
+        6 => 1.0e200f64,
+        7 => -1.0e200f64,
+        8 | 9 | 10 | 11 => {
+            let step: f64 = float.from_int(part % 5)
+            step / 4.0
+        },
+        _ => {
+            let n: f64 = float.from_int(part >> 7)
+            n * float.from_bits64(0x3ca0_0000_0000_0000)
+        },
+    }
+}
+
+fn values() -> std.prop.Gen[f64] {
+    std.prop.map(std.prop.u64_in(0, 0xffff_ffff_ffff_ffff), value)
+}
+
+fn places() -> std.prop.Gen[(f64, f64, f64)] {
+    std.prop.triple(values(), values(), values())
+}
+
+fn ranked(cloud: List[(f64, f64, f64)], at: (f64, f64, f64), axes: u64) -> List[(f64, u32)] {
+    let mut all: List[(f64, u32)] = list.new()
+    for i in 0u64 .. list.len(cloud) {
+        let x = cloud[i].0 - at.0
+        let y = cloud[i].1 - at.1
+        let z = cloud[i].2 - at.2
+        let mut distance = x * x + y * y
+        if axes == 3 {
+            distance += z * z
+        }
+        list.push(mut all, (distance, int.truncate(i)))
+    }
+    list.sort_stable(
+        mut all,
+        scoped fn(a: (f64, u32), b: (f64, u32)) -> Order {
+            if float.lt(a.0, b.0) {
+                Less
+            } else if float.gt(a.0, b.0) {
+                Greater
+            } else {
+                Equal
+            }
+        },
+    )
+    all
+}
+
+fn same(hits: List[spatial_rtree.Hit], expected: List[(f64, u32)], n: u64) -> bool {
+    if list.len(hits) != n {
+        return false
+    }
+    for i in 0u64 .. n {
+        if hits[i].id != expected[i].1
+            || float.to_bits64(hits[i].distance) != float.to_bits64(expected[i].0) {
+            return false
+        }
+    }
+    true
+}
+
+@test
+fn a_search_finds_what_measuring_every_point_finds() -> Result[(), ()] {
+    let mut config = std.prop.config()
+    config.cases = 300
+    config.max_choices = 16384
+    std.prop.check(
+        config,
+        std.prop.triple(
+            std.prop.list_of(places(), 0, 180),
+            places(),
+            std.prop.pair(std.prop.u64_in(0, 70), std.prop.u64_in(0, 200)),
+        ),
+        fn(c: (List[(f64, f64, f64)], (f64, f64, f64), (u64, u64))) -> Result[(), String] {
+            let mut xs: List[f64] = list.new()
+            let mut ys: List[f64] = list.new()
+            let mut zs: List[f64] = list.new()
+            for p in c.0 {
+                list.push(mut xs, p.0)
+                list.push(mut ys, p.1)
+                list.push(mut zs, p.2)
+            }
+            let n = list.len(c.0)
+            let at = spatial_rtree.xyz(c.1.0, c.1.1, c.1.2)
+            let mut hits: List[spatial_rtree.Hit] = list.new()
+            for axes in 2u64 .. 4 {
+                let built = if axes == 2 {
+                    spatial_rtree.plane(xs, ys)
+                } else {
+                    spatial_rtree.space(xs, ys, zs)
+                }
+                let index = option.unwrap(take built)
+                let expected = ranked(c.0, c.1, axes)
+                spatial_rtree.nearest(index, at, c.2.0, mut hits)
+                if !same(hits, expected, std.order.min(c.2.0, n)) {
+                    return Error("nearest, \(axes) axes")
+                }
+                // A radius that ends exactly on a point leaves that point out.
+                let radius = if n == 0 {
+                    1.0f64
+                } else {
+                    expected[c.2.1 % n].0
+                }
+                let mut inside: u64 = 0
+                while inside < n && float.lt(expected[inside].0, radius) {
+                    inside += 1
+                }
+                spatial_rtree.within(index, at, radius, mut hits)
+                spatial_rtree.sort(mut hits)
+                if !same(hits, expected, inside) {
+                    return Error("within, \(axes) axes")
+                }
+            }
+            Ok(())
+        },
+    )
+}
+
+@test
+fn an_index_refuses_a_place_that_is_not_finite() -> Result[(), ()] {
+    let infinity = 1.0f64 / 0.0
+    for bad in [infinity, -infinity, infinity - infinity] {
+        assert(option.is_none(spatial_rtree.plane([0.0, bad], [0.0, 1.0])))
+        assert(option.is_none(spatial_rtree.plane([0.0, 1.0], [0.0, bad])))
+        assert(option.is_none(spatial_rtree.space([0.0, 1.0], [0.0, 1.0], [bad, 1.0])))
+    }
+    Ok(())
+}

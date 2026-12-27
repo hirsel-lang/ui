@@ -14,6 +14,7 @@ Views are pure Hirsel values. One engine lays them out, handles input and access
 | `ui_text` | Fonts, shaping, rich text and glyph outlines |
 | `ui_edit` | Text editing engine behind the fields and the rich text editor |
 | `ui_widgets` | Themes, controls, menus, tables, trees, virtual lists, Markdown, charts and the app shell |
+| `spatial_rtree` | Nearest points and points within a radius, in 2D or 3D, without measuring them all |
 | `ui_qr` | Optional: shows a [`hirsel.ai/qr`](https://github.com/hirsel-lang/codecs/tree/main/qr) code, sharp at every display scale |
 | `ui_test` | CPU reference renderer, image diffs and semantic UI queries for tests |
 | `ui_host_linux`, `ui_host_darwin`, `ui_host_web` | Platform hosts |

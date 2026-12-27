@@ -20,6 +20,8 @@ pub const PART_BARS: u32 = 4
 
 pub const PART_LIVE: u32 = 5
 
+pub const PART_SCATTER: u32 = 6
+
 pub type DemoMsg: key =
 // Bars side by side (false) or stacked (true).
     BarsStacked(bool)
@@ -33,6 +35,9 @@ pub type Demo {
     line_hover: Option[u64],
     bars_hover: Option[u64],
     rows_hover: Option[u64],
+    scatter: ui_widgets.chart.Scatter,
+    // The mark nearest the pointer.
+    scatter_hover: Option[u64],
     stacked: bool,
     // The live series: its samples, the clock it was last fed at, and the generator's state.
     live: List[f64],
@@ -74,6 +79,8 @@ pub fn demo_new() -> Demo {
         line_hover: none,
         bars_hover: none2,
         rows_hover: none3,
+        scatter: ui_widgets.chart.scatter_new(frame_clouds(), None, None),
+        scatter_hover: None,
         stacked: false,
         live: list.new(),
         live_at: 0.0f64,
@@ -150,6 +157,36 @@ fn sales_data() -> List[ui_widgets.chart.Series] {
     ]
 }
 
+// Frames of three kinds: how many thousand nodes each drew and how long it took.
+fn frame_clouds() -> List[ui_widgets.chart.Cloud] {
+    [
+        frame_cloud("Scroll", 11, 0.35, 1.0),
+        frame_cloud("Resize", 23, 0.8, 2.0),
+        frame_cloud("Open", 47, 1.1, 5.0),
+    ]
+}
+
+fn frame_cloud(take name: String, seed: u32, slope: f64, base: f64) -> ui_widgets.chart.Cloud {
+    let mut state = seed
+    let mut xs: List[f64] = list.new()
+    let mut ys: List[f64] = list.new()
+    for _ in 0u64 .. 400 {
+        state = int.wrapping_add(int.wrapping_mul(state, 1664525u32), 1013904223u32)
+        let nodes: f64 = float.from_int((state >> 16) % 1000)
+        state = int.wrapping_add(int.wrapping_mul(state, 1664525u32), 1013904223u32)
+        let noise: f64 = float.from_int((state >> 16) % 1000)
+        list.push(mut xs, nodes / 100.0)
+        list.push(mut ys, base + slope * nodes / 100.0 + noise * noise / 300000.0)
+    }
+    ui_widgets.chart.cloud(take name, take xs, take ys)
+}
+
+fn thousands(v: f64) -> String {
+    let mut s = ui_widgets.chart.plain(v)
+    string.push(mut s, "k nodes")
+    s
+}
+
 fn change_names() -> List[String] {
     ["Layout", "Paint", "Text", "Compose", "Input"]
 }
@@ -173,6 +210,10 @@ fn millis(v: f64) -> String {
 // ============================================================================
 // Keys
 // ============================================================================
+
+pub fn scatter_key() -> u64 noalloc {
+    ui_core.vnode.key_str("charts_scatter")
+}
 
 pub fn line_key() -> u64 noalloc {
     ui_core.vnode.key_str("charts_line")
@@ -380,6 +421,34 @@ fn line_card(
                 o,
                 d.line_hover,
                 percent,
+            ),
+        ],
+    )
+}
+
+fn scatter_card(
+    th: ui_widgets.theme.Theme,
+    d: Demo,
+    w: f32,
+    h: f32,
+) -> ui_core.vnode.Element[DemoMsg] {
+    card(
+        th,
+        w,
+        Some(h),
+        "Frame time by size",
+        list.new(),
+        [
+            ui_widgets.chart.scatter_chart(
+                th,
+                scatter_key(),
+                "Frame time by size",
+                d.scatter,
+                w - 2.0 * CARD_PAD,
+                plot_h(h, true),
+                d.scatter_hover,
+                thousands,
+                millis,
             ),
         ],
     )
@@ -668,6 +737,9 @@ pub fn demo_view(
     if part == PART_BARS {
         return bars_card(th, d, w, std.float.min_f32(h, 460.0f32))
     }
+    if part == PART_SCATTER {
+        return scatter_card(th, d, w, std.float.min_f32(h, 460.0f32))
+    }
     if part == PART_LIVE {
         return live_card(th, d, w, std.float.min_f32(h, 380.0f32))
     }
@@ -806,6 +878,11 @@ pub fn sync[Msg](mut d: Demo, mut rr: ui_core.root.RenderRoot[Msg], now: f64) ->
     let rows = ui_widgets.chart.hover_at(rr, rows_key(), list.len(change_names()))
     if rows != d.rows_hover {
         d.rows_hover = rows;
+        changed = true
+    }
+    let mark = ui_widgets.chart.mark_at(mut d.scatter, rr, scatter_key())
+    if mark != d.scatter_hover {
+        d.scatter_hover = mark;
         changed = true
     }
     let focus = ui_widgets.range_slider.sync(mut d.range, mut rr, range_key())

@@ -1,5 +1,5 @@
 // Charts: lines over a shared x axis, upright bars (one series, or several side by side or
-// stacked) and a list of horizontal bars.
+// stacked), a list of horizontal bars, and marks at pairs of numbers.
 //
 // A chart is a pure view of the numbers it is given, so a series that changes every frame is
 // drawn by building the view again. The value axis is chosen by `scale_new`: it takes in zero
@@ -1250,4 +1250,295 @@ pub fn bar_chart_horizontal[Msg](
         take list_name,
     )
     chart_root(label, o.width, [take listed])
+}
+
+// How far from a mark, in pixels, the pointer still picks it.
+pub const MARK_REACH: f32 = 24.0
+
+const MARK_D: f32 = 5.0
+
+// One series of a scatter chart: a mark at each pair of `xs` and `ys`.
+pub type Cloud {
+    name: String,
+    xs: List[f64],
+    ys: List[f64],
+    // None: the theme's colour for its place in the list (`series_color`).
+    color: Option[ui_core.geom.Color],
+}
+
+pub fn cloud(take name: String, take xs: List[f64], take ys: List[f64]) -> Cloud {
+    Cloud(name: take name, xs: take xs, ys: take ys, color: None)
+}
+
+// A mark: which point of which cloud it stands for, and where in the plot it is, 0 to 1 from
+// the left and from the top.
+pub type Mark {
+    cloud: u64,
+    point: u64,
+    x: f32,
+    y: f32,
+}
+
+// What a scatter chart shows. The app keeps it while the data stays the same, since it holds the
+// index that `mark_at` searches.
+pub type Scatter {
+    clouds: List[Cloud],
+    x: Scale,
+    y: Scale,
+    // In drawing order.
+    marks: List[Mark],
+    // The marks in pixels of a plot this large, the last drawn first.
+    placed: Option[spatial_rtree.Index],
+    placed_w: f32,
+    placed_h: f32,
+}
+
+fn on_axis(s: Scale, v: f64) -> bool noalloc {
+    finite(v) && float.ge(v, s.lo) && float.le(v, s.hi)
+}
+
+// The axes are chosen as `scale_new` does. A point off either axis, or not finite, has no mark.
+pub fn scatter_new(
+    take clouds: List[Cloud],
+    x_range: Option[ValueRange],
+    y_range: Option[ValueRange],
+) -> Scatter {
+    let mut xs: List[f64] = list.new()
+    let mut ys: List[f64] = list.new()
+    for c in clouds {
+        list.append(mut xs, c.xs)
+        list.append(mut ys, c.ys)
+    }
+    let x = scale_new(xs, x_range)
+    let y = scale_new(ys, y_range)
+    let mut marks: List[Mark] = list.new()
+    for c in 0u64 .. list.len(clouds) {
+        for i in 0 .. std.order.min(list.len(clouds[c].xs), list.len(clouds[c].ys)) {
+            let px = clouds[c].xs[i]
+            let py = clouds[c].ys[i]
+            if on_axis(x, px) && on_axis(y, py) {
+                list.push(mut marks, Mark(cloud: c, point: i, x: frac(x, px), y: 1.0 - frac(y, py)))
+            }
+        }
+    }
+    Scatter(
+        clouds: take clouds,
+        x: take x,
+        y: take y,
+        marks: take marks,
+        placed: None,
+        placed_w: 0.0,
+        placed_h: 0.0,
+    )
+}
+
+// Key of the `i`th mark of the scatter chart with `key`.
+pub fn mark_key(key: u64, i: u64) -> u64 noalloc {
+    ui_core.vnode.key_at(sub(key, "chart_mark", 0), i)
+}
+
+// The mark nearest the pointer, when the pointer is over the plot and within MARK_REACH of it.
+// Of marks in one place it is the one on top. Ask after each layout.
+pub fn mark_at[Msg](mut s: Scatter, rr: ui_core.root.RenderRoot[Msg], key: u64) -> Option[u64] {
+    let _ = hover_at(rr, key, 1)?
+    let plot = ui_core.root.rect_of_key(rr, band_key(key, 0))?
+    let n = list.len(s.marks)
+    if option.is_none(s.placed) || !float.eq(s.placed_w, plot.w) || !float.eq(s.placed_h, plot.h) {
+        let mut xs: List[f64] = list.with_capacity(n)
+        let mut ys: List[f64] = list.with_capacity(n)
+        for i in 0 .. n {
+            let m = s.marks[n - 1 - i]
+            list.push(mut xs, float.widen(m.x * plot.w))
+            list.push(mut ys, float.widen(m.y * plot.h))
+        }
+        s.placed = spatial_rtree.plane(xs, ys)
+        s.placed_w = plot.w
+        s.placed_h = plot.h
+    }
+    let Some(placed) = s.placed else {
+        return None
+    }
+    let pointer = spatial_rtree.xy(
+        float.widen(rr.mouse_pos.x - plot.x),
+        float.widen(rr.mouse_pos.y - plot.y),
+    )
+    let mut hits: List[spatial_rtree.Hit] = list.new()
+    spatial_rtree.nearest(placed, pointer, 1, mut hits)
+    let hit = list.get(hits, 0)?
+    let reach: f64 = float.widen(MARK_REACH * MARK_REACH)
+    if float.le(hit.distance, reach) {
+        Some(n - 1 - int.widen(hit.id))
+    } else {
+        None
+    }
+}
+
+fn mark_text(
+    s: Scatter,
+    m: Mark,
+    format_x: fn(f64) -> String,
+    format_y: fn(f64) -> String,
+) -> String {
+    let c = s.clouds[m.cloud]
+    let mut out = string.from(c.name)
+    if string.byte_len(c.name) > 0 {
+        string.push(mut out, " ")
+    }
+    string.push(mut out, format_x(c.xs[m.point]))
+    string.push(mut out, ", ")
+    string.push(mut out, format_y(c.ys[m.point]))
+    out
+}
+
+fn scatter_summary(s: Scatter, format_x: fn(f64) -> String, format_y: fn(f64) -> String) -> String {
+    let mut out = string.new()
+    string.push(mut out, "\(list.len(s.marks))")
+    string.push(
+        mut out,
+        if list.len(s.marks) == 1 {
+            " point, across "
+        } else {
+            " points, across "
+        },
+    )
+    string.push(mut out, format_x(s.x.lo))
+    string.push(mut out, " to ")
+    string.push(mut out, format_x(s.x.hi))
+    string.push(mut out, ", up ")
+    string.push(mut out, format_y(s.y.lo))
+    string.push(mut out, " to ")
+    string.push(mut out, format_y(s.y.hi))
+    out
+}
+
+// Marks at pairs of numbers, `width` wide with a plot `height` tall. The marks are no hover
+// targets: `hovered` is what `mark_at` answered, and that mark is drawn larger with its values
+// over the plot.
+pub fn scatter_chart[Msg](
+    th: theme.Theme,
+    key: u64,
+    label: String,
+    s: Scatter,
+    width: f32,
+    height: f32,
+    hovered: Option[u64],
+    format_x: fn(f64) -> String,
+    format_y: fn(f64) -> String,
+) -> ui_core.vnode.Element[Msg] {
+    let mut o = opts(width)
+    o.height = height
+    let g = geo_of(o, s.y, 1, format_y)
+
+    let mut marks: List[ui_core.vnode.Element[Msg]] = list.with_capacity(list.len(s.marks) + 13)
+    let mut x_labels: List[ui_core.vnode.Element[Msg]] = list.new()
+    for i in 0u64 .. list.len(s.x.ticks) {
+        let x = frac(s.x, s.x.ticks[i]) * g.plot_w
+        list.push(
+            mut marks,
+            at(
+                sub(key, "chart_upright", i),
+                AnchorTopLeft,
+                AnchorTopCenter,
+                x,
+                0.0,
+                blank([W(1.0), H(g.plot_h), Bg(ui_core.geom.color_scale_alpha(th.border, 0.6))]),
+            ),
+        )
+        // Centred under its line, or ending with the plot where half of it would stick out.
+        let said = format_x(s.x.ticks[i])
+        let sticks_out = float.gt(x + text_w(string.scalar_count(said)) / 2.0, g.plot_w)
+        let own: ui_core.vnode.OverlayAnchor = if sticks_out {
+            AnchorTopRight
+        } else {
+            AnchorTopCenter
+        }
+        let to = if sticks_out {
+            g.plot_w
+        } else {
+            x
+        }
+        list.push(
+            mut x_labels,
+            at(
+                sub(key, "chart_x", i),
+                AnchorTopLeft,
+                own,
+                g.axis_w + to,
+                4.0,
+                small(th, take said, th.text_muted),
+            ),
+        )
+    }
+    let base = sub(key, "chart_mark", 0)
+    for i in 0u64 .. list.len(s.marks) {
+        let m = s.marks[i]
+        let color = cloud_color(th, s, m.cloud)
+        list.push(
+            mut marks,
+            dot(ui_core.vnode.key_at(base, i), m.x * g.plot_w, m.y * g.plot_h, MARK_D, color),
+        )
+    }
+
+    // Starts at the plot's left edge, after the row's gap.
+    let mut head: List[ui_core.vnode.Element[Msg]] = [blank([W(g.axis_w - 12.0), Shrink(0.0)])]
+    let said = scatter_summary(s, format_x, format_y)
+    let mut plot_name = string.from(said)
+    match hovered {
+        Some(h) if h < list.len(s.marks) => {
+            let m = s.marks[h]
+            let color = cloud_color(th, s, m.cloud)
+            list.push(
+                mut marks,
+                dot(sub(key, "chart_dot", 0), m.x * g.plot_w, m.y * g.plot_h, MARK_D * 2.2, color),
+            )
+            plot_name = mark_text(s, m, format_x, format_y)
+            list.push(mut head, key_item(th, color, string.from(plot_name)))
+        },
+        None | Some(_) => {
+            if list.len(s.clouds) > 1 {
+                for c in 0u64 .. list.len(s.clouds) {
+                    list.push(
+                        mut head,
+                        key_item(th, cloud_color(th, s, c), string.from(s.clouds[c].name)),
+                    )
+                }
+            }
+        },
+    }
+    let no_labels: List[String] = list.new()
+    let framed = frame(
+        th,
+        key,
+        label,
+        no_labels,
+        g,
+        s.y,
+        take said,
+        [take plot_name],
+        [blank([W(g.plot_w), H(g.plot_h)])],
+        take marks,
+        format_y,
+    )
+    let full_w = g.axis_w + g.plot_w
+    chart_root(
+        label,
+        width,
+        [
+            ui_core.vnode.row(
+                [H(HEAD_H), Gap(12.0), AlignItems(AlignCenter), SemHidden],
+                take head,
+            ),
+            ui_core.vnode.col(
+                [W(full_w)],
+                [take framed, ui_core.vnode.box_v([W(full_w), H(X_LABELS_H)], take x_labels)],
+            ),
+        ],
+    )
+}
+
+fn cloud_color(th: theme.Theme, s: Scatter, c: u64) -> ui_core.geom.Color noalloc {
+    match s.clouds[c].color {
+        Some(own) => own,
+        None => series_color(th, c),
+    }
 }

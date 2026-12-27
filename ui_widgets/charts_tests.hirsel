@@ -407,6 +407,96 @@ fn boxes_of(rr: ui_core.root.RenderRoot[TMsg], color: ui_core.geom.Color) -> (u6
     (count, top, bottom)
 }
 
+// Two clouds on a lattice, with a gap, a point off the axis, and one place that both share.
+fn clouds() -> List[chart.Cloud] {
+    let mut out: List[chart.Cloud] = list.new()
+    for c in 0u64 .. 2 {
+        let mut xs: List[f64] = [50.0, nan(), 140.0]
+        let mut ys: List[f64] = [50.0, 20.0, 30.0]
+        for i in 0u64 .. 40 {
+            list.push(mut xs, float.from_int((i * 37 + c * 11) % 101))
+            list.push(mut ys, float.from_int((i * 53 + c * 29) % 97))
+        }
+        list.push(mut out, chart.cloud("c\(c)", take xs, take ys))
+    }
+    out
+}
+
+@test
+fn scatter_chart_picks_the_drawn_mark_nearest_the_pointer() -> Result[(), ()] {
+    let axis: Option[chart.ValueRange] = Some(chart.ValueRange(lo: 0.0, hi: 100.0))
+    let mut s = chart.scatter_new(clouds(), axis, axis)
+    let mut rr: ui_core.root.RenderRoot[TMsg] = ui_core.root.root_checked(W_PAGE, H_PAGE, 1.0f32)
+    for size in [(400.0f32, 160.0f32), (260.0f32, 300.0f32)] {
+        let (w, h) = size
+        show(
+            mut rr,
+            chart.scatter_chart(
+                ui_widgets_theme(),
+                chart_key(),
+                "Load",
+                s,
+                w,
+                h,
+                None,
+                chart.plain,
+                chart.plain,
+            ),
+        )
+        assert(list.len(ui_core.a11y.audit(rr.a11y)) == 0)
+        let plot = rect_of(rr, chart.band_key(chart_key(), 0))
+        let mut picked: u64 = 0
+        let mut missed: u64 = 0
+        for step in 0u64 .. 400 {
+            let across: f32 = float.from_int(step % 20)
+            let down: f32 = float.from_int(step / 20)
+            let x = plot.x + (across + 0.5) * plot.w / 20.0
+            let y = plot.y + (down + 0.5) * plot.h / 20.0
+            ui_core.root.handle_pointer_event(mut rr, PointerMove(x: x, y: y))
+            let mut best = 1.0e9f32
+            for i in 0u64 .. list.len(s.marks) {
+                best = std.float.min_f32(best, apart(rr, chart.mark_key(chart_key(), i), x, y))
+            }
+            // Layout puts a mark on whole pixels.
+            match chart.mark_at(mut s, rr, chart_key()) {
+                Some(i) => {
+                    picked += 1
+                    assert(
+                        float.le(apart(rr, chart.mark_key(chart_key(), i), x, y), best + 1.5)
+                            && float.le(best, chart.MARK_REACH + 1.5),
+                    )
+                },
+                None => {
+                    missed += 1
+                    assert(float.ge(best, chart.MARK_REACH - 1.5))
+                },
+            }
+        }
+        assert(picked > 0 && missed > 0)
+
+        // Both clouds have a mark in the middle, and the second's is drawn on top.
+        ui_core.root.handle_pointer_event(
+            mut rr,
+            PointerMove(x: plot.x + plot.w / 2.0, y: plot.y + plot.h / 2.0),
+        )
+        let Some(top) = chart.mark_at(mut s, rr, chart_key()) else {
+            return Error(())
+        }
+        assert(s.marks[top].cloud == 1 && s.marks[top].point == 0)
+        ui_core.root.handle_pointer_event(mut rr, PointerLeave)
+        assert(option.is_none(chart.mark_at(mut s, rr, chart_key())))
+    }
+    Ok(())
+}
+
+// How far the middle of the node with `key` is from a place.
+fn apart(rr: ui_core.root.RenderRoot[TMsg], key: u64, x: f32, y: f32) -> f32 {
+    let r = rect_of(rr, key)
+    let dx = r.x + r.w / 2.0 - x
+    let dy = r.y + r.h / 2.0 - y
+    float.sqrt(dx * dx + dy * dy)
+}
+
 @test
 fn bar_chart_stands_bars_side_by_side_or_stacks_them_from_zero() -> Result[(), ()] {
     let mut rr: ui_core.root.RenderRoot[TMsg] = ui_core.root.root_checked(W_PAGE, H_PAGE, 1.0f32)
