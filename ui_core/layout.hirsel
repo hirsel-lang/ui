@@ -48,9 +48,9 @@ fn resolve_axis(
         SizeAuto => content,
         SizePx(px) => px,
         SizePct(pct) => avail * pct,
-        SizeGrow(_) => std.float.max_f32(content, avail),
+        SizeGrow(_) => geom.larger(content, avail),
     }
-    std.float.clamp(raw, min_v, max_v)
+    geom.within(raw, min_v, max_v)
 }
 
 fn axis_is_definite(spec: style.SizeSpec) -> bool noalloc {
@@ -61,7 +61,6 @@ fn axis_is_definite(spec: style.SizeSpec) -> bool noalloc {
     }
 }
 
-// Like max_f32(0, value), including for negative zero and NaN.
 fn nonnegative(value: f32) -> f32 noalloc {
     if float.gt(value, 0.0f32) {
         value
@@ -426,7 +425,7 @@ fn distribute_slice(
                     it.shrink * it.base
                 }
                 let raw = it.base + free * (w / weight)
-                let size = std.float.clamp(raw, it.lo, it.hi)
+                let size = geom.within(raw, it.lo, it.hi)
                 violation += size - raw
                 items[i].size = size
                 items[i].violation = size - raw
@@ -498,7 +497,7 @@ fn push_flex_item[Msg](
         t.styles[ci].pad.top + t.styles[ci].pad.bottom
     }
     let axis_grow = grow_weight(spec)
-    let grow = std.float.max_f32(axis_grow, t.styles[ci].flex_grow)
+    let grow = geom.larger(axis_grow, t.styles[ci].flex_grow)
     let shrink = t.styles[ci].flex_shrink
     let natural = if row {
         measured.w
@@ -515,15 +514,15 @@ fn push_flex_item[Msg](
     ) = if !explicit && !float.gt(grow, 0.0f32) && !float.gt(shrink, 0.0f32) {
         // Measurement has already applied the axis limits. An inflexible
         // item only needs its padding floor and cannot be redistributed.
-        let fixed = std.float.max_f32(natural, pad)
+        let fixed = geom.larger(natural, pad)
         (fixed, fixed, fixed, fixed)
     } else {
         let lo = if float.gt(axis_grow, 0.0f32) {
             floor
         } else {
-            std.float.max_f32(floor, pad)
+            geom.larger(floor, pad)
         }
-        let hi = std.float.max_f32(
+        let hi = geom.larger(
             lo,
             if row {
                 t.styles[ci].max_w
@@ -538,7 +537,7 @@ fn push_flex_item[Msg](
         } else {
             resolve_axis(spec, available, natural, pad, style.INF_SIZE)
         }
-        let size = std.float.clamp(base, lo, hi)
+        let size = geom.within(base, lo, hi)
         (base, size, lo, hi)
     }
     // An intrinsic row includes the content a flexible item can grow or
@@ -689,7 +688,7 @@ fn flex_flow[Msg](
             return if row {
                 (
                     geom.size(
-                        std.float.max_f32(measured.w, pad.left + pad.right),
+                        geom.larger(measured.w, pad.left + pad.right),
                         nonnegative(measured.h),
                     ),
                     0,
@@ -698,7 +697,7 @@ fn flex_flow[Msg](
                 (
                     geom.size(
                         nonnegative(measured.w),
-                        std.float.max_f32(measured.h, pad.top + pad.bottom),
+                        geom.larger(measured.h, pad.top + pad.bottom),
                     ),
                     0,
                 )
@@ -709,7 +708,7 @@ fn flex_flow[Msg](
         flexible = flexible || flex
     }
     let natural = if wrap || (row && flexible) {
-        std.float.min_f32(limit, intrinsic)
+        geom.smaller(limit, intrinsic)
     } else {
         intrinsic
     }
@@ -754,9 +753,9 @@ fn flex_flow[Msg](
             let weight = if t.layout_flex[sole].share {
                 1.0f32
             } else {
-                std.float.min_f32(t.layout_flex[sole].grow, 1.0f32)
+                geom.smaller(t.layout_flex[sole].grow, 1.0f32)
             }
-            let extra = std.float.min_f32(
+            let extra = geom.smaller(
                 t.layout_flex[sole].hi - t.layout_flex[sole].size,
                 (room - sum) * weight,
             )
@@ -765,7 +764,7 @@ fn flex_flow[Msg](
         } else {
             gaps + distribute_slice(mut t.layout_flex, start, end, room, sum, scrolls)
         }
-        extent = std.float.max_f32(extent, used)
+        extent = geom.larger(extent, used)
         let mut line: f32 = 0.0
         for i in start .. end {
             let id = t.layout_kids[kids + (i - first)]
@@ -775,7 +774,7 @@ fn flex_flow[Msg](
                 let sz = measure_node(mut t, mut fonts, images, id, width, inner_h, verify)
                 t.layout_flex[i].cross = sz.h
             }
-            line = std.float.max_f32(line, t.layout_flex[i].cross)
+            line = geom.larger(line, t.layout_flex[i].cross)
         }
         if start > first {
             offset += line_gap
@@ -811,9 +810,9 @@ fn flex_flow[Msg](
                 if align == AlignStretch {
                     if let SizeAuto = spec {
                         other = if row {
-                            std.float.clamp(room, t.styles[ci].min_h, t.styles[ci].max_h)
+                            geom.within(room, t.styles[ci].min_h, t.styles[ci].max_h)
                         } else {
-                            std.float.clamp(room, t.styles[ci].min_w, t.styles[ci].max_w)
+                            geom.within(room, t.styles[ci].min_w, t.styles[ci].max_w)
                         }
                     }
                 }
@@ -937,14 +936,14 @@ fn measure_node_uncached[Msg](
     // measured from a narrower or wider place (an overlay hung off a small trigger). A node
     // with a maximum width offers its children no more than that, so its text wraps there.
     let own_w = match st_width {
-        SizePx(px) => std.float.clamp(px, min_w, max_w),
-        SizePct(pct) => std.float.clamp(avail_w * pct, min_w, max_w),
-        _ => std.float.min_f32(avail_w, max_w),
+        SizePx(px) => geom.within(px, min_w, max_w),
+        SizePct(pct) => geom.within(avail_w * pct, min_w, max_w),
+        _ => geom.smaller(avail_w, max_w),
     }
     let own_h = match st_height {
-        SizePx(px) => std.float.clamp(px, min_h, max_h),
-        SizePct(pct) => std.float.clamp(avail_h * pct, min_h, max_h),
-        _ => std.float.min_f32(avail_h, max_h),
+        SizePx(px) => geom.within(px, min_h, max_h),
+        SizePct(pct) => geom.within(avail_h * pct, min_h, max_h),
+        _ => geom.smaller(avail_h, max_h),
     }
     let inner_avail_w = nonnegative(own_w - pad_h)
     let inner_avail_h = nonnegative(own_h - pad_v)
@@ -999,8 +998,8 @@ fn measure_node_uncached[Msg](
             t.visuals[idx].font_id,
             t.visuals[idx].font_size,
         )
-        let cw = std.float.max_f32(float.ceil(made.w), 80.0f32) + pad_h
-        let ch = float.ceil(std.float.max_f32(made.h, lh)) + pad_v
+        let cw = geom.larger(float.ceil(made.w), 80.0f32) + pad_h
+        let ch = float.ceil(geom.larger(made.h, lh)) + pad_v
         return geom.size(
             resolve_axis(st_width, avail_w, cw, min_w, max_w),
             resolve_axis(st_height, avail_h, ch, min_h, max_h),
@@ -1024,7 +1023,7 @@ fn measure_node_uncached[Msg](
 
     if kind == KindIcon {
         let _ = ui_text.outline.ensure_builtin_icon(mut fonts.outlines, t.icon_ids[idx])
-        let sz = std.float.max_f32(t.icon_sizes[idx], 1.0f32)
+        let sz = geom.larger(t.icon_sizes[idx], 1.0f32)
         return geom.size(
             resolve_axis(st_width, avail_w, sz + pad_h, min_w, max_w),
             resolve_axis(st_height, avail_h, sz + pad_v, min_h, max_h),
@@ -1070,7 +1069,7 @@ fn measure_node_uncached[Msg](
                     inner_avail_h,
                     verify_purity,
                 )
-                row_h = std.float.max_f32(row_h, csz.h)
+                row_h = geom.larger(row_h, csz.h)
                 col_idx += 1
                 if col_idx == cols_u64 {
                     total_h += row_h
@@ -1293,8 +1292,8 @@ fn compose_new_reach[Msg](mut t: arena.RetainedTree[Msg], id: u32) noalloc {
     let mut w = t.local_rects[idx].w
     let mut h = t.local_rects[idx].h
     if let Some(lay) = t.text_layouts[idx] {
-        w = std.float.max_f32(w, lay.width)
-        h = std.float.max_f32(h, lay.height)
+        w = geom.larger(w, lay.width)
+        h = geom.larger(h, lay.height)
     }
     let had = t.composed[idx].reach
     if float.to_bits32(had.w) != float.to_bits32(w)
@@ -1415,7 +1414,7 @@ pub fn layout_node[Msg](
             }
             let mut rh: f32 = 0.0
             for j in row_start .. row_end {
-                rh = std.float.max_f32(rh, t.layout_main[main_base + j])
+                rh = geom.larger(rh, t.layout_main[main_base + j])
             }
             for j in row_start .. row_end {
                 let col_i: f32 = float.from_int(j - row_start)
@@ -1468,14 +1467,14 @@ pub fn layout_node[Msg](
             t.scrolls[idx].content_w = if dir == RowDir {
                 extent.w + pad_h
             } else if both || t.styles[idx].flex_wrap {
-                std.float.max_f32(snapped.w, extent.w + pad_h)
+                geom.larger(snapped.w, extent.w + pad_h)
             } else {
                 snapped.w
             }
             t.scrolls[idx].content_h = if dir == ColDir {
                 extent.h + pad_v
             } else if both || t.styles[idx].flex_wrap {
-                std.float.max_f32(snapped.h, extent.h + pad_v)
+                geom.larger(snapped.h, extent.h + pad_v)
             } else {
                 snapped.h
             }
@@ -1502,12 +1501,12 @@ pub fn layout_node[Msg](
             let lim = t.overlay_limits[oidx]
             let osz = geom.size(
                 if float.gt(lim.w, 0.0f32) {
-                    std.float.min_f32(natural.w, lim.w)
+                    geom.smaller(natural.w, lim.w)
                 } else {
                     natural.w
                 },
                 if float.gt(lim.h, 0.0f32) {
-                    std.float.min_f32(natural.h, lim.h)
+                    geom.smaller(natural.h, lim.h)
                 } else {
                     natural.h
                 },
