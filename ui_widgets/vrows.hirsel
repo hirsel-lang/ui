@@ -778,10 +778,16 @@ pub fn built(win: RowWindow) -> List[u64] {
 
 // Key of the node `rows_view` wraps the row with `id` in; its height is the row's.
 pub fn row_key(key: u64, id: u64) -> u64 noalloc {
-    ui_core.vnode.key_indexed(
-        "vrows_row",
-        int.wrapping_add(int.wrapping_mul(key, 0x100000001b3u64), id),
-    )
+    key_of(row_name(), key, id)
+}
+
+// `row_key` in two parts, for a pass over many rows.
+fn row_name() -> u64 noalloc {
+    ui_core.vnode.key_str("vrows_row")
+}
+
+fn key_of(name: u64, key: u64, id: u64) -> u64 noalloc {
+    ui_core.vnode.key_at(name, int.wrapping_add(int.wrapping_mul(key, 0x100000001b3u64), id))
 }
 
 // How far the user has scrolled the scroll view with `key` since `sync` last read it.
@@ -824,9 +830,10 @@ pub fn sync[Msg](mut r: Rows, rr: ui_core.root.RenderRoot[Msg], key: u64) -> boo
         r.viewport = h
         changed = true
     }
+    let rows_name = row_name()
     for i in built(was) {
         let s = row_tree.slot(r.tree, i)
-        match ui_core.root.rect_of_key(rr, row_key(key, row_tree.id_of(r.tree, s))) {
+        match ui_core.root.rect_of_key(rr, key_of(rows_name, key, row_tree.id_of(r.tree, s))) {
             Some(rect) => {
                 if row_tree.measure(mut r.tree, s, to_units(rect.h), r.epoch) {
                     changed = true
@@ -907,6 +914,7 @@ pub fn rows_view[Msg](
     let at = built(win)
     let count = spoken_count(win.count)
     let mut wrapped: List[ui_core.vnode.Element[Msg]] = list.with_capacity(list.len(rows))
+    let rows_name = row_name()
     let mut n: u64 = 0
     for take row in take rows {
         let i = at[n]
@@ -914,10 +922,12 @@ pub fn rows_view[Msg](
         let mut own: List[
             ui_core.style.StyleOp,
         ] = [SemRole(RoleListItem), SemPos(pos: spoken_count(i + 1), count: count)]
-        if is_header(r, i) {
+        let s = row_tree.slot(r.tree, i)
+        if r.tree.head[s] {
             list.push(mut own, StickyTop(0.0))
         }
-        list.push(mut wrapped, ui_core.vnode.keyed_box(row_key(key, row_id(r, i)), own, take one))
+        let id = row_tree.id_of(r.tree, s)
+        list.push(mut wrapped, ui_core.vnode.keyed_box(key_of(rows_name, key, id), own, take one))
         n += 1
     }
     let content = ui_core.vnode.col([AlignItems(AlignStretch)], stacked(key, win, take wrapped))
