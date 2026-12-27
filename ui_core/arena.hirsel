@@ -425,6 +425,49 @@ fn ensure_bitset_capacity[Msg](mut t: RetainedTree[Msg], min_len: u64) {
     std.bitset.resize(mut t.needs_paint, cap)
 }
 
+// Room for `more` nodes, so that a view built whole does not move the lists as they grow.
+fn reserve_nodes[Msg](mut t: RetainedTree[Msg], more: u64) {
+    ensure_bitset_capacity(mut t, list.len(t.links) + more)
+    list.reserve(mut t.links, more)
+    list.reserve(mut t.styles, more)
+    list.reserve(mut t.visuals, more)
+    list.reserve(mut t.hover_visuals, more)
+    list.reserve(mut t.pressed_visuals, more)
+    list.reserve(mut t.focus_visuals, more)
+    list.reserve(mut t.texts, more)
+    list.reserve(mut t.rich_spans, more)
+    list.reserve(mut t.placeholders, more)
+    list.reserve(mut t.sems, more)
+    list.reserve(mut t.labels, more)
+    list.reserve(mut t.values, more)
+    list.reserve(mut t.edits, more)
+    list.reserve(mut t.edit_sessions, more)
+    list.reserve(mut t.text_layouts, more)
+    list.reserve(mut t.text_drafts, more)
+    list.reserve(mut t.text_metrics, more)
+    list.reserve(mut t.clicks, more)
+    list.reserve(mut t.submits, more)
+    list.reserve(mut t.image_ids, more)
+    list.reserve(mut t.icon_ids, more)
+    list.reserve(mut t.icon_sizes, more)
+    list.reserve(mut t.scrolls, more)
+    list.reserve(mut t.overlays, more)
+    list.reserve(mut t.dismisses, more)
+    list.reserve(mut t.overlay_limits, more)
+    list.reserve(mut t.overlay_naturals, more)
+    list.reserve(mut t.focus_meta, more)
+    list.reserve(mut t.flags, more)
+    list.reserve(mut t.measure_caches, more)
+    list.reserve(mut t.local_rects, more)
+    list.reserve(mut t.window_rects, more)
+    list.reserve(mut t.composed, more)
+    list.reserve(mut t.bounding_boxes, more)
+    list.reserve(mut t.frag_ranges, more)
+    list.reserve(mut t.runs, more)
+    list.reserve(mut t.ports, more)
+    list.reserve(mut t.same_key, more)
+}
+
 pub fn alloc_node[Msg](mut t: RetainedTree[Msg], kind: NodeKind, key: u64, parent: u32) -> u32 {
     if kind == KindRegion {
         reuse.mounted(mut t.regions, key)
@@ -1545,7 +1588,7 @@ fn view_key[Msg](v: vnode.Element[Msg]) -> u64 noalloc {
         OverlayNode(key, ..) => key,
         FocusableNode(key, ..) => key,
         RegionNode(key, ..) => key,
-        KeptNode(key) => key,
+        KeptNode(key, ..) => key,
         SurfaceNode(key, ..) => key,
     }
 }
@@ -1669,6 +1712,9 @@ pub fn reconcile_root[Msg](mut t: RetainedTree[Msg], take v: vnode.Element[Msg])
     let old_root = t.root
     let kind = view_kind(v)
     let key = view_key(v)
+    if list.is_empty(t.links) {
+        reserve_nodes(mut t, vnode.node_count(v))
+    }
     let next_root = reconcile_node(mut t, old_root, NONE_NODE, kind, key, take v)
     t.root = next_root
     let moved = replace(mut t.regions.moving, list.new())
@@ -2259,7 +2305,7 @@ fn reconcile_node[Msg](
             reconcile_children(mut t, id, take one_kid)
             t.regions.inside = outer
         },
-        KeptNode(key: _) => {
+        KeptNode(..) => {
             if let Some(from) = reuse.kept_node(t.regions, want_key) {
                 if from != id {
                     move_children(mut t, from, id)
@@ -2290,6 +2336,23 @@ fn index_siblings[Msg](t: RetainedTree[Msg], head: u32, mut before: Map[u64, u32
     map.len(before) == keyed
 }
 
+// One of the first few siblings from `head` on has the key: a list that lost rows at its start
+// needs no index to go on.
+fn is_near[Msg](t: RetainedTree[Msg], head: u32, key: u64) -> bool noalloc {
+    let mut id = head
+    for _ in 0u64 .. 8 {
+        if id == NONE_NODE {
+            return false
+        }
+        let link = t.links[int.widen(id)]
+        if link.key == key {
+            return true
+        }
+        id = link.next_sibling
+    }
+    false
+}
+
 fn reconcile_children[Msg](
     mut t: RetainedTree[Msg],
     parent: u32,
@@ -2314,12 +2377,31 @@ fn reconcile_children[Msg](
     t.links[pidx].child_count = 0
 
     for take kv in take kids {
+        if cur != NONE_NODE && !indexed {
+            if let KeptNode(key, node) = kv {
+                let at: u64 = int.widen(cur)
+                if node == cur && t.links[at].key == key {
+                    // Kept where it is: nothing in it or around it changes.
+                    if tail == NONE_NODE {
+                        t.links[pidx].first_child = cur
+                    } else {
+                        t.links[int.widen(tail)].next_sibling = cur
+                    }
+                    tail = cur
+                    cur = t.links[at].next_sibling
+                    t.links[at].next_sibling = NONE_NODE
+                    t.links[pidx].child_count += 1
+                    remaining -= 1
+                    continue
+                }
+            }
+        }
         let key = view_key(kv)
         let kind = view_kind(kv)
         let mut existing = cur
         let mut prev = NONE_NODE
         if key != 0 && cur != NONE_NODE && t.links[int.widen(cur)].key != key {
-            if !tried && remaining > 16 {
+            if !tried && remaining > 16 && !is_near(t, cur, key) {
                 if first_of_key(t, key) == NONE_NODE {
                     // A fresh key (in particular, a prepend) cannot match any sibling.
                     existing = NONE_NODE

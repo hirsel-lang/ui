@@ -42,7 +42,8 @@ pub type Input {
 }
 
 pub fn input() -> Input {
-    Input(encoded: list.new(), exact: true)
+    // Room for a small input whole.
+    Input(encoded: list.with_capacity(64), exact: true)
 }
 
 pub fn add[T: codec](mut i: Input, x: T) {
@@ -75,18 +76,21 @@ pub fn keep[Msg](
     build: scoped fn(mut Regions) -> vnode.Element[Msg],
 ) -> vnode.Element[Msg] {
     let Input(encoded: take encoded, exact) = take input
-    if exact && claim(mut held, key, encoded) {
-        return KeptNode(key: key)
+    if exact {
+        let node = claim(mut held, key, encoded)
+        if node != arena.NONE_NODE {
+            return KeptNode(key: key, node: node)
+        }
     }
     let child = build(mut held)
     RegionNode(key: key, input: take encoded, child: box.new(take child))
 }
 
-// True when the region is mounted with this input and no other part of the view being built
-// has taken it, or a region around it or inside it.
-fn claim(mut held: Regions, key: u64, input: Bytes) -> bool {
+// The node of the region when it is mounted with this input and no other part of the view
+// being built has taken it, or a region around it or inside it. NONE_NODE otherwise.
+fn claim(mut held: Regions, key: u64, input: Bytes) -> u32 {
     let pass = held.pass
-    let mut outer = match map.get(held.live, key) {
+    let (node, around_it) = match map.get(held.live, key) {
         Some(
             r,
         ) => if r.mounts != 1
@@ -94,26 +98,27 @@ fn claim(mut held: Regions, key: u64, input: Bytes) -> bool {
             || r.kept == pass
             || r.opened == pass
             || r.input != input {
-            return false
+            return arena.NONE_NODE
         } else {
-            r.outer
+            (r.node, r.outer)
         },
         None => {
-            return false
+            return arena.NONE_NODE
         },
     }
+    let mut outer = around_it
     let mut around: List[u64] = list.new()
     while outer != 0 {
         match map.get(held.live, outer) {
             Some(r) => {
                 if r.mounts != 1 || r.node == arena.NONE_NODE || r.kept == pass {
-                    return false
+                    return arena.NONE_NODE
                 }
                 list.push(mut around, outer)
                 outer = r.outer
             },
             None => {
-                return false
+                return arena.NONE_NODE
             },
         }
     }
@@ -134,7 +139,7 @@ fn claim(mut held: Regions, key: u64, input: Bytes) -> bool {
         },
     )
     held.kept += 1
-    true
+    node
 }
 
 // A node for the region was made.
