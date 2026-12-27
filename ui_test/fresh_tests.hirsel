@@ -493,6 +493,9 @@ type Deck {
     tall: u64,
     faded: u64,
     shift: u64,
+    // How many lines each note has, and which cards glow: both out of boxes that stay as they are.
+    lines: u64,
+    glow: u64,
 }
 
 const CARDS: u64 = 12
@@ -512,6 +515,10 @@ fn card(d: Deck, s: u64, i: u64) -> ui_core.vnode.Element[Cmd] {
             ),
         )
     }
+    let mut says = string.from("n")
+    for _ in 0 .. d.lines {
+        string.push(mut says, "\nn")
+    }
     let room = if key == d.tall {
         60.0f32
     } else {
@@ -519,8 +526,26 @@ fn card(d: Deck, s: u64, i: u64) -> ui_core.vnode.Element[Cmd] {
     }
     ui_core.vnode.keyed_box(
         ui_core.vnode.key_indexed("card", key),
-        [Row, Gap(4.0), H(room), Bg(shade(key))],
         [
+            Row,
+            Gap(4.0),
+            H(room),
+            Bg(shade(key)),
+            Shadow(
+                blur: if key % 4 == d.glow {
+                    2.0
+                } else {
+                    0.0
+                },
+                dy: -200.0,
+                color: shade(3),
+            ),
+        ],
+        [
+            ui_core.vnode.text_v(
+                take says,
+                [W(8.0), H(8.0), FontSize(8.0), TextColor(shade(key + 3))],
+            ),
             // Reaches out of its card, by what it draws and by where it is hit.
             ui_core.vnode.clickable(
                 ui_core.vnode.key_indexed("tab", key),
@@ -612,7 +637,7 @@ fn deck(d: Deck) -> ui_core.vnode.Element[Cmd] {
 fn scrolled_decks_match(from: u64, steps: u64) -> u64 {
     let mut short: u64 = 0
     let mut seed = from
-    let mut d = Deck(order: list.new(), tall: 0, faded: 0, shift: 0)
+    let mut d = Deck(order: list.new(), tall: 0, faded: 0, shift: 0, lines: 0, glow: 0)
     for i in 0 .. CARDS {
         list.push(mut d.order, i)
     }
@@ -621,7 +646,7 @@ fn scrolled_decks_match(from: u64, steps: u64) -> u64 {
     ui_core.root.redraw(mut kept)
     for step in 0 .. steps {
         let port = ui_core.root.node_of_key(kept, part("deck"))
-        let what = next(mut seed, 9)
+        let what = next(mut seed, 11)
         let composed = kept.stats.compose_nodes
         match what {
             // Cards change places, and one grows, moves its tab or fades, mostly out of sight.
@@ -660,12 +685,20 @@ fn scrolled_decks_match(from: u64, steps: u64) -> u64 {
                 let to = at + px(next(mut seed, 90)) - 45.0
                 ui_core.root.set_scroll(mut kept, port, 0.0, to)
             },
+            8 => {
+                d.lines = next(mut seed, 30)
+                ui_core.root.set_view(mut kept, deck(d))
+            },
+            9 => {
+                d.glow = next(mut seed, 5)
+                ui_core.root.set_view(mut kept, deck(d))
+            },
             _ => {
                 ui_core.root.set_scroll(mut kept, port, 0.0, px(next(mut seed, 1300)))
             },
         }
         let cost = kept.stats.compose_nodes - composed
-        if what > 4 && cost > 0 && cost * 2 < list.len(kept.tree.links) {
+        if (what > 9 || what > 4 && what < 8) && cost > 0 && cost * 2 < list.len(kept.tree.links) {
             short += 1
         }
         asked_frame(mut kept, "seed \(from) step \(step) after \(what)")

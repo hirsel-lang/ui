@@ -901,15 +901,27 @@ pub fn clip_of[Msg](
     geom.clip_inset(wr, edge.radii, edge.border)
 }
 
+// The node is measured, placed and painted again. Whether its place on screen, or that of
+// anything around it, is worked out again as well is for layout to say: it is when a box or a
+// text's reach came out different.
 pub fn mark_dirty_layout[Msg](mut t: RetainedTree[Msg], id: u32) noalloc {
     let idx: u64 = int.widen(id)
     std.bitset.set(mut t.dirty_layout, idx)
-    std.bitset.set(mut t.dirty_compose, idx)
     std.bitset.set(mut t.dirty_paint, idx)
     t.frag_ranges[idx].valid = false
     bubble_layout(mut t, id)
-    bubble_compose(mut t, id)
     bubble_paint(mut t, id)
+}
+
+// A layout style also says what composing reads: offsets, clips, hitboxes, layers.
+fn mark_restyled[Msg](mut t: RetainedTree[Msg], id: u32) noalloc {
+    mark_dirty_layout(mut t, id)
+    mark_dirty_compose(mut t, id)
+}
+
+pub fn mark_dirty_compose[Msg](mut t: RetainedTree[Msg], id: u32) noalloc {
+    std.bitset.set(mut t.dirty_compose, int.widen(id))
+    bubble_compose(mut t, id)
 }
 
 // Every place is rounded to the pixels of a scale, so at another one each is worked out again.
@@ -925,9 +937,7 @@ pub fn mark_rescaled[Msg](mut t: RetainedTree[Msg]) noalloc {
 
 // Transform-only invalidation (Masonry compose pattern): skips layout and skips widget paint!
 pub fn mark_dirty_compose_only[Msg](mut t: RetainedTree[Msg], id: u32) noalloc {
-    let idx: u64 = int.widen(id)
-    std.bitset.set(mut t.dirty_compose, idx)
-    bubble_compose(mut t, id)
+    mark_dirty_compose(mut t, id)
     bubble_paint(mut t, id)
 }
 
@@ -952,19 +962,34 @@ pub fn set_active[Msg](mut t: RetainedTree[Msg], id: u32, on: bool) noalloc {
     look_changed(mut t, id, was)
 }
 
+fn casts_shadow(v: style.VisualStyle) -> bool noalloc {
+    !v.shadow_inset && float.gt(v.shadow_blur, 0.0f32) && geom.color_is_visible(v.shadow_color)
+}
+
+fn shadow_reach_eq(a: style.VisualStyle, b: style.VisualStyle) -> bool noalloc {
+    if !casts_shadow(a) || !casts_shadow(b) {
+        return casts_shadow(a) == casts_shadow(b)
+    }
+    float.eq(a.shadow_blur, b.shadow_blur)
+        && float.eq(a.shadow_offset_x, b.shadow_offset_x)
+        && float.eq(a.shadow_offset_y, b.shadow_offset_y)
+}
+
 // The node looked like `was` until now. A look with another border or other corners cuts what
-// is inside the node differently, for the pointer as well.
+// is inside the node differently, for the pointer as well, and one with another shadow reaches
+// another distance out of it.
 fn look_changed[Msg](mut t: RetainedTree[Msg], id: u32, was: style.VisualStyle) noalloc {
     let idx: u64 = int.widen(id)
     let now = effective_visual(t, idx)
     if visual_style_eq(was, now) {
         return
     }
-    if clips(t, idx)
-        && !geom.clip_eq(
-            clip_of(t, idx, t.window_rects[idx], edge_of(was)),
-            clip_of(t, idx, t.window_rects[idx], edge_of(now)),
-        ) {
+    if !shadow_reach_eq(was, now)
+        || clips(t, idx)
+            && !geom.clip_eq(
+                clip_of(t, idx, t.window_rects[idx], edge_of(was)),
+                clip_of(t, idx, t.window_rects[idx], edge_of(now)),
+            ) {
         mark_dirty_compose_only(mut t, id)
     }
     mark_dirty_paint_only(mut t, id)
@@ -1038,7 +1063,7 @@ pub fn mark_dirty_a11y[Msg](mut t: RetainedTree[Msg], id: u32) noalloc {
 pub fn mark_dirty_all[Msg](mut t: RetainedTree[Msg], id: u32) noalloc {
     let idx: u64 = int.widen(id)
     std.bitset.set(mut t.dirty_a11y, idx)
-    mark_dirty_layout(mut t, id)
+    mark_restyled(mut t, id)
 }
 
 pub fn append_child[Msg](mut t: RetainedTree[Msg], parent: u32, child: u32) noalloc {
@@ -1773,7 +1798,7 @@ fn reconcile_node[Msg](
                 t.styles[idx].gap_y = gap
                 t.styles[idx].overflow_x = want_ov
                 t.styles[idx].overflow_y = want_ov
-                mark_dirty_layout(mut t, id)
+                mark_restyled(mut t, id)
             }
 
             let mut vis_touched: u32 = 0
@@ -1937,6 +1962,7 @@ fn reconcile_node[Msg](
                     t.styles[idx].flex_shrink = shrink
                     t.styles[idx].flex_wrap = false
                     t.styles[idx].grid_cols = 0
+                    mark_dirty_compose(mut t, id)
                 }
                 if text_changed {
                     t.texts[idx] = take content
@@ -2000,7 +2026,7 @@ fn reconcile_node[Msg](
             set_sem_rs(mut t, id, rs, take lb, take vl)
             if !compact_style_eq_rs(t.styles, idx, rs) {
                 t.styles[idx] = rs.layout
-                mark_dirty_layout(mut t, id)
+                mark_restyled(mut t, id)
             }
             set_looks_rs(mut t, id, rs, take hover_look, take pressed_look, None)
             let is_clickable = option.is_some(oc)
@@ -2030,8 +2056,12 @@ fn reconcile_node[Msg](
                     != float.to_bits32(rs.visual.line_height)
                 || t.visuals[idx].no_wrap != rs.visual.no_wrap
                 || t.visuals[idx].ellipsis != rs.visual.ellipsis
-            if !compact_style_eq_rs(t.styles, idx, rs) || text_changed || font_changed {
-                t.styles[idx] = rs.layout
+            let restyled = !compact_style_eq_rs(t.styles, idx, rs)
+            if restyled || text_changed || font_changed {
+                if restyled {
+                    t.styles[idx] = rs.layout
+                    mark_dirty_compose(mut t, id)
+                }
                 if text_changed {
                     t.texts[idx] = take content
                 }
@@ -2050,8 +2080,12 @@ fn reconcile_node[Msg](
                 || t.visuals[idx].no_wrap != rs.visual.no_wrap
                 || t.visuals[idx].ellipsis != rs.visual.ellipsis
             let vis_changed = lay_changed || !rich_spans_visual_eq(t.rich_spans[idx], spans)
-            if !compact_style_eq_rs(t.styles, idx, rs) || lay_changed {
-                t.styles[idx] = rs.layout
+            let restyled = !compact_style_eq_rs(t.styles, idx, rs)
+            if restyled || lay_changed {
+                if restyled {
+                    t.styles[idx] = rs.layout
+                    mark_dirty_compose(mut t, id)
+                }
                 t.rich_spans[idx] = take spans
                 t.text_layouts[idx] = None
                 t.text_metrics[idx] = text_metrics_empty()
@@ -2084,11 +2118,12 @@ fn reconcile_node[Msg](
                 || float.to_bits32(t.visuals[idx].font_size) != float.to_bits32(rs.visual.font_size)
                 || float.to_bits32(t.visuals[idx].line_height)
                     != float.to_bits32(rs.visual.line_height)
-            if !compact_style_eq_rs(t.styles, idx, rs)
-                || value_changed
-                || ph_changed
-                || font_changed {
-                t.styles[idx] = rs.layout
+            let restyled = !compact_style_eq_rs(t.styles, idx, rs)
+            if restyled || value_changed || ph_changed || font_changed {
+                if restyled {
+                    t.styles[idx] = rs.layout
+                    mark_dirty_compose(mut t, id)
+                }
                 t.text_layouts[idx] = None
                 t.text_metrics[idx] = text_metrics_empty()
                 mark_dirty_layout(mut t, id)
@@ -2113,7 +2148,7 @@ fn reconcile_node[Msg](
             }
             if !compact_style_eq_rs(t.styles, idx, rs) {
                 t.styles[idx] = rs.layout
-                mark_dirty_layout(mut t, id)
+                mark_restyled(mut t, id)
             }
             set_looks_rs(mut t, id, rs, None, None, None)
             for i in 0 .. list.len(t.surfaces) {
@@ -2130,7 +2165,7 @@ fn reconcile_node[Msg](
             if !compact_style_eq_rs(t.styles, idx, rs) || img_changed {
                 t.styles[idx] = rs.layout
                 t.image_ids[idx] = image_id
-                mark_dirty_layout(mut t, id)
+                mark_restyled(mut t, id)
             }
             if !visual_style_eq_rs(t.visuals, idx, rs) || img_changed {
                 t.visuals[idx] = rs.visual
@@ -2145,7 +2180,7 @@ fn reconcile_node[Msg](
                 t.styles[idx] = rs.layout
                 t.icon_ids[idx] = icon_id
                 t.icon_sizes[idx] = size
-                mark_dirty_layout(mut t, id)
+                mark_restyled(mut t, id)
             }
             if !visual_style_eq_rs(t.visuals, idx, rs) || id_changed || sz_changed {
                 t.visuals[idx] = rs.visual
@@ -2156,7 +2191,7 @@ fn reconcile_node[Msg](
             set_sem_rs(mut t, id, rs, take lb, string.new())
             if !compact_style_eq_rs(t.styles, idx, rs) {
                 t.styles[idx] = rs.layout
-                mark_dirty_layout(mut t, id)
+                mark_restyled(mut t, id)
             }
             set_looks_rs(mut t, id, rs, None, None, None)
             // `vnode.scroll_free` leaves the offsets to the wheel.
@@ -2189,7 +2224,7 @@ fn reconcile_node[Msg](
             t.dismisses[idx] = take od
             if !compact_style_eq_rs(t.styles, idx, rs) {
                 t.styles[idx] = rs.layout
-                mark_dirty_layout(mut t, id)
+                mark_restyled(mut t, id)
             }
             set_looks_rs(mut t, id, rs, None, None, None)
             // An overlay is sized and (inline) placed during layout, so a moved or re-anchored

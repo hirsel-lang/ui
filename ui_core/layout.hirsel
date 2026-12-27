@@ -1236,6 +1236,70 @@ fn marked_prefix(
     take line
 }
 
+// Lays the text of a node out in the `inner_w` its box leaves for it.
+fn place_words[Msg](
+    mut t: arena.RetainedTree[Msg],
+    mut fonts: ui_text.text.FontRegistry,
+    idx: u64,
+    inner_w: f32,
+) {
+    if t.links[idx].kind == KindTextInput {
+        let wrap = if t.styles[idx].multiline {
+            Some(inner_w)
+        } else {
+            None
+        }
+        place_input(mut t, mut fonts, idx, wrap)
+        return
+    }
+    let vis = t.visuals[idx]
+    if t.links[idx].kind == KindText && vis.ellipsis {
+        if !label_fits(t, fonts, idx, inner_w) {
+            let full = placed_text(mut t, mut fonts, idx, None)
+            let mut lay = fit_label(mut fonts, t.texts[idx], vis, inner_w, take full)
+            if float.gt(vis.line_height, 0.0f32) {
+                ui_text.text.respace_lines(mut lay, vis.line_height)
+            }
+            t.text_layouts[idx] = Some(take lay)
+        }
+        return
+    }
+    let wrap = if vis.no_wrap {
+        None
+    } else {
+        Some(inner_w)
+    }
+    if lines_fit(t, fonts, idx, wrap) {
+        return
+    }
+    if t.links[idx].kind == KindText
+        && t.links[idx].key == 0
+        && float.le(vis.line_height, 0.0f32)
+        && string.byte_len(t.texts[idx]) <= 128 {
+        // Defer materializing `TextLayout` for unkeyed short labels until visible paint.
+        t.text_layouts[idx] = None
+    } else {
+        let lay = placed_text(mut t, mut fonts, idx, wrap)
+        t.text_layouts[idx] = Some(take lay)
+    }
+}
+
+// Text can reach out of its box. Composing keeps how far, so it is due when that changed.
+fn compose_new_reach[Msg](mut t: arena.RetainedTree[Msg], id: u32) noalloc {
+    let idx: u64 = int.widen(id)
+    let mut w = t.local_rects[idx].w
+    let mut h = t.local_rects[idx].h
+    if let Some(lay) = t.text_layouts[idx] {
+        w = std.float.max_f32(w, lay.width)
+        h = std.float.max_f32(h, lay.height)
+    }
+    let had = t.composed[idx].reach
+    if float.to_bits32(had.w) != float.to_bits32(w)
+        || float.to_bits32(had.h) != float.to_bits32(h) {
+        arena.mark_dirty_compose(mut t, id)
+    }
+}
+
 // Performs top-down final layout and physical-pixel placement, clearing `dirty_layout`/`needs_layout`.
 pub fn layout_node[Msg](
     mut t: arena.RetainedTree[Msg],
@@ -1266,10 +1330,12 @@ pub fn layout_node[Msg](
     t.local_rects[idx] = snapped
     std.bitset.clear(mut t.dirty_layout, idx)
     std.bitset.clear(mut t.needs_layout, idx)
-    std.bitset.set(mut t.dirty_compose, idx)
-    std.bitset.set(mut t.needs_compose, idx)
     std.bitset.set(mut t.needs_paint, idx)
+    let compose_due = std.bitset.get(t.dirty_compose, idx)
     if rect_changed {
+        if !compose_due {
+            arena.mark_dirty_compose(mut t, id)
+        }
         std.bitset.set(mut t.dirty_paint, idx)
         t.frag_ranges[idx].valid = false
     }
@@ -1283,65 +1349,16 @@ pub fn layout_node[Msg](
     let inner_w = nonnegative(snapped.w - pad_h)
     let inner_h = nonnegative(snapped.h - pad_v)
 
-    if kind == KindText {
-        let no_wrap = t.visuals[idx].no_wrap
-        let wrap_w: Option[f32] = if no_wrap {
-            None
-        } else {
-            Some(inner_w)
-        }
-        if t.visuals[idx].ellipsis {
-            if label_fits(t, fonts, idx, inner_w) {
-                return laid_out
-            }
-            let vis = t.visuals[idx]
-            let full = placed_text(mut t, mut fonts, idx, None)
-            let mut lay = fit_label(mut fonts, t.texts[idx], vis, inner_w, take full)
-            if float.gt(vis.line_height, 0.0f32) {
-                ui_text.text.respace_lines(mut lay, vis.line_height)
-            }
-            t.text_layouts[idx] = Some(take lay)
-            return laid_out
-        }
-        if !lines_fit(t, fonts, idx, wrap_w) {
-            if t.links[idx].key == 0
-                && float.le(t.visuals[idx].line_height, 0.0f32)
-                && string.byte_len(t.texts[idx]) <= 128 {
-                // Defer materializing `TextLayout` for unkeyed short labels until visible paint.
-                t.text_layouts[idx] = None
-            } else {
-                let lay = placed_text(mut t, mut fonts, idx, wrap_w)
-                t.text_layouts[idx] = Some(take lay)
-            }
-        }
-        return laid_out
-    }
-
-    if kind == KindRichText {
-        let wrap_w: Option[f32] = if t.visuals[idx].no_wrap {
-            None
-        } else {
-            Some(inner_w)
-        }
-        if !lines_fit(t, fonts, idx, wrap_w) {
-            let lay = placed_text(mut t, mut fonts, idx, wrap_w)
-            t.text_layouts[idx] = Some(take lay)
+    if kind == KindText || kind == KindRichText || kind == KindTextInput {
+        place_words(mut t, mut fonts, idx, inner_w)
+        if !compose_due {
+            compose_new_reach(mut t, id)
         }
         return laid_out
     }
 
     if kind == KindIcon {
         let _ = ui_text.outline.ensure_builtin_icon(mut fonts.outlines, t.icon_ids[idx])
-        return laid_out
-    }
-
-    if kind == KindTextInput {
-        let wrap_w: Option[f32] = if t.styles[idx].multiline {
-            Some(inner_w)
-        } else {
-            None
-        }
-        place_input(mut t, mut fonts, idx, wrap_w)
         return laid_out
     }
 
