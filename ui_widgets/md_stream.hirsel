@@ -9,7 +9,8 @@
 // settled: their parse is kept, and the next push reads from the first block after them.
 // `md_view` keeps the nodes of a block that is the same, so a settled block is neither read,
 // nor built, nor laid out again. A block is settled once the block after it begins on a line
-// that is complete.
+// that is complete. A code fence that is open is not read again either: what comes is added
+// to its code.
 //
 // The end of the text is read as what it is about to become, so no mark shows as text and
 // no block changes its kind under the reader:
@@ -45,10 +46,25 @@ pub type Stream {
     // True from `finish` to the next `push`.
     done: bool,
     // Bytes the last `push` read: the length of the tail, which stays small as the text
-    // grows.
+    // grows, or what was added to an open code fence.
     last_read: u64,
     // How often the whole text was read: by `finish`, and for a late link definition.
     whole_reads: u64,
+    // The code fence the text ends in, once a push has added to it.
+    fence: Option[Fence],
+}
+
+// An open code fence that is the whole tail of a stream.
+pub type Fence {
+    // Its marks: a line that starts with as many may close it.
+    mark: u8,
+    len: u64,
+    // Columns of indent its lines lose, and how many the last line may still lose.
+    cols: u64,
+    left: u64,
+    // The byte the last line starts at.
+    line: u64,
+    code: code.Growing,
 }
 
 pub fn stream_new(dialect: markdown.Dialect) -> Stream {
@@ -63,6 +79,7 @@ pub fn stream_new(dialect: markdown.Dialect) -> Stream {
         done: false,
         last_read: 0u64,
         whole_reads: 0u64,
+        fence: None,
     )
 }
 
@@ -928,6 +945,129 @@ fn read(mut s: Stream, text: String) -> bool {
     fresh
 }
 
+// Whether a line that the bytes from `at` are in may close a code fence of `len` marks, or
+// they have a carriage return, which only the whole read knows. `line` is where the line
+// `at` is in starts.
+fn may_close(raw: Bytes, line: u64, at: u64, mark: u8, len: u64) -> bool noalloc {
+    let total = list.len(raw)
+    let mut first = line
+    let mut from = at
+    while first < total {
+        let a = text_at(raw, first, total)
+        if a < total && raw[a] == mark && run_len(raw, a, total) >= len {
+            return true
+        }
+        first = line_end_of(raw, from, total) + 1
+        from = first
+    }
+    option.is_some(std.list.find_byte(raw, at, total, 0x0Du8))
+}
+
+// Reads the first line of the tail when it opens a code fence and was complete in the first
+// `had` bytes of the text: `doc` ends in that fence then, with nothing in it yet. All of it is
+// found from the text, as `doc` may have been read with marks added.
+fn begin_fence(mut s: Stream, had: u64) -> bool {
+    // A block after it has begun, so it is closed.
+    if list.len(s.doc.blocks) > s.settled_blocks + 1 {
+        return false
+    }
+    let raw = string.as_bytes(s.src)
+    let mut at = s.settled_bytes
+    let mut line = s.settled_lines
+    let mut stop = line_end_of(raw, at, had)
+    while stop < had && text_at(raw, at, stop) == stop {
+        at = stop + 1
+        line += 1
+        stop = line_end_of(raw, at, had)
+    }
+    let a = text_at(raw, at, stop)
+    if stop >= had || (raw[a] != b'`' && raw[a] != b'~') || raw[stop - 1] == 0x0D {
+        return false
+    }
+    let len = run_len(raw, a, stop)
+    let mut cols: u64 = 0
+    for i in at .. a {
+        cols += if raw[i] == 0x09 {
+            4
+        } else {
+            1
+        }
+    }
+    if len < 3 || cols >= 4 || may_close(raw, stop + 1, stop + 1, raw[a], len) {
+        return false
+    }
+    let lang = markdown.fence_lang(string.slice(s.src, a, stop), len)
+    // These may read as a patch, which is another block.
+    if lang == "diff" || lang == "patch" {
+        return false
+    }
+    let (take g, take empty) = code.growing(lang)
+    list.truncate(mut s.doc.blocks, s.settled_blocks)
+    list.truncate(mut s.doc.starts, s.settled_blocks)
+    list.truncate(mut s.doc.links, s.settled_links)
+    list.push(mut s.doc.blocks, MdCode(code: take empty))
+    list.push(mut s.doc.starts, line)
+    let f = Fence(mark: raw[a], len: len, cols: cols, left: cols, line: stop + 1, code: take g)
+    s.fence = Some(take f)
+    true
+}
+
+// Adds what came after the first `had` bytes of the text to the code fence the text ends in.
+// False when the text ends in none, or when a line may close it: the tail is to be read then.
+fn extend_fence(mut s: Stream, had: u64) -> bool {
+    let total = string.byte_len(s.src)
+    let mut at = had
+    let begun = option.is_none(s.fence)
+    if begun && !begin_fence(mut s, had) {
+        return false
+    }
+    let Some(mut f) = replace(mut s.fence, None) else {
+        return false
+    }
+    let raw = string.as_bytes(s.src)
+    if begun {
+        at = f.line
+    } else if may_close(raw, f.line, at, f.mark, f.len) {
+        return false
+    }
+    s.last_read = total - at
+    let mut more = string.new()
+    while at < total {
+        if at == f.line {
+            // Blank lines before the first text are left out, as `markdown` does.
+            if string.byte_len(f.code.src) > 0 || string.byte_len(more) > 0 {
+                string.push(mut more, "\n")
+            }
+            f.left = f.cols
+        }
+        let stop = line_end_of(raw, at, total)
+        while at < stop && f.left > 0 && (raw[at] == b' ' || raw[at] == 0x09) {
+            // The indent is under four columns, and a tab is four.
+            f.left = if raw[at] == b' ' {
+                f.left - 1
+            } else {
+                0
+            }
+            at += 1
+        }
+        if at < stop {
+            f.left = 0
+            string.push(mut more, string.slice(s.src, at, stop))
+        }
+        at = stop
+        if stop < total {
+            at = stop + 1
+            f.line = at
+        }
+    }
+    let last = list.len(s.doc.blocks) - 1
+    if let MdCode(code: mut c) = s.doc.blocks[last] {
+        code.grow(mut f.code, mut c, more)
+    }
+    s.fence = Some(take f)
+    true
+}
+
 // Reads the tail of the text as what it is about to become. A port of Rune's
 // `parse_streaming_with`.
 fn read_tail(mut s: Stream) {
@@ -1046,6 +1186,11 @@ fn max_link_at(doc: markdown.Doc, b: u64) -> u32 noalloc {
 
 // Adds `piece` to the end of the text and reads what it changed.
 pub fn push(mut s: Stream, piece: String) {
+    let had = string.byte_len(s.src)
+    string.push(mut s.src, piece)
+    if !s.done && extend_fence(mut s, had) {
+        return
+    }
     if s.done {
         // More after the end: the text is a stream again, read from its start.
         s.done = false
@@ -1054,7 +1199,6 @@ pub fn push(mut s: Stream, piece: String) {
         s.settled_bytes = 0
         s.settled_lines = 0
     }
-    string.push(mut s.src, piece)
     read_tail(mut s)
     settle(mut s)
 }
@@ -1067,6 +1211,7 @@ pub fn finish(mut s: Stream) {
     s.settled_links = list.len(s.doc.links)
     s.settled_bytes = string.byte_len(s.src)
     s.settled_lines = 0
+    s.fence = None
     s.done = true
     s.whole_reads += 1
 }

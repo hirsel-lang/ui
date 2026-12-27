@@ -1866,60 +1866,152 @@ fn push_number(mut s: String, n: u64, digits: u64) {
     string.push(mut s, "\(n)")
 }
 
+fn digits_of(n: u64) -> u64 noalloc {
+    let mut digits: u64 = 1
+    let mut m = n
+    while m >= 10 {
+        m /= 10
+        digits += 1
+    }
+    digits
+}
+
 // `src` cut into coloured runs as source in `lang`: Rust, TypeScript and JavaScript, Python,
 // JSON, shell, Hirsel, Go, C and C++, Java, Kotlin, Scala, C#, Swift, Zig, Dart, PHP, Ruby,
 // Elixir, Lua, Haskell, SQL, YAML, TOML, INI, CSS, HTML and XML, patches, Dockerfiles and
 // makefiles, Lisps and TeX, by their usual names; anything else is left one colour. A final line
 // break is dropped: it would draw an empty last line.
 pub fn highlight(lang: String, src: String) -> Code {
-    let sp = spec_of(lang)
-    let table = word_table(sp)
+    let mut c = code_empty(lang)
+    let mut far = reach_none()
+    read_on(lexer(lang), src, mut far, mut c)
+    c
+}
+
+fn code_empty(lang: String) -> Code {
+    Code(
+        lang: string.from(lang),
+        tokens: list.new(),
+        lines: 0u64,
+        widest: 0u64,
+        numbers: string.new(),
+    )
+}
+
+// How far a text is cut for good, whatever comes after it.
+type Reach {
+    // The end of the last cut that later text cannot change.
+    at: u64,
+    // The token open there: its class, where it started and how many tokens are before it.
+    class: TokenClass,
+    open_at: u64,
+    tokens: u64,
+    // Bytes whose lines are counted, and the characters of the last line among them.
+    counted: u64,
+    run: u64,
+}
+
+fn reach_none() -> Reach noalloc {
+    Reach(at: 0u64, class: TokPlain, open_at: 0u64, tokens: 0u64, counted: 0u64, run: 0u64)
+}
+
+// Source that is still arriving.
+pub type Growing {
+    lx: Lexer,
+    src: String,
+    far: Reach,
+}
+
+// Source in `lang` with nothing in it yet, and the code it is.
+pub fn growing(lang: String) -> (Growing, Code) {
+    let mut g = Growing(lx: lexer(lang), src: string.new(), far: reach_none())
+    let mut c = code_empty(lang)
+    read_on(g.lx, g.src, mut g.far, mut c)
+    (take g, take c)
+}
+
+// Adds `piece` to the end of `g`. `c`, the code `g` was until now, becomes what `highlight`
+// makes of the whole. Only the last line is read again, or a comment or string open since
+// before it.
+pub fn grow(mut g: Growing, mut c: Code, piece: String) {
+    string.push(mut g.src, piece)
+    read_on(g.lx, g.src, mut g.far, mut c)
+}
+
+// `text`, which is left empty, and `src[from..to]` after it.
+fn gathered(mut text: String, src: String, from: u64, to: u64) -> String {
+    if string.is_empty(text) {
+        return string.from(string.slice(src, from, to))
+    }
+    string.push(mut text, string.slice(src, from, to))
+    replace(mut text, string.new())
+}
+
+// Reads `src` on from `far`, which `c` was read to when `src` was shorter.
+//
+// A cut that ends at or before a line break is final: no scan in `next_cut` looks past the
+// first line break after its token.
+fn read_on(lx: Lexer, src: String, mut far: Reach, mut c: Code) {
     let raw = string.as_bytes(src)
     let mut n = list.len(raw)
+    let final_to = match std.list.rfind_byte(raw, far.at, n, 0x0Au8) {
+        Some(i) => i,
+        None => far.at,
+    }
     if n > 0 && raw[n - 1] == 0x0A {
         n -= 1
     }
     if n > 0 && raw[n - 1] == 0x0D {
         n -= 1
     }
-    let coloured = list.len(sp.keywords) > 0
-        || sp.slash_comments
-        || sp.hash_comments
-        || sp.dash_comments
-        || sp.semi_comments
-        || sp.percent_comments
-        || sp.tags
-        || sp.name_keys
-    let mut tokens: List[Token] = list.new()
-    let mut at: u64 = 0
-    // The token being gathered: its class and where it started.
-    let mut open_class = TokPlain
-    let mut open_at: u64 = 0
+    let stable = if final_to < n {
+        final_to
+    } else {
+        n
+    }
+    let mut at = far.at
+    // The token being gathered: its class, where it started, and its text up to `from`.
+    let mut open_class = far.class
+    let mut open_at = far.open_at
+    let mut text = string.new()
+    let mut from = at
+    list.truncate(mut c.tokens, far.tokens + 1)
+    if let Some(take last) = list.pop(mut c.tokens) {
+        let Token(class: _, text: take kept) = take last
+        text = take kept
+        string.truncate(mut text, at - open_at)
+    }
+    let mut marked = false
     while at < n {
         let mut end = at
+        // The end of what decides the cut, where that is past `end`.
+        let mut seen = at
         let mut class = open_class
-        if sp.patch_lines {
+        if lx.sp.patch_lines {
             // A whole line at a time, by what it starts with.
-            end = line_end(raw, at)
-            if end < n {
-                end += 1
+            let stop = line_end(raw, at)
+            seen = stop + 1
+            end = if stop < n {
+                stop + 1
+            } else {
+                n
             }
-            let c = raw[at]
-            let c1: u8 = if at + 1 < n {
+            let b0 = raw[at]
+            let b1: u8 = if at + 1 < n {
                 raw[at + 1]
             } else {
                 0
             }
-            class = if c == b'@' && c1 == b'@' {
+            class = if b0 == b'@' && b1 == b'@' {
                 TokFunction
-            } else if (c == b'+' && c1 == b'+')
-                || (c == b'-' && c1 == b'-')
-                || c == b'd'
-                || c == b'i' {
+            } else if (b0 == b'+' && b1 == b'+')
+                || (b0 == b'-' && b1 == b'-')
+                || b0 == b'd'
+                || b0 == b'i' {
                 TokComment
-            } else if c == b'+' {
+            } else if b0 == b'+' {
                 TokString
-            } else if c == b'-' {
+            } else if b0 == b'-' {
                 TokKeyword
             } else {
                 TokPlain
@@ -1928,8 +2020,10 @@ pub fn highlight(lang: String, src: String) -> Code {
             while end < n && is_space(raw[end]) {
                 end += 1
             }
-        } else if coloured {
-            let cut = next_cut(raw, at, sp, table)
+            seen = end
+        } else if lx.coloured {
+            let cut = next_cut(raw, at, lx.sp, lx.table)
+            seen = cut.end
             end = if cut.end > n {
                 n
             } else {
@@ -1937,38 +2031,59 @@ pub fn highlight(lang: String, src: String) -> Code {
             }
             class = cut.class
         } else {
-            end = n
+            end = if at < stable {
+                stable
+            } else {
+                n
+            }
+            seen = end
             class = TokPlain
+        }
+        if !marked && seen > stable {
+            marked = true
+            far.at = at
+            far.class = open_class
+            far.open_at = open_at
+            far.tokens = list.len(c.tokens)
         }
         if class != open_class && at > open_at {
             list.push(
-                mut tokens,
-                Token(class: open_class, text: string.from(string.slice(src, open_at, at))),
+                mut c.tokens,
+                Token(class: open_class, text: gathered(mut text, src, from, at)),
             )
             open_at = at
+            from = at
         }
         open_class = class
         at = end
     }
+    if !marked {
+        far.at = n
+        far.class = open_class
+        far.open_at = open_at
+        far.tokens = list.len(c.tokens)
+    }
     if n > open_at {
-        list.push(
-            mut tokens,
-            Token(class: open_class, text: string.from(string.slice(src, open_at, n))),
-        )
+        list.push(mut c.tokens, Token(class: open_class, text: gathered(mut text, src, from, n)))
     }
 
-    let mut lines: u64 = 1
-    let mut widest: u64 = 0
-    let mut run: u64 = 0
-    for i in 0 .. n {
-        let c = raw[i]
-        if c == 0x0A {
+    let numbered = c.lines
+    let mut lines = if numbered == 0 {
+        1
+    } else {
+        numbered
+    }
+    let mut widest = c.widest
+    let mut run = far.run
+    for i in far.counted .. n {
+        let b = raw[i]
+        if b == 0x0A {
             lines += 1
             if run > widest {
                 widest = run
             }
             run = 0
-        } else if c < 0x80 || c >= 0xC0 {
+        } else if b < 0x80 || b >= 0xC0 {
             // Counts scalars: a continuation byte adds nothing.
             run += 1
         }
@@ -1976,26 +2091,23 @@ pub fn highlight(lang: String, src: String) -> Code {
     if run > widest {
         widest = run
     }
-    let mut digits: u64 = 1
-    let mut m = lines
-    while m >= 10 {
-        m /= 10
-        digits += 1
+    far.counted = n
+    far.run = run
+    c.lines = lines
+    c.widest = widest
+    let digits = digits_of(c.lines)
+    let mut have = numbered
+    if digits != digits_of(numbered) {
+        // Every number is a column wider.
+        string.truncate(mut c.numbers, 0)
+        have = 0
     }
-    let mut numbers = string.new()
-    for l in 1 .. lines + 1 {
+    for l in have + 1 .. c.lines + 1 {
         if l > 1 {
-            string.push(mut numbers, "\n")
+            string.push(mut c.numbers, "\n")
         }
-        push_number(mut numbers, l, digits)
+        push_number(mut c.numbers, l, digits)
     }
-    Code(
-        lang: string.from(lang),
-        tokens: take tokens,
-        lines: lines,
-        widest: widest,
-        numbers: take numbers,
-    )
 }
 
 // ============================================================================

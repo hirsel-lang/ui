@@ -31,6 +31,7 @@ fn stream_of(src: String) -> markdown.Doc {
         done: _,
         last_read: _,
         whole_reads: _,
+        fence: _,
     ) = take s
     doc
 }
@@ -639,6 +640,40 @@ fn only_the_tail_of_a_stream_is_read_and_settled_blocks_are_final() -> Result[()
             && shown(s.doc)
                 == "Intro with bold across lines and code.\nFile\nChange\na.rs\nx\nan _item\nmore\nfn f() {}\nSee the docs and more.\nlast *words",
     )
+
+    // However a fence is cut into pieces, the document is what one read of the text gives.
+    for src in [
+        "Intro\n\n```rust\n\nfn go(a: u32) {\n    // *note* é\n    let s = \"a\\\n b\"; /* open\n [a]: http://b.test\n */ go!(1.5)\n}\n``\n```\n\nAfter **it",
+        "````md\n```rs\nx\n```\n~~~\n````x\ny\n````\nend",
+        "  ~~~py\n  a = \"\"\"é\n\tb\n \n   c\"\"\"\n~~\n ~~~ \n~~~\nopen",
+        "```\n1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n\n",
+        "```yaml\r\nname: x\r\nb: 日本\r\n```\r\n",
+        "```yaml\nname\n: x\nkey-a.b \t: 1\ntoo::far = 2",
+        "```diff\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n",
+        "- item\n\n  ```js\n  `a\n  ${b}` 'c\n  ```\n- more\n\n> ```\n> quoted\n> ```\n> ~~~\n> left open",
+    ] {
+        for size in [1u64, 2u64, 7u64] {
+            let mut cut = md_stream.stream_new(markdown.dialect_default())
+            let mut from: u64 = 0
+            while from < string.byte_len(src) {
+                let mut to = from
+                for _ in 0 .. size {
+                    if let Some((_, next)) = string.next_scalar(src, to) {
+                        to = next
+                    }
+                }
+                md_stream.push(mut cut, string.from(string.slice(src, from, to)))
+                from = to
+                let once = stream_of(string.from(string.slice(src, 0u64, to)))
+                assert(cut.doc.starts == once.starts && cut.doc.links == once.links)
+                assert(list.len(cut.doc.blocks) == list.len(once.blocks))
+                for b in 0 .. list.len(once.blocks) {
+                    let left = ui_core.reuse.of(mut held, cut.doc.blocks[b])
+                    assert(left.encoded == ui_core.reuse.of(mut held, once.blocks[b]).encoded)
+                }
+            }
+        }
+    }
 
     // A link definition that comes late reaches the blocks before it.
     let mut late = md_stream.stream_new(markdown.dialect_default())
