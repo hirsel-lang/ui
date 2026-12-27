@@ -215,11 +215,8 @@ pub fn set_height(mut r: Rows, i: u64, h: f32) -> bool noalloc {
     if i >= row_count(r) {
         return false
     }
-    let u = to_units(h)
-    let changed = u != row_tree.units_at(r.tree, i)
-    row_tree.set_seen(mut r.tree, i, r.epoch)
-    row_tree.set_units(mut r.tree, i, u)
-    changed
+    let s = row_tree.slot(r.tree, i)
+    row_tree.measure(mut r.tree, s, to_units(h), r.epoch)
 }
 
 // Row `i` is expected to be `h` high: a better guess than the list's one estimate, for a row
@@ -804,6 +801,7 @@ pub fn sync[Msg](mut r: Rows, rr: ui_core.root.RenderRoot[Msg], key: u64) -> boo
     let mut changed = false
     let was = window(r)
     let by = vscroll.take_motion(mut r.grip, rr, sid, scroll_y(r))
+    let sought = !float.eq(by, 0.0f64) || option.is_some(r.aim)
     if !float.eq(by, 0.0f64) {
         let to = scroll_y(r) + by
         scrolled(mut r, to)
@@ -827,9 +825,10 @@ pub fn sync[Msg](mut r: Rows, rr: ui_core.root.RenderRoot[Msg], key: u64) -> boo
         changed = true
     }
     for i in built(was) {
-        match ui_core.root.rect_of_key(rr, row_key(key, row_id(r, i))) {
+        let s = row_tree.slot(r.tree, i)
+        match ui_core.root.rect_of_key(rr, row_key(key, row_tree.id_of(r.tree, s))) {
             Some(rect) => {
-                if set_height(mut r, i, rect.h) {
+                if row_tree.measure(mut r.tree, s, to_units(rect.h), r.epoch) {
                     changed = true
                 }
             },
@@ -850,9 +849,9 @@ pub fn sync[Msg](mut r: Rows, rr: ui_core.root.RenderRoot[Msg], key: u64) -> boo
         },
         None => {},
     }
-    let win = window(r)
-    if win.start != was.start || win.end != was.end || win.header != was.header {
-        changed = true
+    if !changed && sought {
+        let win = window(r)
+        changed = win.start != was.start || win.end != was.end || win.header != was.header
     }
     if float.gt(float.abs(scroll_y(r) - vscroll.shown_at(rr, sid)), 0.01) {
         changed = true
