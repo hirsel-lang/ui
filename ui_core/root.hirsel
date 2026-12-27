@@ -201,11 +201,22 @@ pub type Hitbox {
     behavior: style.HitBehavior,
 }
 
-// Read in place: most of the hitboxes a point is looked up in are somewhere else.
-fn hit_contains(hits: List[Hitbox], i: u64, p: geom.Point) -> bool noalloc {
-    geom.rect_contains(hits[i].bounds, p)
-        && hits[i].behavior != HitChildren
-        && geom.clip_contains(hits[i].clip, p)
+// The topmost of the hitboxes from `floor` up to `top` that `p` is in. Read in place: most of
+// them are somewhere else.
+fn hit_below(hits: List[Hitbox], floor: u64, top: u64, p: geom.Point) -> Option[u64] noalloc {
+    let mut i = top
+    while i > floor {
+        i -= 1
+        if float.lt(p.y, hits[i].bounds.y) || float.lt(p.x, hits[i].bounds.x) {
+            continue
+        }
+        if geom.rect_contains(hits[i].bounds, p)
+            && hits[i].behavior != HitChildren
+            && geom.clip_contains(hits[i].clip, p) {
+            return Some(i)
+        }
+    }
+    None
 }
 
 // A top-layer overlay as the last compose pass ordered it, bottom first.
@@ -1688,29 +1699,25 @@ fn run_hit_test[Msg](mut rr: RenderRoot[Msg]) {
     let mut hover_count: u64 = 0
 
     if rr.mouse_inside && !rr.last_input_was_keyboard {
-        let n = list.len(rr.hitboxes)
         let floor = modal_floor(rr)
-        let mut i = n
-        while i > floor {
-            i -= 1
-            if hit_contains(rr.hitboxes, i, rr.mouse_pos) {
-                let hb = rr.hitboxes[i]
-                if new_hover == arena.NONE_NODE {
-                    new_hover = hb.node_id
-                    rr.hovered_hit = i
-                }
-                hover_count += 1
-                match hb.behavior {
-                    HitBlockMouse => {
-                        break
-                    },
-                    HitBlockExceptScroll => {
-                        break
-                    },
-                    HitNormal => {},
-                    HitNone => {},
-                    HitChildren => {},
-                }
+        let mut top = list.len(rr.hitboxes)
+        while let Some(i) = hit_below(rr.hitboxes, floor, top, rr.mouse_pos) {
+            top = i
+            if new_hover == arena.NONE_NODE {
+                new_hover = rr.hitboxes[i].node_id
+                rr.hovered_hit = i
+            }
+            hover_count += 1
+            match rr.hitboxes[i].behavior {
+                HitBlockMouse => {
+                    break
+                },
+                HitBlockExceptScroll => {
+                    break
+                },
+                HitNormal => {},
+                HitNone => {},
+                HitChildren => {},
             }
         }
     }
@@ -1874,34 +1881,26 @@ fn find_scroll_ancestor[Msg](rr: RenderRoot[Msg], start: u32) -> u32 noalloc {
 
 // The node a press at `p` would land on, or NONE_NODE.
 pub fn node_at[Msg](rr: RenderRoot[Msg], p: geom.Point) -> u32 noalloc {
-    let floor = modal_floor(rr)
-    let mut i = list.len(rr.hitboxes)
-    while i > floor {
-        i -= 1
-        if hit_contains(rr.hitboxes, i, p) {
-            return rr.hitboxes[i].node_id
-        }
+    match hit_below(rr.hitboxes, modal_floor(rr), list.len(rr.hitboxes), p) {
+        Some(i) => rr.hitboxes[i].node_id,
+        None => arena.NONE_NODE,
     }
-    arena.NONE_NODE
 }
 
 fn hit_test_scroll_target[Msg](rr: RenderRoot[Msg], p: geom.Point) -> u32 noalloc {
-    let n = list.len(rr.hitboxes)
     let floor = modal_floor(rr)
-    let mut i = n
-    while i > floor {
-        i -= 1
-        if hit_contains(rr.hitboxes, i, p) {
-            let hb = rr.hitboxes[i]
-            let scroll_id = find_scroll_ancestor(rr, hb.node_id)
-            if scroll_id != arena.NONE_NODE {
-                return scroll_id
-            }
-            if hb.behavior == HitBlockMouse {
-                return arena.NONE_NODE
-            }
-            // HitBlockExceptScroll intentionally falls through to find scroll containers behind!
+    let mut top = list.len(rr.hitboxes)
+    while let Some(i) = hit_below(rr.hitboxes, floor, top, p) {
+        top = i
+        let hb = rr.hitboxes[i]
+        let scroll_id = find_scroll_ancestor(rr, hb.node_id)
+        if scroll_id != arena.NONE_NODE {
+            return scroll_id
         }
+        if hb.behavior == HitBlockMouse {
+            return arena.NONE_NODE
+        }
+        // HitBlockExceptScroll intentionally falls through to find scroll containers behind!
     }
     arena.NONE_NODE
 }
@@ -2356,25 +2355,16 @@ pub fn held_mods[Msg](rr: RenderRoot[Msg]) -> u32 noalloc {
 // The `TakesWheel` node a wheel at `p` belongs to: the nearest one around the topmost node
 // there, unless a scroll view sits between them.
 fn hit_test_wheel_taker[Msg](rr: RenderRoot[Msg], p: geom.Point) -> u32 noalloc {
-    let floor = modal_floor(rr)
-    let mut i = list.len(rr.hitboxes)
-    while i > floor {
-        i -= 1
-        if hit_contains(rr.hitboxes, i, p) {
-            let hb = rr.hitboxes[i]
-            let mut cur = hb.node_id
-            while cur != arena.NONE_NODE {
-                let idx: u64 = int.widen(cur)
-                if rr.tree.styles[idx].takes_wheel {
-                    return cur
-                }
-                if rr.tree.links[idx].kind == KindScroll {
-                    return arena.NONE_NODE
-                }
-                cur = rr.tree.links[idx].parent
-            }
+    let mut cur = node_at(rr, p)
+    while cur != arena.NONE_NODE {
+        let idx: u64 = int.widen(cur)
+        if rr.tree.styles[idx].takes_wheel {
+            return cur
+        }
+        if rr.tree.links[idx].kind == KindScroll {
             return arena.NONE_NODE
         }
+        cur = rr.tree.links[idx].parent
     }
     arena.NONE_NODE
 }
@@ -3216,17 +3206,15 @@ fn wheel_taker[Msg](rr: RenderRoot[Msg], first: u32, delta: f32, sideways: bool)
 // view around it.
 fn text_under[Msg](rr: RenderRoot[Msg], p: geom.Point) -> u32 noalloc {
     let floor = modal_floor(rr)
-    let mut hi = list.len(rr.hitboxes)
-    while hi > floor {
-        hi -= 1
-        if hit_contains(rr.hitboxes, hi, p) {
-            let hb = rr.hitboxes[hi]
-            if float.gt(text_room(rr, hb.node_id), 0.0f32) {
-                return hb.node_id
-            }
-            if hb.behavior == HitBlockMouse {
-                break
-            }
+    let mut top = list.len(rr.hitboxes)
+    while let Some(i) = hit_below(rr.hitboxes, floor, top, p) {
+        top = i
+        let hb = rr.hitboxes[i]
+        if float.gt(text_room(rr, hb.node_id), 0.0f32) {
+            return hb.node_id
+        }
+        if hb.behavior == HitBlockMouse {
+            break
         }
     }
     arena.NONE_NODE

@@ -90,37 +90,56 @@ pub fn keep[Msg](
 // being built has taken it, or a region around it or inside it. NONE_NODE otherwise.
 fn claim(mut held: Regions, key: u64, input: Bytes) -> u32 {
     let pass = held.pass
-    let (node, around_it) = match map.get(held.live, key) {
-        Some(
-            r,
-        ) => if r.mounts != 1
-            || r.node == arena.NONE_NODE
-            || r.kept == pass
-            || r.opened == pass
-            || r.input != input {
-            return arena.NONE_NODE
-        } else {
+    let found = map.update(
+        mut held.live,
+        key,
+        fn(mut r: Region) -> (u32, u64) {
+            if r.mounts != 1 || r.kept == pass || r.opened == pass || r.input != input {
+                return (arena.NONE_NODE, 0)
+            }
+            if r.outer == 0 && r.node != arena.NONE_NODE {
+                r.kept = pass
+            }
             (r.node, r.outer)
         },
-        None => {
-            return arena.NONE_NODE
-        },
+    )
+    let Some((node, around_it)) = found else {
+        return arena.NONE_NODE
     }
-    let mut outer = around_it
+    if node == arena.NONE_NODE {
+        return arena.NONE_NODE
+    }
+    if around_it != 0 {
+        if !open_around(mut held, around_it) {
+            return arena.NONE_NODE
+        }
+        let _ = map.update(
+            mut held.live,
+            key,
+            fn(mut r: Region) {
+                r.kept = pass
+            },
+        )
+    }
+    held.kept += 1
+    node
+}
+
+// Marks the region `key` and those around it as having one inside that this pass keeps. False,
+// with nothing marked, when one of them is kept whole itself or is not in one place.
+fn open_around(mut held: Regions, key: u64) -> bool {
+    let pass = held.pass
+    let mut outer = key
     let mut around: List[u64] = list.new()
     while outer != 0 {
-        match map.get(held.live, outer) {
-            Some(r) => {
-                if r.mounts != 1 || r.node == arena.NONE_NODE || r.kept == pass {
-                    return arena.NONE_NODE
-                }
-                list.push(mut around, outer)
-                outer = r.outer
-            },
-            None => {
-                return arena.NONE_NODE
-            },
+        let Some(r) = map.get(held.live, outer) else {
+            return false
         }
+        if r.mounts != 1 || r.node == arena.NONE_NODE || r.kept == pass {
+            return false
+        }
+        list.push(mut around, outer)
+        outer = r.outer
     }
     for o in around {
         let _ = map.update(
@@ -131,15 +150,7 @@ fn claim(mut held: Regions, key: u64, input: Bytes) -> u32 {
             },
         )
     }
-    let _ = map.update(
-        mut held.live,
-        key,
-        fn(mut r: Region) {
-            r.kept = pass
-        },
-    )
-    held.kept += 1
-    node
+    true
 }
 
 // A node for the region was made.
