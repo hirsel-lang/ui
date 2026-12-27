@@ -171,6 +171,13 @@ pub type VisualLayer {
 pub type Scene {
     // Flat 32-word (128-byte) instance records ready for zero-copy FFI-5 upload.
     words: List[u32],
+    // How many of `words` are written. A frame is drawn over an older one, whose words stand
+    // beyond this until `scene_finalize_layers`.
+    end: u64,
+    // The records of that older frame, in the order of `kept`, that are also the last one's.
+    standing: List[(u32, u32)],
+    // The first of `standing` that ends beyond `end`.
+    stand: u64,
     layers: List[VisualLayer],
     // The frames outside the current one.
     outer: List[Frame],
@@ -186,11 +193,15 @@ pub type Scene {
 
 pub fn scene_new(viewport: geom.Rect) -> Scene {
     let words: List[u32] = list.new()
+    let standing: List[(u32, u32)] = list.new()
     let layers: List[VisualLayer] = list.new()
     let outer: List[Frame] = list.new()
     let kept: List[(u32, u32)] = list.new()
     Scene(
         words: take words,
+        end: 0,
+        standing: take standing,
+        stand: 0,
         layers: take layers,
         outer: take outer,
         frame: window_frame(viewport),
@@ -203,15 +214,46 @@ pub fn scene_new(viewport: geom.Rect) -> Scene {
 
 pub fn scene_reset(mut sc: Scene, viewport: geom.Rect) {
     list.clear(mut sc.words)
+    list.clear(mut sc.kept)
+    scene_begin_over(mut sc, viewport)
+}
+
+// Begins the next frame over `sc.words`, which hold the frame before the last one: `sc.kept`
+// still says which records of that one the last one had in the same place.
+pub fn scene_begin_over(mut sc: Scene, viewport: geom.Rect) {
+    let spare = replace(mut sc.standing, list.new())
+    sc.standing = replace(mut sc.kept, take spare)
+    sc.stand = 0
+    sc.end = 0
+    list.clear(mut sc.kept)
     list.clear(mut sc.layers)
     list.clear(mut sc.outer)
-    list.clear(mut sc.kept)
     let _ = scene_swap_frame(mut sc, window_frame(viewport))
     sc.opaque_count = 0
 }
 
 pub fn scene_instance_count(sc: Scene) -> u32 noalloc {
-    int.narrow(list.len(sc.words) / INSTANCE_WORDS)
+    int.narrow(sc.end / INSTANCE_WORDS)
+}
+
+// Writes `records` at the end of the scene.
+fn put(mut sc: Scene, records: List[u32]) {
+    let at = sc.end
+    let end = at + list.len(records)
+    if end <= list.len(sc.words) {
+        list.copy_from_slice(mut sc.words, at, records)
+    } else {
+        list.truncate(mut sc.words, at)
+        list.append(mut sc.words, records)
+    }
+    sc.end = end
+}
+
+// Drops the records from the one at `count` on.
+pub fn scene_truncate(mut sc: Scene, count: u32) noalloc {
+    let n: u64 = int.widen(count)
+    sc.end = n * INSTANCE_WORDS
+    list.truncate(mut sc.words, sc.end)
 }
 
 // Clips what follows to `c`, inside the current clip.
@@ -249,16 +291,16 @@ pub fn scene_enter_space(mut sc: Scene, dx: f32, dy: f32, keep: geom.Rect) {
     let mut id = NO_SPACE
     if !geom.rect_is_empty(keep) {
         id = scene_instance_count(sc) + 1
-        let at = list.len(sc.words)
-        list.fill(mut sc.words, INSTANCE_WORDS, 0u32)
-        sc.words[at] = float.to_bits32(dx)
-        sc.words[at + 1] = float.to_bits32(dy)
-        sc.words[at + 17] = KIND_SPACE
-        sc.words[at + 24] = float.to_bits32(clip.rect.x)
-        sc.words[at + 25] = float.to_bits32(clip.rect.y)
-        sc.words[at + 26] = float.to_bits32(clip.rect.x + clip.rect.w)
-        sc.words[at + 27] = float.to_bits32(clip.rect.y + clip.rect.h)
-        sc.words[at + 30] = clip_radii_pack(clip.radii)
+        let mut record: Inline[u32, 32] = [0u32; 32]
+        record[0] = float.to_bits32(dx)
+        record[1] = float.to_bits32(dy)
+        record[17] = KIND_SPACE
+        record[24] = float.to_bits32(clip.rect.x)
+        record[25] = float.to_bits32(clip.rect.y)
+        record[26] = float.to_bits32(clip.rect.x + clip.rect.w)
+        record[27] = float.to_bits32(clip.rect.y + clip.rect.h)
+        record[30] = clip_radii_pack(clip.radii)
+        put(mut sc, inline.as_list(record))
     }
     let _ = scene_swap_frame(
         mut sc,
@@ -393,7 +435,7 @@ pub fn scene_push_raw(
         flags,
         aux3,
     ]
-    list.append(mut sc.words, inline.as_list(record))
+    put(mut sc, inline.as_list(record))
     if (flags & FLAG_OPAQUE) != 0 {
         sc.opaque_count += 1
     }
@@ -861,30 +903,21 @@ fn push_field_data(
     aux0: u32,
     aux1: u32,
 ) {
-    for _ in 0u64 .. 4 {
-        list.push(mut sc.words, 0u32)
-    }
-    list.push(mut sc.words, float.to_bits32(a.tl))
-    list.push(mut sc.words, float.to_bits32(a.tr))
-    list.push(mut sc.words, float.to_bits32(a.br))
-    list.push(mut sc.words, float.to_bits32(a.bl))
-    list.push(mut sc.words, float.to_bits32(fill.r))
-    list.push(mut sc.words, float.to_bits32(fill.g))
-    list.push(mut sc.words, float.to_bits32(fill.b))
-    list.push(mut sc.words, float.to_bits32(fill.a))
-    list.push(mut sc.words, float.to_bits32(b0))
-    list.push(mut sc.words, float.to_bits32(b1))
-    list.push(mut sc.words, 0u32)
-    list.push(mut sc.words, 0u32)
-    list.push(mut sc.words, 0u32)
-    list.push(mut sc.words, KIND_FIELD_DATA)
-    for _ in 0u64 .. 10 {
-        list.push(mut sc.words, 0u32)
-    }
-    list.push(mut sc.words, aux0)
-    list.push(mut sc.words, aux1)
-    list.push(mut sc.words, 0u32)
-    list.push(mut sc.words, 0u32)
+    let mut record: Inline[u32, 32] = [0u32; 32]
+    record[4] = float.to_bits32(a.tl)
+    record[5] = float.to_bits32(a.tr)
+    record[6] = float.to_bits32(a.br)
+    record[7] = float.to_bits32(a.bl)
+    record[8] = float.to_bits32(fill.r)
+    record[9] = float.to_bits32(fill.g)
+    record[10] = float.to_bits32(fill.b)
+    record[11] = float.to_bits32(fill.a)
+    record[12] = float.to_bits32(b0)
+    record[13] = float.to_bits32(b1)
+    record[17] = KIND_FIELD_DATA
+    record[28] = aux0
+    record[29] = aux1
+    put(mut sc, inline.as_list(record))
 }
 
 // Emits the field and the data records it reads: its waves, then its digit outlines.
@@ -1092,9 +1125,9 @@ pub fn scene_append_translated(
             base += INSTANCE_WORDS
             continue
         }
-        let mut at = list.len(dst.words)
-        list.append(mut dst.words, list.slice(src_words, first, base))
-        let end = list.len(dst.words)
+        let mut at = dst.end
+        put(mut dst, list.slice(src_words, first, base))
+        let end = dst.end
         while at < end {
             if shifted {
                 shift_word(mut dst.words, at, dx)
@@ -1126,10 +1159,10 @@ pub fn scene_append_translated(
                     flags = flags & FLAG_OPAQUE
                     dst.words[at + 30] = flags
                 } else {
-                    let nx0 = std.float.max_f32(ocx0, cclip.x)
-                    let ny0 = std.float.max_f32(ocy0, cclip.y)
-                    let nx1 = std.float.max_f32(nx0, std.float.min_f32(ocx1, ccx1))
-                    let ny1 = std.float.max_f32(ny0, std.float.min_f32(ocy1, ccy1))
+                    let nx0 = geom.larger(ocx0, cclip.x)
+                    let ny0 = geom.larger(ocy0, cclip.y)
+                    let nx1 = geom.larger(nx0, geom.smaller(ocx1, ccx1))
+                    let ny1 = geom.larger(ny0, geom.smaller(ocy1, ccy1))
                     dst.words[at + 24] = float.to_bits32(nx0)
                     dst.words[at + 25] = float.to_bits32(ny0)
                     dst.words[at + 26] = float.to_bits32(nx1)
@@ -1165,23 +1198,48 @@ pub fn scene_append_translated(
     }
 }
 
-// Adds `count` records of an earlier scene as they are, `solid` of them opaque.
+// Adds `count` records of the last frame as they are, `solid` of them opaque. The ones that
+// stood in this same place for two frames are already there.
 pub fn scene_append_same(mut dst: Scene, src_words: List[u32], from: u32, count: u32, solid: u32) {
-    let at: u64 = int.widen(from)
-    let n: u64 = int.widen(count)
+    let to = from + count
+    dst.opaque_count += solid
     if count > 0 && from == scene_instance_count(dst) {
         let last = list.len(dst.kept)
         if last > 0 && dst.kept[last - 1].1 == from {
-            dst.kept[last - 1].1 = from + count
+            dst.kept[last - 1].1 = to
         } else {
-            list.push(mut dst.kept, (from, from + count))
+            list.push(mut dst.kept, (from, to))
         }
+        let mut at = from
+        while dst.stand < list.len(dst.standing) && dst.standing[dst.stand].0 < to {
+            let (first, end) = dst.standing[dst.stand]
+            if first > at {
+                copy_records(mut dst, src_words, at, first)
+                at = first
+            }
+            if end > to {
+                dst.end = word_of(to)
+                return
+            }
+            if end > at {
+                at = end
+                dst.end = word_of(end)
+            }
+            dst.stand += 1
+        }
+        copy_records(mut dst, src_words, at, to)
+        return
     }
-    list.append(
-        mut dst.words,
-        list.slice(src_words, at * INSTANCE_WORDS, (at + n) * INSTANCE_WORDS),
-    )
-    dst.opaque_count += solid
+    copy_records(mut dst, src_words, from, to)
+}
+
+fn word_of(record: u32) -> u64 noalloc {
+    let at: u64 = int.widen(record)
+    at * INSTANCE_WORDS
+}
+
+fn copy_records(mut dst: Scene, words: List[u32], from: u32, to: u32) {
+    put(mut dst, list.slice(words, word_of(from), word_of(to)))
 }
 
 // Adds `count` of the scene's own records, from the one at `from`, once more.
@@ -1189,11 +1247,13 @@ pub fn scene_repeat(mut sc: Scene, from: u32, count: u32) {
     if count == 0 {
         return
     }
-    let at: u64 = int.widen(from)
-    let n: u64 = int.widen(count)
-    let end = list.len(sc.words)
-    list.fill(mut sc.words, n * INSTANCE_WORDS, 0u32)
-    list.copy_within(mut sc.words, at * INSTANCE_WORDS, end, n * INSTANCE_WORDS)
+    let n = word_of(count)
+    let room = list.len(sc.words) - sc.end
+    if room < n {
+        list.fill(mut sc.words, n - room, 0u32)
+    }
+    list.copy_within(mut sc.words, word_of(from), sc.end, n)
+    sc.end += n
 }
 
 // Adds the whole scene `src_words` holds, moved by (`dx`, `dy`), its spaces included.
@@ -1217,8 +1277,8 @@ pub fn scene_append_scene(mut dst: Scene, src_words: List[u32], dx: f32, dy: f32
         } else {
             for (was, now) in spaces {
                 if was == id {
-                    let at = list.len(dst.words)
-                    list.append(mut dst.words, list.slice(src_words, base, base + INSTANCE_WORDS))
+                    let at = dst.end
+                    put(mut dst, list.slice(src_words, base, base + INSTANCE_WORDS))
                     dst.words[at + 19] = now
                     dst.opaque_count += src_words[base + 30] & FLAG_OPAQUE
                     break
@@ -1233,6 +1293,7 @@ fn shift_word(mut words: List[u32], at: u64, by: f32) noalloc {
 }
 
 pub fn scene_finalize_layers(mut sc: Scene, root_bounds: geom.Rect) {
+    list.truncate(mut sc.words, sc.end)
     let count = scene_instance_count(sc)
     if list.len(sc.layers) == 0 {
         list.push(
