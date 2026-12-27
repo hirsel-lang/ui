@@ -474,14 +474,14 @@ fn main_is_definite[Msg](t: arena.RetainedTree[Msg], idx: u64, row: bool) -> boo
     t.styles[p].align == AlignStretch && !t.styles[p].flex_wrap
 }
 
-fn flex_item[Msg](
-    t: arena.RetainedTree[Msg],
+fn push_flex_item[Msg](
+    mut t: arena.RetainedTree[Msg],
     ci: u64,
     measured: geom.Size,
     row: bool,
     available: f32,
     definite: bool,
-) -> arena.FlexItem noalloc {
+) -> (f32, bool) {
     let spec = if row {
         t.styles[ci].width
     } else {
@@ -555,23 +555,26 @@ fn flex_item[Msg](
     } else {
         size
     }
-    arena.FlexItem(
-        base: base,
-        size: size,
-        lo: lo,
-        hi: hi,
-        grow: grow,
-        shrink: shrink,
-        cross: if row {
-            measured.h
-        } else {
-            measured.w
-        },
-        contribution: contribution,
-        violation: 0.0,
-        frozen: false,
-        share: float.gt(axis_grow, 0.0f32),
+    list.push(
+        mut t.layout_flex,
+        arena.FlexItem(
+            base: base,
+            size: size,
+            lo: lo,
+            hi: hi,
+            grow: grow,
+            shrink: shrink,
+            cross: if row {
+                measured.h
+            } else {
+                measured.w
+            },
+            violation: 0.0,
+            frozen: false,
+            share: float.gt(axis_grow, 0.0f32),
+        ),
     )
+    (contribution, float.gt(grow, 0.0f32) || float.gt(shrink, 0.0f32))
 }
 
 fn flex_flow[Msg](
@@ -653,15 +656,19 @@ fn flex_flow[Msg](
         } else {
             h
         }
-        let known = axis_is_definite(main_spec)
-            || (
-                (place || axis_is_definite(own))
-                    && (
-                        has_basis(t.styles[ci].flex_basis, definite)
-                            || float.gt(grow_weight(main_spec), 0.0f32)
+        let known = axis_is_definite(cross_spec)
+            && t.links[ci].kind == KindBox
+            && (
+                axis_is_definite(main_spec)
+                    || (
+                        (place || axis_is_definite(own))
+                            && (
+                                has_basis(t.styles[ci].flex_basis, definite)
+                                    || float.gt(grow_weight(main_spec), 0.0f32)
+                            )
                     )
             )
-        let measured = if known && axis_is_definite(cross_spec) && t.links[ci].kind == KindBox {
+        let measured = if known {
             geom.size(
                 resolve_axis(w, inner_w, 0.0f32, t.styles[ci].min_w, t.styles[ci].max_w),
                 resolve_axis(h, inner_h, 0.0f32, t.styles[ci].min_h, t.styles[ci].max_h),
@@ -669,10 +676,37 @@ fn flex_flow[Msg](
         } else {
             measure_node(mut t, mut fonts, images, id, inner_w, inner_h, verify)
         }
-        let it = flex_item(t, ci, measured, row, limit, definite)
-        intrinsic += it.contribution
-        flexible = flexible || float.gt(it.grow, 0.0f32) || float.gt(it.shrink, 0.0f32)
-        list.push(mut t.layout_flex, it)
+        // A single inflexible child already reports its intrinsic size.
+        // Only the main-axis padding floor can still enlarge that result.
+        if !place
+            && count == 1
+            && !wrap
+            && !axis_is_definite(t.styles[ci].flex_basis)
+            && !float.gt(t.styles[ci].flex_grow, 0.0f32)
+            && !float.gt(t.styles[ci].flex_shrink, 0.0f32)
+            && !float.gt(grow_weight(main_spec), 0.0f32) {
+            let pad = t.styles[ci].pad
+            return if row {
+                (
+                    geom.size(
+                        std.float.max_f32(measured.w, pad.left + pad.right),
+                        nonnegative(measured.h),
+                    ),
+                    0,
+                )
+            } else {
+                (
+                    geom.size(
+                        nonnegative(measured.w),
+                        std.float.max_f32(measured.h, pad.top + pad.bottom),
+                    ),
+                    0,
+                )
+            }
+        }
+        let (contribution, flex) = push_flex_item(mut t, ci, measured, row, limit, definite)
+        intrinsic += contribution
+        flexible = flexible || flex
     }
     let natural = if wrap || (row && flexible) {
         std.float.min_f32(limit, intrinsic)
@@ -819,6 +853,9 @@ fn flex_flow[Msg](
 }
 
 fn wraps_at_width[Msg](t: arena.RetainedTree[Msg], idx: u64) -> bool noalloc {
+    let SizeAuto = t.styles[idx].height else {
+        return false
+    }
     let kind = t.links[idx].kind
     if kind == KindText || kind == KindRichText {
         if t.visuals[idx].no_wrap {
@@ -829,13 +866,10 @@ fn wraps_at_width[Msg](t: arena.RetainedTree[Msg], idx: u64) -> bool noalloc {
     } else if kind == KindTextInput && !t.styles[idx].multiline {
         return false
     }
-    if let SizeAuto = t.styles[idx].height {
-        return float.gt(grow_weight(t.styles[idx].width), 0.0f32)
-            || float.gt(t.styles[idx].flex_shrink, 0.0f32)
-            || float.gt(t.styles[idx].flex_grow, 0.0f32)
-            || axis_is_definite(t.styles[idx].flex_basis)
-    }
-    false
+    float.gt(grow_weight(t.styles[idx].width), 0.0f32)
+        || float.gt(t.styles[idx].flex_shrink, 0.0f32)
+        || float.gt(t.styles[idx].flex_grow, 0.0f32)
+        || axis_is_definite(t.styles[idx].flex_basis)
 }
 
 pub fn measure_node[Msg](
