@@ -1278,26 +1278,52 @@ fn place_words[Msg](
         && t.links[idx].key == 0
         && float.le(vis.line_height, 0.0f32)
         && string.byte_len(t.texts[idx]) <= 128 {
-        // Defer materializing `TextLayout` for unkeyed short labels until visible paint.
-        t.text_layouts[idx] = None
-    } else {
-        let lay = placed_text(mut t, mut fonts, idx, wrap)
-        t.text_layouts[idx] = Some(take lay)
+        // A short label without a key is laid out when it is painted, unless it reaches out of
+        // its box: how far has to be known to tell whether it is seen.
+        let pad = t.styles[idx].pad
+        let held = t.local_rects[idx]
+        let tm = t.text_metrics[idx]
+        // Measured as one line that the box holds, it is that line in the box.
+        let mut fits = tm.valid
+            && float.ge(tm.limit, 1.0e29f32)
+            && float.le(tm.width, inner_w)
+            && float.le(pad.top + tm.height, held.h)
+            && tm.fonts == ui_text.text.fonts_state(fonts)
+        if !fits {
+            let size = measure_text(mut t, mut fonts, idx, wrap)
+            fits = float.le(pad.left + size.w, held.w) && float.le(pad.top + size.h, held.h)
+        }
+        if fits {
+            t.text_layouts[idx] = None
+            return
+        }
+    }
+    let lay = placed_text(mut t, mut fonts, idx, wrap)
+    t.text_layouts[idx] = Some(take lay)
+}
+
+// How far a node reaches from its corner with the words in it, which its box may not hold.
+pub fn reach_with_words[Msg](t: arena.RetainedTree[Msg], idx: u64) -> geom.Size noalloc {
+    let held = t.local_rects[idx]
+    match t.text_layouts[idx] {
+        Some(lay) => {
+            let pad = t.styles[idx].pad
+            geom.size(
+                geom.larger(held.w, pad.left + lay.width),
+                geom.larger(held.h, pad.top + lay.height),
+            )
+        },
+        None => geom.size(held.w, held.h),
     }
 }
 
 // Text can reach out of its box. Composing keeps how far, so it is due when that changed.
 fn compose_new_reach[Msg](mut t: arena.RetainedTree[Msg], id: u32) noalloc {
     let idx: u64 = int.widen(id)
-    let mut w = t.local_rects[idx].w
-    let mut h = t.local_rects[idx].h
-    if let Some(lay) = t.text_layouts[idx] {
-        w = geom.larger(w, lay.width)
-        h = geom.larger(h, lay.height)
-    }
+    let now = reach_with_words(t, idx)
     let had = t.composed[idx].reach
-    if float.to_bits32(had.w) != float.to_bits32(w)
-        || float.to_bits32(had.h) != float.to_bits32(h) {
+    if float.to_bits32(had.w) != float.to_bits32(now.w)
+        || float.to_bits32(had.h) != float.to_bits32(now.h) {
         arena.mark_dirty_compose(mut t, id)
     }
 }
