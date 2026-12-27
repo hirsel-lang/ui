@@ -284,11 +284,13 @@ fn line_scope(raw: Bytes, at: u64, end: u64) -> Option[Scope] noalloc {
     None
 }
 
-// Whether `text[..end]` ends inside a code fence that is still open.
-fn in_fence(text: String, end: u64) -> bool noalloc {
+// Where the text after the last code fence of `text[..end]` starts, 0 without a fence, or None
+// when that fence is still open.
+fn after_fences(text: String, end: u64) -> Option[u64] noalloc {
     let raw = string.as_bytes(text)
     let mut open: u64 = 0
     let mut mark: u8 = 0
+    let mut after: u64 = 0
     let mut at: u64 = 0
     while at < end {
         let a = text_at(raw, at, end)
@@ -301,35 +303,40 @@ fn in_fence(text: String, end: u64) -> bool noalloc {
                     mark = raw[a]
                 } else if raw[a] == mark && n >= open && text_at(raw, a + n, stop) >= stop {
                     open = 0
+                    after = order.min(stop + 1, end)
                 }
             }
         }
         at = stop + 1
     }
-    open > 0
+    if open > 0 {
+        None
+    } else {
+        Some(after)
+    }
 }
 
-// Where the last text of `text[..end]` starts and of which kind it is, or None when a
-// blank line ended it.
-fn tail_run(text: String, end: u64) -> Option[(u64, Scope)] noalloc {
+// Where the last text of `text[from..end]` starts and of which kind it is, or None when a
+// blank line ended it. A line starts at `from`.
+fn tail_run(text: String, from: u64, end: u64) -> Option[(u64, Scope)] noalloc {
     let raw = string.as_bytes(text)
-    if end == 0 {
+    if end <= from {
         return None
     }
     // The last line, and the lines above it up to a blank one.
-    let mut first = line_start_of(raw, 0, end)
+    let mut first = line_start_of(raw, from, end)
     if line_blank(raw, first, end) {
         // The text ends with a line break: the line before it is the last.
-        if first == 0 {
+        if first == from {
             return None
         }
-        let above = line_start_of(raw, 0, first - 1)
+        let above = line_start_of(raw, from, first - 1)
         if line_blank(raw, above, first - 1) {
             return None
         }
     }
-    while first > 0 {
-        let above = line_start_of(raw, 0, first - 1)
+    while first > from {
+        let above = line_start_of(raw, from, first - 1)
         if line_blank(raw, above, first - 1) {
             break
         }
@@ -1086,7 +1093,8 @@ fn read_tail(mut s: Stream) {
     let len = string.byte_len(tail)
     s.last_read = len
     let raw_cols = columns(s.doc)
-    let fenced = in_fence(tail, len)
+    let after = after_fences(tail, len)
+    let fenced = option.is_none(after)
     let end = if fenced || raw_cols > 0 {
         len
     } else {
@@ -1096,8 +1104,8 @@ fn read_tail(mut s: Stream) {
         }
     }
     let mut patch: Option[Patch] = None
-    if !fenced && end > 0 {
-        if let Some((start, scope)) = tail_run(tail, end) {
+    if let Some(from) = after {
+        if let Some((start, scope)) = tail_run(tail, from, end) {
             patch = close_tail(tail, start, end, scope)
         }
     }
