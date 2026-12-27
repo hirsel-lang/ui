@@ -8,7 +8,6 @@ work="$(mktemp -d "$root/target/bindings.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
 HIRSEL="${HIRSEL:-hirsel}"
 generator="$root/tools/pyra/macos-bindings"
-"$generator" --check ui_login_darwin/login_bridge.json
 cp -R ui_core ui_edit ui_text ui_host_darwin "$work/"
 cp -R tools/pyra/tests/bindings "$work/probe"
 cd "$work"
@@ -75,6 +74,7 @@ grep -q 'out of date' invalid.log
     digest=$(shasum -a 256 probe/libprobe.a | cut -d' ' -f1)
     sed -E -i '' "s/0{64}/$digest/" probe/hirsel.hdata
 )
-"$HIRSEL" build probe -o generated
+"$HIRSEL" build probe -o generated \
+    --approve sha256:8f833ff7deb8980cf030fc3b5d3a24f3bc20629f07e3f3836f9606e4ad7c11f3
 ./generated
 echo "Generated plugin tests passed."

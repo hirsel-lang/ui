@@ -42,8 +42,9 @@ def check(package, stage=None, *, quiet=False):
 
     updated = PIN.sub(pin, manifest)
     extra = {p.name for p in source.glob("libhirsel_darwin_*.a")} - pending.keys()
-    if not pending or extra:
-        raise SystemExit(f"{config}: no pins or undeclared archives {sorted(extra)}")
+    declared = manifest.count("ArchiveFile(")
+    if len(pending) != declared or extra:
+        raise SystemExit(f"{config}: {len(pending)} pins for {declared} archives, undeclared {sorted(extra)}")
     if stage is not None:
         # Validate the entire build before replacing any existing archive.
         for name, data in pending.items():

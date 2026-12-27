@@ -2,6 +2,7 @@
 //
 //     pyra build [DIR] [--release] [--no-sign] [--no-register]    compile DIR and bundle it
 //     pyra run   [DIR] [--release] [--no-sign]    build, then open the bundle
+//     --approve DIGEST    passed to `hirsel build`, which asks before an app reaches the system
 //
 // DIR is a package with a hirsel.hdata and a pyra.toml (see manifest.hirsel), relative to the
 // directory pyra runs in; the output goes to `target/` there. On macOS the bundle is
@@ -24,6 +25,7 @@ fn usage() -> String {
     #|  pyra version                               Show pyra's version
     #|
     #|Use --no-register to skip macOS Launch Services registration during a build.
+    #|Use --approve DIGEST to build an app whose access `hirsel build` lists and refuses.
     #|
     #|DIR defaults to the current directory. It holds a hirsel.hdata and a pyra.toml.
     #|
@@ -42,6 +44,7 @@ pub type Request {
     release: bool,
     sign: bool,
     register: bool,
+    approve: Option[String],
 }
 
 pub type ArgError = Refused(String) | Rule(String)
@@ -59,6 +62,7 @@ type Line {
     release: cli.Switch,
     no_sign: cli.Switch,
     no_register: cli.Switch,
+    approve: cli.Value,
     preview: cli.Switch,
     archive: cli.Switch,
 }
@@ -76,6 +80,15 @@ fn line() -> Line {
         "no-register",
         None,
         "Skip macOS Launch Services registration",
+    )
+    cli.global(mut s)
+    let approve = cli.value(
+        mut s,
+        top,
+        "approve",
+        None,
+        "DIGEST",
+        "Approve exactly the access that `hirsel build` lists under this digest",
     )
     cli.global(mut s)
     let build = cli.sub(mut s, top, "build", "Compile the package in DIR and bundle it")
@@ -119,6 +132,7 @@ fn line() -> Line {
         release: release,
         no_sign: no_sign,
         no_register: no_register,
+        approve: approve,
         preview: preview,
         archive: archive,
     )
@@ -162,6 +176,9 @@ pub fn parse_args(words: List[String]) -> Result[Request, ArgError] {
     req.release = cli.is_on(m, l.release)
     req.sign = !cli.is_on(m, l.no_sign)
     req.register = !cli.is_on(m, l.no_register)
+    if let Some(digest) = cli.value_of(m, l.approve) {
+        req.approve = Some(string.from(digest))
+    }
     if req.command == Build {
         let preview = cli.is_on(m, l.preview)
         let archive = cli.is_on(m, l.archive)
@@ -192,6 +209,7 @@ fn request(command: Command) -> Request {
         release: false,
         sign: true,
         register: true,
+        approve: None,
     )
 }
 
@@ -264,6 +282,10 @@ fn build(t: tool.Tools, work: Dir, cwd: String, req: Request) -> Result[String, 
     tool.arg(mut args, macos.join(cwd, package))
     if release {
         tool.arg(mut args, "--release")
+    }
+    if let Some(digest) = req.approve {
+        tool.arg(mut args, "--approve")
+        tool.arg(mut args, digest)
     }
     tool.arg(mut args, "-o")
     tool.arg(mut args, macos.join(cwd, binary))

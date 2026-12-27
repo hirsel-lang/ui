@@ -211,7 +211,7 @@ Review Apple's [required reason APIs](https://developer.apple.com/documentation/
 
 ## Write a native plugin
 
-Use [hirsel_plugin.h](../ui_host_darwin/native/hirsel_plugin.h) as the public C interface. [ui_login_darwin](../ui_login_darwin) is a separate package using only the public plugin interface. Its [manifest](../ui_login_darwin/hirsel.hdata), [archive build](../ui_login_darwin/native/build.sh), [factory](../ui_login_darwin/native/darwin_login.c) and [Hirsel wrapper](../ui_login_darwin/login.hirsel) show the complete pattern.
+Use [hirsel_plugin.h](../ui_host_darwin/native/hirsel_plugin.h) as the public C interface. The [binding test](../tools/pyra/test-bindings.sh) and its [plugin](../tools/pyra/tests/bindings) show the complete pattern: manifest, archive build, factory and Hirsel wrapper.
 
 The window archive owns the sole `Initial` lane. An optional `Any` archive exposes a grant-gated registration function. It registers a static factory and returns an integer handle. `host.install_plugin` calls that factory on the initial thread with the window id, channel and borrowed options. Only the native host handles AppKit pointers.
 
@@ -219,11 +219,11 @@ The window archive owns the sole `Initial` lane. An optional `Any` archive expos
 
 Use [macos-bindings](../tools/pyra/macos-bindings) when the same message would otherwise be encoded by hand twice. It reads a local JSON schema using Python 3 and writes Hirsel calls and decoders plus a C header with typed handlers, replies and events. It uses Hirsel’s plugin protocol. The output is specific to Hirsel and Darwin. Flutter’s [Pigeon](https://pub.dev/packages/pigeon) and React Native’s [Codegen](https://reactnative.dev/docs/the-new-architecture/what-is-codegen) serve a similar role in their respective ecosystems.
 
-From the repo root, regenerate or check the [browser authentication schema](../ui_login_darwin/login_bridge.json) with
+From the repo root, regenerate or check the bindings of a schema with
 
 ```sh
-tools/pyra/macos-bindings ui_login_darwin/login_bridge.json
-tools/pyra/macos-bindings --check ui_login_darwin/login_bridge.json
+tools/pyra/macos-bindings my_service/search_api.json
+tools/pyra/macos-bindings --check my_service/search_api.json
 ```
 
 For a new service, put a schema such as `search_api.json` in the package directory. The file stem names the generated module. Give each method a distinct positive `u32` id. Events have a separate set of ids. Use distinct lower-case snake case names across both. The field pairs give the wire order. An empty list means no arguments or an empty success. The optional byte limit applies separately to the request and its response. The default and maximum are 1 MiB.
@@ -252,7 +252,7 @@ For a new service, put a schema such as `search_api.json` in the package directo
 
 Supported fields are `bool`, `u32`, `u64`, `i64`, `f32`, `f64`, `String` and `Bytes`. Strings use UTF-8 and are borrowed NSString objects in the C handler. Byte spans use `HirselPluginBytes` with `data` and `size`. The generated decoder rejects short input, invalid UTF-8, invalid booleans and trailing bytes. Status 1 denotes invalid request data. The service handles business rules and authentication checks. Keep ids and field order stable or introduce a new method id when changing the schema.
 
-See the [generated Hirsel module](../ui_login_darwin/login_bridge.hirsel), [native header](../ui_login_darwin/native/login_bridge.h) and [round-trip plugin](../tools/pyra/tests/bindings). The [binding test](../tools/pyra/test-bindings.sh) builds the example in a disposable workspace. It includes a complete package manifest, foreign registration and archive build.
+See the [round-trip plugin](../tools/pyra/tests/bindings). The [binding test](../tools/pyra/test-bindings.sh) builds the example in a disposable workspace. It includes a complete package manifest, foreign registration and archive build.
 
 ### Use the byte interface directly
 
@@ -314,8 +314,6 @@ python3 ui_host_darwin/native/pin-archives.py
 
 # Rebuild and repin only after changing native sources or declarations.
 ./ui_host_darwin/native/build.sh
-./ui_login_darwin/native/build.sh
-./ui_apple_darwin/native/build.sh
 
 hirsel test --workspace . --all -j 1
 ./ui_host_darwin/native/test-desktop.sh
@@ -324,7 +322,6 @@ MTL_DEBUG_LAYER=1 MTL_DEBUG_LAYER_ERROR_MODE=assert ./ui_host_darwin/native/test
 ./ui_host_darwin/native/test-desktop.sh --sanitize
 ./ui_host_darwin/native/test-services.sh
 ./ui_host_darwin/native/test-text.sh
-./ui_login_darwin/native/test-login.sh
 ./ui_apple_darwin/tests/test-services.sh
 ./tools/pyra/test-bindings.sh
 ./tools/pyra/test-macos.sh

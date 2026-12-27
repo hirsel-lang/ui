@@ -64,7 +64,7 @@ workspace_tests() {
     local member
     for member in $(grep -oE '"[a-z_]+(/[a-z_]+)*"' hirsel.hdata | tr -d '"'); do
         if grep -q ui_host_linux "$member/hirsel.hdata"; then continue; fi
-        if ! grep -rq '^@test' "$member" --include='*.hirsel'; then continue; fi
+        if [ -z "$(find "$member" -mindepth 1 -type d -name checks -prune -o -name '*.hirsel' -exec grep -q '^@test' {} ';' -print)" ]; then continue; fi
         "$HIRSEL" test "$member" --all --frozen -j 2 --grant Fs --grant Tasks --grant Clock --grant Random \
             --grant 'Net=Listen 127.0.0.1/32 0-65535;Connect 127.0.0.1/32 1-65535' || return
     done
@@ -76,21 +76,16 @@ macos_check "Pointer build" ui_host_darwin/native/test-pointer.sh --build-only
 macos_check "Trace build" ui_host_darwin/native/test-trace.sh --build-only
 macos_check "Desktop host" ui_host_darwin/native/test-desktop.sh
 macos_check "Desktop host with sanitizers" ui_host_darwin/native/test-desktop.sh --sanitize
-macos_check "Browser authentication" ui_login_darwin/native/test-login.sh
 macos_check "Pyra bindings" tools/pyra/test-bindings.sh
 macos_check "Pyra bundles" tools/pyra/test-macos.sh
-macos_check "Pyra projects" tools/pyra/test-project.sh
-macos_check "Swift services" ui_apple_darwin/tests/test-services.sh
-flags=(--with-device-services --with-photo-library)
-if "$google"; then flags+=(--with-google-sign-in); fi
-macos_check "Optional Apple services" ui_apple_darwin/tests/test-services.sh "${flags[@]}"
 
 # The same app scenes run everywhere. A GPU-equipped host also runs the
 # CPU vs Metal per-pixel comparisons, including an independent golden scene.
 screenshots="${HIRSEL_VISUAL_RESULTS:-$stage/out}"
 mkdir -p "$stage/out" "$screenshots"
 screenshots="$(cd "$screenshots" && pwd -P)"
-macos_check "Build visual fixtures" "$HIRSEL" build --release examples/gpu_diff_darwin -o "$stage/render"
+macos_check "Build visual fixtures" "$HIRSEL" build --release examples/gpu_diff_darwin -o "$stage/render" \
+    --approve sha256:7177605bd51d3496fe9c096e0a8ebb989852811ae506adfd4ee358829a33e483
 macos_check "Build image comparator" xcrun swiftc -O -swift-version 6 -warnings-as-errors tools/ci/compare-notes.swift -o "$stage/compare-notes"
 cd "$stage"
 save_results() {
@@ -108,4 +103,10 @@ else
     macos_check "Notes CPU renderer" ./render --notes-cpu
 fi
 macos_check "Notes reference images" ./compare-notes "$root/tools/ci/goldens" out
+cd "$root"
+macos_check "Pyra projects" tools/pyra/test-project.sh
+macos_check "Swift services" ui_apple_darwin/tests/test-services.sh
+flags=(--with-device-services --with-photo-library)
+if "$google"; then flags+=(--with-google-sign-in); fi
+macos_check "Optional Apple services" ui_apple_darwin/tests/test-services.sh "${flags[@]}"
 echo "macOS checks passed."

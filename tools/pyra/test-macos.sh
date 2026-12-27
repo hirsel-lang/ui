@@ -10,9 +10,14 @@ trap 'rm -rf "$stage"' EXIT
 export HIRSEL="${HIRSEL:-$(command -v hirsel)}"
 export PREFIX="$stage/prefix"
 export HIRSEL_NO_RESIDENT=1
+# The access of each program: native archives of ui_host_darwin and the frameworks they link.
+controls=sha256:d983f7a07b762b71d3cf909f467f2c23d277606a33612c1cb6497c205df809d4
+native=sha256:7b92303eb1b9956de72cf42e49468ff3963dc30d7a8a75bdb8635013af5f2afc
+desktop=sha256:cc45385f3b82eac2bcfd9e61d12e09f965b8a4814bdbd1b66e22552cb6f48053
+atlas=sha256:e6871b00a139cd915bb278e3c131ceddb00ee84f99b648b46d12070089f95caf
 "$root/tools/pyra/install.sh"
 mkdir -p "$stage/work/examples"
-cp -R ui_core ui_edit ui_text ui_widgets ui_host_darwin "$stage/work/"
+cp -R spatial_rtree ui_core ui_edit ui_text ui_widgets ui_host_darwin "$stage/work/"
 cp -R examples/{native_darwin,notes_app,desktop_darwin,atlas_darwin} "$stage/work/examples/"
 cd "$stage/work"
 mkdir controls
@@ -36,12 +41,12 @@ pkg_v1.Package(
 HDATA
 cat >hirsel.hdata <<'HDATA'
 pkg_v1.Workspace(
-    members: ["controls", "ui_text", "ui_edit", "ui_core", "ui_widgets", "ui_host_darwin",
+    members: ["controls", "spatial_rtree", "ui_text", "ui_edit", "ui_core", "ui_widgets", "ui_host_darwin",
               "examples/native_darwin", "examples/notes_app", "examples/desktop_darwin", "examples/atlas_darwin"],
 )
 HDATA
 "$HIRSEL" lock .
-"$HIRSEL" build controls -o check-controls
+"$HIRSEL" build controls -o check-controls --approve "$controls"
 # Only the explicitly opted-in fixture should link ordinary AppKit controls.
 nm -gU check-controls >controls.symbols
 grep -q ' _hdarc_register$' controls.symbols
@@ -55,7 +60,7 @@ check_hirsel_controls() {
 if [ "${HIRSEL_TEST_NO_METAL:-0}" != 1 ]; then ./check-controls; fi
 app="target/bundle/macos/Hirsel Preview.app"
 exe="$app/Contents/MacOS/native_darwin"
-"$PREFIX/bin/pyra" build examples/native_darwin --no-register
+"$PREFIX/bin/pyra" build examples/native_darwin --approve "$native" --no-register
 codesign --verify --strict "$app"
 check_hirsel_controls "$exe"
 grep -q ' _hdarm_register$' app.symbols
@@ -70,7 +75,7 @@ if [ "${HIRSEL_TEST_NO_METAL:-0}" != 1 ]; then "$exe" --smoke; fi
 
 # Fail after staging begins. The previous signed bundle must survive.
 mv examples/native_darwin/guide.html guide.html
-if "$PREFIX/bin/pyra" build examples/native_darwin --no-register >no-resource.txt 2>&1; then
+if "$PREFIX/bin/pyra" build examples/native_darwin --approve "$native" --no-register >no-resource.txt 2>&1; then
     echo "Missing resource was accepted." >&2
     exit 1
 fi
@@ -81,7 +86,7 @@ test ! -e "target/bundle/macos/.Hirsel Preview.pyra"
 
 # Granting a specialized view without opting in is refused before compiling.
 sed -i '' '/^native_services =/d' examples/native_darwin/pyra.toml
-if "$PREFIX/bin/pyra" build examples/native_darwin --no-register >no-opt-in.txt 2>&1; then
+if "$PREFIX/bin/pyra" build examples/native_darwin --approve "$native" --no-register >no-opt-in.txt 2>&1; then
     echo "Specialized view grants were accepted without native_services." >&2
     exit 1
 fi
@@ -97,7 +102,7 @@ cat >>examples/native_darwin/pyra.toml <<'TOML'
 "com.apple.security.app-sandbox" = true
 "com.apple.security.files.user-selected.read-only" = true
 TOML
-"$PREFIX/bin/pyra" build examples/native_darwin --no-register
+"$PREFIX/bin/pyra" build examples/native_darwin --approve "$native" --no-register
 codesign --verify --strict "$app"
 codesign -d --entitlements - --xml "$app" >signed.plist
 python3 - "$app/Contents/Info.plist" <<'PY'
@@ -115,19 +120,21 @@ PY
 sed -i '' '/^\[macos\]$/a\
 provisioning_profile = "profile.provisionprofile"
 ' examples/native_darwin/pyra.toml
-if "$PREFIX/bin/pyra" build examples/native_darwin --no-sign --no-register >missing.txt 2>&1; then
+if "$PREFIX/bin/pyra" build examples/native_darwin --approve "$native" --no-sign --no-register >missing.txt 2>&1; then
     echo "Missing provisioning profile was accepted." >&2
     exit 1
 fi
 grep -q 'cannot read provisioning profile' missing.txt
 codesign --verify --strict "$app"
 printf 'surrogate\0profile\n' >examples/native_darwin/profile.provisionprofile
-"$PREFIX/bin/pyra" build examples/native_darwin --no-sign --no-register
+"$PREFIX/bin/pyra" build examples/native_darwin --approve "$native" --no-sign --no-register
 cmp examples/native_darwin/profile.provisionprofile "$app/Contents/embedded.provisionprofile"
 test ! -e "$app/Contents/Resources/profile.provisionprofile"
 for example in desktop_darwin atlas_darwin; do
     "$PREFIX/bin/pyra" doctor "examples/$example"
-    "$PREFIX/bin/pyra" build "examples/$example" --archive
+    approve="$desktop"
+    if [ "$example" = atlas_darwin ]; then approve="$atlas"; fi
+    "$PREFIX/bin/pyra" build "examples/$example" --archive --approve "$approve"
     title="Hirsel Notes"
     if [ "$example" = atlas_darwin ]; then title="Hirsel Atlas"; fi
     bundle="target/distribution/bundle/macos/$title.app"

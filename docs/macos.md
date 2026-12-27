@@ -210,7 +210,6 @@ hirsel test --workspace . --all -j 1
 ./ui_host_darwin/native/test-desktop.sh
 ./ui_host_darwin/native/test-text.sh
 ./ui_host_darwin/native/test-services.sh
-./ui_login_darwin/native/test-login.sh
 ./ui_apple_darwin/tests/test-services.sh
 ./tools/pyra/test-bindings.sh
 ./tools/pyra/test-macos.sh

@@ -27,6 +27,8 @@ def parser():
     for command in ("sync", "doctor", "preview", "run", "distribute"):
         sub = options.add_parser(command, allow_abbrev=False)
         sub.add_argument("dir", nargs="?", default=".")
+        if command in ("preview", "run", "distribute"):
+            sub.add_argument("--approve", metavar="DIGEST", help="approve the access that hirsel build lists under this digest")
         if command == "doctor":
             sub.add_argument("--signed-app", metavar="PATH", help="compare a signed .app with this project")
         if command in ("preview", "run"):
@@ -50,7 +52,8 @@ def main():
     if sys.argv[1:2] in (["build"], ["run"]) and not {"--watch", "--smoke"}.intersection(sys.argv):
         # Preserve the Hirsel command parser, output and launch policy.
         # A generated project must be in sync even for plain build and run.
-        directory = next((arg for arg in sys.argv[2:] if not arg.startswith("-")), ".")
+        directory = next((arg for before, arg in zip(sys.argv[1:], sys.argv[2:])
+                          if before != "--approve" and not arg.startswith("-")), ".")
         root = Path(directory).resolve()
         if (root / RECORD).is_file() and not {"--help", "-h", "--version"}.intersection(sys.argv):
             check_project(installation, root, describe(installation, root), check_grants=False)
