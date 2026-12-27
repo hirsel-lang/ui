@@ -425,194 +425,169 @@ fn ensure_bitset_capacity[Msg](mut t: RetainedTree[Msg], min_len: u64) {
     std.bitset.resize(mut t.needs_paint, cap)
 }
 
-// Room for `more` nodes, so that a view built whole does not move the lists as they grow.
-fn reserve_nodes[Msg](mut t: RetainedTree[Msg], more: u64) {
-    ensure_bitset_capacity(mut t, list.len(t.links) + more)
-    list.reserve(mut t.links, more)
-    list.reserve(mut t.styles, more)
-    list.reserve(mut t.visuals, more)
-    list.reserve(mut t.hover_visuals, more)
-    list.reserve(mut t.pressed_visuals, more)
-    list.reserve(mut t.focus_visuals, more)
-    list.reserve(mut t.texts, more)
-    list.reserve(mut t.rich_spans, more)
-    list.reserve(mut t.placeholders, more)
-    list.reserve(mut t.sems, more)
-    list.reserve(mut t.labels, more)
-    list.reserve(mut t.values, more)
-    list.reserve(mut t.edits, more)
-    list.reserve(mut t.edit_sessions, more)
-    list.reserve(mut t.text_layouts, more)
-    list.reserve(mut t.text_drafts, more)
-    list.reserve(mut t.text_metrics, more)
-    list.reserve(mut t.clicks, more)
-    list.reserve(mut t.submits, more)
-    list.reserve(mut t.image_ids, more)
-    list.reserve(mut t.icon_ids, more)
-    list.reserve(mut t.icon_sizes, more)
-    list.reserve(mut t.scrolls, more)
-    list.reserve(mut t.overlays, more)
-    list.reserve(mut t.dismisses, more)
-    list.reserve(mut t.overlay_limits, more)
-    list.reserve(mut t.overlay_naturals, more)
-    list.reserve(mut t.focus_meta, more)
-    list.reserve(mut t.flags, more)
-    list.reserve(mut t.measure_caches, more)
-    list.reserve(mut t.local_rects, more)
-    list.reserve(mut t.window_rects, more)
-    list.reserve(mut t.composed, more)
-    list.reserve(mut t.bounding_boxes, more)
-    list.reserve(mut t.frag_ranges, more)
-    list.reserve(mut t.runs, more)
-    list.reserve(mut t.ports, more)
-    list.reserve(mut t.same_key, more)
+fn scroll_none() -> ScrollState noalloc {
+    ScrollState(
+        retained: false,
+        offset_x: 0.0,
+        offset_y: 0.0,
+        content_w: 0.0,
+        content_h: 0.0,
+        moved_y: 0.0,
+    )
+}
+
+fn flags_none() -> NodeFlags noalloc {
+    NodeFlags(hovered: false, active: false, focused: false, disabled: false, stashed: false)
+}
+
+fn add_none[T](mut xs: List[Option[T]], n: u64) {
+    list.reserve(mut xs, n)
+    for _ in 0 .. n {
+        list.push(mut xs, None)
+    }
+}
+
+fn add_empty(mut xs: List[String], n: u64) {
+    list.reserve(mut xs, n)
+    for _ in 0 .. n {
+        list.push(mut xs, string.new())
+    }
+}
+
+// Adds `n` free slots, each as `reset_slot` leaves one. A view built whole asks for all of its
+// slots at once.
+fn add_slots[Msg](mut t: RetainedTree[Msg], n: u64) {
+    let first = list.len(t.links)
+    ensure_bitset_capacity(mut t, first + n)
+    list.fill(
+        mut t.links,
+        n,
+        TreeLinks(
+            parent: NONE_NODE,
+            first_child: NONE_NODE,
+            next_sibling: NONE_NODE,
+            child_count: 0,
+            kind: KindEmpty,
+            key: 0,
+            generation: 0,
+            alive: false,
+        ),
+    )
+    list.fill(mut t.styles, n, style.compact_default())
+    list.fill(mut t.visuals, n, style.visual_default())
+    list.fill(mut t.sems, n, style.sem_default())
+    list.fill(mut t.edit_sessions, n, session.none())
+    list.fill(mut t.text_metrics, n, text_metrics_empty())
+    list.fill(mut t.image_ids, n, 0u32)
+    list.fill(mut t.icon_ids, n, 0u32)
+    list.fill(mut t.icon_sizes, n, 16.0f32)
+    list.fill(mut t.scrolls, n, scroll_none())
+    list.fill(mut t.overlay_limits, n, geom.size(0.0, 0.0))
+    list.fill(mut t.overlay_naturals, n, geom.size(0.0, 0.0))
+    list.fill(mut t.focus_meta, n, FocusMeta(focusable: false, tab_index: 0, context_tag: 0u64))
+    list.fill(mut t.flags, n, flags_none())
+    list.fill(mut t.measure_caches, n, measure_cache_empty())
+    list.fill(mut t.local_rects, n, geom.rect_zero())
+    list.fill(mut t.window_rects, n, geom.rect_zero())
+    list.fill(mut t.composed, n, composed_none())
+    list.fill(mut t.bounding_boxes, n, geom.rect_zero())
+    list.fill(mut t.frag_ranges, n, frag_range_empty())
+    list.fill(mut t.runs, n, run_none())
+    list.fill(mut t.ports, n, port_none())
+    list.fill(mut t.same_key, n, NONE_NODE)
+    add_none(mut t.hover_visuals, n)
+    add_none(mut t.pressed_visuals, n)
+    add_none(mut t.focus_visuals, n)
+    add_none(mut t.edits, n)
+    add_none(mut t.text_layouts, n)
+    add_none(mut t.text_drafts, n)
+    add_none(mut t.clicks, n)
+    add_none(mut t.submits, n)
+    add_none(mut t.overlays, n)
+    add_none(mut t.dismisses, n)
+    add_empty(mut t.texts, n)
+    add_empty(mut t.placeholders, n)
+    add_empty(mut t.labels, n)
+    add_empty(mut t.values, n)
+    list.reserve(mut t.rich_spans, n)
+    for _ in 0 .. n {
+        list.push(mut t.rich_spans, list.new())
+    }
+    // The lowest is taken first.
+    list.reserve(mut t.free_list, n)
+    for i in 0 .. n {
+        list.push(mut t.free_list, int.narrow(first + n - 1 - i))
+    }
+}
+
+// Nothing of the node that had the slot is left.
+fn reset_slot[Msg](mut t: RetainedTree[Msg], idx: u64) {
+    t.styles[idx] = style.compact_default()
+    t.visuals[idx] = style.visual_default()
+    t.sems[idx] = style.sem_default()
+    t.edit_sessions[idx] = session.none()
+    t.text_metrics[idx] = text_metrics_empty()
+    t.image_ids[idx] = 0u32
+    t.icon_ids[idx] = 0u32
+    t.icon_sizes[idx] = 16.0f32
+    t.scrolls[idx] = scroll_none()
+    t.overlay_limits[idx] = geom.size(0.0, 0.0)
+    t.overlay_naturals[idx] = geom.size(0.0, 0.0)
+    t.focus_meta[idx] = FocusMeta(focusable: false, tab_index: 0, context_tag: 0u64)
+    t.flags[idx] = flags_none()
+    t.measure_caches[idx] = measure_cache_empty()
+    t.local_rects[idx] = geom.rect_zero()
+    t.window_rects[idx] = geom.rect_zero()
+    t.composed[idx] = composed_none()
+    t.bounding_boxes[idx] = geom.rect_zero()
+    t.frag_ranges[idx] = frag_range_empty()
+    t.runs[idx] = run_none()
+    t.ports[idx] = port_none()
+    t.hover_visuals[idx] = None
+    t.pressed_visuals[idx] = None
+    t.focus_visuals[idx] = None
+    t.edits[idx] = None
+    t.text_layouts[idx] = None
+    t.text_drafts[idx] = None
+    t.clicks[idx] = None
+    t.submits[idx] = None
+    t.overlays[idx] = None
+    t.dismisses[idx] = None
+    t.texts[idx] = string.new()
+    t.placeholders[idx] = string.new()
+    t.labels[idx] = string.new()
+    t.values[idx] = string.new()
+    let spans: List[vnode.RichSpan] = list.new()
+    t.rich_spans[idx] = take spans
 }
 
 pub fn alloc_node[Msg](mut t: RetainedTree[Msg], kind: NodeKind, key: u64, parent: u32) -> u32 {
     if kind == KindRegion {
         reuse.mounted(mut t.regions, key)
     }
-    if let Some(id) = list.pop(mut t.free_list) {
-        let idx: u64 = int.widen(id)
-        let prev_gen = t.links[idx].generation
-        t.links[
-            idx
-        ] = TreeLinks(
-            parent: parent,
-            first_child: NONE_NODE,
-            next_sibling: NONE_NODE,
-            child_count: 0,
-            kind: kind,
-            key: key,
-            generation: int.wrapping_add(prev_gen, 1u32),
-            alive: true,
-        )
-        t.styles[idx] = style.compact_default()
-        t.visuals[idx] = style.visual_default()
-        t.hover_visuals[idx] = None
-        t.pressed_visuals[idx] = None
-        t.focus_visuals[idx] = None
-        t.texts[idx] = string.new()
-        let empty_spans: List[vnode.RichSpan] = list.new()
-        t.rich_spans[idx] = take empty_spans
-        t.placeholders[idx] = string.new()
-        t.sems[idx] = style.sem_default()
-        t.labels[idx] = string.new()
-        t.values[idx] = string.new()
-        t.edits[idx] = None
-        t.edit_sessions[idx] = session.none()
-        t.text_layouts[idx] = None
-        t.text_drafts[idx] = None
-        t.text_metrics[idx] = text_metrics_empty()
-        t.clicks[idx] = None
-        t.submits[idx] = None
-        t.image_ids[idx] = 0
-        t.icon_ids[idx] = 0
-        t.icon_sizes[idx] = 16.0
-        t.scrolls[
-            idx
-        ] = ScrollState(
-            retained: false,
-            offset_x: 0.0,
-            offset_y: 0.0,
-            content_w: 0.0,
-            content_h: 0.0,
-            moved_y: 0.0,
-        )
-        t.overlays[idx] = None
-        t.dismisses[idx] = None
-        t.overlay_limits[idx] = geom.size(0.0, 0.0)
-        t.overlay_naturals[idx] = geom.size(0.0, 0.0)
-        t.focus_meta[idx] = FocusMeta(focusable: false, tab_index: 0, context_tag: 0u64)
-        t.flags[
-            idx
-        ] = NodeFlags(
-            hovered: false,
-            active: false,
-            focused: false,
-            disabled: false,
-            stashed: false,
-        )
-        t.measure_caches[idx] = measure_cache_empty()
-        t.local_rects[idx] = geom.rect_zero()
-        t.window_rects[idx] = geom.rect_zero()
-        t.composed[idx] = composed_none()
-        t.bounding_boxes[idx] = geom.rect_zero()
-        t.frag_ranges[idx] = frag_range_empty()
-        t.runs[idx] = run_none()
-        t.ports[idx] = port_none()
-        index_key(mut t, key, id)
-        mark_dirty_all(mut t, id)
-        return id
+    if list.is_empty(t.free_list) {
+        add_slots(mut t, 1)
     }
-
-    let id: u32 = int.narrow(list.len(t.links))
+    let Some(id) = list.pop(mut t.free_list) else {
+        return NONE_NODE
+    }
     let idx: u64 = int.widen(id)
-    ensure_bitset_capacity(mut t, idx + 1)
-    list.push(
-        mut t.links,
-        TreeLinks(
-            parent: parent,
-            first_child: NONE_NODE,
-            next_sibling: NONE_NODE,
-            child_count: 0,
-            kind: kind,
-            key: key,
-            generation: 1,
-            alive: true,
-        ),
+    let had = t.links[idx].generation
+    if had != 0 {
+        reset_slot(mut t, idx)
+    }
+    t.links[
+        idx
+    ] = TreeLinks(
+        parent: parent,
+        first_child: NONE_NODE,
+        next_sibling: NONE_NODE,
+        child_count: 0,
+        kind: kind,
+        key: key,
+        generation: int.wrapping_add(had, 1u32),
+        alive: true,
     )
-    list.push(mut t.styles, style.compact_default())
-    list.push(mut t.visuals, style.visual_default())
-    list.push(mut t.hover_visuals, None)
-    list.push(mut t.pressed_visuals, None)
-    list.push(mut t.focus_visuals, None)
-    list.push(mut t.texts, string.new())
-    let empty_spans2: List[vnode.RichSpan] = list.new()
-    list.push(mut t.rich_spans, take empty_spans2)
-    list.push(mut t.placeholders, string.new())
-    list.push(mut t.sems, style.sem_default())
-    list.push(mut t.labels, string.new())
-    list.push(mut t.values, string.new())
-    list.push(mut t.edits, None)
-    list.push(mut t.edit_sessions, session.none())
-    list.push(mut t.text_layouts, None)
-    list.push(mut t.text_drafts, None)
-    list.push(mut t.text_metrics, text_metrics_empty())
-    list.push(mut t.clicks, None)
-    list.push(mut t.submits, None)
-    list.push(mut t.image_ids, 0u32)
-    list.push(mut t.icon_ids, 0u32)
-    list.push(mut t.icon_sizes, 16.0f32)
-    list.push(
-        mut t.scrolls,
-        ScrollState(
-            retained: false,
-            offset_x: 0.0,
-            offset_y: 0.0,
-            content_w: 0.0,
-            content_h: 0.0,
-            moved_y: 0.0,
-        ),
-    )
-    list.push(mut t.overlays, None)
-    list.push(mut t.dismisses, None)
-    list.push(mut t.overlay_limits, geom.size(0.0, 0.0))
-    list.push(mut t.overlay_naturals, geom.size(0.0, 0.0))
-    list.push(mut t.focus_meta, FocusMeta(focusable: false, tab_index: 0, context_tag: 0u64))
-    list.push(
-        mut t.flags,
-        NodeFlags(hovered: false, active: false, focused: false, disabled: false, stashed: false),
-    )
-    list.push(mut t.measure_caches, measure_cache_empty())
-    list.push(mut t.local_rects, geom.rect_zero())
-    list.push(mut t.window_rects, geom.rect_zero())
-    list.push(mut t.composed, composed_none())
-    list.push(mut t.bounding_boxes, geom.rect_zero())
-    list.push(mut t.frag_ranges, frag_range_empty())
-    list.push(mut t.runs, run_none())
-    list.push(mut t.ports, port_none())
-    list.push(mut t.same_key, NONE_NODE)
     index_key(mut t, key, id)
     mark_dirty_all(mut t, id)
     id
@@ -1713,7 +1688,7 @@ pub fn reconcile_root[Msg](mut t: RetainedTree[Msg], take v: vnode.Element[Msg])
     let kind = view_kind(v)
     let key = view_key(v)
     if list.is_empty(t.links) {
-        reserve_nodes(mut t, vnode.node_count(v))
+        add_slots(mut t, vnode.node_count(v))
     }
     let next_root = reconcile_node(mut t, old_root, NONE_NODE, kind, key, take v)
     t.root = next_root
