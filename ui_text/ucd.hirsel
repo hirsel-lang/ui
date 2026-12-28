@@ -8424,9 +8424,41 @@ pub const JOINING: Inline[
     0xe01f000u32,
 ]
 
+// Where a search of a range table starts: entry `b` is the place of the range that holds scalar
+// `b * 128`, for the scalars below 0x20000. The few ranges above are searched whole.
+pkg fn blocks(ranges: List[u32], bits: u32) -> Inline[u16, 1025] {
+    let mut out: Inline[u16, 1025] = [0; 1025]
+    let mut at: u64 = 0
+    for b in 0u64 .. 1025 {
+        while at + 1 < list.len(ranges) && int.widen(ranges[at + 1] >> bits) <= b * 128 {
+            at += 1
+        }
+        out[b] = int.truncate(at)
+    }
+    out
+}
+
+// The ranges of a table of `count` that can hold `cp`, as the first and the end.
+pkg fn span(starts: Inline[u16, 1025], cp: u32, count: u64) -> (u64, u64) noalloc {
+    if cp >= 0x20000 {
+        return (int.widen(starts[1024]), count)
+    }
+    let b: u64 = int.widen(cp >> 7)
+    (int.widen(starts[b]), int.widen(starts[b + 1]) + 1)
+}
+
+const GRAPHEME_BLOCKS: Inline[u16, 1025] = blocks(inline.as_list(GRAPHEME), 8)
+
+const LINE_BLOCKS: Inline[u16, 1025] = blocks(inline.as_list(LINE), 8)
+
+const BIDI_BLOCKS: Inline[u16, 1025] = blocks(inline.as_list(BIDI), 8)
+
+const JOINING_BLOCKS: Inline[u16, 1025] = blocks(inline.as_list(JOINING), 8)
+
 pub fn grapheme(cp: u32) -> u32 noalloc {
-    let mut lo: u64 = 0
-    let mut hi: u64 = 2168
+    let (from, to) = span(GRAPHEME_BLOCKS, cp, 2168)
+    let mut lo = from
+    let mut hi = to
     while lo + 1 < hi {
         let mid = (lo + hi) / 2
         if GRAPHEME[mid] >> 8 <= cp {
@@ -8439,26 +8471,24 @@ pub fn grapheme(cp: u32) -> u32 noalloc {
 }
 
 pub fn line(cp: u32) -> u32 noalloc {
-    line_from(LINE, cp)
-}
-
-pkg fn line_from(ranges: Inline[u32, 2814], cp: u32) -> u32 noalloc {
-    let mut lo: u64 = 0
-    let mut hi: u64 = 2814
+    let (from, to) = span(LINE_BLOCKS, cp, 2814)
+    let mut lo = from
+    let mut hi = to
     while lo + 1 < hi {
         let mid = (lo + hi) / 2
-        if ranges[mid] >> 8 <= cp {
+        if LINE[mid] >> 8 <= cp {
             lo = mid
         } else {
             hi = mid
         }
     }
-    ranges[lo] & 0xFF
+    LINE[lo] & 0xFF
 }
 
 pub fn bidi(cp: u32) -> u32 noalloc {
-    let mut lo: u64 = 0
-    let mut hi: u64 = 1267
+    let (from, to) = span(BIDI_BLOCKS, cp, 1267)
+    let mut lo = from
+    let mut hi = to
     while lo + 1 < hi {
         let mid = (lo + hi) / 2
         if BIDI[mid] >> 8 <= cp {
@@ -8471,8 +8501,9 @@ pub fn bidi(cp: u32) -> u32 noalloc {
 }
 
 pub fn joining(cp: u32) -> u32 noalloc {
-    let mut lo: u64 = 0
-    let mut hi: u64 = 932
+    let (from, to) = span(JOINING_BLOCKS, cp, 932)
+    let mut lo = from
+    let mut hi = to
     while lo + 1 < hi {
         let mid = (lo + hi) / 2
         if JOINING[mid] >> 8 <= cp {
