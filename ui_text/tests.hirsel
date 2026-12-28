@@ -609,7 +609,38 @@ fn grapheme_clusters_keep_accents_flags_and_joined_emoji_whole() -> Result[(), (
     Ok(())
 }
 
+// Counting and collecting read ASCII in blocks. Move a line end and `s` across them.
+fn check_block_boundaries(s: String) {
+    for lead in 0u64 .. 34 {
+        let mut long = string.from("")
+        for i in 0u64 .. 33 {
+            string.push(
+                mut long,
+                if i == lead {
+                    "\r\n"
+                } else {
+                    "a"
+                },
+            )
+        }
+        string.push(mut long, s)
+        for _ in 0 .. 33 - lead % 34 {
+            string.push(mut long, "b")
+        }
+        let end = string.byte_len(long)
+        let mut starts: List[u64] = list.new()
+        let mut at = 0u64
+        while at < end {
+            list.push(mut starts, at)
+            at = grapheme.next_boundary(long, at)
+        }
+        assert(grapheme.starts_before(long, end) == starts)
+        assert(grapheme.cluster_count(long) == list.len(starts))
+    }
+}
+
 fn check_backward_boundaries(s: String) {
+    check_block_boundaries(s)
     let end = string.byte_len(s)
     let mut floor = 0u64
     let mut next = grapheme.next_boundary(s, 0)
@@ -642,6 +673,29 @@ fn grapheme_backward_boundaries_match_forward_reference_at_every_byte() -> Resul
     }
     for row in unicode_cases.cluster_cases() {
         check_backward_boundaries(break_case(row).0)
+    }
+    Ok(())
+}
+
+@test
+fn a_character_that_runs_right_to_left_is_found_wherever_it_stands() -> Result[(), ()] {
+    let turns = [ucd.BC_R, ucd.BC_AL, ucd.BC_AN, ucd.BC_RLE, ucd.BC_RLO, ucd.BC_RLI]
+    for cp in 0u32 .. 0x110000 {
+        if let Some(ch) = char.from_u32(cp) {
+            let class = ucd.bidi(cp)
+            let mut expected = false
+            for c in turns {
+                expected = expected || c == class
+            }
+            assert(bidi.needed("\(ch)") == expected)
+            if cp % 61 == 0 || cp / 128 == 11 {
+                let mut before = string.from("")
+                for _ in 0 .. cp % 41 {
+                    string.push(mut before, "x")
+                }
+                assert(bidi.needed("\(before)é中\(ch)\(before)") == expected)
+            }
+        }
     }
     Ok(())
 }

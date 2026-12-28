@@ -15,74 +15,149 @@ fn midpoint(a: Point, b: Point) -> Point {
     Point(x: (a.x + b.x) * 0.5, y: (a.y + b.y) * 0.5)
 }
 
+// Coordinates inside the tile are finite and not negative.
 fn pixel(v: f64) -> u64 {
-    result.unwrap(float.to_int(float.floor(v)))
+    let whole: i64 = result.unwrap(float.to_int(v))
+    int.narrow(whole)
 }
 
 // Integrate signed trapezoid areas as horizontal differences. A prefix sum across
 // each row gives the nonzero-winding coverage, including counters and overlaps.
-fn edge(mut areas: List[f64], stride: u64, a: Point, b: Point) {
+// `touched` holds one bit for each cell of a row that an edge wrote.
+fn edge(mut areas: List[f64], mut touched: List[u64], stride: u64, a: Point, b: Point) {
     if float.eq(a.y, b.y) {
         return
     }
-    let low = std.float.min(a.y, b.y)
-    let high = std.float.max(a.y, b.y)
+    let down = float.lt(a.y, b.y)
+    let (low, high) = if down {
+        (a.y, b.y)
+    } else {
+        (b.y, a.y)
+    }
     let slope = (b.x - a.x) / (b.y - a.y)
+    let words = (stride + 63) / 64
+    let mut y0 = low
+    let mut x0 = a.x + slope * (low - a.y)
     for row in pixel(low) .. pixel(float.ceil(high)) {
-        let y: f64 = float.from_int(row)
-        let y0 = std.float.max(y, low)
-        let y1 = std.float.min(y + 1.0, high)
-        let x0 = a.x + slope * (y0 - a.y)
+        let next: f64 = float.from_int(row + 1)
+        let y1 = if float.lt(high, next) {
+            high
+        } else {
+            next
+        }
         let x1 = a.x + slope * (y1 - a.y)
-        let left = std.float.min(x0, x1)
-        let right = std.float.max(x0, x1)
-        let dy = if float.lt(a.y, b.y) {
+        let (left, right) = if float.lt(x1, x0) {
+            (x1, x0)
+        } else {
+            (x0, x1)
+        }
+        let dy = if down {
             y1 - y0
         } else {
             y0 - y1
         }
-        for col in pixel(left) .. pixel(right) + 1 {
+        y0 = y1
+        x0 = x1
+        let first = pixel(left)
+        let last = pixel(right)
+        for col in first .. last + 1 {
             let x: f64 = float.from_int(col)
-            let lo = std.float.max(x, left)
-            let hi = std.float.min(x + 1.0, right)
-            let amount = if float.eq(left, right) {
+            let lo = if col == first {
+                left
+            } else {
+                x
+            }
+            let hi = if col == last {
+                right
+            } else {
+                x + 1.0
+            }
+            let amount = if first == last {
                 dy
             } else {
                 dy * (hi - lo) / (right - left)
             }
-            let center = (lo + hi) * 0.5 - x
+            let after = amount * ((lo + hi) * 0.5 - x)
             let at = row * stride + col
-            areas[at] += amount * (1.0 - center)
-            areas[at + 1] += amount * center
+            areas[at] += amount - after
+            areas[at + 1] += after
+        }
+        for col in first .. last + 2 {
+            touched[row * words + col / 64] |= 1u64 << (col & 63)
         }
     }
 }
 
-fn curve(mut areas: List[f64], stride: u64, a: Point, b: Point, c: Point) {
+fn curve(mut areas: List[f64], mut touched: List[u64], stride: u64, a: Point, b: Point, c: Point) {
     let dx = float.abs(a.x - 2.0 * b.x + c.x)
     let dy = float.abs(a.y - 2.0 * b.y + c.y)
     if float.le(std.float.max(dx, dy), 0.25) {
-        edge(mut areas, stride, a, c)
+        edge(mut areas, mut touched, stride, a, c)
         return
     }
     let ab = midpoint(a, b)
     let bc = midpoint(b, c)
     let mid = midpoint(ab, bc)
-    curve(mut areas, stride, a, ab, mid)
-    curve(mut areas, stride, mid, bc, c)
+    curve(mut areas, mut touched, stride, a, ab, mid)
+    curve(mut areas, mut touched, stride, mid, bc, c)
+}
+
+// Write `count` samples of a run from `at`, each as far as the nearer of its two ends. An end
+// at the edge of the row moves with the sample: its distance keeps one value.
+fn write_run(
+    mut distances: List[i32],
+    at: u64,
+    count: u64,
+    first: i32,
+    rise: i32,
+    last: i32,
+    fall: i32,
+    inside: bool,
+) {
+    let lane: Simd[i32, 8] = simd.from([0i32, 1, 2, 3, 4, 5, 6, 7])
+    let flip: Simd[i32, 8] = simd.splat(
+        if inside {
+            0
+        } else {
+            -1
+        },
+    )
+    let up: Simd[i32, 8] = simd.splat(rise)
+    let down: Simd[i32, 8] = simd.splat(fall)
+    let mut before: Simd[i32, 8] = simd.splat(first)
+    let mut after: Simd[i32, 8] = simd.splat(last)
+    before = simd.wrapping_add(before, simd.wrapping_mul(lane, up))
+    after = simd.wrapping_sub(after, simd.wrapping_mul(lane, down))
+    let up8: Simd[i32, 8] = simd.splat(rise * 8)
+    let down8: Simd[i32, 8] = simd.splat(fall * 8)
+    let mut done = 0u64
+    while done < count {
+        let less = simd.lt(before, after)
+        let near = (before & less) | (after & ~less)
+        list.set_lanes(mut distances, at + done, simd.wrapping_sub(near ^ flip, flip))
+        before = simd.wrapping_add(before, up8)
+        after = simd.wrapping_sub(after, down8)
+        done += 8
+    }
 }
 
 // Keep the signed horizontal distance to the opposite class only at sampled
 // columns, but on every oversampled row. The same runs give the ink profile.
 fn scan(
     areas: List[f64],
+    touched: List[u64],
     width: u64,
     height: u64,
     step: u64,
     origin: i32,
     mut rows: List[Ink],
 ) -> List[i32] {
-    let mut distances: List[i32] = list.with_capacity(width / step * height)
+    // Each run writes whole vectors, and the next run covers what the last one spills.
+    let mut distances: List[i32] = list.filled(width / step * height + 7, 0)
+    let mut at = 0u64
+    let words = (width + 63) / 64
+    let stride: i32 = int.narrow(step)
+    let whole: i32 = int.narrow(width)
     for y in 0 .. height {
         let mut coverage = 0.0f64
         let mut start = 0u64
@@ -90,41 +165,48 @@ fn scan(
         let mut sample = step / 2
         let mut first = width
         let mut end = 0u64
-        for x in 0 .. width + 1 {
-            if x < width {
+        let mut word = 0u64
+        let mut cells = touched[y * words]
+        loop {
+            // Coverage changes only in cells an edge wrote.
+            while cells == 0 && word + 1 < words {
+                word += 1
+                cells = touched[y * words + word]
+            }
+            let mut x = width
+            if cells != 0 {
+                x = word * 64 + int.widen(int.trailing_zeros(cells))
+                cells = cells & (cells - 1)
                 coverage += areas[y * width + x]
-            }
-            let ink = float.ge(float.abs(coverage), 0.5 - 1.0e-9)
-            if x == width || ink != inside {
-                if inside {
-                    first = std.order.min(first, start)
-                    end = x
+                if float.ge(float.abs(coverage), 0.5 - 1.0e-9) == inside {
+                    continue
                 }
-                while sample < x {
-                    let before = if start == 0 {
-                        width
-                    } else {
-                        sample - start + 1
-                    }
-                    let after = if x == width {
-                        width
-                    } else {
-                        x - sample
-                    }
-                    let d: i32 = int.narrow(std.order.min(before, after))
-                    list.push(
-                        mut distances,
-                        if inside {
-                            d
-                        } else {
-                            -d
-                        },
-                    )
-                    sample += step
-                }
-                start = x
-                inside = ink
             }
+            if inside {
+                first = std.order.min(first, start)
+                end = x
+            }
+            if sample < x {
+                let count = (x - sample + step - 1) / step
+                let (before, rise) = if start == 0 {
+                    (whole, 0i32)
+                } else {
+                    (int.narrow(sample - start + 1), stride)
+                }
+                let (after, fall) = if x == width {
+                    (whole, 0i32)
+                } else {
+                    (int.narrow(x - sample), stride)
+                }
+                write_run(mut distances, at, count, before, rise, after, fall, inside)
+                sample += count * step
+                at += count
+            }
+            if x == width {
+                break
+            }
+            start = x
+            inside = !inside
         }
         list.push(mut rows, Ink(first: origin + int.narrow(first), end: origin + int.narrow(end)))
     }
@@ -154,6 +236,93 @@ fn add_site(mut sites: List[Parabola], row: i32, cost: i32) {
     list.push(mut sites, Parabola(row: row, cost: cost, start: start))
 }
 
+// Below this many rows, trying each row costs less than building an envelope.
+const NEAR: u64 = 64
+
+fn nearer(best: Simd[i32, 8], square: Simd[i32, 8]) -> Simd[i32, 8] noalloc {
+    let less = simd.lt(square, best)
+    (square & less) | (best & ~less)
+}
+
+// Squares are negative outside the shape.
+fn near_bytes(squares: Simd[i32, 4], scale: f64) -> Simd[u64, 4] noalloc {
+    let signed: Simd[f64, 4] = simd.from_int(squares)
+    let range: Simd[f64, 4] = simd.splat(scale)
+    let half: Simd[f64, 4] = simd.splat(0.5)
+    let full: Simd[f64, 4] = simd.splat(255.0)
+    let even: Simd[f64, 4] = simd.splat(4503599627370496.0)
+    let far = simd.div(simd.sqrt(simd.abs(signed)), range)
+    let offset = simd.select(simd.lt(far, half), far, half)
+    let value = simd.select(
+        simd.lt(signed, simd.sub(half, half)),
+        simd.sub(half, offset),
+        simd.add(half, offset),
+    )
+    // Adding 2^52 rounds to an even integer and leaves it in the low bits.
+    simd.to_bits(simd.add(simd.mul(value, full), even)) & simd.splat(255)
+}
+
+// Eight columns at a time, look outwards from each sampled row until no farther
+// row can be nearer. The last eight columns may overlap the ones before.
+fn near_columns(
+    distances: List[i32],
+    width: u64,
+    step: u64,
+    rows: u64,
+    radius: u64,
+    scale: f64,
+    mut pixels: Bytes,
+) {
+    let zero: Simd[i32, 8] = simd.splat(0)
+    let mut center = step / 2
+    let mut line = 0u64
+    while center < rows {
+        let mut block = 0u64
+        while block < width {
+            let x = std.order.min(block, width - 8)
+            let own: Simd[i32, 8] = list.lanes(distances, center * width + x)
+            let inside = simd.lt(zero, own)
+            let mut best = simd.wrapping_mul(own, own)
+            for away in 1 .. radius {
+                let rise: Simd[i32, 8] = simd.splat(int.narrow(away * away))
+                if !simd.any(simd.lt(rise, best)) {
+                    break
+                }
+                if away <= center {
+                    let d: Simd[i32, 8] = list.lanes(distances, (center - away) * width + x)
+                    let run = d & simd.eq(simd.lt(zero, d), inside)
+                    best = nearer(best, simd.wrapping_add(simd.wrapping_mul(run, run), rise))
+                }
+                if center + away < rows {
+                    let d: Simd[i32, 8] = list.lanes(distances, (center + away) * width + x)
+                    let run = d & simd.eq(simd.lt(zero, d), inside)
+                    best = nearer(best, simd.wrapping_add(simd.wrapping_mul(run, run), rise))
+                }
+            }
+            let mut squares = [0i32; 8]
+            inline.set_lanes(
+                mut squares,
+                0,
+                (best & inside) | (simd.wrapping_sub(zero, best) & ~inside),
+            )
+            let low = near_bytes(inline.lanes(squares, 0), scale)
+            let high = near_bytes(inline.lanes(squares, 4), scale)
+            let word = simd.extract(low, 0)
+                | simd.extract(low, 1) << 8
+                | simd.extract(low, 2) << 16
+                | simd.extract(low, 3) << 24
+                | simd.extract(high, 0) << 32
+                | simd.extract(high, 1) << 40
+                | simd.extract(high, 2) << 48
+                | simd.extract(high, 3) << 56
+            list.set_word_le(mut pixels, line + x, word)
+            block += 8
+        }
+        center += step
+        line += width
+    }
+}
+
 pkg fn distance_bytes(
     distances: List[i32],
     width: u64,
@@ -167,6 +336,11 @@ pkg fn distance_bytes(
     let radius = (range + 1) / 2
     let scale: f64 = float.from_int(range)
     let rows = height * step
+    let reach: u64 = int.narrow(radius)
+    if width >= 8 && reach <= NEAR {
+        near_columns(distances, width, step, rows, reach, scale, mut pixels)
+        return pixels
+    }
     let mut sites: List[Parabola] = list.with_capacity(rows)
     for x in 0 .. width {
         let mut first = 0u64
@@ -285,14 +459,15 @@ fn rasterize(
     let oy: f64 = float.from_int(top * os)
     let mut areas: List[f64] = list.with_capacity(width * height)
     list.fill(mut areas, width * height, 0.0)
+    let mut touched: List[u64] = list.filled((width + 63) / 64 * height, 0)
     for q in curves {
         let a = Point(x: float.widen(q.p0x) * scale - ox, y: oy - float.widen(q.p0y) * scale)
         let b = Point(x: float.widen(q.p1x) * scale - ox, y: oy - float.widen(q.p1y) * scale)
         let c = Point(x: float.widen(q.p2x) * scale - ox, y: oy - float.widen(q.p2y) * scale)
-        curve(mut areas, width, a, b, c)
+        curve(mut areas, mut touched, width, a, b, c)
     }
     let mut rows: List[Ink] = list.with_capacity(height)
-    let distances = scan(areas, width, height, step, left * os, mut rows)
+    let distances = scan(areas, touched, width, height, step, left * os, mut rows)
     let pixels = distance_bytes(distances, w, h, step, options.spread)
     Ok((
         Tile(left: left, top: top, width: w, height: h, pixels: take pixels),

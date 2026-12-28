@@ -204,23 +204,50 @@ pub fn next_boundary(s: String, from: u64) -> u64 noalloc {
             from + 1
         }
     }
-    let (first, first_len) = decode(raw, from)
-    let mut at = from + first_len
-    let mut value = ucd.grapheme(first)
-    let mut prev = value & 15
-    if prev == ucd.GB_CONTROL || prev == ucd.GB_CR || prev == ucd.GB_LF {
-        return at
+    let (mut value, mut len) = class_at(raw, from)
+    cluster_end(raw, from, mut value, mut len)
+}
+
+// The grapheme value of the character at `at`, and how many bytes it takes.
+fn class_at(raw: Bytes, at: u64) -> (u32, u64) noalloc {
+    let b = raw[at]
+    if b >= 32 && b < 127 {
+        return (ucd.GB_OTHER, 1)
     }
+    let (cp, len) = decode(raw, at)
+    (ucd.grapheme(cp), len)
+}
+
+// The end of the cluster that starts at `from`. `value` and `len` describe the character
+// there, and are left describing the one that starts the next cluster.
+fn cluster_end(raw: Bytes, from: u64, mut value: u32, mut len: u64) -> u64 noalloc {
+    let n = list.len(raw)
+    let mut at = from + len
+    let mut prev = value & 15
     let mut join = join_after(JoinNone, value)
     let mut flags: u64 = if prev == ucd.GB_REGIONAL {
         1
     } else {
         0
     }
+    // A control ends its cluster, except a return before a line feed.
+    let alone = prev == ucd.GB_CONTROL || prev == ucd.GB_CR || prev == ucd.GB_LF
     while at < n {
-        let (cp, len) = decode(raw, at)
-        value = ucd.grapheme(cp)
+        let (next, size) = class_at(raw, at)
+        value = next
+        len = size
         let class = value & 15
+        if value == ucd.GB_OTHER && prev != ucd.GB_PREPEND {
+            return at
+        }
+        if alone {
+            if prev != ucd.GB_CR || class != ucd.GB_LF {
+                return at
+            }
+            prev = class
+            at += len
+            continue
+        }
         if class == ucd.GB_CONTROL || class == ucd.GB_CR || class == ucd.GB_LF {
             return at
         }
@@ -269,15 +296,50 @@ pub fn prev_boundary(s: String, at: u64) -> u64 noalloc {
     floor_boundary(s, back)
 }
 
+// In 32 ASCII bytes, bit i is set where a cluster ends after byte i, for i < 31.
+// Zero when a byte is not ASCII.
+fn ascii_ends(raw: Bytes, at: u64) -> u64 noalloc {
+    let block: Simd[u8, 32] = list.lanes(raw, at)
+    if simd.bitmask(block) != 0 {
+        return 0
+    }
+    let returns = simd.bitmask(simd.eq(block, simd.splat(13)))
+    let feeds = simd.bitmask(simd.eq(block, simd.splat(10)))
+    0x7fffffff & ~(returns & feeds >> 1)
+}
+
 // Cluster starts strictly before stop, including the cluster containing stop
 // if it cuts through one. Collect once when a caller may need many prefixes.
 pub fn starts_before(s: String, stop: u64) -> List[u64] {
-    let end = std.order.min(stop, string.byte_len(s))
+    let raw = string.as_bytes(s)
+    let end = std.order.min(stop, list.len(raw))
     let mut starts: List[u64] = list.with_capacity(end)
     let mut at = 0u64
+    let mut probe = 0u64
+    let mut value = 0u32
+    let mut len = 0u64
     while at < end {
         list.push(mut starts, at)
-        at = next_boundary(s, at)
+        if at >= probe && end - at > 32 {
+            let mut ends = ascii_ends(raw, at)
+            if ends != 0 {
+                // The last end is pushed by the next round.
+                while ends & (ends - 1) != 0 {
+                    list.push(mut starts, at + int.widen(int.trailing_zeros(ends)) + 1)
+                    ends = ends & (ends - 1)
+                }
+                at += int.widen(int.trailing_zeros(ends)) + 1
+                len = 0
+                continue
+            }
+            probe = at + 32
+        }
+        if len == 0 {
+            let (next, size) = class_at(raw, at)
+            value = next
+            len = size
+        }
+        at = cluster_end(raw, at, mut value, mut len)
     }
     starts
 }
@@ -380,11 +442,30 @@ pub fn floor_boundary(s: String, at: u64) -> u64 noalloc {
 
 // Clusters in `s`.
 pub fn cluster_count(s: String) -> u64 noalloc {
-    let n = string.byte_len(s)
+    let raw = string.as_bytes(s)
+    let n = list.len(raw)
     let mut here: u64 = 0
     let mut count: u64 = 0
+    let mut probe: u64 = 0
+    let mut value = 0u32
+    let mut len = 0u64
     while here < n {
-        here = next_boundary(s, here)
+        if here >= probe && n - here >= 32 {
+            let ends = ascii_ends(raw, here)
+            if ends != 0 {
+                count += int.widen(int.count_ones(ends))
+                here += 64 - int.widen(int.leading_zeros(ends))
+                len = 0
+                continue
+            }
+            probe = here + 32
+        }
+        if len == 0 {
+            let (next, size) = class_at(raw, here)
+            value = next
+            len = size
+        }
+        here = cluster_end(raw, here, mut value, mut len)
         count += 1
     }
     count

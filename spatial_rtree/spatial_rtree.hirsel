@@ -127,21 +127,26 @@ fn build(xs: List[f64], ys: List[f64], zs: List[f64], axes: u64) -> Option[Index
     Some(Index(count: count, axes: axes, cuts: take cuts, points: take points, ids: take ids))
 }
 
+// The least and the most of some points on each axis.
+fn bounds(order: List[Placed], start: u64, end: u64) -> (Inline[f64, 4], Inline[f64, 4]) noalloc {
+    let mut least: Simd[f64, 4] = simd.from(order[start].at)
+    let mut most = least
+    for p in list.slice(order, start, end) {
+        let at: Simd[f64, 4] = inline.lanes(p.at, 0)
+        least = simd.select(simd.lt(at, least), at, least)
+        most = simd.select(simd.lt(most, at), at, most)
+    }
+    let mut low = [0.0f64; 4]
+    let mut high = [0.0f64; 4]
+    inline.set_lanes(mut low, 0, least)
+    inline.set_lanes(mut high, 0, most)
+    (low, high)
+}
+
 // Reorder `order[start .. end]` so that nothing before `middle` lies beyond anything after it on
 // the axis where those points spread the widest.
 fn split(mut order: List[Placed], axes: u64, start: u64, end: u64, middle: u64) -> Cut noalloc {
-    let mut least = order[start].at
-    let mut most = least
-    for p in list.slice(order, start, end) {
-        for axis in 0u64 .. 3 {
-            if float.lt(p.at[axis], least[axis]) {
-                least[axis] = p.at[axis]
-            }
-            if float.gt(p.at[axis], most[axis]) {
-                most[axis] = p.at[axis]
-            }
-        }
-    }
+    let (least, most) = bounds(order, start, end)
     let mut axis: u64 = 0
     for a in 1u64 .. axes {
         if float.gt(most[a] - least[a], most[axis] - least[axis]) {
@@ -177,18 +182,9 @@ fn split(mut order: List[Placed], axes: u64, start: u64, end: u64, middle: u64) 
             break
         }
     }
-    let mut cut = Cut(low: least[axis % 4], high: most[axis % 4], axis: axis)
-    for p in list.slice(order, start, middle) {
-        if float.gt(p.at[axis % 4], cut.low) {
-            cut.low = p.at[axis % 4]
-        }
-    }
-    for p in list.slice(order, middle, end) {
-        if float.lt(p.at[axis % 4], cut.high) {
-            cut.high = p.at[axis % 4]
-        }
-    }
-    cut
+    let (_, low) = bounds(order, start, middle)
+    let (high, _) = bounds(order, middle, end)
+    Cut(low: low[axis % 4], high: high[axis % 4], axis: axis)
 }
 
 fn nearer(a: Hit, distance: f64, id: u32) -> bool noalloc {

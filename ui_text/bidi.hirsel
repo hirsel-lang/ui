@@ -18,23 +18,56 @@ type Embedding {
     isolate: bool,
 }
 
+// Whether a character led by `b` can run right to left: U+0590 is the first that
+// does, and none is led by E1 or E3 to EE.
+fn may_turn(b: u8) -> bool noalloc {
+    b >= 0xD6 && b != 0xE1 && (b < 0xE3 || b > 0xEE)
+}
+
+fn turns(s: String, at: u64) -> bool noalloc {
+    let Some((ch, _)) = string.next_scalar(s, at) else {
+        return false
+    }
+    let c = ucd.bidi(char.to_u32(ch))
+    c == ucd.BC_R
+        || c == ucd.BC_AL
+        || c == ucd.BC_AN
+        || c == ucd.BC_RLE
+        || c == ucd.BC_RLO
+        || c == ucd.BC_RLI
+}
+
 // Whether any character of `s` could make it draw in other than its own order.
 pub fn needed(s: String) -> bool noalloc {
+    let raw = string.as_bytes(s)
+    let n = list.len(raw)
     let mut at: u64 = 0
-    while let Some((ch, next)) = string.next_scalar(s, at) {
-        let cp = char.to_u32(ch)
-        if cp >= 0x590 {
-            let c = ucd.bidi(cp)
-            if c == ucd.BC_R
-                || c == ucd.BC_AL
-                || c == ucd.BC_AN
-                || c == ucd.BC_RLE
-                || c == ucd.BC_RLO
-                || c == ucd.BC_RLI {
+    while n - at >= 32 {
+        let block: Simd[u8, 32] = list.lanes(raw, at)
+        let mut leads = 0u64
+        if simd.bitmask(block) != 0 {
+            let wide = simd.lt(simd.splat(0xD5), block)
+            let plain = simd.eq(block, simd.splat(0xE1))
+                | simd.lt(simd.wrapping_sub(block, simd.splat(0xE3)), simd.splat(12))
+            leads = simd.bitmask(wide & ~plain)
+        }
+        while leads != 0 {
+            if turns(s, at + int.widen(int.trailing_zeros(leads))) {
                 return true
             }
+            leads = leads & (leads - 1)
         }
-        at = next
+        at += 32
+    }
+    while at < n {
+        if n - at >= 8 && (list.word_le(raw, at) : u64) & 0x8080808080808080 == 0 {
+            at += 8
+            continue
+        }
+        if may_turn(raw[at]) && turns(s, at) {
+            return true
+        }
+        at += 1
     }
     false
 }
