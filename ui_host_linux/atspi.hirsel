@@ -699,68 +699,74 @@ fn put_property(
         return false
     }
     if iface == IFACE_ACCESSIBLE {
-        if name == "Name" || name == "Description" || name == "Locale" || name == "AccessibleId" {
-            dbus.put_sig(mut out, "s")
-            let text = match at {
-                App => string.from(s.app_name),
-                Listed(
-                    i,
-                ) => if tree.nodes[i].role == RoleWindow
-                    && string.byte_len(tree.nodes[i].label) == 0 {
-                    string.from(s.app_name)
-                } else {
-                    string.from(tree.nodes[i].label)
-                },
-                Unknown => string.new(),
-            }
-            dbus.put_str(
-                mut out,
-                if name == "Name" {
-                    take text
-                } else {
-                    string.new()
-                },
-            )
-            return true
-        }
-        if name == "Parent" {
-            dbus.put_sig(mut out, "(so)")
-            if let Listed(i) = at {
-                match parent_of(tree, tree.nodes[i].node_id) {
-                    Some((p, _)) => put_node(mut out, s, tree, Some(p)),
-                    None => put_object(mut out, s.name, ROOT_PATH),
+        match name {
+            "Name" | "Description" | "Locale" | "AccessibleId" => {
+                dbus.put_sig(mut out, "s")
+                let text = match at {
+                    App => string.from(s.app_name),
+                    Listed(
+                        i,
+                    ) => if tree.nodes[i].role == RoleWindow
+                        && string.byte_len(tree.nodes[i].label) == 0 {
+                        string.from(s.app_name)
+                    } else {
+                        string.from(tree.nodes[i].label)
+                    },
+                    Unknown => string.new(),
                 }
-            } else {
-                put_object(mut out, s.desktop_name, s.desktop_path)
-            }
-            return true
-        }
-        if name == "ChildCount" {
-            dbus.put_sig(mut out, "i")
-            dbus.put_u32(mut out, int.narrow(list.len(children_of(tree, at))))
-            return true
+                dbus.put_str(
+                    mut out,
+                    if name == "Name" {
+                        take text
+                    } else {
+                        string.new()
+                    },
+                )
+                return true
+            },
+            "Parent" => {
+                dbus.put_sig(mut out, "(so)")
+                if let Listed(i) = at {
+                    match parent_of(tree, tree.nodes[i].node_id) {
+                        Some((p, _)) => put_node(mut out, s, tree, Some(p)),
+                        None => put_object(mut out, s.name, ROOT_PATH),
+                    }
+                } else {
+                    put_object(mut out, s.desktop_name, s.desktop_path)
+                }
+                return true
+            },
+            "ChildCount" => {
+                dbus.put_sig(mut out, "i")
+                dbus.put_u32(mut out, int.narrow(list.len(children_of(tree, at))))
+                return true
+            },
+            _ => {},
         }
         return false
     }
     if iface == IFACE_APPLICATION {
-        if name == "ToolkitName" || name == "Version" || name == "AtspiVersion" {
-            dbus.put_sig(mut out, "s")
-            dbus.put_str(
-                mut out,
-                if name == "ToolkitName" {
-                    "Hirsel UI"
-                } else if name == "AtspiVersion" {
-                    "2.1"
-                } else {
-                    ""
-                },
-            )
-            return true
-        }
-        if name == "Id" {
-            dbus.put_sig(mut out, "i")
-            dbus.put_u32(mut out, s.app_id)
-            return true
+        match name {
+            "ToolkitName" | "Version" | "AtspiVersion" => {
+                dbus.put_sig(mut out, "s")
+                dbus.put_str(
+                    mut out,
+                    if name == "ToolkitName" {
+                        "Hirsel UI"
+                    } else if name == "AtspiVersion" {
+                        "2.1"
+                    } else {
+                        ""
+                    },
+                )
+                return true
+            },
+            "Id" => {
+                dbus.put_sig(mut out, "i")
+                dbus.put_u32(mut out, s.app_id)
+                return true
+            },
+            _ => {},
         }
         return false
     }
@@ -774,16 +780,12 @@ fn put_property(
         return true
     }
     if iface == IFACE_VALUE {
-        let v = if name == "CurrentValue" {
-            n.sem.val_now
-        } else if name == "MinimumValue" {
-            n.sem.val_min
-        } else if name == "MaximumValue" {
-            n.sem.val_max
-        } else if name == "MinimumIncrement" {
-            0.0f32
-        } else {
-            return false
+        let v = match name {
+            "CurrentValue" => n.sem.val_now,
+            "MinimumValue" => n.sem.val_min,
+            "MaximumValue" => n.sem.val_max,
+            "MinimumIncrement" => 0.0f32,
+            _ => return false,
         }
         dbus.put_sig(mut out, "d")
         dbus.put_f64(mut out, float.widen(v))
@@ -954,55 +956,57 @@ fn answer_accessible(
     } else {
         (ROLE_APPLICATION, "application")
     }
-    if what == "GetRole" {
-        return gives_u32("u", role)
-    }
-    if what == "GetRoleName" || what == "GetLocalizedRoleName" {
-        return gives_str(role_name)
-    }
-    if what == "GetState" {
-        let states = if let Listed(i) = at {
-            states_of(tree.nodes[i])
-        } else {
-            0u64
-        }
-        let all = dbus.begin_array(mut out, 4)
-        dbus.put_u32(mut out, int.narrow(states & 0xffffffff))
-        dbus.put_u32(mut out, int.narrow(states >> 32u64))
-        dbus.end_array(mut out, all)
-        return Gives("au", take out)
-    }
-    if what == "GetRelationSet" {
-        let none = dbus.begin_array(mut out, 8)
-        dbus.end_array(mut out, none)
-        return Gives("a(ua(so))", take out)
-    }
-    if what == "GetAttributes" {
-        let all = dbus.begin_array(mut out, 8)
-        if let Listed(i) = at {
-            let sem = tree.nodes[i].sem
-            for (key, v) in [("level", sem.level), ("posinset", sem.pos), ("setsize", sem.count)] {
-                if v != 0 {
-                    dbus.align(mut out, 8)
-                    dbus.put_str(mut out, key)
-                    dbus.put_str(mut out, "\(v)")
+    match what {
+        "GetRole" => return gives_u32("u", role),
+        "GetRoleName" | "GetLocalizedRoleName" => return gives_str(role_name),
+        "GetState" => {
+            let states = if let Listed(i) = at {
+                states_of(tree.nodes[i])
+            } else {
+                0u64
+            }
+            let all = dbus.begin_array(mut out, 4)
+            dbus.put_u32(mut out, int.narrow(states & 0xffffffff))
+            dbus.put_u32(mut out, int.narrow(states >> 32u64))
+            dbus.end_array(mut out, all)
+            return Gives("au", take out)
+        },
+        "GetRelationSet" => {
+            let none = dbus.begin_array(mut out, 8)
+            dbus.end_array(mut out, none)
+            return Gives("a(ua(so))", take out)
+        },
+        "GetAttributes" => {
+            let all = dbus.begin_array(mut out, 8)
+            if let Listed(i) = at {
+                let sem = tree.nodes[i].sem
+                for (
+                    key,
+                    v,
+                ) in [("level", sem.level), ("posinset", sem.pos), ("setsize", sem.count)] {
+                    if v != 0 {
+                        dbus.align(mut out, 8)
+                        dbus.put_str(mut out, key)
+                        dbus.put_str(mut out, "\(v)")
+                    }
                 }
             }
-        }
-        dbus.end_array(mut out, all)
-        return Gives("a{ss}", take out)
-    }
-    if what == "GetApplication" {
-        put_object(mut out, s.name, ROOT_PATH)
-        return Gives("(so)", take out)
-    }
-    if what == "GetInterfaces" {
-        let all = dbus.begin_array(mut out, 4)
-        for i in interfaces_of(tree, at) {
-            dbus.put_str(mut out, i)
-        }
-        dbus.end_array(mut out, all)
-        return Gives("as", take out)
+            dbus.end_array(mut out, all)
+            return Gives("a{ss}", take out)
+        },
+        "GetApplication" => {
+            put_object(mut out, s.name, ROOT_PATH)
+            return Gives("(so)", take out)
+        },
+        "GetInterfaces" => {
+            let all = dbus.begin_array(mut out, 4)
+            for i in interfaces_of(tree, at) {
+                dbus.put_str(mut out, i)
+            }
+            dbus.end_array(mut out, all)
+            return Gives("as", take out)
+        },
+        _ => {},
     }
     Refuses(ERROR_METHOD)
 }
@@ -1023,50 +1027,51 @@ fn answer_component[Msg: plain](
     let what = string.from(m.member)
     // A Wayland window does not know its place on the screen: every kind of coordinate is
     // from the window's corner.
-    if what == "GetExtents" {
-        dbus.align(mut out, 8)
-        for v in [b.x, b.y, b.w, b.h] {
-            dbus.put_i32(mut out, pixels(v))
-        }
-        return Gives("(iiii)", take out)
-    }
-    if what == "GetPosition" {
-        dbus.put_i32(mut out, pixels(b.x))
-        dbus.put_i32(mut out, pixels(b.y))
-        return Gives("ii", take out)
-    }
-    if what == "GetSize" {
-        dbus.put_i32(mut out, pixels(b.w))
-        dbus.put_i32(mut out, pixels(b.h))
-        return Gives("ii", take out)
-    }
-    if what == "Contains" || what == "GetAccessibleAtPoint" {
-        let x: f32 = float.from_int(dbus.get_i32(m.body, mut r))
-        let y: f32 = float.from_int(dbus.get_i32(m.body, mut r))
-        let p = ui_core.geom.Point(x: x, y: y)
-        if what == "Contains" {
-            return gives_bool(r.ok && ui_core.geom.rect_contains(b, p))
-        }
-        let mut found: Option[u64] = None
-        // Pre-order: the last one that holds the point is the innermost and topmost.
-        for k in 0u64 .. list.len(rr.a11y.nodes) {
-            if r.ok && ui_core.geom.rect_contains(rr.a11y.nodes[k].bounds, p) {
-                found = Some(k)
+    match what {
+        "GetExtents" => {
+            dbus.align(mut out, 8)
+            for v in [b.x, b.y, b.w, b.h] {
+                dbus.put_i32(mut out, pixels(v))
             }
-        }
-        put_node(mut out, s, rr.a11y, found)
-        return Gives("(so)", take out)
-    }
-    if what == "GetLayer" {
-        return gives_u32("u", 3)
-    }
-    if what == "GetAlpha" {
-        dbus.put_f64(mut out, 1.0)
-        return Gives("d", take out)
-    }
-    if what == "GrabFocus" {
-        let target = ui_core.a11y.target(rr.a11y.nodes[i])
-        return gives_bool(did(ui_core.root.focus_accessible(mut rr, target)))
+            return Gives("(iiii)", take out)
+        },
+        "GetPosition" => {
+            dbus.put_i32(mut out, pixels(b.x))
+            dbus.put_i32(mut out, pixels(b.y))
+            return Gives("ii", take out)
+        },
+        "GetSize" => {
+            dbus.put_i32(mut out, pixels(b.w))
+            dbus.put_i32(mut out, pixels(b.h))
+            return Gives("ii", take out)
+        },
+        "Contains" | "GetAccessibleAtPoint" => {
+            let x: f32 = float.from_int(dbus.get_i32(m.body, mut r))
+            let y: f32 = float.from_int(dbus.get_i32(m.body, mut r))
+            let p = ui_core.geom.Point(x: x, y: y)
+            if what == "Contains" {
+                return gives_bool(r.ok && ui_core.geom.rect_contains(b, p))
+            }
+            let mut found: Option[u64] = None
+            // Pre-order: the last one that holds the point is the innermost and topmost.
+            for k in 0u64 .. list.len(rr.a11y.nodes) {
+                if r.ok && ui_core.geom.rect_contains(rr.a11y.nodes[k].bounds, p) {
+                    found = Some(k)
+                }
+            }
+            put_node(mut out, s, rr.a11y, found)
+            return Gives("(so)", take out)
+        },
+        "GetLayer" => return gives_u32("u", 3),
+        "GetAlpha" => {
+            dbus.put_f64(mut out, 1.0)
+            return Gives("d", take out)
+        },
+        "GrabFocus" => {
+            let target = ui_core.a11y.target(rr.a11y.nodes[i])
+            return gives_bool(did(ui_core.root.focus_accessible(mut rr, target)))
+        },
+        _ => {},
     }
     Refuses(ERROR_METHOD)
 }
@@ -1094,20 +1099,19 @@ fn answer_action[Msg: plain](
     if !r.ok || k >= list.len(acts) {
         return Refuses(ERROR_ARGS)
     }
-    if m.member == "GetName" || m.member == "GetLocalizedName" {
-        return gives_str(act_name(acts[k]))
-    }
-    if m.member == "GetDescription" || m.member == "GetKeyBinding" {
-        return gives_str("")
-    }
-    if m.member == "DoAction" {
-        let what = match acts[k] {
-            Press => ui_core.root.ACCESSIBLE_PRESS,
-            Increment => ui_core.root.ACCESSIBLE_INCREMENT,
-            Decrement => ui_core.root.ACCESSIBLE_DECREMENT,
-        }
-        let target = ui_core.a11y.target(rr.a11y.nodes[i])
-        return gives_bool(did(ui_core.root.handle_accessible_action(mut rr, target, what)))
+    match m.member {
+        "GetName" | "GetLocalizedName" => return gives_str(act_name(acts[k])),
+        "GetDescription" | "GetKeyBinding" => return gives_str(""),
+        "DoAction" => {
+            let what = match acts[k] {
+                Press => ui_core.root.ACCESSIBLE_PRESS,
+                Increment => ui_core.root.ACCESSIBLE_INCREMENT,
+                Decrement => ui_core.root.ACCESSIBLE_DECREMENT,
+            }
+            let target = ui_core.a11y.target(rr.a11y.nodes[i])
+            return gives_bool(did(ui_core.root.handle_accessible_action(mut rr, target, what)))
+        },
+        _ => {},
     }
     Refuses(ERROR_METHOD)
 }

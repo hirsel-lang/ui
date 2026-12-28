@@ -387,14 +387,11 @@ pub fn get_sig(buf: Bytes, mut r: Reader) -> String {
 }
 
 fn align_of(c: u8) -> u64 noalloc {
-    if c == b'y' || c == b'g' || c == b'v' {
-        1
-    } else if c == b'n' || c == b'q' {
-        2
-    } else if c == b'x' || c == b't' || c == b'd' || c == b'(' || c == b'{' {
-        8
-    } else {
-        4
+    match c {
+        b'y' | b'g' | b'v' => 1,
+        b'n' | b'q' => 2,
+        b'x' | b't' | b'd' | b'(' | b'{' => 8,
+        _ => 4,
     }
 }
 
@@ -434,44 +431,55 @@ fn skip_one(buf: Bytes, mut r: Reader, sig: Bytes, si: u64, depth: u32) -> u64 {
         return after
     }
     let c = sig[si]
-    if c == b'y' {
-        r.at += 1
-    } else if c == b'n' || c == b'q' {
-        align_reader(buf, mut r, 2)
-        r.at += 2
-    } else if c == b'b' || c == b'i' || c == b'u' || c == b'h' {
-        align_reader(buf, mut r, 4)
-        r.at += 4
-    } else if c == b'x' || c == b't' || c == b'd' {
-        align_reader(buf, mut r, 8)
-        r.at += 8
-    } else if c == b's' || c == b'o' {
-        let n: u64 = int.widen(get_u32(buf, mut r))
-        r.at += n + 1
-    } else if c == b'g' {
-        if r.at < list.len(buf) {
-            let n: u64 = int.widen(buf[r.at])
-            r.at += n + 2
-        } else {
+    match c {
+        b'y' => {
+            r.at += 1
+        },
+        b'n' | b'q' => {
+            align_reader(buf, mut r, 2)
+            r.at += 2
+        },
+        b'b' | b'i' | b'u' | b'h' => {
+            align_reader(buf, mut r, 4)
+            r.at += 4
+        },
+        b'x' | b't' | b'd' => {
+            align_reader(buf, mut r, 8)
+            r.at += 8
+        },
+        b's' | b'o' => {
+            let n: u64 = int.widen(get_u32(buf, mut r))
+            r.at += n + 1
+        },
+        b'g' => {
+            if r.at < list.len(buf) {
+                let n: u64 = int.widen(buf[r.at])
+                r.at += n + 2
+            } else {
+                r.ok = false
+            }
+        },
+        b'v' => {
+            let inner = get_sig(buf, mut r)
+            let _ = skip_one(buf, mut r, string.as_bytes(inner), 0, depth + 1)
+        },
+        b'a' => {
+            let n: u64 = int.widen(get_u32(buf, mut r))
+            if si + 1 < list.len(sig) {
+                align_reader(buf, mut r, align_of(sig[si + 1]))
+            }
+            r.at += n
+        },
+        b'(' | b'{' => {
+            align_reader(buf, mut r, 8)
+            let mut i = si + 1
+            while r.ok && i + 1 < after {
+                i = skip_one(buf, mut r, sig, i, depth + 1)
+            }
+        },
+        _ => {
             r.ok = false
-        }
-    } else if c == b'v' {
-        let inner = get_sig(buf, mut r)
-        let _ = skip_one(buf, mut r, string.as_bytes(inner), 0, depth + 1)
-    } else if c == b'a' {
-        let n: u64 = int.widen(get_u32(buf, mut r))
-        if si + 1 < list.len(sig) {
-            align_reader(buf, mut r, align_of(sig[si + 1]))
-        }
-        r.at += n
-    } else if c == b'(' || c == b'{' {
-        align_reader(buf, mut r, 8)
-        let mut i = si + 1
-        while r.ok && i + 1 < after {
-            i = skip_one(buf, mut r, sig, i, depth + 1)
-        }
-    } else {
-        r.ok = false
+        },
     }
     if r.at > list.len(buf) {
         r.ok = false
@@ -602,31 +610,34 @@ pub fn take_message(mut buf: Bytes, mut bad: bool) -> Option[Message] {
         let code = buf[r.at]
         r.at += 1
         let sig = get_sig(buf, mut r)
-        if sig == "s" || sig == "o" {
-            let v = get_str(buf, mut r)
-            if code == 1 {
-                m.path = take v
-            } else if code == 2 {
-                m.iface = take v
-            } else if code == 3 {
-                m.member = take v
-            } else if code == 4 {
-                m.error = take v
-            } else if code == 7 {
-                m.sender = take v
-            }
-        } else if sig == "g" {
-            let v = get_sig(buf, mut r)
-            if code == 8 {
-                m.sig = take v
-            }
-        } else if sig == "u" {
-            let v = get_u32(buf, mut r)
-            if code == 5 {
-                m.reply_serial = v
-            }
-        } else {
-            skip(buf, mut r, sig)
+        match sig {
+            "s" | "o" => {
+                let v = get_str(buf, mut r)
+                if code == 1 {
+                    m.path = take v
+                } else if code == 2 {
+                    m.iface = take v
+                } else if code == 3 {
+                    m.member = take v
+                } else if code == 4 {
+                    m.error = take v
+                } else if code == 7 {
+                    m.sender = take v
+                }
+            },
+            "g" => {
+                let v = get_sig(buf, mut r)
+                if code == 8 {
+                    m.sig = take v
+                }
+            },
+            "u" => {
+                let v = get_u32(buf, mut r)
+                if code == 5 {
+                    m.reply_serial = v
+                }
+            },
+            _ => skip(buf, mut r, sig),
         }
     }
     if !r.ok {
