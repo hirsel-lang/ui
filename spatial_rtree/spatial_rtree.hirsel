@@ -41,11 +41,11 @@ type Placed {
     id: u32,
 }
 
-// Below a node, no point of its first side is past `low` on `axis` and none of its second is
-// before `high`.
+// Below a node, no point of its first side is past `edges[1]` on `axis` and none of its second is
+// before `edges[0]`. `middle` lies between them.
 type Cut {
-    low: f64,
-    high: f64,
+    middle: f64,
+    edges: Inline[f64, 2],
     axis: u64,
 }
 
@@ -100,7 +100,9 @@ fn build(xs: List[f64], ys: List[f64], zs: List[f64], axes: u64) -> Option[Index
     while width < count {
         width *= 2
     }
-    let mut cuts: List[Cut] = list.filled(width / LEAF, Cut(low: 0.0, high: ABSENT, axis: 0))
+    let mut cuts: List[
+        Cut,
+    ] = list.filled(width / LEAF, Cut(middle: ABSENT, edges: [ABSENT, 0.0], axis: 0))
     let mut row: u64 = 1
     while width > LEAF {
         let half = width / 2
@@ -184,7 +186,9 @@ fn split(mut order: List[Placed], axes: u64, start: u64, end: u64, middle: u64) 
     }
     let (_, low) = bounds(order, start, middle)
     let (high, _) = bounds(order, middle, end)
-    Cut(low: low[axis % 4], high: high[axis % 4], axis: axis)
+    let before = low[axis % 4]
+    let after = high[axis % 4]
+    Cut(middle: before * 0.5 + after * 0.5, edges: [after, before], axis: axis)
 }
 
 fn nearer(a: Hit, distance: f64, id: u32) -> bool noalloc {
@@ -208,69 +212,46 @@ pub fn sort(mut hits: List[Hit]) {
 }
 
 // The next leaf that may hold a point no farther than `limit`, nearer sides first, or None.
-// `waiting` holds `depth` sides of nodes that were passed by, the last one last, and `far` how
-// far each is from the place: a sum and then its three parts. There are fewer than 32 rows of nodes.
+// `waiting` holds `depth` sides of nodes that were passed by, the last one last: the three parts of
+// how far each is from the place, and then the bits of its node. There are fewer than 32 rows of
+// nodes.
 fn next_leaf(
-    index: Index,
+    cuts: List[Cut],
     at: Inline[f64, 4],
     limit: f64,
     mut depth: u64,
-    mut waiting: Inline[u64, 32],
-    mut far: Inline[f64, 128],
+    mut waiting: Inline[f64, 128],
 ) -> Option[u64] noalloc {
-    let first = list.len(index.cuts)
     while depth > 0 {
         depth -= 1
-        let top = depth % 32
-        if float.gt(far[top * 4], limit) {
+        let top = depth % 32 * 4
+        let x = waiting[top]
+        let y = waiting[top + 1]
+        let z = waiting[top + 2]
+        if !float.le(x + y + z, limit) {
             continue
         }
-        let mut node = waiting[top]
-        let x = far[top * 4 + 1]
-        let y = far[top * 4 + 2]
-        let z = far[top * 4 + 3]
-        while node < first {
-            let cut = index.cuts[node]
-            let place = at[cut.axis % 4]
-            let past_low = place - cut.low
-            let past_high = place - cut.high
-            let second = float.ge(past_low + past_high, 0.0f64)
-            let gap = if second {
-                past_low
+        let mut node = float.to_bits64(waiting[top + 3])
+        while node < list.len(cuts) {
+            let cut = view cuts[node]
+            let axis = cut.axis % 4
+            let place = at[axis]
+            let second: u64 = if float.ge(place, cut.middle) {
+                1
             } else {
-                past_high
+                0
             }
-            let far_x = if cut.axis == 0 {
-                gap * gap
-            } else {
-                x
-            }
-            let far_y = if cut.axis == 1 {
-                gap * gap
-            } else {
-                y
-            }
-            let far_z = if cut.axis == 2 {
-                gap * gap
-            } else {
-                z
-            }
-            let sum = far_x + far_y + far_z
-            node *= 2
-            if second {
-                node += 1
-            }
-            if float.le(sum, limit) {
-                let next = depth % 32
-                waiting[next] = node ^ 1
-                far[next * 4] = sum
-                far[next * 4 + 1] = far_x
-                far[next * 4 + 2] = far_y
-                far[next * 4 + 3] = far_z
-                depth += 1
-            }
+            let gap = place - cut.edges[second % 2]
+            node = node << 1 | second
+            let next = depth % 32 * 4
+            waiting[next] = x
+            waiting[next + 1] = y
+            waiting[next + 2] = z
+            waiting[next + 3] = float.from_bits64(node ^ 1)
+            waiting[next + axis] = gap * gap
+            depth = int.wrapping_add(depth, 1)
         }
-        return Some(node - first)
+        return Some(node - list.len(cuts))
     }
     None
 }
@@ -322,24 +303,37 @@ pub fn nearest(index: Index, at: Point, k: u64, mut hits: List[Hit]) {
 
 fn search_nearest(index: Index, at: Inline[f64, 4], wanted: u64, mut hits: List[Hit]) noalloc {
     let mut depth: u64 = 1
-    let mut waiting = [1u64; 32]
-    let mut sides = [0.0f64; 128]
+    let mut waiting = [0.0f64; 128]
+    waiting[3] = float.from_bits64(1)
     let mut far = [0.0f64; 8]
     // The last hit's distance once `wanted` are held.
     let mut worst = INFINITY
-    while let Some(leaf) = next_leaf(index, at, worst, mut depth, mut waiting, mut sides) {
+    let mut id = 0xffff_ffffu32
+    while let Some(leaf) = next_leaf(index.cuts, at, worst, mut depth, mut waiting) {
         let mut near = points_within(index, leaf, at, worst, mut far)
         while near != 0 {
             let lane: u64 = int.widen(int.trailing_zeros(near))
             near = near & (near - 1)
-            if float.gt(far[lane % 8], worst) {
+            let distance = far[lane % 8]
+            if float.gt(distance, worst) {
                 continue
             }
-            keep(mut hits, wanted, far[lane % 8], index.ids[leaf << 3 | lane])
+            let found = index.ids[leaf << 3 | lane]
+            if wanted == 1 {
+                if float.lt(distance, worst) || found < id {
+                    worst = distance
+                    id = found
+                }
+                continue
+            }
+            keep(mut hits, wanted, distance, found)
             if list.len(hits) == wanted {
                 worst = hits[wanted - 1].distance
             }
         }
+    }
+    if wanted == 1 && id != 0xffff_ffff {
+        let _ = list.push_within(mut hits, Hit(distance: worst, id: id))
     }
 }
 
@@ -359,12 +353,13 @@ fn keep(mut hits: List[Hit], wanted: u64, distance: f64, id: u32) noalloc {
         list.copy_within(mut hits, to - 8, to - 7, 8)
         to -= 8
     }
-    while to > 0 && float.gt(hits[to - 1].distance, distance) {
-        hits[to] = hits[to - 1]
-        to -= 1
-    }
-    while to > 0 && float.eq(hits[to - 1].distance, distance) && hits[to - 1].id > id {
-        hits[to] = hits[to - 1]
+    while to > 0 {
+        let before = hits[to - 1]
+        if float.lt(before.distance, distance)
+            || float.eq(before.distance, distance) && before.id < id {
+            break
+        }
+        hits[to] = before
         to -= 1
     }
     hits[to] = hit
@@ -379,12 +374,10 @@ pub fn within(index: Index, at: Point, squared_radius: f64, mut hits: List[Hit])
     }
     let place = [at.x, at.y, at.z, 0.0f64]
     let mut depth: u64 = 1
-    let mut waiting = [1u64; 32]
-    let mut sides = [0.0f64; 128]
+    let mut waiting = [0.0f64; 128]
+    waiting[3] = float.from_bits64(1)
     let mut far = [0.0f64; 8]
-    while let Some(
-        leaf,
-    ) = next_leaf(index, place, squared_radius, mut depth, mut waiting, mut sides) {
+    while let Some(leaf) = next_leaf(index.cuts, place, squared_radius, mut depth, mut waiting) {
         let mut near = points_within(index, leaf, place, squared_radius, mut far)
         while near != 0 {
             let lane: u64 = int.widen(int.trailing_zeros(near))
