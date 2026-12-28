@@ -27,7 +27,7 @@ def await_output(proc, path, pattern, count=1):
     raise RuntimeError(f"Expected {pattern!r} in preview log\n" + path.read_text()[-3000:])
 
 
-def run(pyra, project, approve):
+def run(pyra, project):
     source = project / "app/view.hirsel"
     original = source.read_text()
     hidden = original.replace("opts.visible = !smoke", "opts.visible = false")
@@ -37,7 +37,7 @@ def run(pyra, project, approve):
     started = r"Started [^\n]+ \(pid ([0-9]+)\)"
     try:
         with log.open("w") as out:
-            proc = subprocess.Popen([pyra, "run", "--watch", "--approve", approve], cwd=project, stdout=out, stderr=out)
+            proc = subprocess.Popen([pyra, "run", "--watch"], cwd=project, stdout=out, stderr=out)
             try:
                 first = int(await_output(proc, log, started))
                 assert alive(first)
@@ -58,4 +58,4 @@ def run(pyra, project, approve):
 
 
 if __name__ == "__main__":
-    run(sys.argv[1], Path(sys.argv[2]), sys.argv[3])
+    run(sys.argv[1], Path(sys.argv[2]))

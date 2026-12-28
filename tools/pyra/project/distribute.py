@@ -60,7 +60,7 @@ def distribute(inst, root, args):
             print("Plan includes submission to Apple, stapling, validation and repackaging.")
         print("Dry run complete. No signing, packaging or submission performed.")
         return
-    bundle = build_stage(inst, root, app, "distribution", approve=args.approve)
+    bundle = build_stage(inst, root, app, "distribution")
     verify_bundle(inst, app, bundle, root=root, distribution=True)
     with tempfile.TemporaryDirectory(dir=output) as temp:
         path = Path(temp) / target.name

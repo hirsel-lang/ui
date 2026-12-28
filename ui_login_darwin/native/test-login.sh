@@ -5,8 +5,6 @@ cd "$root"
 mkdir -p target
 stage=$(mktemp -d "$root/target/login-test.XXXXXX")
 trap 'rm -rf "$stage"' EXIT
-# What the client may reach: the window, the GPU and browser login.
-client=sha256:075e92549859e68a61bb31aca93096546d66a7342cd94825e709966cd7a0a54b
 compiler="${HIRSEL:-hirsel}"
 "$compiler" inspect ui_host_darwin --foreign-header hirsel.ai/ui_host_darwin@0/win_native > "$stage/hdarw_abi.h"
 "$compiler" inspect ui_login_darwin --foreign-header hirsel.ai/ui_login_darwin@0/login_native > "$stage/hdarl_abi.h"
@@ -62,5 +60,5 @@ pub fn main(
     Ok(())
 }
 HIRSEL
-(cd "$stage" && "$compiler" lock . && "$compiler" build client -o consumer --approve "$client")
+(cd "$stage" && "$compiler" lock . && "$compiler" build client -o consumer)
 if [ "${HIRSEL_TEST_NO_METAL:-0}" != 1 ]; then "$stage/consumer"; fi

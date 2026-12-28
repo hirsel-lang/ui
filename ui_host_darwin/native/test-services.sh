@@ -19,8 +19,7 @@ contents="$stage/Fixture.app/Contents"
 mkdir -p "$contents/MacOS" "$contents/Resources/assets"
 hirsel_bin="${HIRSEL:-hirsel}"
 export HIRSEL_NO_RESIDENT=1
-"$hirsel_bin" build examples/native_darwin -o "$stage/native" \
-    --approve sha256:7b92303eb1b9956de72cf42e49468ff3963dc30d7a8a75bdb8635013af5f2afc
+"$hirsel_bin" build examples/native_darwin -o "$stage/native"
 for framework in WebKit AVKit LocalAuthentication; do
     otool -L "$stage/native" | grep -q "/$framework.framework/"
 done
@@ -104,8 +103,7 @@ echo 'pub fn seed(cap: Foreign[main.TestFixture]) -> u32 waits' >"$stage/probe/f
     cp "$stage/libprobe.a" probe/libprobe.a
     digest=$(shasum -a 256 probe/libprobe.a | cut -d' ' -f1)
     sed -E -i '' "s/0{64}/$digest/" probe/hirsel.hdata
-    "$hirsel_bin" build probe -o standalone \
-        --approve sha256:19f0f97bc8bb47937b25bbecaeeeb3ba5bac4fdbcf7df73629880dc5e935c169
+    "$hirsel_bin" build probe -o standalone
 )
 "$stage/standalone" --raw
 cp "$stage/standalone" "$contents/MacOS/native"

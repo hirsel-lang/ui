@@ -97,8 +97,7 @@ macos_check "Pyra bundles" tools/pyra/test-macos.sh
 screenshots="${HIRSEL_VISUAL_RESULTS:-$stage/out}"
 mkdir -p "$stage/out" "$screenshots"
 screenshots="$(cd "$screenshots" && pwd -P)"
-macos_check "Build visual fixtures" "$HIRSEL" build --release examples/gpu_diff_darwin -o "$stage/render" \
-    --approve sha256:7177605bd51d3496fe9c096e0a8ebb989852811ae506adfd4ee358829a33e483
+macos_check "Build visual fixtures" "$HIRSEL" build --release examples/gpu_diff_darwin -o "$stage/render"
 macos_check "Build image comparator" xcrun swiftc -O -swift-version 6 -warnings-as-errors tools/ci/compare-notes.swift -o "$stage/compare-notes"
 save_results() {
     if [ "$stage/out" != "$screenshots" ]; then

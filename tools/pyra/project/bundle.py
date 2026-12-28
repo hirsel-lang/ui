@@ -76,13 +76,11 @@ def verify_bundle(inst, app, path, *, root, distribution=False):
     return executable
 
 
-def build_stage(inst, root, app, stage, *, release=False, approve=None):
+def build_stage(inst, root, app, stage, *, release=False):
     output = stage_directory(stage)
     flag = "--preview" if stage == "preview" else "--archive"
     cmd = ["build", relative(root), flag]
     if release:
         cmd.append("--release")
-    if approve:
-        cmd += ["--approve", approve]
     inst.engine(*cmd)
     return output / "bundle/macos" / (app["name"] + ".app")

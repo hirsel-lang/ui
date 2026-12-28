@@ -74,7 +74,6 @@ grep -q 'out of date' invalid.log
     digest=$(shasum -a 256 probe/libprobe.a | cut -d' ' -f1)
     sed -E -i '' "s/0{64}/$digest/" probe/hirsel.hdata
 )
-"$HIRSEL" build probe -o generated \
-    --approve sha256:8f833ff7deb8980cf030fc3b5d3a24f3bc20629f07e3f3836f9606e4ad7c11f3
+"$HIRSEL" build probe -o generated
 ./generated
 echo "Generated plugin tests passed."
