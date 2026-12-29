@@ -560,12 +560,14 @@ fn main_is_definite[Msg](t: arena.RetainedTree[Msg], idx: u64, row: bool) -> boo
 
 fn push_flex_item[Msg](
     mut t: arena.RetainedTree[Msg],
-    ci: u64,
+    id: u32,
     measured: geom.Size,
+    auto_cross: bool,
     row: bool,
     available: f32,
     definite: bool,
 ) -> (f32, bool) {
+    let ci: u64 = int.widen(id)
     let spec = if row {
         t.styles[ci].width
     } else {
@@ -642,6 +644,7 @@ fn push_flex_item[Msg](
     list.push(
         mut t.layout_flex,
         arena.FlexItem(
+            node: id,
             base: base,
             size: size,
             lo: lo,
@@ -656,9 +659,173 @@ fn push_flex_item[Msg](
             violation: 0.0,
             frozen: false,
             share: float.gt(axis_grow, 0.0f32),
+            auto_cross: auto_cross,
         ),
     )
     (contribution, float.gt(grow, 0.0f32) || float.gt(shrink, 0.0f32))
+}
+
+type FlexLine {
+    end: u64,
+    used: f32,
+    cross: f32,
+    remeasure: bool,
+}
+
+fn resolve_line(
+    mut items: List[arena.FlexItem],
+    start: u64,
+    last: u64,
+    available: f32,
+    gap: f32,
+    wrap: bool,
+    flexible: bool,
+    scrolls: bool,
+    row: bool,
+) -> FlexLine noalloc {
+    let mut cross = 0.0f32
+    let mut remeasure = false
+    let mut end = start
+    let mut sum: f32 = 0.0
+    let mut gaps: f32 = 0.0
+    let mut sole = last
+    let mut needs_freeze = false
+    while end < last {
+        let size = items[end].size
+        if end > start {
+            if wrap && float.gt(sum + gaps + gap + size, available) {
+                break
+            }
+            gaps += gap
+        }
+        if float.gt(items[end].grow, 0.0f32) {
+            needs_freeze = needs_freeze || sole != last || !float.eq(size, items[end].base)
+            sole = end
+        }
+        // An automatic height can change once the line distributes its width.
+        if row && items[end].auto_cross {
+            remeasure = true
+        } else {
+            cross = geom.larger(cross, items[end].cross)
+        }
+        sum += size
+        end += 1
+    }
+    let room = available - gaps
+    let used = if !flexible || (float.ge(room, sum) && sole == last) {
+        gaps + sum
+    } else if float.gt(room, sum) && !needs_freeze {
+        // With a single grower there is nobody to receive an excess
+        // from clamping, so no freeze iterations are needed.
+        let weight = if items[sole].share {
+            1.0f32
+        } else {
+            geom.smaller(items[sole].grow, 1.0f32)
+        }
+        let extra = geom.smaller(items[sole].hi - items[sole].size, (room - sum) * weight)
+        items[sole].size += extra
+        gaps + sum + extra
+    } else {
+        gaps + distribute_slice(mut items, start, end, room, sum, scrolls)
+    }
+    FlexLine(end: end, used: used, cross: cross, remeasure: remeasure)
+}
+
+fn place_line[Msg](
+    mut t: arena.RetainedTree[Msg],
+    mut fonts: ui_text.text.FontRegistry,
+    images: image.ImageStore,
+    idx: u64,
+    start: u64,
+    end: u64,
+    row: bool,
+    gap: f32,
+    room: f32,
+    rem: f32,
+    offset: f32,
+    scale: f32,
+    verify: bool,
+) -> u64 {
+    let justify = t.styles[idx].justify
+    let align = t.styles[idx].align
+    let x = t.styles[idx].pad.left
+    let y = t.styles[idx].pad.top
+    let mut laid = 0u64
+    let (origin, extra) = match justify {
+        JustifyStart => (0.0f32, 0.0f32),
+        JustifyCenter => (rem * 0.5, 0.0f32),
+        JustifyEnd => (rem, 0.0f32),
+        JustifyBetween => if end - start > 1 {
+            (0.0f32, rem / float.from_int(end - start - 1))
+        } else {
+            (0.0f32, 0.0f32)
+        },
+    }
+    let mut cursor = origin
+    for i in start .. end {
+        let id = t.layout_flex[i].node
+        let ci: u64 = int.widen(id)
+        let main = t.layout_flex[i].size
+        let mut other = t.layout_flex[i].cross
+        if align == AlignStretch && t.layout_flex[i].auto_cross {
+            other = if row {
+                geom.within(room, t.styles[ci].min_h, t.styles[ci].max_h)
+            } else {
+                geom.within(room, t.styles[ci].min_w, t.styles[ci].max_w)
+            }
+        }
+        let off = offset
+            + match align {
+                AlignCenter => nonnegative(room - other) * 0.5,
+                AlignEnd => nonnegative(room - other),
+                style.AlignStart | style.AlignStretch => 0.0f32,
+            }
+        let rect = if row {
+            geom.rect(x + cursor, y + off, main, other)
+        } else {
+            geom.rect(x + off, y + cursor, other, main)
+        }
+        laid += layout_node(mut t, mut fonts, images, id, rect, scale, verify)
+        cursor += main + gap + extra
+    }
+    laid
+}
+
+fn flow_count[Msg](t: arena.RetainedTree[Msg], idx: u64) -> u64 noalloc {
+    let mut count = 0u64
+    let mut ch = t.links[idx].first_child
+    while ch != arena.NONE_NODE {
+        let ci: u64 = int.widen(ch)
+        if !t.flags[ci].stashed && t.links[ci].kind != KindOverlay {
+            count += 1
+        }
+        ch = t.links[ci].next_sibling
+    }
+    count
+}
+
+fn scroll_extent[Msg](mut t: arena.RetainedTree[Msg], idx: u64, extent: geom.Size) noalloc {
+    let row = t.styles[idx].dir == RowDir
+    let wrap = t.styles[idx].flex_wrap
+    let snapped = t.local_rects[idx]
+    let pad_h = t.styles[idx].pad.left + t.styles[idx].pad.right
+    let pad_v = t.styles[idx].pad.top + t.styles[idx].pad.bottom
+    let both = t.styles[idx].overflow_x == OverflowScroll
+        && t.styles[idx].overflow_y == OverflowScroll
+    t.scrolls[idx].content_w = if row {
+        extent.w + pad_h
+    } else if both || wrap {
+        geom.larger(snapped.w, extent.w + pad_h)
+    } else {
+        snapped.w
+    }
+    t.scrolls[idx].content_h = if !row {
+        extent.h + pad_v
+    } else if both || wrap {
+        geom.larger(snapped.h, extent.h + pad_v)
+    } else {
+        snapped.h
+    }
 }
 
 fn flex_flow[Msg](
@@ -666,21 +833,14 @@ fn flex_flow[Msg](
     mut fonts: ui_text.text.FontRegistry,
     images: image.ImageStore,
     idx: u64,
-    kids: u64,
     inner_w: f32,
     inner_h: f32,
     place: bool,
     scale: f32,
     verify: bool,
 ) -> (geom.Size, u64) {
-    let count = list.len(t.layout_kids) - kids
-    if count == 0 {
-        return (geom.size(0.0, 0.0), 0)
-    }
     let row = t.styles[idx].dir == RowDir
     let wrap = t.styles[idx].flex_wrap
-    let justify = t.styles[idx].justify
-    let align = t.styles[idx].align
     let gap = if row {
         t.styles[idx].gap
     } else {
@@ -691,8 +851,6 @@ fn flex_flow[Msg](
     } else {
         t.styles[idx].gap
     }
-    let x = t.styles[idx].pad.left
-    let y = t.styles[idx].pad.top
     let limit = if row {
         inner_w
     } else {
@@ -718,13 +876,33 @@ fn flex_flow[Msg](
         }
     )
         == OverflowScroll
+    // Only intrinsic sizing needs the gap total before the first contribution.
+    let measure_count = if place {
+        0u64
+    } else {
+        flow_count(t, idx)
+    }
+    let mut intrinsic = if measure_count > 0 {
+        gap * float.from_int(measure_count - 1)
+    } else {
+        0.0f32
+    }
     let first = list.len(t.layout_flex)
-    let last = first + count
-    let mut intrinsic: f32 = gap * float.from_int(count - 1)
     let mut flexible = false
-    for j in 0 .. count {
-        let id = t.layout_kids[kids + j]
+    let mut child = t.links[idx].first_child
+    while child != arena.NONE_NODE {
+        let id = child
         let ci: u64 = int.widen(id)
+        child = t.links[ci].next_sibling
+        if t.flags[ci].stashed {
+            continue
+        }
+        if t.links[ci].kind == KindOverlay {
+            if place {
+                list.push(mut t.layout_overlays, id)
+            }
+            continue
+        }
         // A definite cross size and a known basis leave nothing to ask
         // the subtree until placement. An intrinsic row still needs its
         // flexible children's content contributions.
@@ -762,8 +940,7 @@ fn flex_flow[Msg](
         }
         // A single inflexible child already reports its intrinsic size.
         // Only the main-axis padding floor can still enlarge that result.
-        if !place
-            && count == 1
+        if measure_count == 1
             && !wrap
             && !axis_is_definite(t.styles[ci].flex_basis)
             && !float.gt(t.styles[ci].flex_grow, 0.0f32)
@@ -788,9 +965,21 @@ fn flex_flow[Msg](
                 )
             }
         }
-        let (contribution, flex) = push_flex_item(mut t, ci, measured, row, limit, definite)
+        let auto_cross = if let SizeAuto = cross_spec {
+            true
+        } else {
+            false
+        }
+        let (
+            contribution,
+            flex,
+        ) = push_flex_item(mut t, id, measured, auto_cross, row, limit, definite)
         intrinsic += contribution
         flexible = flexible || flex
+    }
+    let last = list.len(t.layout_flex)
+    if first == last {
+        return (geom.size(0.0, 0.0), 0)
     }
     let natural = if wrap || (row && flexible) {
         geom.smaller(limit, intrinsic)
@@ -803,63 +992,37 @@ fn flex_flow[Msg](
         natural
     }
     let mut offset: f32 = 0.0
-    let mut extent: f32 = 0.0
+    let mut widest: f32 = 0.0
     let mut laid: u64 = 0
     let mut start = first
     while start < last {
-        let mut end = start
-        let mut sum: f32 = 0.0
-        let mut gaps: f32 = 0.0
-        let mut sole = last
-        let mut needs_freeze = false
-        while end < last {
-            let size = t.layout_flex[end].size
-            if end > start {
-                if wrap && float.gt(sum + gaps + gap + size, available) {
-                    break
+        let resolved = resolve_line(
+            mut t.layout_flex,
+            start,
+            last,
+            available,
+            gap,
+            wrap,
+            flexible,
+            scrolls,
+            row,
+        )
+        let end = resolved.end
+        widest = geom.larger(widest, resolved.used)
+        let mut line = resolved.cross
+        if resolved.remeasure {
+            for i in start .. end {
+                if !t.layout_flex[i].auto_cross {
+                    continue
                 }
-                gaps += gap
+                let id = t.layout_flex[i].node
+                let width = t.layout_flex[i].size
+                if !float.eq(width, inner_w) && wraps_at_width(t, int.widen(id)) {
+                    let sz = measure_node(mut t, mut fonts, images, id, width, inner_h, verify)
+                    t.layout_flex[i].cross = sz.h
+                }
+                line = geom.larger(line, t.layout_flex[i].cross)
             }
-            if float.gt(t.layout_flex[end].grow, 0.0f32) {
-                needs_freeze = needs_freeze
-                    || sole != last
-                    || !float.eq(size, t.layout_flex[end].base)
-                sole = end
-            }
-            sum += size
-            end += 1
-        }
-        let room = available - gaps
-        let used = if !flexible || (float.ge(room, sum) && sole == last) {
-            gaps + sum
-        } else if float.gt(room, sum) && !needs_freeze {
-            // With a single grower there is nobody to receive an excess
-            // from clamping, so no freeze iterations are needed.
-            let weight = if t.layout_flex[sole].share {
-                1.0f32
-            } else {
-                geom.smaller(t.layout_flex[sole].grow, 1.0f32)
-            }
-            let extra = geom.smaller(
-                t.layout_flex[sole].hi - t.layout_flex[sole].size,
-                (room - sum) * weight,
-            )
-            t.layout_flex[sole].size += extra
-            gaps + sum + extra
-        } else {
-            gaps + distribute_slice(mut t.layout_flex, start, end, room, sum, scrolls)
-        }
-        extent = geom.larger(extent, used)
-        let mut line: f32 = 0.0
-        for i in start .. end {
-            let id = t.layout_kids[kids + (i - first)]
-            let ci: u64 = int.widen(id)
-            let width = t.layout_flex[i].size
-            if row && !float.eq(width, inner_w) && wraps_at_width(t, ci) {
-                let sz = measure_node(mut t, mut fonts, images, id, width, inner_h, verify)
-                t.layout_flex[i].cross = sz.h
-            }
-            line = geom.larger(line, t.layout_flex[i].cross)
         }
         if start > first {
             offset += line_gap
@@ -870,76 +1033,43 @@ fn flex_flow[Msg](
             } else {
                 cross
             }
-            let rem = nonnegative(available - used)
-            let (origin, extra) = match justify {
-                JustifyStart => (0.0f32, 0.0f32),
-                JustifyCenter => (rem * 0.5, 0.0f32),
-                JustifyEnd => (rem, 0.0f32),
-                JustifyBetween => if end - start > 1 {
-                    (0.0f32, rem / float.from_int(end - start - 1))
-                } else {
-                    (0.0f32, 0.0f32)
-                },
-            }
-            let mut cursor = origin
-            for i in start .. end {
-                let id = t.layout_kids[kids + (i - first)]
-                let ci: u64 = int.widen(id)
-                let main = t.layout_flex[i].size
-                let mut other = t.layout_flex[i].cross
-                let spec = if row {
-                    t.styles[ci].height
-                } else {
-                    t.styles[ci].width
-                }
-                if align == AlignStretch {
-                    if let SizeAuto = spec {
-                        other = if row {
-                            geom.within(room, t.styles[ci].min_h, t.styles[ci].max_h)
-                        } else {
-                            geom.within(room, t.styles[ci].min_w, t.styles[ci].max_w)
-                        }
-                    }
-                }
-                let slack = nonnegative(room - other)
-                let off = offset
-                    + match align {
-                        AlignCenter => slack * 0.5,
-                        AlignEnd => slack,
-                        style.AlignStart | style.AlignStretch => 0.0f32,
-                    }
-                let rect = if row {
-                    geom.rect(x + cursor, y + off, main, other)
-                } else {
-                    geom.rect(x + off, y + cursor, other, main)
-                }
-                laid += layout_node(mut t, mut fonts, images, id, rect, scale, verify)
-                cursor += main + gap + extra
-            }
+            laid += place_line(
+                mut t,
+                mut fonts,
+                images,
+                idx,
+                start,
+                end,
+                row,
+                gap,
+                room,
+                nonnegative(available - resolved.used),
+                offset,
+                scale,
+                verify,
+            )
         }
         offset += line
         start = end
     }
     list.truncate(mut t.layout_flex, first)
     let main = if place {
-        extent
+        widest
     } else {
         natural
     }
-    (
-        if row {
-            geom.size(main, offset)
-        } else {
-            geom.size(offset, main)
-        },
-        laid,
-    )
+    let extent = if row {
+        geom.size(main, offset)
+    } else {
+        geom.size(offset, main)
+    }
+    if place && t.links[idx].kind == KindScroll {
+        scroll_extent(mut t, idx, extent)
+    }
+    (extent, laid)
 }
 
 fn wraps_at_width[Msg](t: arena.RetainedTree[Msg], idx: u64) -> bool noalloc {
-    let SizeAuto = t.styles[idx].height else {
-        return false
-    }
     let kind = t.links[idx].kind
     if kind == KindText || kind == KindRichText {
         if t.visuals[idx].no_wrap {
@@ -1180,15 +1310,6 @@ fn measure_node_uncached[Msg](
         )
     }
 
-    let base = list.len(t.layout_kids)
-    let mut child = t.links[idx].first_child
-    while child != arena.NONE_NODE {
-        let ci: u64 = int.widen(child)
-        if !t.flags[ci].stashed && t.links[ci].kind != KindOverlay {
-            list.push(mut t.layout_kids, child)
-        }
-        child = t.links[ci].next_sibling
-    }
     let (
         content,
         _,
@@ -1197,14 +1318,12 @@ fn measure_node_uncached[Msg](
         mut fonts,
         images,
         idx,
-        base,
         inner_avail_w,
         inner_avail_h,
         false,
         1.0,
         verify_purity,
     )
-    list.truncate(mut t.layout_kids, base)
     geom.size(
         resolve_axis(st_width, avail_w, content.w + pad_h, min_w, max_w),
         resolve_axis(st_height, avail_h, content.h + pad_v, min_h, max_h),
@@ -1536,15 +1655,9 @@ fn place_node[Msg](
 
     let mut laid_out: u64 = 1
     let kind = t.links[idx].kind
-    let pad_l = t.styles[idx].pad.left
-    let pad_t = t.styles[idx].pad.top
-    let pad_h = pad_l + t.styles[idx].pad.right
-    let pad_v = pad_t + t.styles[idx].pad.bottom
-    let inner_w = nonnegative(snapped.w - pad_h)
-    let inner_h = nonnegative(snapped.h - pad_v)
-
     if kind == KindText || kind == KindRichText || kind == KindTextInput {
-        place_words(mut t, mut fonts, idx, inner_w)
+        let pad_h = t.styles[idx].pad.left + t.styles[idx].pad.right
+        place_words(mut t, mut fonts, idx, nonnegative(snapped.w - pad_h))
         if !compose_due {
             compose_new_reach(mut t, id)
         }
@@ -1560,9 +1673,54 @@ fn place_node[Msg](
         return laid_out
     }
 
-    // Collect non-stashed flow children into stack-reused scratch buffers (zero per-node allocs).
-    let kids_base = list.len(t.layout_kids)
+    let pad_h = t.styles[idx].pad.left + t.styles[idx].pad.right
+    let pad_v = t.styles[idx].pad.top + t.styles[idx].pad.bottom
+    let inner_w = nonnegative(snapped.w - pad_h)
+    let inner_h = nonnegative(snapped.h - pad_v)
+
     let ov_base = list.len(t.layout_overlays)
+    if t.styles[idx].grid_cols > 0 {
+        laid_out += place_grid(
+            mut t,
+            mut fonts,
+            images,
+            idx,
+            inner_w,
+            inner_h,
+            scale,
+            verify_purity,
+        )
+    } else {
+        let (
+            _,
+            visited,
+        ) = flex_flow(mut t, mut fonts, images, idx, inner_w, inner_h, true, scale, verify_purity)
+        laid_out += visited
+    }
+
+    if list.len(t.layout_overlays) > ov_base {
+        laid_out += place_overlays(mut t, mut fonts, images, ov_base, snapped, scale, verify_purity)
+        list.truncate(mut t.layout_overlays, ov_base)
+    }
+    laid_out
+}
+
+fn place_grid[Msg](
+    mut t: arena.RetainedTree[Msg],
+    mut fonts: ui_text.text.FontRegistry,
+    images: image.ImageStore,
+    idx: u64,
+    inner_w: f32,
+    inner_h: f32,
+    scale: f32,
+    verify_purity: bool,
+) -> u64 {
+    let grid_cols = t.styles[idx].grid_cols
+    let pad_l = t.styles[idx].pad.left
+    let pad_t = t.styles[idx].pad.top
+    let mut laid_out = 0u64
+    let gap = t.styles[idx].gap
+    let kids_base = list.len(t.layout_kids)
     let mut ch = t.links[idx].first_child
     while ch != arena.NONE_NODE {
         let cidx: u64 = int.widen(ch)
@@ -1578,10 +1736,7 @@ fn place_node[Msg](
     }
 
     let n = list.len(t.layout_kids) - kids_base
-    let grid_cols = t.styles[idx].grid_cols
-    let gap = t.styles[idx].gap
-    let dir = t.styles[idx].dir
-    if n > 0 && grid_cols > 0 {
+    if n > 0 {
         let cols_u64: u64 = int.widen(grid_cols)
         let cols_f: f32 = float.from_int(grid_cols)
         let gaps_w = if grid_cols > 1 {
@@ -1627,104 +1782,78 @@ fn place_node[Msg](
             row_start = row_end
         }
         list.truncate(mut t.layout_main, main_base)
-        if kind == KindScroll {
+        if t.links[idx].kind == KindScroll {
+            let pad_v = pad_t + t.styles[idx].pad.bottom
             let content_h = if float.gt(y_cur, t.styles[idx].gap_y) {
                 y_cur - t.styles[idx].gap_y + pad_v
             } else {
                 pad_v
             }
-            t.scrolls[idx].content_w = snapped.w
+            t.scrolls[idx].content_w = t.local_rects[idx].w
             t.scrolls[idx].content_h = content_h
         }
-    } else if n > 0 {
-        let (
-            extent,
-            visited,
-        ) = flex_flow(
-            mut t,
-            mut fonts,
-            images,
-            idx,
-            kids_base,
-            inner_w,
-            inner_h,
-            true,
-            scale,
-            verify_purity,
-        )
-        laid_out += visited
-        if kind == KindScroll {
-            let both = t.styles[idx].overflow_x == OverflowScroll
-                && t.styles[idx].overflow_y == OverflowScroll
-            t.scrolls[idx].content_w = if dir == RowDir {
-                extent.w + pad_h
-            } else if both || t.styles[idx].flex_wrap {
-                geom.larger(snapped.w, extent.w + pad_h)
-            } else {
-                snapped.w
-            }
-            t.scrolls[idx].content_h = if dir == ColDir {
-                extent.h + pad_v
-            } else if both || t.styles[idx].flex_wrap {
-                geom.larger(snapped.h, extent.h + pad_v)
-            } else {
-                snapped.h
-            }
-        }
     }
+    list.truncate(mut t.layout_kids, kids_base)
+    laid_out
+}
 
+fn place_overlays[Msg](
+    mut t: arena.RetainedTree[Msg],
+    mut fonts: ui_text.text.FontRegistry,
+    images: image.ImageStore,
+    ov_base: u64,
+    snapped: geom.Rect,
+    scale: f32,
+    verify_purity: bool,
+) -> u64 {
     // Size overlays and place them against the parent box. A top-layer overlay is placed
     // again in the compose pass, where the window's edges are known; a limit from there
     // bounds its size here. It is measured against the window, not the parent: it is drawn
     // over everything, so a tip hung off a small button must not wrap to the button's width.
+    let mut laid_out = 0u64
     let ov_end = list.len(t.layout_overlays)
-    if ov_end > ov_base {
-        let win = t.local_rects[int.widen(t.root)]
-        for oi in ov_base .. ov_end {
-            let oid = t.layout_overlays[oi]
-            let oidx: u64 = int.widen(oid)
-            let (room_w, room_h) = if arena.in_top_layer(t, oid) {
-                (win.w, win.h)
-            } else {
-                (snapped.w, snapped.h)
-            }
-            let natural = measure_node(mut t, mut fonts, images, oid, room_w, room_h, verify_purity)
-            t.overlay_naturals[oidx] = natural
-            let lim = t.overlay_limits[oidx]
-            let osz = geom.size(
-                if float.gt(lim.w, 0.0f32) {
-                    geom.smaller(natural.w, lim.w)
-                } else {
-                    natural.w
-                },
-                if float.gt(lim.h, 0.0f32) {
-                    geom.smaller(natural.h, lim.h)
-                } else {
-                    natural.h
-                },
-            )
-            let (ox, oy) = match t.overlays[oidx] {
-                Some(spec) => {
-                    let tp = anchor_point(spec.target_anchor, snapped.w, snapped.h)
-                    let sp = anchor_point(spec.self_anchor, osz.w, osz.h)
-                    (tp.x - sp.x + spec.offset_x, tp.y - sp.y + spec.offset_y)
-                },
-                None => (0.0f32, 0.0f32),
-            }
-            laid_out += layout_node(
-                mut t,
-                mut fonts,
-                images,
-                oid,
-                geom.rect(ox, oy, osz.w, osz.h),
-                scale,
-                verify_purity,
-            )
+    let win = t.local_rects[int.widen(t.root)]
+    for oi in ov_base .. ov_end {
+        let oid = t.layout_overlays[oi]
+        let oidx: u64 = int.widen(oid)
+        let (room_w, room_h) = if arena.in_top_layer(t, oid) {
+            (win.w, win.h)
+        } else {
+            (snapped.w, snapped.h)
         }
+        let natural = measure_node(mut t, mut fonts, images, oid, room_w, room_h, verify_purity)
+        t.overlay_naturals[oidx] = natural
+        let lim = t.overlay_limits[oidx]
+        let osz = geom.size(
+            if float.gt(lim.w, 0.0f32) {
+                geom.smaller(natural.w, lim.w)
+            } else {
+                natural.w
+            },
+            if float.gt(lim.h, 0.0f32) {
+                geom.smaller(natural.h, lim.h)
+            } else {
+                natural.h
+            },
+        )
+        let (ox, oy) = match t.overlays[oidx] {
+            Some(spec) => {
+                let tp = anchor_point(spec.target_anchor, snapped.w, snapped.h)
+                let sp = anchor_point(spec.self_anchor, osz.w, osz.h)
+                (tp.x - sp.x + spec.offset_x, tp.y - sp.y + spec.offset_y)
+            },
+            None => (0.0f32, 0.0f32),
+        }
+        laid_out += layout_node(
+            mut t,
+            mut fonts,
+            images,
+            oid,
+            geom.rect(ox, oy, osz.w, osz.h),
+            scale,
+            verify_purity,
+        )
     }
-    list.truncate(mut t.layout_kids, kids_base)
-    list.truncate(mut t.layout_overlays, ov_base)
-
     laid_out
 }
 
