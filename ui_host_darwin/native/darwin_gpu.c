@@ -141,6 +141,8 @@ typedef struct DarwinGpuState {
     void *frame_cache;
     id device;
     id queue;
+    id offscreen_tex;
+    id offscreen_cmd;
     id layer;
     id library;
     id pipe_opaque;
@@ -497,6 +499,11 @@ static uint64_t grown(uint64_t capacity, uint64_t count) {
 static BOOL set_words(DarwinGpuState *st, WordStore *store, const uint32_t *words, uint64_t count, BOOL replaced) {
     if (!words && count) return 0;
     uint64_t from = replaced || count < store->held ? 0u : store->held;
+    // Independent roots can have equal lengths and edit versions but different atlases.
+    if (!st->layer && from && count <= store->capacity &&
+        memcmp(MSG0(const void *, store->buf, SEL_("contents")), words, from * sizeof(*words))) {
+        from = 0;
+    }
     if (!store->buf || count > store->capacity || (from == 0u && store->held)) {
         uint64_t capacity = !store->buf ? (count > 4096u ? count : 4096u)
             : count > store->capacity ? grown(store->capacity, count) : store->capacity;
@@ -570,14 +577,15 @@ static FrameCopy *take_copy(DarwinGpuState *st, const uint32_t *words, uint64_t 
 
 // Gives the copy back once the GPU is done with it. A frame the GPU gave up on wakes the pump,
 // so the host asks hdarg_take_lost and draws it again.
-static void return_copy_when_done(FrameCopies *all, FrameCopy *copy, id cmd) {
+static void return_copy_when_done(FrameCopies *all, FrameCopy *copy, id cmd, BOOL presenting) {
     atomic_fetch_add(&all->refs, 1);
     void (^completed)(id) = ^(id buffer) {
         // MTLCommandBufferStatusError = 5
         if (MSG0(uint64_t, buffer, SEL_("status")) == 5ull) {
             atomic_fetch_add(&all->failed, 1);
             atomic_store(&all->lost, 1);
-            hdarg_wake_pump((uint64_t)(uintptr_t)MSG0(id, (id)objc_getClass("NSApplication"), SEL_("sharedApplication")));
+            if (presenting)
+                hdarg_wake_pump((uint64_t)(uintptr_t)MSG0(id, (id)objc_getClass("NSApplication"), SEL_("sharedApplication")));
         } else {
             atomic_store(&all->failed, 0);
         }
@@ -605,6 +613,8 @@ static void destroy_state(DarwinGpuState *st) {
     release(&st->pipe_alpha);
     release(&st->pipe_opaque);
     release(&st->library);
+    release(&st->offscreen_cmd);
+    release(&st->offscreen_tex);
     release(&st->queue);
     release(&st->device);
     free(st);
@@ -951,7 +961,7 @@ int32_t hdarg_submit_frame(
         MSG1(void, cmd, SEL_("addCompletedHandler:"), id, (id)completed);
         MSG1(void, drawable, SEL_("addPresentedHandler:"), id, (id)presented);
     }
-    return_copy_when_done(st->frames_out, copy, cmd);
+    return_copy_when_done(st->frames_out, copy, cmd, 1);
     id color_tex = MSG0(id, drawable, SEL_("texture"));
     id depth_tex = depth_texture_for(st, color_tex);
 
@@ -988,54 +998,81 @@ int32_t hdarg_submit_frame(
     return 0;
 }
 
-// Renders the stream into an offscreen texture of `width` x `height` pixels and reads it back
-// as RGBA8 (the drawable's BGRA order is swapped), for GPU-vs-CPU comparison. Needs no layer.
-int32_t hdarg_render_offscreen(
-    void *gpu,
-    const uint32_t *instances_ptr, uint64_t instances_len,
-    uint32_t width, uint32_t height, float scale_factor, uint32_t bg_rgba,
-    uint8_t *out_rgba_ptr, uint64_t out_rgba_len)
-{
-    void *pool = objc_autoreleasePoolPush();
-    DarwinGpuState *st = (DarwinGpuState *)gpu;
-    uint64_t need = (uint64_t)width * (uint64_t)height * 4u;
-    if (!st || !st->queue || !st->pipe_opaque || !width || !height || width > 16384 || height > 16384 ||
-        !out_rgba_ptr || out_rgba_len < need) {
-        objc_autoreleasePoolPop(pool);
-        return -1;
-    }
-    int32_t rc = -2;
-    // Shared storage (0) so the CPU can read the pixels back.
+static id offscreen_target(DarwinGpuState *st, uint64_t width, uint64_t height) {
+    id tex = st->offscreen_tex;
+    if (tex && MSG0(uint64_t, tex, SEL_("width")) == width &&
+        MSG0(uint64_t, tex, SEL_("height")) == height) return tex;
     id desc = MSG4(id, (id)objc_getClass("MTLTextureDescriptor"),
                    SEL_("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"),
-                   uint64_t, (uint64_t)PIXEL_BGRA8_UNORM, uint64_t, (uint64_t)width, uint64_t, (uint64_t)height, BOOL, 0);
+                   uint64_t, (uint64_t)PIXEL_BGRA8_UNORM, uint64_t, width, uint64_t, height, BOOL, 0);
     MSG1(void, desc, SEL_("setUsage:"), uint64_t, (uint64_t)(TEXTURE_USAGE_SHADER_READ | TEXTURE_USAGE_RENDER_TARGET));
-    MSG1(void, desc, SEL_("setStorageMode:"), uint64_t, 0ull);
-    id color_tex = MSG1(id, st->device, SEL_("newTextureWithDescriptor:"), id, desc);
-    id cmd = color_tex ? MSG0(id, st->queue, SEL_("commandBuffer")) : NULL;
-    FrameCopy *copy = cmd ? take_copy(st, instances_ptr, instances_len / INSTANCE_WORDS * INSTANCE_WORDS) : NULL;
-    if (copy) {
-        return_copy_when_done(st->frames_out, copy, cmd);
-        id depth_tex = depth_texture_for(st, color_tex);
-        float scale = scale_factor > 0.0f ? scale_factor : 1.0f;
-        encode_frame(st, cmd, color_tex, depth_tex, copy->buf, instances_ptr, instances_len,
-                     (float)width / scale, (float)height / scale, scale, bg_rgba);
-        MSG0(void, cmd, SEL_("commit"));
-        MSG0(void, cmd, SEL_("waitUntilCompleted"));
-        MTLRegion region = { { 0u, 0u, 0u }, { (uint64_t)width, (uint64_t)height, 1u } };
-        ((void (*)(id, SEL, void *, uint64_t, MTLRegion, uint64_t))(void *)objc_msgSend)(
-            color_tex, SEL_("getBytes:bytesPerRow:fromRegion:mipmapLevel:"),
-            out_rgba_ptr, (uint64_t)width * 4u, region, 0ull);
-        for (uint64_t i = 0; i < need; i += 4u) {
-            uint8_t b = out_rgba_ptr[i];
-            out_rgba_ptr[i] = out_rgba_ptr[i + 2u];
-            out_rgba_ptr[i + 2u] = b;
-        }
-        rc = 0;
+    MSG1(void, desc, SEL_("setStorageMode:"), uint64_t, 0ull); // Shared for getBytes.
+    return MSG1(id, st->device, SEL_("newTextureWithDescriptor:"), id, desc);
+}
+
+int32_t hdarg_submit_offscreen(
+    void *gpu,
+    const uint32_t *instances_ptr, uint64_t instances_len,
+    uint32_t width, uint32_t height, float scale_factor, uint32_t bg_rgba)
+{
+    DarwinGpuState *st = gpu;
+    if (!st || !width || !height || width > 16384 || height > 16384 ||
+        (!instances_ptr && instances_len) || instances_len % INSTANCE_WORDS) return FAILED;
+
+    void *pool = objc_autoreleasePoolPush();
+    id target = offscreen_target(st, width, height);
+    id depth = target ? depth_texture_for(st, target) : NULL;
+    id cmd = depth ? MSG0(id, st->queue, SEL_("commandBuffer")) : NULL;
+    FrameCopy *copy = cmd ? take_copy(st, instances_ptr, instances_len) : NULL;
+    if (!copy) {
+        if (target != st->offscreen_tex) release(&target);
+        objc_autoreleasePoolPop(pool);
+        return FAILED;
     }
-    if (color_tex) MSG0(void, color_tex, SEL_("release"));
+    return_copy_when_done(st->frames_out, copy, cmd, 0);
+    float scale = scale_factor > 0.0f ? scale_factor : 1.0f;
+    encode_frame(st, cmd, target, depth, copy->buf, instances_ptr, instances_len,
+                 (float)width / scale, (float)height / scale, scale, bg_rgba);
+    MSG0(void, cmd, SEL_("commit"));
+
+    // One queue orders writes. Each command buffer retains the textures it uses
+    // across resize or close. Only the latest command is needed for readback.
+    if (target != st->offscreen_tex) {
+        release(&st->offscreen_tex);
+        st->offscreen_tex = target;
+    }
+    release(&st->offscreen_cmd);
+    st->offscreen_cmd = MSG0(id, cmd, SEL_("retain"));
     objc_autoreleasePoolPop(pool);
-    return rc;
+    return 0;
+}
+
+int32_t hdarg_read_back(void *gpu, uint8_t *rgba, uint64_t len) {
+    DarwinGpuState *st = gpu;
+    if (!st || !st->offscreen_cmd || !rgba) return FAILED;
+    void *pool = objc_autoreleasePoolPush();
+    uint64_t width = MSG0(uint64_t, st->offscreen_tex, SEL_("width"));
+    uint64_t height = MSG0(uint64_t, st->offscreen_tex, SEL_("height"));
+    uint64_t need = width * height * 4u;
+    if (len < need) {
+        objc_autoreleasePoolPop(pool);
+        return FAILED;
+    }
+    MSG0(void, st->offscreen_cmd, SEL_("waitUntilCompleted"));
+    if (MSG0(uint64_t, st->offscreen_cmd, SEL_("status")) != 4ull) {
+        objc_autoreleasePoolPop(pool);
+        return FAILED;
+    }
+    MTLRegion region = { { 0u, 0u, 0u }, { width, height, 1u } };
+    MSG4(void, st->offscreen_tex, SEL_("getBytes:bytesPerRow:fromRegion:mipmapLevel:"),
+         void *, rgba, uint64_t, width * 4u, MTLRegion, region, uint64_t, 0ull);
+    for (uint64_t i = 0; i < need; i += 4u) {
+        uint8_t b = rgba[i];
+        rgba[i] = rgba[i + 2u];
+        rgba[i + 2u] = b;
+    }
+    objc_autoreleasePoolPop(pool);
+    return 0;
 }
 
 // `runloop_ptr` is the wake token hdarw_open reports: the NSApplication. Posting an

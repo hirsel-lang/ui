@@ -113,8 +113,8 @@ static void postTargets(void *gpu) {
             scene[n++].f[18] = 1;
             scene[n++].u[17] = End;
         }
-        assert(!hdarg_render_offscreen(gpu, scene[0].u, n * 32, W, H, 1, 0x000000ff,
-                                       &pixels[0][0][0], sizeof(pixels)));
+        assert(!hdarg_submit_offscreen(gpu, scene[0].u, n * 32, W, H, 1, 0x000000ff));
+        assert(!hdarg_read_back(gpu, &pixels[0][0][0], sizeof(pixels)));
         int red = depth ? 128 : 255;
         assert(abs(pixels[H/2][4][0] - red) <= 1);
         assert(!pixels[H/2][W-4][0] && !pixels[1][W/2][0]);

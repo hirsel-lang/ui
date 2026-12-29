@@ -92,7 +92,10 @@ static void imageTests(void) {
     instance.words[28] = 1;
     instance.words[29] = (20 << 16) | 12;
     uint8_t rgba[12 * 20 * 4];
-    assert(!hdarg_render_offscreen(renderer, instance.words, 32, 12, 20, 1, 0xff, rgba, sizeof(rgba)));
+    assert(hdarg_read_back(renderer, rgba, sizeof(rgba)) < 0);
+    assert(!hdarg_submit_offscreen(renderer, instance.words, 32, 12, 20, 1, 0xff));
+    assert(hdarg_read_back(renderer, rgba, sizeof(rgba) - 1) < 0);
+    assert(!hdarg_read_back(renderer, rgba, sizeof(rgba)));
     assert(rgba[(12 * 3 + 6) * 4] > 240 && rgba[(12 * 16 + 6) * 4 + 2] > 240);
     assert(!hdarg_upload_images(renderer, NULL, 0, 0));
 
@@ -107,11 +110,14 @@ static void imageTests(void) {
     instance.f[26] = 12;
     instance.f[27] = 20;
     instance.words[30] = 1; // FLAG_OPAQUE
-    assert(!hdarg_render_offscreen(renderer, instance.words, 32, 12, 20, 1, 0xff, rgba, sizeof(rgba)));
+    assert(!hdarg_submit_offscreen(renderer, instance.words, 32, 12, 20, 1, 0xff));
+    assert(!hdarg_read_back(renderer, rgba, sizeof(rgba)));
     assert(rgba[(12 * 1 + 6) * 4] == 0 && rgba[(12 * 4 + 6) * 4] == 0);
     assert(abs((int)rgba[(12 * 2 + 6) * 4] - 191) <= 1);
     assert(abs((int)rgba[(12 * 3 + 6) * 4] - 128) <= 1);
-    assert(!hdarg_render_offscreen(renderer, instance.words, 32, 12, 20, 2, 0xff, rgba, sizeof(rgba)));
+    assert(!hdarg_submit_offscreen(renderer, instance.words, 32, 12, 20, 2, 0xff));
+    assert(hdarg_submit_offscreen(renderer, instance.words, 32, 0, 20, 2, 0xff) < 0);
+    assert(!hdarg_read_back(renderer, rgba, sizeof(rgba)));
     assert(abs((int)rgba[(12 * 4 + 6) * 4] - 128) <= 1);
     assert(rgba[(12 * 5 + 6) * 4] == 255 && rgba[(12 * 6 + 6) * 4] == 255);
     assert(rgba[(12 * 7 + 6) * 4] == 0);

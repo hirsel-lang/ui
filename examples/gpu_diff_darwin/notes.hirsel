@@ -1,6 +1,6 @@
 // Real app views and platform fonts, without an NSWindow, preferences, private files or user input.
 fn render(
-    gpu: Foreign[ui_host_darwin.host.DarwinGpu],
+    mut session: Option[ui_host_darwin.host.Offscreen],
     text: Foreign[ui_host_darwin.host.DarwinText],
     out: Dir,
     name: String,
@@ -8,7 +8,6 @@ fn render(
     height: u32,
     dark: bool,
     show_settings: bool,
-    cpu_only: bool,
 ) -> Result[(), ui_host_darwin.host.HostError] waits {
     let mut rr: ui_core.root.RenderRoot[
         notes_app.app.Msg,
@@ -50,6 +49,9 @@ fn render(
         let _ = notes_app.app.render(mut st, mut rr, th, fonts.bold, recents, prefs, chrome, 1.0)
     }
     ui_core.root.redraw(mut rr)
+    if let Some(mut gpu) = session {
+        ui_host_darwin.host.submit(mut gpu, rr, width, height, th.surface)?
+    }
     let cpu = ui_test.raster.render_scene_with_images(
         rr.scene,
         rr.fonts.outlines,
@@ -62,17 +64,10 @@ fn render(
     if let Error(_) = std.file.write(out, "\(name)_cpu.png", ui_test.png.encode_rgba(cpu)) {
         return Error(FrameSubmitFailed(-91))
     }
-    if cpu_only {
-        return Ok(())
+    let pixels = match session {
+        Some(mut gpu) => ui_host_darwin.host.read_back(mut gpu)?,
+        None => return Ok(()),
     }
-    let pixels = ui_host_darwin.host.render_offscreen_rgba(
-        gpu,
-        mut rr,
-        width,
-        height,
-        th.surface,
-        [],
-    )?
     let metal = ui_test.raster.FrameBuffer(width, height, pixels: take pixels, owners: [])
     if let Error(_) = std.file.write(out, "\(name)_metal.png", ui_test.png.encode_rgba(metal)) {
         return Error(FrameSubmitFailed(-92))
@@ -95,7 +90,12 @@ pub fn compare(
     out: Dir,
     cpu_only: bool,
 ) -> Result[(), ui_host_darwin.host.HostError] waits {
-    render(gpu, text, out, "notes", 940, 620, false, false, cpu_only)?
-    render(gpu, text, out, "notes_compact", 520, 360, true, false, cpu_only)?
-    render(gpu, text, out, "notes_settings", 432, 380, false, true, cpu_only)
+    let mut session = if cpu_only {
+        None
+    } else {
+        Some(ui_host_darwin.host.open_offscreen(gpu, [])?)
+    }
+    render(mut session, text, out, "notes", 940, 620, false, false)?
+    render(mut session, text, out, "notes_compact", 520, 360, true, false)?
+    render(mut session, text, out, "notes_settings", 432, 380, false, true)
 }

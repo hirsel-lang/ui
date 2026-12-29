@@ -2145,53 +2145,74 @@ fn pack_rgba(c: ui_core.geom.Color) -> u32 {
     (r8 << 24) | (g8 << 16) | (b8 << 8) | a8
 }
 
-// Headless Metal offscreen render + RGBA8 readback, for differential GPU-vs-CPU testing.
-// `width` and `height` are in pixels; the scene is laid out at the root's scale factor.
-// Mirrors ui_host_linux.host.render_offscreen_rgba. An empty `metallib_bytes` uses the shader
-// embedded in the GPU archive.
-pub fn render_offscreen_rgba[Msg](
+pub opaque resource type Offscreen {
     gpu_cap: Foreign[DarwinGpu],
-    mut rr: ui_core.root.RenderRoot[Msg],
+    gpu: foreign.Ptr[DarwinGpuHandle],
+    byte_len: u64,
+} drop(w) {
+    gpu_native.destroy(w.gpu_cap, w.gpu)
+}
+
+// Empty metallib bytes select the embedded shader. The first submit sizes the target.
+pub fn open_offscreen(
+    gpu_cap: Foreign[DarwinGpu],
+    metallib_bytes: Bytes,
+) -> Result[Offscreen, HostError] waits {
+    let Some(take gpu) = gpu_native.create(gpu_cap, 0u64, 0, 0, metallib_bytes) else {
+        return Error(GpuInitFailed)
+    }
+    match Offscreen(gpu_cap: gpu_cap, gpu: take gpu, byte_len: 0) {
+        Ok(take w) => Ok(take w),
+        Error((_, (cap, take handle, _))) => {
+            gpu_native.destroy(cap, take handle)
+            Error(GpuInitFailed)
+        },
+    }
+}
+
+// Submit the last scene drawn by rr. Sizes are in pixels. Only a full queue waits.
+pub fn submit[Msg](
+    mut w: Offscreen,
+    rr: ui_core.root.RenderRoot[Msg],
     width: u32,
     height: u32,
     bg: ui_core.geom.Color,
-    metallib_bytes: Bytes,
-) -> Result[Bytes, HostError] waits {
+) -> Result[(), HostError] waits {
     if width == 0 || height == 0 || width > 16384 || height > 16384 {
         return Error(FrameSubmitFailed(-1))
     }
-    let gpu = match gpu_native.create(gpu_cap, 0u64, width, height, metallib_bytes) {
-        Some(g) => g,
-        None => return Error(GpuInitFailed),
-    }
-    ui_core.root.redraw(mut rr)
-    let outlines = gpu_native.upload_outlines(gpu_cap, gpu, rr.fonts.outlines.texels)
+    let outlines = gpu_native.upload_outlines(w.gpu_cap, w.gpu, rr.fonts.outlines.texels)
     if outlines != 0 {
-        gpu_native.destroy(gpu_cap, take gpu)
         return Error(FrameSubmitFailed(outlines))
     }
-    let images = gpu_native.upload_images(gpu_cap, gpu, rr.images.pixels, 0)
+    let images = gpu_native.upload_images(w.gpu_cap, w.gpu, rr.images.pixels, 0)
     if images != 0 {
-        gpu_native.destroy(gpu_cap, take gpu)
         return Error(FrameSubmitFailed(images))
     }
-
-    let w64: u64 = int.widen(width)
-    let h64: u64 = int.widen(height)
-    let byte_len = w64 * h64 * 4
-    let mut rgba: Bytes = list.with_capacity(byte_len)
-    list.fill(mut rgba, byte_len, 0u8)
-    let rc = gpu_native.render_offscreen(
-        gpu_cap,
-        gpu,
+    let rc = gpu_native.submit_offscreen(
+        w.gpu_cap,
+        w.gpu,
         rr.scene.words,
         width,
         height,
         rr.scale_factor,
         pack_rgba(bg),
-        mut rgba,
     )
-    gpu_native.destroy(gpu_cap, take gpu)
+    if rc != 0 {
+        return Error(FrameSubmitFailed(rc))
+    }
+    w.byte_len = int.widen(width) * int.widen(height) * 4
+    Ok(())
+}
+
+// Wait for the latest submitted frame and return its pixels in RGBA8 order.
+pub fn read_back(mut w: Offscreen) -> Result[Bytes, HostError] waits {
+    if w.byte_len == 0 {
+        return Error(FrameSubmitFailed(-1))
+    }
+    let mut rgba: Bytes = list.with_capacity(w.byte_len)
+    list.fill(mut rgba, w.byte_len, 0u8)
+    let rc = gpu_native.read_back(w.gpu_cap, w.gpu, mut rgba)
     if rc != 0 {
         return Error(FrameSubmitFailed(rc))
     }

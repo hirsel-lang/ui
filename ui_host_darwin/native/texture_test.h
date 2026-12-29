@@ -27,8 +27,8 @@ static uint32_t samplePosters(void *gpu, uint32_t expectedSecond) {
         u[29] = posterDims;
     }
     uint32_t pixels[24 * 12] = {0};
-    assert(!hdarg_render_offscreen(gpu, scene.u, 64, 24, 12, 1, 0xff,
-                                   (uint8_t *)pixels, sizeof(pixels)));
+    assert(!hdarg_submit_offscreen(gpu, scene.u, 64, 24, 12, 1, 0xff));
+    assert(!hdarg_read_back(gpu, (uint8_t *)pixels, sizeof(pixels)));
     assert(pixels[24 * 6 + 18] == expectedSecond);
     return pixels[24 * 6 + 6];
 }
