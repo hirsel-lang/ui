@@ -2081,6 +2081,61 @@ fn same_edge(a: List[StyledSpan], b: List[StyledSpan], back: bool) -> u64 noallo
     matched
 }
 
+fn independent_line(
+    mut reg: FontRegistry,
+    mut lay: TextLayout,
+    start: u64,
+    cut: u64,
+    width: f32,
+    lh: f32,
+    asc: f32,
+    want: Option[f32],
+) {
+    let (y, height) = spaced(list.len(lay.lines), lh, asc, want)
+    reg.lines_made += 1
+    list.push(
+        mut lay.lines,
+        TextLine(
+            made: reg.lines_made,
+            glyph_start: int.narrow(start),
+            glyph_count: int.narrow(cut - start),
+            baseline_y: y,
+            x: 0.0,
+            width,
+            height,
+            byte_start: start,
+            byte_end: cut,
+            soft: cut < list.len(lay.glyphs),
+            rtl: false,
+            mixed: false,
+        ),
+    )
+    lay.width = std.float.max_f32(lay.width, width)
+}
+
+fn place_if_fits(
+    mut reg: FontRegistry,
+    mut lay: TextLayout,
+    lh: f32,
+    asc: f32,
+    want: Option[f32],
+) -> bool {
+    let n = list.len(lay.glyphs)
+    let mut pen = 0.0f32
+    for i in 0 .. n {
+        let reach = pen + lay.glyphs[i].advance
+        if !float.le(reach, lay.limit) {
+            return false
+        }
+        lay.glyphs[i].offset = int.narrow(i)
+        lay.glyphs[i].x = pen
+        pen = reach
+    }
+    independent_line(mut reg, mut lay, 0, n, pen, lh, asc, want)
+    lay.height = option.unwrap_or(want, lh)
+    true
+}
+
 fn rewrap_independent(
     mut reg: FontRegistry,
     mut lay: TextLayout,
@@ -2098,9 +2153,12 @@ fn rewrap_independent(
     }
     let limit = lay.limit + 0.25
     let mut bi = 0u64
+    let mut next_break = if list.is_empty(breaks) {
+        n
+    } else {
+        breaks[0]
+    }
     let mut start = 0u64
-    list.clear(mut lay.lines)
-    lay.width = 0.0
     while true {
         let mut pen = 0.0f32
         let mut shown = 0.0f32
@@ -2108,10 +2166,15 @@ fn rewrap_independent(
         let mut width = 0.0f32
         let mut k = start
         while k < n {
-            if bi < list.len(breaks) && breaks[bi] == k {
+            if k == next_break {
                 cut = k
                 width = shown
                 bi += 1
+                next_break = if bi < list.len(breaks) {
+                    breaks[bi]
+                } else {
+                    n
+                }
             }
             let reach = pen + lay.glyphs[k].advance
             if float.gt(reach, limit) && k > start && raw[k] != b' ' {
@@ -2133,26 +2196,7 @@ fn rewrap_independent(
             cut = n
             width = std.float.min_f32(pen, std.float.max_f32(shown, lay.limit))
         }
-        let (y, height) = spaced(list.len(lay.lines), lh, asc, want)
-        reg.lines_made += 1
-        list.push(
-            mut lay.lines,
-            TextLine(
-                made: reg.lines_made,
-                glyph_start: int.narrow(start),
-                glyph_count: int.narrow(cut - start),
-                baseline_y: y,
-                x: 0.0,
-                width,
-                height,
-                byte_start: start,
-                byte_end: cut,
-                soft: cut < n,
-                rtl: false,
-                mixed: false,
-            ),
-        )
-        lay.width = std.float.max_f32(lay.width, width)
+        independent_line(mut reg, mut lay, start, cut, width, lh, asc, want)
         if cut == n {
             break
         }
@@ -2160,6 +2204,56 @@ fn rewrap_independent(
     }
     let rows: f32 = float.from_int(list.len(lay.lines))
     lay.height = rows * option.unwrap_or(want, lh)
+}
+
+fn vector_spans(reg: FontRegistry, spans: List[StyledSpan]) -> bool noalloc {
+    if !list.is_empty(reg.fallbacks) {
+        return false
+    }
+    for sp in spans {
+        if option.is_some(reg.faces[int.widen(sp.font_id)].ttf) {
+            return false
+        }
+    }
+    true
+}
+
+fn shape_vectors(
+    mut reg: FontRegistry,
+    mut glyphs: List[ShapedGlyph],
+    spans: List[StyledSpan],
+    from: u64,
+    end: u64,
+) noalloc {
+    let mut start = 0u64
+    let mut i = from
+    for sp in spans {
+        if i == end {
+            break
+        }
+        let raw = string.as_bytes(sp.text)
+        let next = start + list.len(raw)
+        while i < end && i < next {
+            let gid = cmap_glyph_id(reg, sp.font_id, int.widen(raw[i - start]))
+            glyphs[
+                i
+            ] = ShapedGlyph(
+                glyph_id: gid,
+                font_id: sp.font_id,
+                brush_index: sp.brush_index,
+                x: 0.0,
+                advance: advance_em(reg, sp.font_id, gid) * sp.size_px,
+                size_px: sp.size_px,
+                dx: 0.0,
+                dy: 0.0,
+                offset: 0,
+                level: 0,
+            )
+            i += 1
+        }
+        start = next
+    }
+    reg.shaped += end - from
 }
 
 fn reuse_rich_glyphs(
@@ -2189,22 +2283,46 @@ fn reuse_rich_glyphs(
     if n != list.len(lay.glyphs) || from + tail == 0 {
         return false
     }
-    let (content, mut runs) = joined(spans)
-    for i in 0 .. list.len(runs) {
-        runs[i].end = std.order.max(from, runs[i].end) - from
+    if m > n {
+        let pad = lay.glyphs[0]
+        list.fill(mut lay.glyphs, m - n, pad)
     }
-    let middle = shape(mut reg, string.slice(content, from, m - tail), runs, None)
-    if list.len(middle.glyphs) != m - from - tail || !list.is_empty(middle.stops) {
-        return false
+    if m != n {
+        list.copy_within(mut lay.glyphs, n - tail, m - tail, tail)
+        list.truncate(mut lay.glyphs, m)
     }
-    let mut replacement: List[ShapedGlyph] = list.with_capacity(list.len(middle.glyphs))
-    for g in middle.glyphs {
-        list.push(mut replacement, placed(g, runs, 0.0, 0))
+    let vectors = vector_spans(reg, spans)
+    let mut content = string.new()
+    if vectors {
+        shape_vectors(mut reg, mut lay.glyphs, spans, from, m - tail)
+    } else {
+        let (text, mut runs) = joined(spans)
+        content = take text
+        for i in 0 .. list.len(runs) {
+            runs[i].end = std.order.max(from, runs[i].end) - from
+        }
+        let middle = shape(mut reg, string.slice(content, from, m - tail), runs, None)
+        if list.len(middle.glyphs) != m - from - tail || !list.is_empty(middle.stops) {
+            return false
+        }
+        for i in 0 .. list.len(middle.glyphs) {
+            lay.glyphs[from + i] = placed(middle.glyphs[i], runs, 0.0, 0)
+        }
     }
-    replace_range(mut lay.glyphs, from, n - tail, replacement)
     lay.limit = option.unwrap_or(max_width, UNLIMITED)
     let (lh, asc) = rich_metrics(reg, spans)
-    rewrap_independent(mut reg, mut lay, content, lh, asc, wanted_height(line_height))
+    let want = wanted_height(line_height)
+    list.clear(mut lay.lines)
+    lay.width = 0.0
+    if !place_if_fits(mut reg, mut lay, lh, asc, want) {
+        if vectors {
+            content = string.with_capacity(m)
+            for sp in spans {
+                string.push(mut content, sp.text)
+            }
+        }
+        rewrap_independent(mut reg, mut lay, content, lh, asc, want)
+    }
     list.clear(mut lay.underlines)
     list.clear(mut lay.strikes)
     list.clear(mut lay.fills)
