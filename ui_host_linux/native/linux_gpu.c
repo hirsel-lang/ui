@@ -1035,7 +1035,7 @@ typedef struct {
 } FrameSlot;
 
 typedef struct {
-    uint32_t *words;
+    const uint32_t *words;
     size_t len;
 } Spirv;
 
@@ -1096,8 +1096,6 @@ typedef struct {
     VkExtent2D still_extent;
     uint32_t last_still_slot;
 
-    VkShaderModule vert_mod;
-    VkShaderModule frag_mod;
     VkDescriptorSetLayout desc_layout;
     VkDescriptorPool desc_pool;
     VkPipelineLayout pipe_layout;
@@ -1106,8 +1104,6 @@ typedef struct {
     VkPipeline pipe_alpha_ui;
 
     // Multi-pass BackdropBlur + KIND_LAYER post-processing resources
-    VkShaderModule post_vert_mod;
-    VkShaderModule post_frag_mod;
     VkSampler post_sampler;
     VkDescriptorSetLayout post_dsl;
     VkDescriptorPool post_dp;
@@ -1478,16 +1474,16 @@ static VkResult create_swapchain_resources(LinuxGpuState *st) {
     return VK_SUCCESS;
 }
 
-static int create_graphics_pipelines(LinuxGpuState *st) {
+static int create_graphics_pipelines(LinuxGpuState *st, VkShaderModule vert, VkShaderModule frag) {
     VkPipelineShaderStageCreateInfo stages[2];
     memset(stages, 0, sizeof(stages));
     stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
     stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
-    stages[0].module = st->vert_mod;
+    stages[0].module = vert;
     stages[0].pName = "main";
     stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
     stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
-    stages[1].module = st->frag_mod;
+    stages[1].module = frag;
     stages[1].pName = "main";
 
     VkPipelineVertexInputStateCreateInfo vi = {0};
@@ -1740,13 +1736,7 @@ static int ensure_post_targets(LinuxGpuState *st, uint32_t w, uint32_t h, uint32
     return 0;
 }
 
-static int create_post_pipelines(LinuxGpuState *st) {
-
-    VkShaderModuleCreateInfo vci = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, sizeof(k_post_vert_spv), k_post_vert_spv };
-    VkShaderModuleCreateInfo fci = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, sizeof(k_post_frag_spv), k_post_frag_spv };
-    if (st->pfn_create_shader(st->device, &vci, NULL, &st->post_vert_mod) != VK_SUCCESS) return -1;
-    if (st->pfn_create_shader(st->device, &fci, NULL, &st->post_frag_mod) != VK_SUCCESS) return -2;
-
+static int create_post_pipelines(LinuxGpuState *st, VkShaderModule vert, VkShaderModule frag) {
     VkSamplerCreateInfo sci = {0};
     sci.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
     sci.magFilter = VK_FILTER_LINEAR;
@@ -1787,11 +1777,11 @@ static int create_post_pipelines(LinuxGpuState *st) {
     memset(stages, 0, sizeof(stages));
     stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
     stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
-    stages[0].module = st->post_vert_mod;
+    stages[0].module = vert;
     stages[0].pName = "main";
     stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
     stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
-    stages[1].module = st->post_frag_mod;
+    stages[1].module = frag;
     stages[1].pName = "main";
 
     VkPipelineVertexInputStateCreateInfo vi = {0};
@@ -2523,13 +2513,9 @@ static void close_device(LinuxGpuState *st) {
     if (st->post_pl) st->pfn_destroy_pl(d, st->post_pl, NULL);
     if (st->post_dsl) st->pfn_destroy_dsl(d, st->post_dsl, NULL);
     if (st->post_sampler) st->pfn_destroy_sampler(d, st->post_sampler, NULL);
-    if (st->post_vert_mod) st->pfn_destroy_shader(d, st->post_vert_mod, NULL);
-    if (st->post_frag_mod) st->pfn_destroy_shader(d, st->post_frag_mod, NULL);
     if (st->pipe_opaque) st->pfn_destroy_pipe(d, st->pipe_opaque, NULL);
     if (st->pipe_alpha) st->pfn_destroy_pipe(d, st->pipe_alpha, NULL);
     if (st->pipe_alpha_ui) st->pfn_destroy_pipe(d, st->pipe_alpha_ui, NULL);
-    if (st->vert_mod) st->pfn_destroy_shader(d, st->vert_mod, NULL);
-    if (st->frag_mod) st->pfn_destroy_shader(d, st->frag_mod, NULL);
     destroy_mapped_buffer(st, &st->outlines.buf);
     destroy_mapped_buffer(st, &st->images.buf);
     for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++) {
@@ -2550,15 +2536,21 @@ static void close_device(LinuxGpuState *st) {
     memset(&st->device, 0, sizeof(*st) - offsetof(LinuxGpuState, device));
 }
 
-static VkShaderModule load_shader(LinuxGpuState *st, const Spirv *spv) {
-    VkShaderModule mod = 0;
-    if (spv->len < 4u || (spv->len % 4u) != 0u) return mod;
-    VkShaderModuleCreateInfo smci = {0};
-    smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-    smci.codeSize = spv->len;
-    smci.pCode = spv->words;
-    st->pfn_create_shader(st->device, &smci, NULL, &mod);
-    return mod;
+static VkShaderModule load_shader(LinuxGpuState *st, Spirv spv) {
+    VkShaderModuleCreateInfo info = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, spv.len, spv.words };
+    VkShaderModule mod;
+    return st->pfn_create_shader(st->device, &info, NULL, &mod) == VK_SUCCESS ? mod : 0;
+}
+
+static int build_pipelines(LinuxGpuState *st, Spirv vert, Spirv frag,
+                           int (*build)(LinuxGpuState *, VkShaderModule, VkShaderModule)) {
+    VkShaderModule vs = load_shader(st, vert);
+    if (!vs) return -1;
+    VkShaderModule fs = load_shader(st, frag);
+    int result = fs ? build(st, vs, fs) : -1;
+    if (fs) st->pfn_destroy_shader(st->device, fs, NULL);
+    st->pfn_destroy_shader(st->device, vs, NULL);
+    return result;
 }
 
 // A new device, with none of the outlines, images or instances an earlier one held.
@@ -2611,9 +2603,10 @@ static VkResult open_device(LinuxGpuState *st) {
     if (r == VK_SUCCESS) r = pick_format(st);
     if (r != VK_SUCCESS) return r;
 
-    st->vert_mod = load_shader(st, &st->vert_spv);
-    st->frag_mod = load_shader(st, &st->frag_spv);
-    if (!st->vert_mod || !st->frag_mod || create_graphics_pipelines(st) != 0 || create_post_pipelines(st) != 0) {
+    const Spirv post_vert = { k_post_vert_spv, sizeof(k_post_vert_spv) };
+    const Spirv post_frag = { k_post_frag_spv, sizeof(k_post_frag_spv) };
+    if (build_pipelines(st, st->vert_spv, st->frag_spv, create_graphics_pipelines) != 0 ||
+        build_pipelines(st, post_vert, post_frag, create_post_pipelines) != 0) {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
     return VK_SUCCESS;
@@ -2629,14 +2622,15 @@ static void close_surface(LinuxGpuState *st) {
 // ============================================================================
 
 static int keep_spirv(Spirv *out, const void *ptr, uint64_t len, const uint32_t *own, size_t own_len) {
-    if (len == 0u) {
-        ptr = own;
-        len = own_len;
+    if (!len || (len == own_len && memcmp(ptr, own, own_len) == 0)) {
+        *out = (Spirv){ own, own_len };
+        return 0;
     }
-    out->words = (uint32_t *)malloc((size_t)len);
-    if (!out->words) return -1;
-    memcpy(out->words, ptr, (size_t)len);
-    out->len = (size_t)len;
+    if (len % sizeof(uint32_t)) return -1;
+    uint32_t *copy = malloc((size_t)len);
+    if (!copy) return -1;
+    memcpy(copy, ptr, (size_t)len);
+    *out = (Spirv){ copy, (size_t)len };
     return 0;
 }
 
@@ -2648,14 +2642,14 @@ void hling_destroy(void *gpu) {
         close_surface(st);
         st->pfn_destroy_instance(st->instance, NULL);
     }
-    free(st->vert_spv.words);
-    free(st->frag_spv.words);
+    if (st->vert_spv.words != k_uber_vert_spv) free((void *)st->vert_spv.words);
+    if (st->frag_spv.words != k_uber_frag_spv) free((void *)st->frag_spv.words);
     trace_release(st->trace);
     free(st);
 }
 
 // Opens a device and builds every pipeline from the caller's SPIR-V, or the shaders in this
-// archive for the ones the caller leaves empty. They are kept to build the pipelines again after
+// archive for matching or empty inputs. Only custom code is copied to rebuild the pipelines after
 // a lost device. Null when there is no device that can draw to the surface. With a zero
 // `wl_surface_ptr` there is no window, and a lost device is final.
 void *hling_create(

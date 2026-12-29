@@ -502,7 +502,7 @@ typedef struct {
     struct xkb_context *xkb_ctx;
     struct xkb_keymap *xkb_keymap;
     struct xkb_state *xkb_state;
-    struct xkb_compose_table *compose_tbl;
+    int compose_tried;
     struct xkb_compose_state *compose_st;
 
     int wake_fd;
@@ -964,7 +964,12 @@ static uint64_t now_ms(void) {
 static void on_kbd_keymap(void *data, struct wl_proxy *k, uint32_t fmt, int fd, uint32_t size) {
     (void)k;
     LinuxWinState *st = (LinuxWinState *)data;
-    if (fmt == 1u && size > 0 && st->xkb_ctx) {
+    if (fmt != 1u || !size) {
+        close(fd);
+        return;
+    }
+    if (!st->xkb_ctx) st->xkb_ctx = xkb_context_new(0u);
+    if (st->xkb_ctx) {
         char *map = (char *)mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0);
         if (map != MAP_FAILED) {
             if (st->xkb_state) xkb_state_unref(st->xkb_state);
@@ -1040,6 +1045,17 @@ static uint32_t text_codepoint(LinuxWinState *st, uint32_t cp) {
     return cp;
 }
 
+static void start_compose(LinuxWinState *st) {
+    st->compose_tried = 1;
+    struct xkb_compose_table *table = xkb_compose_table_new_from_locale(st->xkb_ctx, "en_US.UTF-8", 0u);
+    if (!table) table = xkb_compose_table_new_from_locale(st->xkb_ctx, "C.UTF-8", 0u);
+    if (!table) table = xkb_compose_table_new_from_locale(st->xkb_ctx, "C", 0u);
+    if (table) {
+        st->compose_st = xkb_compose_state_new(table, 0u);
+        xkb_compose_table_unref(table);
+    }
+}
+
 static void on_kbd_key(void *data, struct wl_proxy *k, uint32_t s, uint32_t t, uint32_t key, uint32_t state) {
     (void)k;
     LinuxWinState *st = (LinuxWinState *)data;
@@ -1049,6 +1065,7 @@ static void on_kbd_key(void *data, struct wl_proxy *k, uint32_t s, uint32_t t, u
     uint32_t xkb_key = key + 8u;
     if (st->xkb_state) {
         sym = xkb_state_key_get_one_sym(st->xkb_state, xkb_key);
+        if (state && !st->compose_tried) start_compose(st);
         // A modifier key is not part of a sequence: the compose state ignores it (feed
         // returns 0) and keeps the status of the key before, which is not this key's.
         if (state && st->compose_st && xkb_compose_state_feed(st->compose_st, sym) == 1) {
@@ -1443,28 +1460,10 @@ void *hlinw_open(
         return NULL;
     }
 
-    st->xkb_ctx = xkb_context_new(0u);
-    if (st->xkb_ctx) {
-        // Avoid getenv() so the archive stays FFI-3 admitted without env authority.
-        st->compose_tbl = xkb_compose_table_new_from_locale(st->xkb_ctx, "en_US.UTF-8", 0u);
-        if (!st->compose_tbl) {
-            st->compose_tbl = xkb_compose_table_new_from_locale(st->xkb_ctx, "C.UTF-8", 0u);
-        }
-        if (!st->compose_tbl) {
-            st->compose_tbl = xkb_compose_table_new_from_locale(st->xkb_ctx, "C", 0u);
-        }
-        if (st->compose_tbl) {
-            st->compose_st = xkb_compose_state_new(st->compose_tbl, 0u);
-        }
-    }
-
     bind_wayland_types();
     st->display = wl_display_connect(NULL);
     if (!st->display) {
         close(st->wake_fd);
-        if (st->compose_st) xkb_compose_state_unref(st->compose_st);
-        if (st->compose_tbl) xkb_compose_table_unref(st->compose_tbl);
-        if (st->xkb_ctx) xkb_context_unref(st->xkb_ctx);
         free(st);
         return NULL;
     }
@@ -1581,7 +1580,6 @@ void hlinw_close(void *win) {
     if (st->registry) wl_proxy_destroy(st->registry);
     if (st->display) wl_display_disconnect(st->display);
     if (st->compose_st) xkb_compose_state_unref(st->compose_st);
-    if (st->compose_tbl) xkb_compose_table_unref(st->compose_tbl);
     if (st->xkb_state) xkb_state_unref(st->xkb_state);
     if (st->xkb_keymap) xkb_keymap_unref(st->xkb_keymap);
     if (st->xkb_ctx) xkb_context_unref(st->xkb_ctx);
