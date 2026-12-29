@@ -41,6 +41,8 @@ pub type State {
     desk: Desk,
     replica: crdt.Replica,
     area: ui_widgets.textarea.TextAreaState,
+    rows: ui_widgets.vrows.Rows,
+    show_caret: bool,
     field: ui_widgets.textarea.TextAreaState,
     faces: List[u32],
     focus_key: u64,
@@ -76,6 +78,8 @@ pub fn init(site: u32) -> State {
     State(
         desk: take desk,
         replica: take replica,
+        rows: paragraphs(ed),
+        show_caret: false,
         area: ui_widgets.textarea.textarea_of(take ed),
         field: ui_widgets.textarea.textarea_of(ui_edit.edit.new_single_line("")),
         faces: [0u32, 0u32, 0u32, 0u32],
@@ -136,6 +140,8 @@ pub fn reopen(site: u32, data: Bytes) -> Option[State] {
         mut s.area.edit,
         doc.doc.read(s.replica.optimistic, 0, crdt.len(s.replica.optimistic)),
     )
+    s.rows = paragraphs(s.area.edit)
+    s.area.reveal = true
     ui_edit.edit.set_selection(mut s.area.edit, d.anchor, d.focus)
     ui_edit.edit.set_text(mut s.field.edit, d.field)
     paint(mut s, 0, crdt.len(s.replica.optimistic))
@@ -246,6 +252,8 @@ fn format(mut s: State, name: String) {
     }
     result.unwrap(crdt.mark(mut s.replica.optimistic, mut by, mut ops, a, b, name, val, Both))
     s.replica.author.counter = by.counter
+    let (lo, hi) = ui_edit.edit.selection(s.area.edit)
+    touched(mut s, lo, hi)
     paint(mut s, a, b)
     queue(mut s, Write(take ops))
 }
@@ -322,12 +330,14 @@ fn changed(mut s: State, old: String) {
     queue(mut s, Write(take ops))
     ui_edit.edit.forget_history(mut s.area.edit)
     repaint_paragraphs(mut s, a, end)
+    s.area.reveal = true
     s.status = ""
 }
 
 fn repaint_paragraphs(mut s: State, lo: u64, hi: u64) {
     let a = byte_at(s.area.edit.text, lo)
     let b = byte_at(s.area.edit.text, hi)
+    touched(mut s, a, b)
     let first = ui_edit.edit.line_of(s.area.edit, a)
     let last = ui_edit.edit.line_of(s.area.edit, b)
     let start = ui_edit.edit.line_start(s.area.edit, first)

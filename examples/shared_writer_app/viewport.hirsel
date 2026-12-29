@@ -1,0 +1,245 @@
+pub const PAGES: u64 = 739
+
+fn paragraphs(ed: ui_edit.edit.TextEdit) -> ui_widgets.vrows.Rows {
+    ui_widgets.vrows.rows_new(ui_edit.edit.line_count(ed), 28.0, 4)
+}
+
+fn touched(mut s: State, a: u64, b: u64) {
+    let first = ui_edit.edit.line_of(s.area.edit, a)
+    let last = ui_edit.edit.line_of(s.area.edit, b)
+    let was = ui_widgets.vrows.row_count(s.rows)
+    let count = ui_edit.edit.line_count(s.area.edit)
+    let whole = a == ui_edit.edit.line_start(s.area.edit, first)
+        && b == ui_edit.edit.line_start(s.area.edit, last)
+    let at = if whole {
+        first
+    } else {
+        first + 1
+    }
+    if was < count {
+        ui_widgets.vrows.insert_rows(mut s.rows, at, count - was)
+    } else if count < was {
+        ui_widgets.vrows.remove_rows(mut s.rows, at, was - count)
+    }
+    for i in first .. last + 1 {
+        let h = ui_widgets.vrows.row_height(s.rows, i)
+        ui_widgets.vrows.expect_height(mut s.rows, i, h)
+    }
+}
+
+pub fn paragraph_key(s: State, i: u64) -> u64 {
+    ui_widgets.vrows.row_key(PAGES, ui_widgets.vrows.row_id(s.rows, i))
+}
+
+fn prose_view(
+    s: State,
+    extra: ui_widgets.textarea.AreaExtras,
+    height: f32,
+) -> ui_core.vnode.Element[Msg] {
+    let style = look(s)
+    let focused = s.focus_key == BODY
+    let win = ui_widgets.vrows.window(s.rows)
+    let mut paragraphs: List[ui_core.vnode.Element[Msg]] = list.new()
+    for i in ui_widgets.vrows.built(win) {
+        let text: ui_core.vnode.Element[
+            Msg,
+        ] = ui_widgets.textarea.area_line_text(s.area, i, focused, style, extra)
+        list.push(
+            mut paragraphs,
+            ui_core.vnode.keyed_box(
+                paragraph_key(s, i),
+                [Col, AlignItems(AlignStretch)],
+                [take text],
+            ),
+        )
+    }
+    let body = ui_core.vnode.col(
+        [AlignItems(AlignStretch)],
+        ui_widgets.vrows.stacked(PAGES, win, take paragraphs),
+    )
+    let page = ui_core.vnode.scroll(
+        PAGES,
+        [H(height), ScrollSpan(before: win.before, after: win.after)],
+        0.0,
+        win.scroll_y,
+        take body,
+    )
+    let border = if focused {
+        style.border_focus
+    } else {
+        style.border
+    }
+    ui_core.vnode.described(
+        ui_core.vnode.clickable(
+            BODY,
+            [
+                Col,
+                WGrow(1.0),
+                Pad(style.pad),
+                Clip,
+                Cursor(CursorText),
+                Draggable,
+                SemRole(RoleTextInput),
+                Multiline,
+                Bg(style.well),
+                Radius(style.radius),
+                Border(width: 1.5, color: border),
+            ],
+            [],
+            Body,
+            [take page],
+        ),
+        "Shared draft",
+        clone(s.area.edit.text),
+    )
+}
+
+fn caret[Message](
+    s: State,
+    rr: ui_core.root.RenderRoot[Message],
+    pos: u64,
+    local: bool,
+) -> Option[ui_core.geom.Rect] {
+    let mut line = ui_edit.edit.line_of(s.area.edit, pos)
+    let mut shown = pos
+    if let Some(c) = s.area.edit.composition {
+        let composing = ui_edit.edit.line_of(s.area.edit, c.start)
+        if local {
+            line = composing
+            shown = ui_edit.edit.display_caret(s.area.edit)
+        } else if line == composing && pos >= c.end {
+            shown = pos - (c.end - c.start) + string.byte_len(c.text)
+        }
+    }
+    let at = shown - ui_edit.edit.line_start(s.area.edit, line)
+    let affinity = if local {
+        s.area.edit.affinity
+    } else {
+        ui_text.text.Downstream
+    }
+    ui_core.root.rich_text_caret(rr, paragraph_key(s, line), at, affinity)
+}
+
+fn point_in_text[Message](
+    s: State,
+    rr: ui_core.root.RenderRoot[Message],
+    x: f32,
+    y: f32,
+) -> Option[(u64, ui_text.text.Affinity)] {
+    let frame = ui_core.root.rect_of_key(rr, PAGES)?
+    let offset = ui_widgets.vrows.scroll_y(s.rows) + float.widen(y - frame.y)
+    let row = ui_widgets.vrows.row_at(s.rows, offset)
+    let (shown, affinity) = ui_core.root.rich_text_hit(rr, paragraph_key(s, row.index), x, y)?
+    let mut pos = ui_edit.edit.line_start(s.area.edit, row.index) + shown
+    if let Some(c) = s.area.edit.composition {
+        if row.index == ui_edit.edit.line_of(s.area.edit, c.start) {
+            pos = ui_edit.edit.text_byte(s.area.edit, pos)
+        }
+    }
+    Some((std.order.min(pos, ui_edit.edit.line_end(s.area.edit, row.index)), affinity))
+}
+
+fn navigate[Message](mut s: State, rr: ui_core.root.RenderRoot[Message]) {
+    let Some(m) = replace(mut s.area.pending, None) else {
+        return
+    }
+    if ui_edit.edit.is_composing(s.area.edit) {
+        return
+    }
+    let line = ui_edit.edit.line_of(s.area.edit, m.from)
+    let start = ui_edit.edit.line_start(s.area.edit, line)
+    let key = paragraph_key(s, line)
+    let at = m.from - start
+    if m.way == MoveUp || m.way == MoveDown {
+        let Some(r) = ui_core.root.rich_text_caret(rr, key, at, m.affinity) else {
+            return
+        }
+        let x = match s.area.edit.goal_x {
+            Some(held) => held,
+            None => r.x,
+        }
+        let y = if m.way == MoveUp {
+            r.y - r.h * 0.5
+        } else {
+            r.y + r.h * 1.5
+        }
+        if let Some((pos, side)) = point_in_text(s, rr, x, y) {
+            ui_edit.edit.set_cursor_at(mut s.area.edit, pos, side, m.extend)
+            ui_edit.edit.keep_goal_x(mut s.area.edit, x)
+        }
+    } else if m.way == MoveLineStart || m.way == MoveLineEnd {
+        if let Some(
+            (pos, side),
+        ) = ui_core.root.rich_text_line_edge(rr, key, at, m.affinity, m.way == MoveLineEnd) {
+            ui_edit.edit.set_cursor_at(mut s.area.edit, start + pos, side, m.extend)
+        }
+    } else if let Some(layout) = ui_core.root.rich_text_layout(rr, key) {
+        let right = m.way == MoveRight
+        if !m.extend && m.from != m.anchor {
+            if ui_edit.edit.line_of(s.area.edit, m.anchor) == line {
+                let lo = std.order.min(m.from, m.anchor) - start
+                let hi = std.order.max(m.from, m.anchor) - start
+                let (pos, side) = ui_text.text.selection_side(layout, lo, hi, right)
+                ui_edit.edit.set_cursor_at(mut s.area.edit, start + pos, side, false)
+            }
+        } else if let Some(
+            (pos, side),
+        ) = ui_edit.edit.stop_beside(s.area.edit, layout, start, m.from, m.affinity, right) {
+            ui_edit.edit.set_cursor_at(mut s.area.edit, pos, side, m.extend)
+        }
+    }
+}
+
+fn reveal(mut s: State) {
+    if s.area.reveal {
+        s.area.reveal = false
+        let line = ui_edit.edit.line_of(s.area.edit, s.area.edit.focus)
+        ui_widgets.vrows.scroll_to_row(mut s.rows, line, AlignRowNearest)
+        s.show_caret = true
+    }
+}
+
+fn follow_caret[Message](mut s: State, rr: ui_core.root.RenderRoot[Message]) -> bool {
+    if !s.show_caret || option.is_some(s.rows.aim) {
+        return false
+    }
+    s.show_caret = false
+    let Some(viewport) = ui_core.root.rect_of_key(rr, PAGES) else {
+        return false
+    }
+    let Some(r) = caret(s, rr, s.area.edit.focus, true) else {
+        return false
+    }
+    let by = if float.lt(r.y, viewport.y) {
+        r.y - viewport.y
+    } else if float.gt(r.y + r.h, viewport.y + viewport.h) {
+        r.y + r.h - viewport.y - viewport.h
+    } else {
+        return false
+    }
+    let y = ui_widgets.vrows.scroll_y(s.rows)
+    ui_widgets.vrows.scrolled_to(mut s.rows, y + float.widen(by))
+    true
+}
+
+pub fn after_layout[Message](mut s: State, rr: ui_core.root.RenderRoot[Message]) -> bool {
+    let mut dirty = ui_widgets.vrows.sync(mut s.rows, rr, PAGES)
+    if follow_caret(mut s, rr) {
+        dirty = true
+    }
+    let mut next = ui_core.geom.rect_zero()
+    if let Some(peer) = s.peer {
+        if let Some(at) = crdt.resolve(s.replica.optimistic, peer.focus) {
+            if let Some(r) = caret(s, rr, byte_at(s.area.edit.text, at), false) {
+                if let Some(frame) = ui_core.root.rect_of_key(rr, PAGES) {
+                    next = ui_core.geom.rect_intersect(r, frame)
+                }
+            }
+        }
+    }
+    if !ui_core.geom.rect_eq(next, s.peer_caret) {
+        s.peer_caret = next
+        dirty = true
+    }
+    dirty
+}

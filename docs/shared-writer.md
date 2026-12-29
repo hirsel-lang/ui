@@ -96,8 +96,10 @@ the held text at the new selection.
 This is a small-document example. A request is limited to 32 KiB and a saved Fugue image
 to 8 MiB. The browser's storage and compute limits can be smaller. The Store rewrites the
 snapshot on each accepted change. Compact removes text tombstones and keeps revision history.
-Text edits refresh the projected styles of the paragraphs they touch. Opening and compacting
-refresh all styles. The example uses two fixed writer numbers and one document per Store.
+Text edits refresh styles in the affected paragraph range. Opening and compacting refresh
+all styles. The editor builds the visible paragraphs with a small margin. Each has a stable
+row ID and a measured height, so inserting a paragraph above the visible text keeps the
+reader's place. A single long paragraph still lays out as a unit. The example uses two fixed writer numbers and one document per Store.
 
 ## Focused check
 
@@ -111,4 +113,12 @@ suggestions, a lost reply and author-scoped undo and redo.
 "$HIRSEL" test examples/shared_writer_place --local \
   --exact local/shared_writer_place@0/journey/two_writers_reopen_across_compaction \
   --grant Fs --grant Net --grant Random --grant Clock --grant Tasks --grant Telemetry
+```
+
+To check wrapping, hit testing, selection and the scroll anchor on a longer document, run
+the focused viewport test.
+
+```bash
+"$HIRSEL" test examples/shared_writer_app --local \
+  --exact local/shared_writer_app@0/writer_tests/anchored_viewport_follows_edits_above_visible_paragraphs
 ```

@@ -214,6 +214,7 @@ pub fn on_signal(
         },
         SigKey(codepoint: cp, key_code: k, mods: m) => {
             s.focus_key = ui_core.root.focused_key(rr)
+            navigate(mut s, rr)
             if on_key(mut s, cp, k, m) {
                 None
             } else {
@@ -285,23 +286,25 @@ pub fn sync[Message](mut s: State, mut rr: ui_core.root.RenderRoot[Message], now
         s.focus_key = focus
         dirty = true
     }
-    let prose = look(s)
     let input = input_look(s)
     let presses = replace(mut s.presses, list.new())
     for p in take presses {
         if p.key == BODY {
-            ui_widgets.textarea.area_press(mut rr, mut s.area, BODY, prose, p.x, p.y, p.extend)
+            if let Some((pos, side)) = point_in_text(s, rr, p.x, p.y) {
+                ui_edit.edit.set_cursor_at(mut s.area.edit, pos, side, p.extend)
+                s.area.pending = None
+                s.area.reveal = true
+            }
         } else {
             ui_widgets.textarea.area_press(mut rr, mut s.field, FIELD, input, p.x, p.y, p.extend)
         }
         dirty = true
     }
     ui_core.root.set_text_entry(mut rr, text_entry_wanted(s))
+    navigate(mut s, rr)
+    reveal(mut s)
     if focus == BODY {
-        if ui_widgets.textarea.area_sync(mut s.area, mut rr, BODY, prose) {
-            dirty = true
-        }
-        if let Some(r) = ui_widgets.textarea.area_caret_rect(mut rr, s.area, BODY, prose) {
+        if let Some(r) = caret(s, rr, s.area.edit.focus, true) {
             ui_core.root.set_ime_rect(mut rr, r)
         }
         ui_core.root.set_custom_ime(mut rr, BODY, s.area.edit)
@@ -324,32 +327,6 @@ pub fn sync[Message](mut s: State, mut rr: ui_core.root.RenderRoot[Message], now
         ui_core.root.clipboard_request(mut rr)
     }
     dirty
-}
-
-fn peer_rect[Message](
-    s: State,
-    mut rr: ui_core.root.RenderRoot[Message],
-) -> Option[ui_core.geom.Rect] {
-    let peer = s.peer?
-    let at = crdt.resolve(s.replica.optimistic, peer.focus)?
-    let outer = ui_core.root.rect_of_key(rr, BODY)?
-    let mut area = clone(s.area)
-    let pos = byte_at(area.edit.text, at)
-    ui_edit.edit.set_selection(mut area.edit, pos, pos)
-    let r = ui_widgets.textarea.area_caret_rect(mut rr, area, BODY, look(s))?
-    Some(ui_core.geom.rect_intersect(r, outer))
-}
-
-pub fn measure_peer[Message](mut s: State, mut rr: ui_core.root.RenderRoot[Message]) -> bool {
-    let r = match peer_rect(s, mut rr) {
-        Some(found) => found,
-        None => ui_core.geom.rect_zero(),
-    }
-    if ui_core.geom.rect_eq(r, s.peer_caret) {
-        return false
-    }
-    s.peer_caret = r
-    true
 }
 
 fn button(
@@ -538,15 +515,15 @@ pub fn render(s: State, w: f32, h: f32) -> ui_core.vnode.Element[Msg] {
             }
         }
     }
-    let area = ui_widgets.textarea.area_view(
-        BODY,
-        "Shared draft",
-        s.area,
-        s.focus_key == BODY,
-        look(s),
-        [MinH(260.0), WGrow(1.0)],
+    let available = if float.lt(w, 770.0) {
+        h * 0.4
+    } else {
+        h - 206.0
+    }
+    let area = prose_view(
+        s,
         extra,
-        Body,
+        std.float.max_f32(144.0, std.float.min_f32(available, look(s).max_h)),
     )
     let toolbar = ui_core.vnode.row(
         [Gap(6.0), Wrap],

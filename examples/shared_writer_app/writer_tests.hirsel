@@ -52,6 +52,72 @@ fn two_writers_converge_after_unicode_delayed_and_duplicate_delivery() -> Result
     assert(crdt.verify(left) && crdt.verify(right))
     assert(plain(left) == plain(right))
     assert(crdt.len(left) == 8u64)
-    assert(string.contains(plain(left), "Café ") && string.contains(plain(left), "世界") && string.contains(plain(left), "🙂"))
+    assert(
+        string.contains(plain(left), "Café ")
+            && string.contains(plain(left), "世界")
+            && string.contains(plain(left), "🙂"),
+    )
+    Ok(())
+}
+
+fn draw(mut s: writer.State, mut rr: ui_core.root.RenderRoot[writer.Msg], width: f32) {
+    for _ in 0 .. 8u64 {
+        let _ = writer.sync(mut s, mut rr, 0.0)
+        ui_core.root.set_view(mut rr, writer.render(s, width, 760.0))
+        ui_core.root.redraw(mut rr)
+        if !writer.after_layout(mut s, rr) {
+            return
+        }
+    }
+    fail("Paragraph viewport did not settle")
+}
+
+@test
+fn anchored_viewport_follows_edits_above_visible_paragraphs() -> Result[(), ()] {
+    let mut s = writer.init(1)
+    let mut rr: ui_core.root.RenderRoot[writer.Msg] = ui_core.root.root_new(920.0, 760.0, 1.0)
+    draw(mut s, mut rr, 920.0)
+    let mut paragraphs = string.new()
+    for i in 0 .. 180u64 {
+        string.push(
+            mut paragraphs, "\nLog \(i) — é אב 🦊. The passengers wait under the lamps for the evening crossing.",
+        )
+    }
+    assert(writer.on_paste(mut s, paragraphs))
+    draw(mut s, mut rr, 920.0)
+    let count = ui_edit.edit.line_count(s.area.edit)
+    assert(count == 183 && ui_widgets.vrows.row_count(s.rows) == count)
+    let last = writer.paragraph_key(s, count - 1)
+    let mounted = ui_widgets.vrows.built(ui_widgets.vrows.window(s.rows))
+    assert(list.len(mounted) < 40 && mounted[list.len(mounted) - 1] == count - 1)
+    assert(option.is_none(ui_core.root.rect_of_key(rr, writer.paragraph_key(s, 0))))
+    let before = option.unwrap(ui_core.root.rect_of_key(rr, last))
+    let clip = option.unwrap(ui_core.root.rect_of_key(rr, writer.PAGES))
+    assert(float.gt(before.h, 28.0))
+    assert(float.le(before.y + before.h, clip.y + clip.h + 1.0))
+    let mut peer = writer.init(2)
+    writer.select(mut peer, 0, 0)
+    assert(writer.on_paste(mut peer, "海🙂\n"))
+    let mut state = doc.doc.begin()
+    let revision = result.unwrap(doc.doc.commit(mut state, peer.desk.pending[0]))
+    let page = doc.doc.Page(head: 1, changes: [take revision], peer: Some(writer.cursor(peer)))
+    let focus = s.area.edit.focus
+    assert(writer.receive(mut s, doc.doc.encode(page)))
+    assert(s.area.edit.focus == focus + 8)
+    draw(mut s, mut rr, 920.0)
+    assert(writer.paragraph_key(s, count) == last)
+    let after = option.unwrap(ui_core.root.rect_of_key(rr, last))
+    assert(float.lt(float.abs(after.y - before.y), 1.0))
+    assert(ui_core.geom.rect_is_empty(s.peer_caret))
+    writer.input(mut s, "海")
+    writer.update(mut s, Find)
+    draw(mut s, mut rr, 920.0)
+    assert(s.area.edit.anchor == 0 && s.area.edit.focus == 3)
+    assert(!ui_core.geom.rect_is_empty(s.peer_caret))
+    assert(option.is_none(ui_core.root.rect_of_key(rr, last)))
+    let key = writer.paragraph_key(s, 0)
+    let r = option.unwrap(ui_core.root.rich_text_caret(rr, key, 3, Downstream))
+    let (at, _) = option.unwrap(ui_core.root.rich_text_hit(rr, key, r.x, r.y + r.h * 0.5))
+    assert(at == 3)
     Ok(())
 }
