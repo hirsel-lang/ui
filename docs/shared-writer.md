@@ -71,6 +71,14 @@ with WebAssembly, WebGL2 or WebGPU, local storage and typed-array base64 support
   Formatting changes are explicit operations outside the text undo stack.
 * **Revisions** lists recent changes. **Close** resolves a note or declines a suggestion.
 
+## Propose a change from code
+
+Capture the original passage with `doc.doc.quote(text, lo, hi, revision)` before sending it
+for review. The offsets are Unicode scalar positions. Pass that same quote and the suggested
+replacement to `writer.writer.propose` when the result arrives. Like **Suggest**, this only
+queues a review. Acceptance is a separate action. An agent can use this entry point from
+either writer session. The example runs without a model or any external service.
+
 ## Persistence and bounds
 
 The Place keeps a document snapshot, the accepted changes in order, and a receipt per
@@ -81,20 +89,22 @@ document history. They remain visible as last known positions after a disconnect
 A native draft lives in `out/writer-1.draft` or `out/writer-2.draft`. The browser stores
 each draft under its own writer number in local storage. A draft holds the confirmed Fugue
 snapshot, pending requests, counters, text history, selection and review text. Reopening
-uses the library's checked replay. A conflicted replay keeps the local draft. Uncommitted
+restores the author counter and next request number before the library replays the draft. A conflicted replay keeps the local draft. Uncommitted
 input-method text stays local. If an edit interrupts it, **Recover composition** inserts
 the held text at the new selection.
 
 This is a small-document example. A request is limited to 32 KiB and a saved Fugue image
 to 8 MiB. The browser's storage and compute limits can be smaller. The Store rewrites the
 snapshot on each accepted change. Compact removes text tombstones and keeps revision history.
-The example uses two fixed writer numbers and one document per Store.
+Text edits refresh the projected styles of the paragraphs they touch. Opening and compacting
+refresh all styles. The example uses two fixed writer numbers and one document per Store.
 
 ## Focused check
 
 The test starts a disposable disk Place, opens two independent Runner clients, delivers
 duplicate operations and query images, saves a draft offline and restarts the Place. It checks
-Unicode input, styling, selections, concurrent changes through compaction, stale and accepted
+Unicode input, clearing a style across an emoji, a missing replay dependency, a mismatched
+receipt, selections, concurrent changes through compaction, stale and accepted
 suggestions, a lost reply and author-scoped undo and redo.
 
 ```bash

@@ -11,8 +11,6 @@ pub type History: codec {
 
 pub type Desk: codec {
     site: u32,
-    counter: u32,
-    serial: u64,
     revision: u64,
     pending: List[doc.doc.Request],
     notes: List[doc.doc.Note],
@@ -22,6 +20,8 @@ pub type Desk: codec {
 }
 
 type Draft: codec {
+    counter: u32,
+    next_batch: u64,
     desk: Desk,
     base: Bytes,
     detached: Option[String],
@@ -50,6 +50,7 @@ pub type State {
     clip_out: Option[String],
     paste_wanted: bool,
     peer: Option[doc.doc.Cursor],
+    peer_caret: ui_core.geom.Rect,
     note: u64,
     online: bool,
     paused: bool,
@@ -62,8 +63,6 @@ pub type State {
 pub fn init(site: u32) -> State {
     let desk = Desk(
         site,
-        counter: 0,
-        serial: 0,
         revision: 0,
         pending: list.new(),
         notes: list.new(),
@@ -87,6 +86,7 @@ pub fn init(site: u32) -> State {
         clip_out: None,
         paste_wanted: false,
         peer: None,
+        peer_caret: ui_core.geom.rect_zero(),
         note: 0,
         online: false,
         paused: false,
@@ -101,6 +101,8 @@ pub fn draft(s: State) -> Bytes {
     doc
         .doc
         .encode(Draft(
+        counter: s.replica.author.counter,
+        next_batch: s.replica.next_batch,
         desk: clone(s.desk),
         base: doc.doc.save(s.replica.confirmed),
         detached: clone(s.detached),
@@ -117,7 +119,12 @@ pub fn reopen(site: u32, data: Bytes) -> Option[State] {
     }
     let mut s = init(site)
     let confirmed = result.ok(crdt.load(d.base, doc.doc.LIMIT))?
+    s.replica.author.counter = d.counter
+    s.replica.next_batch = d.next_batch
     for request in d.desk.pending {
+        if request.site != site || request.serial >= d.next_batch {
+            return None
+        }
         if let Write(ops) = request.intent {
             list.push(mut s.replica.pending, crdt.Batch(id: request.serial, ops: clone(ops)))
         }
@@ -170,8 +177,8 @@ pub fn next(s: State) -> Option[Bytes] {
 }
 
 fn queue(mut s: State, take intent: doc.doc.Intent) {
-    s.desk.serial += 1
-    let r = doc.doc.Request(site: s.desk.site, serial: s.desk.serial, intent: take intent)
+    let r = doc.doc.Request(site: s.desk.site, serial: s.replica.next_batch, intent: take intent)
+    s.replica.next_batch += 1
     if let Write(ops) = r.intent {
         list.push(mut s.replica.pending, crdt.Batch(id: r.serial, ops: clone(ops)))
     }
@@ -219,10 +226,6 @@ fn paint(mut s: State, lo: u64, hi: u64) {
     }
 }
 
-fn author(s: State) -> crdt.Author {
-    crdt.Author(site: s.desk.site, counter: s.desk.counter)
-}
-
 fn selected(s: State) -> (u64, u64) {
     let (a, b) = ui_edit.edit.selection(s.area.edit)
     (scalar_at(s.area.edit.text, a), scalar_at(s.area.edit.text, b))
@@ -234,7 +237,7 @@ fn format(mut s: State, name: String) {
         s.status = "Select text to format"
         return
     }
-    let mut by = author(s)
+    let mut by = s.replica.author
     let mut ops: List[crdt.Op] = list.new()
     let val: Option[Bytes] = if ui_edit.rich.mark_active(s.area.edit, option.unwrap(style(name))) {
         None
@@ -242,17 +245,16 @@ fn format(mut s: State, name: String) {
         Some(list.new())
     }
     result.unwrap(crdt.mark(mut s.replica.optimistic, mut by, mut ops, a, b, name, val, Both))
-    s.desk.counter = by.counter
+    s.replica.author.counter = by.counter
     paint(mut s, a, b)
     queue(mut s, Write(take ops))
 }
 
 fn capture(t: crdt.Text, a: u64, b: u64) -> History {
-    let mut spans: List[crdt.Span] = list.new()
     let mut styles: List[crdt.Span] = list.new()
     if a < b {
-        crdt.spans(t, mut spans)
-        for span in spans {
+        let projection = result.unwrap(crdt.project(t, a, b, doc.doc.LIMIT))
+        for span in projection.ranges {
             let from = std.order.max(a, span.from)
             let to = std.order.min(b, span.to)
             if from < to {
@@ -303,27 +305,43 @@ fn changed(mut s: State, old: String) {
     let text = string.slice(s.area.edit.text, start, string.byte_len(s.area.edit.text) - tail)
     let mut step = capture(s.replica.optimistic, a, b)
     let mut ops: List[crdt.Op] = list.new()
-    let mut by = author(s)
+    let mut by = s.replica.author
     if b > a {
         result.unwrap(crdt.delete(mut s.replica.optimistic, mut ops, a, b - a))
     }
     if !string.is_empty(text) {
         result.unwrap(crdt.insert(mut s.replica.optimistic, mut by, mut ops, a, text))
     }
-    let end = a + int.widen(by.counter - s.desk.counter)
+    let end = a + int.widen(by.counter - s.replica.author.counter)
     if !crdt.ids(s.replica.optimistic, mut step.inserted, a, end) {
         fail("Missing new text")
     }
-    s.desk.counter = by.counter
+    s.replica.author.counter = by.counter
     remember(mut s.desk.past, take step)
     s.desk.future = list.new()
     queue(mut s, Write(take ops))
     ui_edit.edit.forget_history(mut s.area.edit)
-    paint(mut s, a, end)
+    repaint_paragraphs(mut s, a, end)
     s.status = ""
 }
 
+fn repaint_paragraphs(mut s: State, lo: u64, hi: u64) {
+    let a = byte_at(s.area.edit.text, lo)
+    let b = byte_at(s.area.edit.text, hi)
+    let first = ui_edit.edit.line_of(s.area.edit, a)
+    let last = ui_edit.edit.line_of(s.area.edit, b)
+    let start = ui_edit.edit.line_start(s.area.edit, first)
+    let end = ui_edit.edit.line_end(s.area.edit, last)
+    let from = scalar_at(s.area.edit.text, start)
+    let to = scalar_at(s.area.edit.text, end)
+    if from < to {
+        paint(mut s, from, to)
+    }
+}
+
 fn show_edits(mut s: State, edits: List[crdt.Edit]) {
+    let mut lo = crdt.len(s.replica.optimistic)
+    let mut hi = 0u64
     for edit in edits {
         match edit {
             Inserted(at, text, ..) => {
@@ -331,6 +349,8 @@ fn show_edits(mut s: State, edits: List[crdt.Edit]) {
                 if !ui_edit.edit.external_splice(mut s.area.edit, a, a, text) {
                     fail("Invalid external insert")
                 }
+                lo = std.order.min(lo, at)
+                hi = std.order.max(hi, at) + ui_widgets.textarea.textarea_char_len(text)
             },
             Deleted(at, count, ..) => {
                 let a = byte_at(s.area.edit.text, at)
@@ -338,10 +358,16 @@ fn show_edits(mut s: State, edits: List[crdt.Edit]) {
                 if !ui_edit.edit.external_splice(mut s.area.edit, a, b, "") {
                     fail("Invalid external deletion")
                 }
+                lo = std.order.min(lo, at)
+                hi = std.order.max(hi, at + count) - count
             },
-            Marked(..) => {},
+            Marked(from, to, ..) => {
+                lo = std.order.min(lo, from)
+                hi = std.order.max(hi, to)
+            },
         }
     }
+    repaint_paragraphs(mut s, lo, hi)
 }
 
 fn receive_ops(mut s: State, ops: List[crdt.Op]) -> bool {
@@ -371,7 +397,6 @@ fn receive_ops(mut s: State, ops: List[crdt.Op]) -> bool {
     let focus = byte_at(s.area.edit.text, b)
     ui_edit.edit.set_selection(mut s.area.edit, anchor, focus)
     s.area.pending = None
-    paint(mut s, 0, crdt.len(s.replica.optimistic))
     true
 }
 
@@ -395,7 +420,7 @@ fn history(mut s: State, redo: bool) {
     }
     let mut t = clone(s.replica.optimistic)
     let mut ops: List[crdt.Op] = list.new()
-    let mut by = author(s)
+    let mut by = s.replica.author
     let mut inverse = capture(t, at, at)
     let mut offset = 0u64
     for span in step.inserted {
@@ -423,7 +448,7 @@ fn history(mut s: State, redo: bool) {
     if !string.is_empty(step.removed) {
         let start = option.unwrap(crdt.resolve(t, step.origin))
         result.unwrap(crdt.insert(mut t, mut by, mut ops, start, step.removed))
-        let end = start + int.widen(by.counter - s.desk.counter)
+        let end = start + int.widen(by.counter - s.replica.author.counter)
         if !crdt.ids(t, mut inverse.inserted, start, end) {
             fail("Missing restored text")
         }
@@ -448,7 +473,7 @@ fn history(mut s: State, redo: bool) {
     if !receive_ops(mut s, ops) {
         fail("Invalid local history")
     }
-    s.desk.counter = by.counter
+    s.replica.author.counter = by.counter
     if redo {
         remember(mut s.desk.past, take inverse)
     } else {
@@ -457,18 +482,32 @@ fn history(mut s: State, redo: bool) {
     queue(mut s, Write(take ops))
 }
 
+pub fn propose(mut s: State, take target: doc.doc.Quote, take replacement: String) -> bool {
+    if string.is_empty(replacement)
+        || string.is_empty(target.expected)
+        || target.revision > s.desk.revision {
+        return false
+    }
+    queue(
+        mut s,
+        Post(doc.doc.Review(target: take target, body: take replacement, suggestion: true)),
+    )
+    true
+}
+
 fn post(mut s: State, suggestion: bool) {
     let (a, b) = selected(s)
     if a == b || string.is_empty(s.field.edit.text) {
         s.status = "Select a passage and enter a note or replacement"
         return
     }
-    let item = doc.doc.Review(
-        target: doc.doc.quote(s.replica.optimistic, a, b, s.desk.revision),
-        body: clone(s.field.edit.text),
-        suggestion,
-    )
-    queue(mut s, Post(take item))
+    let target = doc.doc.quote(s.replica.optimistic, a, b, s.desk.revision)
+    let body = clone(s.field.edit.text)
+    if suggestion {
+        let _ = propose(mut s, take target, take body)
+    } else {
+        queue(mut s, Post(doc.doc.Review(target: take target, body: take body, suggestion: false)))
+    }
     ui_edit.edit.set_text(mut s.field.edit, "")
     s.status = "Queued for review"
 }
@@ -611,10 +650,13 @@ fn apply_change(mut s: State, change: doc.doc.Revision) -> bool {
                 Insert(x) => if x.id.site == s.desk.site {
                     let end = x.id.counter
                         + int.narrow(ui_widgets.textarea.textarea_char_len(x.text))
-                    s.desk.counter = std.order.max(s.desk.counter, end)
+                    s.replica.author.counter = std.order.max(s.replica.author.counter, end)
                 },
                 Mark(m) => if m.id.site == s.desk.site {
-                    s.desk.counter = std.order.max(s.desk.counter, m.id.counter + 1)
+                    s
+                        .replica
+                        .author
+                        .counter = std.order.max(s.replica.author.counter, m.id.counter + 1)
                 },
                 Delete(_) => {},
             }
@@ -631,7 +673,7 @@ fn apply_change(mut s: State, change: doc.doc.Revision) -> bool {
         let _ = list.remove(mut s.desk.pending, 0)
     }
     if own {
-        s.desk.serial = std.order.max(s.desk.serial, change.serial)
+        s.replica.next_batch = std.order.max(s.replica.next_batch, change.serial + 1)
     }
     doc.doc.review_update(mut s.desk.notes, change)
     s.desk.revision = change.number
@@ -672,6 +714,7 @@ pub fn receive(mut s: State, raw: Bytes) -> bool {
 pub fn disconnect(mut s: State) {
     s.online = false
     s.peer = None
+    s.peer_caret = ui_core.geom.rect_zero()
 }
 
 pub fn select(mut s: State, a: u64, b: u64) {

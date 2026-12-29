@@ -239,6 +239,10 @@ pub fn on_signal(
         } else {
             Some(SigPaste(take text))
         },
+        SigKeyAction(id) if id == ui_core.app.ACTION_TOGGLE_FPS => {
+            s.want = Some(FIELD)
+            None
+        },
         ui_core.root.SigKeyAction(..)
             | ui_core.root.SigRightClick(..)
             | ui_core.root.SigTextChanged(..)
@@ -320,6 +324,32 @@ pub fn sync[Message](mut s: State, mut rr: ui_core.root.RenderRoot[Message], now
         ui_core.root.clipboard_request(mut rr)
     }
     dirty
+}
+
+fn peer_rect[Message](
+    s: State,
+    mut rr: ui_core.root.RenderRoot[Message],
+) -> Option[ui_core.geom.Rect] {
+    let peer = s.peer?
+    let at = crdt.resolve(s.replica.optimistic, peer.focus)?
+    let outer = ui_core.root.rect_of_key(rr, BODY)?
+    let mut area = clone(s.area)
+    let pos = byte_at(area.edit.text, at)
+    ui_edit.edit.set_selection(mut area.edit, pos, pos)
+    let r = ui_widgets.textarea.area_caret_rect(mut rr, area, BODY, look(s))?
+    Some(ui_core.geom.rect_intersect(r, outer))
+}
+
+pub fn measure_peer[Message](mut s: State, mut rr: ui_core.root.RenderRoot[Message]) -> bool {
+    let r = match peer_rect(s, mut rr) {
+        Some(found) => found,
+        None => ui_core.geom.rect_zero(),
+    }
+    if ui_core.geom.rect_eq(r, s.peer_caret) {
+        return false
+    }
+    s.peer_caret = r
+    true
 }
 
 fn button(
@@ -505,11 +535,6 @@ pub fn render(s: State, w: f32, h: f32) -> ui_core.vnode.Element[Msg] {
                 if lo != hi {
                     decorate(mut extra, s, lo, hi, 0x205451)
                 }
-                if b < crdt.len(s.replica.optimistic) {
-                    decorate(mut extra, s, b, b + 1, 0x16786E)
-                } else if b > 0 {
-                    decorate(mut extra, s, b - 1, b, 0x16786E)
-                }
             }
         }
     }
@@ -563,24 +588,36 @@ pub fn render(s: State, w: f32, h: f32) -> ui_core.vnode.Element[Msg] {
     } else {
         Row
     }
-    ui_core.vnode.col(
-        [W(w), H(h), Pad(20.0), Gap(14.0), Bg(th.bg), Clip],
-        [
-            ui_core.vnode.row(
-                [Gap(18.0), Wrap],
-                [
-                    caption(th, "The last ferry", true),
-                    caption(
-                        th, "Writer \(s.desk.site)    ·    \(state)    ·    Revision \(s.desk.revision)    ·    \(list.len(s.desk.pending)) pending",
-                        false,
-                    ),
-                ],
+    let mut content: List[
+        ui_core.vnode.Element[Msg],
+    ] = [
+        ui_core.vnode.row(
+            [Gap(18.0), Wrap],
+            [
+                caption(th, "The last ferry", true),
+                caption(
+                    th, "Writer \(s.desk.site)    ·    \(state)    ·    Revision \(s.desk.revision)    ·    \(list.len(s.desk.pending)) pending",
+                    false,
+                ),
+            ],
+        ),
+        take toolbar,
+        ui_core.vnode.box_v(
+            [layout, Gap(18.0), AlignItems(AlignStart), HGrow(1.0)],
+            [take body, side(th, s)],
+        ),
+    ]
+    let r = s.peer_caret
+    if option.is_some(s.peer) && !ui_core.geom.rect_is_empty(r) {
+        list.push(
+            mut content,
+            ui_core.vnode.overlay(
+                738,
+                ui_core.vnode.spec_inline(AnchorTopLeft, AnchorTopLeft, r.x, r.y),
+                [W(2.5), H(r.h), Bg(ui_core.geom.hex(0x56E0BF))],
+                ui_core.vnode.box_v([], []),
             ),
-            take toolbar,
-            ui_core.vnode.box_v(
-                [layout, Gap(18.0), AlignItems(AlignStart), HGrow(1.0)],
-                [take body, side(th, s)],
-            ),
-        ],
-    )
+        )
+    }
+    ui_core.vnode.col([W(w), H(h), Pad(20.0), Gap(14.0), Bg(th.bg), Clip], take content)
 }
