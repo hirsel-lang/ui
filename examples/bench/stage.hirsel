@@ -11,6 +11,7 @@ pub type Kind: key =
     | Talk(talk.Act)
     | Mail(far: bool)
     | Phrases(phrases.Kind)
+    | Experiment(bamboo.Case)
 
 pub type Spec: key {
     name: String,
@@ -48,6 +49,7 @@ pub type Taken {
     held_last: page.Held,
     picture: String,
     faults: List[String],
+    observed: Option[probe.Report],
 }
 
 fn spec(
@@ -66,6 +68,33 @@ fn spec(
         width: size.0,
         height: size.1,
         scale: size.2,
+    )
+}
+
+fn experiments(mut out: List[Spec]) {
+    let modes: List[(String, bamboo.Mode)] = [("idle", Idle), ("fixed", Fixed), ("reflow", Reflow)]
+    for (name, mode) in modes {
+        let n = if mode == Idle {
+            (0u64, 120u64, 1u64)
+        } else {
+            (4u64, 120u64, 1u64)
+        }
+        list.push(
+            mut out,
+            spec("bamboui.dashboard.\(name)", Experiment(Dashboard(mode)), n, (1080, 760, 1)),
+        )
+        list.push(
+            mut out,
+            spec("bamboui.deep_tree.\(name)", Experiment(DeepTree(mode)), n, (1080, 760, 1)),
+        )
+    }
+    list.push(
+        mut out,
+        spec("inbox.blur.local", Experiment(Blur(local: true)), (4, 120, 1), (1100, 720, 1)),
+    )
+    list.push(
+        mut out,
+        spec("inbox.blur.distant", Experiment(Blur(local: false)), (4, 120, 1), (1100, 720, 1)),
     )
 }
 
@@ -210,6 +239,7 @@ pub fn all(seed: u64) -> List[Spec] {
             ),
         )
     }
+    experiments(mut out)
     out
 }
 
@@ -238,6 +268,7 @@ pub fn submitted() -> List[Spec] {
             list.push(mut out, take s)
         }
     }
+    experiments(mut out)
     out
 }
 
@@ -363,6 +394,7 @@ fn verified[P](s: Spec, h: Hooks[P], files: page.Files, take t: Timed, take star
         held_last: last,
         picture: take picture,
         faults: take faults,
+        observed: None,
     )
 }
 
@@ -371,8 +403,35 @@ fn begun[Msg](mut rr: ui_core.root.RenderRoot[Msg]) -> u64 {
     rr.frames
 }
 
-pub fn take_samples(clk: Clock, s: Spec, files: page.Files) -> Taken {
+pub fn take_samples(
+    clk: Clock,
+    proc: Dir,
+    main: Option[u64],
+    s: Spec,
+    files: page.Files,
+) -> Taken waits {
     match s.kind {
+        Experiment(c) => {
+            let build = host.boot_ns(clk)
+            let mut p = bamboo.open(c, files, 0)
+            let mut ns: List[u64] = list.with_capacity(s.samples)
+            let mut start = 0u64
+            let mut stop = 0u64
+            for i in 0 .. s.warmup + s.samples {
+                start = host.mono_ns(clk)
+                bamboo.step(mut p, false)
+                stop = host.mono_ns(clk)
+                if i >= s.warmup {
+                    list.push(mut ns, stop - start)
+                }
+            }
+            let mut report = probe.observe(clk, proc, main, build, None, bamboo.idle(c))
+            if !bamboo.idle(c) {
+                report.host_clock = Some(probe.clock(s.name, p.frame, start, stop))
+            }
+            let t = Timed(ns: take ns, shown: page.shown_by(p.rr))
+            verified_experiment(s, c, files, take t, take report)
+        },
         Controls(
             mix,
             run,
@@ -689,4 +748,58 @@ fn on_controls(
     )
     let t = timed(clk, s, h, take p)
     verified(s, h, files, take t, take again)
+}
+
+pub fn verified_experiment(
+    s: Spec,
+    c: bamboo.Case,
+    files: page.Files,
+    take t: Timed,
+    take observations: probe.Report,
+) -> Taken {
+    let mut report = take observations
+    let mut p = bamboo.open(c, files, 0)
+    let mut faults: List[String] = []
+    let mut frame: List[u64] = []
+    let mut work = page.no_work()
+    let mut first = page.held_by(p.rr)
+    for i in 0 .. s.warmup + s.samples {
+        if i == s.warmup {
+            first = page.held_by(p.rr)
+        }
+        let before = begun(mut p.rr)
+        bamboo.step(mut p, i >= s.warmup)
+        if i >= s.warmup {
+            let w = page.work_since(p.rr, before)
+            if (bamboo.idle(c) && w.frames != 0) || (!bamboo.idle(c) && w.frames != 1) {
+                note(mut faults, "step \(i) produced \(w.frames) frames")
+            }
+            page.add(mut work, w)
+            list.push(mut frame, i)
+        }
+    }
+    let Timed(ns: take ns, shown: take shown) = take t
+    if page.shown_by(p.rr) != shown {
+        note(mut faults, "timed draw list differs from replay")
+    }
+    report.scene_frame = p.frame
+    report.rebuilt_nodes = p.built
+    if let Some(what) = bamboo.blur(p, mut report, work.frames) {
+        note(mut faults, take what)
+    }
+    let last = page.held_by(p.rr)
+    let picture = page.picture(p.rr)
+    if let Some(what) = bamboo.parity(mut p, files, picture) {
+        note(mut faults, take what)
+    }
+    Taken(
+        frame: take frame,
+        ns: take ns,
+        work: work,
+        held_first: first,
+        held_last: last,
+        picture: take picture,
+        faults: take faults,
+        observed: Some(take report),
+    )
 }

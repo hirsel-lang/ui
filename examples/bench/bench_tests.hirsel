@@ -65,6 +65,7 @@ fn ran(
         picture: "pixels",
         faults: list.new(),
         unavailable: record.unseen(),
+        observed: None,
     )
 }
 
@@ -464,4 +465,143 @@ fn more_work_is_worse_and_another_picture_is_refused() {
     }
     let v = compare.compare(base, other, list.new(), 0)
     holds(v.worse == 0 && v.refused == 1, v.lines[0])
+}
+
+@test
+fn bamboo_seed_and_frame_sequence() {
+    let cards = bamboo.data(Dashboard(Fixed))
+    let leaves = bamboo.data(DeepTree(Fixed))
+    assert(cards[1] == bamboo.Datum(value: 255, progress: 64, accent: 0xFB923C))
+    assert(cards[24] == bamboo.Datum(value: 426, progress: 62, accent: 0xFB7185))
+    assert(leaves[1] == bamboo.Datum(value: 487, progress: 17, accent: 0xF472B6))
+    assert(leaves[31] == bamboo.Datum(value: 755, progress: 18, accent: 0x60A5FA))
+    let mut live = clone(leaves)
+    for frame in 1u64 .. 125 {
+        for i in 0u64 .. 32 {
+            if i % 8 == frame % 8 {
+                live[i].value = (live[i].value + 1 + i % 7) % 1000
+            }
+            assert(bamboo.leaf_value(leaves[i], i, frame) == live[i].value)
+        }
+    }
+}
+
+fn bounds(p: bamboo.Page, kind: String, i: u64, x: f32, y: f32, w: f32, h: f32) {
+    let Some(r) = ui_core.root.rect_of_key(p.rr, ui_core.vnode.key_indexed(kind, i)) else {
+        fail("missing \(kind)")
+    }
+    if float.gt(float.abs(r.x - x), 0.01)
+        || float.gt(float.abs(r.y - y), 0.01)
+        || float.gt(float.abs(r.w - w), 0.01)
+        || float.gt(float.abs(r.h - h), 0.01) {
+        fail("\(kind) \(i) at \(r.x),\(r.y) \(r.w)x\(r.h)")
+    }
+}
+
+@test
+fn bamboo_grid_and_bar_bounds() {
+    let mut p = bamboo.open(Dashboard(Fixed), page.no_files(), 0)
+    bounds(p, "card", 0, 24.0, 84.0, 197.0, 100.0)
+    bounds(p, "card", 24, 859.0, 532.0, 197.0, 100.0)
+    bounds(p, "bar", 0, 171.0, 700.0, 24.0, 8.0)
+    bamboo.step(mut p, false)
+    bounds(p, "bar", 0, 171.0, 693.0, 24.0, 15.0)
+    assert(ui_core.root.text_value(p.rr, ui_core.vnode.key_str("frame")) == Some("FRAME 0001"))
+}
+
+@test
+fn bamboo_split_weights_freeze_only_in_fixed_mode() {
+    for mode in [bamboo.Fixed, bamboo.Reflow] {
+        let mut p = bamboo.open(DeepTree(mode), page.no_files(), 0)
+        bounds(p, "leaf", 0, 30.0, 78.0, 77.0, 178.0)
+        bounds(p, "leaf", 31, 903.0, 612.0, 147.0, 118.0)
+        bamboo.step(mut p, false)
+        if mode == Fixed {
+            bounds(p, "leaf", 0, 30.0, 78.0, 77.0, 178.0)
+        } else {
+            bounds(p, "leaf", 0, 30.0, 78.0, 147.0, 117.0)
+        }
+        assert(
+            ui_core.root.text_value(p.rr, ui_core.vnode.key_indexed("leaf_text", 1))
+                == Some("L001 489"),
+        )
+    }
+}
+
+@test
+fn build_entry_is_never_a_frame_time() {
+    let mut p = typing_peer()
+    p.peer = "bamboui"
+    p.revision = peer.BAMBOO
+    p.license = "Apache-2.0"
+    p.source = "examples/deep_tree_bench/view.cpp"
+    p.workload = "bamboui.deep_tree.fixed"
+    p.benchmark = "deep_tree_bench.fixed"
+    p.boundary = peer.BUILD
+    p.clock = "FIRST_RENDER_US"
+    p
+        .inputs = record.Inputs(
+        width: 1080,
+        height: 760,
+        scale: 1,
+        fonts: [peer.INTER, peer.INTER],
+        warmup: 0,
+        samples: 1,
+        ops: 1,
+        growing: false,
+    )
+    assert(result.is_err(import_text(mut p, "a", "BENCH_FPS 60\n")))
+    assert(result.is_err(import_text(mut p, "a", "FIRST_RENDER_US 1\nFIRST_RENDER_US 2\n")))
+    for n in 1u64 .. 4 {
+        assert(import_text(mut p, "a", "FIRST_RENDER_US \(n)\nBENCH_FPS 60\n") == Ok(()))
+    }
+    assert(p.rounds[1].median_ns == 2000)
+    let mut ours: List[record.Record] = []
+    for n in 1u64 .. 4 {
+        let mut r = ran(p.workload, p.inputs, (clone(p.boundary), clone(p.renderer)), [n])
+        r.clock = clone(p.clock)
+        list.push(mut ours, take r)
+    }
+    let (why, ok) = peer.pair(ours, p)
+    assert(!ok && string.contains(why, "NO RATIO: FIRST_RENDER_US"))
+    p.workload = "bamboui.deep_tree.reflow"
+    assert(result.is_err(import_text(mut p, "a", "FIRST_RENDER_US 4\n")))
+    p.benchmark = "deep_tree_bench.reflow"
+    p.boundary = stage.SUBMITTED
+    assert(result.is_err(import_text(mut p, "a", "FIRST_RENDER_US 4\n")))
+}
+
+@test
+fn linux_counters_and_mapped_drivers() {
+    assert(
+        probe.stat("7 (name ) x) S 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23")
+            == Some((290000000, 220000000)),
+    )
+    assert(probe.field("RssAnon: 44 kB\nRss: 93 kB\n", "Rss:") == Some(93))
+    assert(
+        probe.drivers(
+            "012 /usr/lib/libvulkan_lvp.so\n567 /usr/lib/libvulkan_lvp.so\n910 /opt/bench\n",
+        )
+            == ["/usr/lib/libvulkan_lvp.so"],
+    )
+}
+
+@test
+fn host_receipt_requires_frame_profile_and_presentation_feedback() {
+    let common =
+        "\"source\":\"shared_writer\",\"profile\":\"incremental\",\"local_frame\":1,\"local_input_ns\":1,\"local_draw_ns\":2,\"peer_frame\":2,\"peer_edit_ns\":4,\"peer_draw_ns\":5"
+    let sent = "\"local_present_ns\":3,\"peer_present_ns\":6"
+    let good = "{\(common),\"host\":\"native\",\(sent),\"presentation_callback\":\"wp_presentation.presented\"}"
+    assert(result.is_ok(probe.writer(good, "incremental")))
+    assert(result.is_err(probe.writer(good, "full_recompute")))
+    assert(result
+        .is_err(probe.writer(
+        "{\(common),\"host\":\"web\",\(sent),\"presentation_callback\":\"rAF\"}",
+        "incremental",
+    )))
+    assert(result.is_err(probe.writer("{\(common),\"host\":\"native\",\(sent)}", "incremental")))
+    let Ok(r) = probe.writer("{\(common),\"host\":\"web\"}", "incremental") else {
+        fail("missing web clocks")
+    }
+    assert(r.local_present_ns == None && r.peer_present_ns == None)
 }

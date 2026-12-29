@@ -1,0 +1,317 @@
+pub type HostClock: codec {
+    source: String,
+    host: String,
+    profile: String,
+    local_frame: u64,
+    local_input_ns: u64,
+    local_draw_ns: u64,
+    local_present_ns: Option[u64],
+    peer_frame: Option[u64],
+    peer_edit_ns: Option[u64],
+    peer_draw_ns: Option[u64],
+    peer_present_ns: Option[u64],
+    presentation_callback: Option[String],
+}
+
+pub fn writer(text: String, profile: String) -> Result[HostClock, String] {
+    if string.byte_len(text) > 1024 {
+        return Error("oversized paint receipt")
+    }
+    let how: std.json.Format[HostClock] = result.unwrap(std.json.interop(RejectUnknown))
+    let Ok(take r) = std.json.from_string(how, text, 8192) else {
+        return Error("invalid paint receipt")
+    }
+    if r.source != "shared_writer"
+        || r.profile != profile
+        || (profile != "incremental" && profile != "full_recompute")
+        || (r.host != "native" && r.host != "web") {
+        return Error("wrong host, source or profile")
+    }
+    let Some(frame) = r.peer_frame else {
+        return Error("missing peer frame")
+    }
+    let Some(edit) = r.peer_edit_ns else {
+        return Error("missing peer edit")
+    }
+    let Some(draw) = r.peer_draw_ns else {
+        return Error("missing peer draw")
+    }
+    if frame == r.local_frame || r.local_input_ns >= r.local_draw_ns || edit >= draw {
+        return Error("invalid frames or host clocks")
+    }
+    if r.local_present_ns != None || r.peer_present_ns != None {
+        if r.host != "native"
+            || (
+                r.presentation_callback != Some("wp_presentation.presented")
+                    && r.presentation_callback != Some("MTLDrawable.presentedTime")
+            ) {
+            return Error("missing platform presentation feedback")
+        }
+        let Some(a) = r.local_present_ns else {
+            return Error("missing local presentation")
+        }
+        let Some(b) = r.peer_present_ns else {
+            return Error("missing peer presentation")
+        }
+        if a <= r.local_draw_ns || b <= draw {
+            return Error("presentation precedes draw")
+        }
+    }
+    Ok(take r)
+}
+
+pub type Report: codec {
+    startup_to_build_entry_ns: Option[u64],
+    startup_to_first_submit_ns: Option[u64],
+    startup_to_first_present_ns: Option[u64],
+    main_to_build_entry_ns: Option[u64],
+    idle_window_ns: Option[u64],
+    idle_cpu_ns: Option[u64],
+    idle_wakeups: Option[u64],
+    idle_preemptions: Option[u64],
+    rss_bytes: Option[u64],
+    pss_bytes: Option[u64],
+    anonymous_bytes: Option[u64],
+    file_backed_bytes: Option[u64],
+    mapped_drivers: List[String],
+    host_clock: Option[HostClock],
+    scene_frame: u64,
+    software_vulkan_ns: List[u64],
+    rebuilt_nodes: u64,
+    blur_model: Option[String],
+    blur_copied_bytes: Option[u64],
+    blur_filtered_pixels: Option[u64],
+    blur_scratch_bytes: Option[u64],
+}
+
+fn read(d: Dir, path: String) -> Option[String] waits {
+    let mut buf: Bytes = []
+    let Ok(()) = std.file.read_bounded(d, mut buf, path, 4194304) else {
+        return None
+    }
+    result.ok(string.from_utf8(take buf))
+}
+
+pub fn field(s: String, key: String) -> Option[u64] {
+    let mut at = 0u64
+    while let Some((line, next)) = std.string.next_line(s, at) {
+        at = next
+        if let Some(tail) = string.strip_prefix(line, key) {
+            let (n, _) = std.string.next_split(std.string.trim(tail), 0, " ")?
+            return result.ok(std.int.parse_uint(n, 10))
+        }
+    }
+    None
+}
+
+fn kb(s: String, key: String) -> Option[u64] {
+    Some(field(s, key)? * 1024)
+}
+
+pub fn drivers(maps: String) -> List[String] {
+    let mut out: List[String] = []
+    let mut at = 0u64
+    while let Some((line, next)) = std.string.next_line(maps, at) {
+        at = next
+        let Some(start) = std.string.find(line, 0, "/") else {
+            continue
+        }
+        let path = string.slice(line, start, string.byte_len(line))
+        let file = std.path.name(path)
+        if (
+            string.contains(file, "vulkan")
+                || string.contains(file, "nvidia")
+                || string.contains(file, "amdvlk")
+                || string.contains(file, "_dri.so")
+                || string.contains(file, "libLLVM")
+        )
+            && !list.contains(out, path) {
+            list.push(mut out, string.from(path))
+        }
+    }
+    out
+}
+
+// /proc/self/stat uses Linux USER_HZ (100 on x86-64 and arm64). A comm can contain ')' and spaces.
+const TICK: u64 = 10000000
+
+pub fn stat(s: String) -> Option[(u64, u64)] {
+    let at = std.string.rfind(s, ") ")?
+    let words = std.string.split(string.slice(s, at + 2, string.byte_len(s)), " ")
+    let user = result.ok(std.int.parse_uint(std.string.piece(words, 11)?, 10))?
+    let sys = result.ok(std.int.parse_uint(std.string.piece(words, 12)?, 10))?
+    let start = result.ok(std.int.parse_uint(std.string.piece(words, 19)?, 10))?
+    Some(((user + sys) * TICK, start * TICK))
+}
+
+type Activity {
+    cpu: u64,
+    voluntary: u64,
+    involuntary: u64,
+    threads: List[String],
+}
+
+fn activity(d: Dir) -> Option[Activity] waits {
+    let mut tasks: List[std.dir.Entry] = []
+    let Ok(()) = std.dir.list(d, mut tasks, Some("task")) else {
+        return None
+    }
+    let mut ids: List[String] = []
+    let mut v = 0u64
+    let mut n = 0u64
+    for task in tasks {
+        let s = read(d, "task/\(task.name)/status")?
+        v += field(s, "voluntary_ctxt_switches:")?
+        n += field(s, "nonvoluntary_ctxt_switches:")?
+        list.push(mut ids, clone(task.name))
+    }
+    let (cpu, _) = stat(read(d, "stat")?)?
+    Some(Activity(cpu: cpu, voluntary: v, involuntary: n, threads: take ids))
+}
+
+pub fn observe(
+    clk: Clock,
+    d: Dir,
+    main: Option[u64],
+    build: u64,
+    submit: Option[u64],
+    idle: bool,
+) -> Report waits {
+    let mut r = Report(
+        startup_to_build_entry_ns: None,
+        startup_to_first_submit_ns: None,
+        startup_to_first_present_ns: None,
+        main_to_build_entry_ns: None,
+        idle_window_ns: None,
+        idle_cpu_ns: None,
+        idle_wakeups: None,
+        idle_preemptions: None,
+        rss_bytes: None,
+        pss_bytes: None,
+        anonymous_bytes: None,
+        file_backed_bytes: None,
+        mapped_drivers: [],
+        host_clock: None,
+        scene_frame: 0,
+        software_vulkan_ns: [],
+        rebuilt_nodes: 0,
+        blur_model: None,
+        blur_copied_bytes: None,
+        blur_filtered_pixels: None,
+        blur_scratch_bytes: None,
+    )
+    if let Some(entry) = main {
+        r.main_to_build_entry_ns = Some(build - entry)
+        if let Some(s) = read(d, "stat") {
+            if let Some((_, start)) = stat(s) {
+                if start <= entry {
+                    r.startup_to_build_entry_ns = Some(build - start)
+                    if let Some(sent) = submit {
+                        r.startup_to_first_submit_ns = Some(sent - start)
+                    }
+                }
+            }
+        }
+    }
+    if idle {
+        let before = activity(d)
+        let t = host.mono_ns(clk)
+        std.clock.sleep_ns(clk, 500000000)
+        r.idle_window_ns = Some(host.mono_ns(clk) - t)
+        let after = activity(d)
+        if let (Some(a), Some(b)) = (before, after) {
+            r.idle_cpu_ns = Some(b.cpu - a.cpu)
+            if a.threads == b.threads && !list.is_empty(a.threads) {
+                r.idle_wakeups = Some(b.voluntary - a.voluntary)
+                r.idle_preemptions = Some(b.involuntary - a.involuntary)
+            }
+        }
+    }
+    if let Some(s) = read(d, "smaps_rollup") {
+        r.rss_bytes = kb(s, "Rss:")
+        r.pss_bytes = kb(s, "Pss:")
+        r.anonymous_bytes = kb(s, "Anonymous:")
+    }
+    if let Some(s) = read(d, "status") {
+        r.file_backed_bytes = kb(s, "RssFile:")
+    }
+    if let Some(s) = read(d, "maps") {
+        r.mapped_drivers = drivers(s)
+    }
+    r
+}
+
+pub fn clock(profile: String, frame: u64, input: u64, drawn: u64) -> HostClock {
+    HostClock(
+        source: "ui_bench",
+        host: "native",
+        profile: clone(profile),
+        local_frame: frame,
+        local_input_ns: input,
+        local_draw_ns: drawn,
+        local_present_ns: None,
+        peer_frame: None,
+        peer_edit_ns: None,
+        peer_draw_ns: None,
+        peer_present_ns: None,
+        presentation_callback: None,
+    )
+}
+
+pub fn software(renderer: String) -> bool {
+    string.contains(renderer, "llvmpipe")
+        || string.contains(renderer, "lavapipe")
+        || string.contains(renderer, "SwiftShader")
+}
+
+pub fn unavailable(r: Report, renderer: String, times: List[u64]) -> List[String] {
+    let mut out: List[
+        String,
+    ] = [
+        "startup_to_first_present_ns",
+        "local_present_ns",
+        "peer_edit_ns",
+        "peer_draw_ns",
+        "peer_present_ns",
+        "presented_frames",
+        "upload_bytes",
+        "allocations",
+        "blur_host_counters",
+    ]
+    if r.startup_to_build_entry_ns == None {
+        list.push(mut out, "startup_to_build_entry_ns")
+    }
+    if r.startup_to_first_submit_ns == None {
+        list.push(mut out, "startup_to_first_submit_ns")
+    }
+    if r.rss_bytes == None {
+        list.push(mut out, "rss_bytes")
+    }
+    if r.pss_bytes == None {
+        list.push(mut out, "pss_bytes")
+    }
+    if r.anonymous_bytes == None {
+        list.push(mut out, "anonymous_bytes")
+    }
+    if r.file_backed_bytes == None {
+        list.push(mut out, "file_backed_bytes")
+    }
+    if r.idle_cpu_ns == None {
+        list.push(mut out, "idle_cpu_ns")
+    }
+    if r.idle_wakeups == None {
+        list.push(mut out, "idle_wakeups")
+        list.push(mut out, "idle_preemptions")
+    }
+    if option.is_none(r.host_clock) {
+        list.push(mut out, "local_input_ns")
+        list.push(mut out, "local_draw_ns")
+    }
+    if list.is_empty(times) {
+        list.push(mut out, "gpu_ns")
+    }
+    if renderer == "none" || software(renderer) || list.is_empty(times) {
+        list.push(mut out, "hardware_gpu_ns")
+    }
+    out
+}

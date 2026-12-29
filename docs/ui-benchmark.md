@@ -52,6 +52,124 @@ frames before which the clock stood still because the GPU was still busy with an
 Neither program can tell how soon a person sees a frame. What a run could not observe is listed in the
 record as `unavailable`.
 
+## BamboUI and the inbox toolbar on Linux
+
+The [dashboard](https://github.com/Scrakk-Team/bamboui/blob/ca63684ee48a6bdbeffce7cd3bd55f5771c33708/examples/random_bench/view.cpp)
+and [deep tree](https://github.com/Scrakk-Team/bamboui/blob/ca63684ee48a6bdbeffce7cd3bd55f5771c33708/examples/deep_tree_bench/view.cpp)
+follow BamboUI Contributors’ Apache-2.0 examples at `ca63684ee48a6bdbeffce7cd3bd55f5771c33708`.
+Both use 1080 × 760 at scale 1, xorshift32 from 0x5EED1234 (the fixed seed overrides
+`seed=`) and frame zero at mount. The 25 cards consume four words each, including the unseen
+code. The 32 leaves consume three. Every tick changes both dashboard labels and 32 bar
+heights, or four leaf values, 32 progress widths and the frame label. Frame numbers are
+logical 60 Hz ticks replayed without sleeping. `frame` records the step *before* each sample.
+With four warmups the 120 samples show frames 5–124. `observed.scene_frame` identifies
+the final picture.
+
+Use the bundled, unmodified [Inter Regular 4.001](../examples/bench/Inter-Regular.ttf)
+([SIL OFL 1.1](../examples/bench/Inter-OFL.txt)) from the pinned example for both face
+slots. Its SHA-256 is `40d692fce188e4471e2b3cba937be967878f631ad3ebbbdcd587687c7ebe0c82`.
+The file is the same. Hirsel uses the regular outlines for both slots, snaps flex edges
+to device pixels and has its own shaper. BamboUI requests several weights. The geometry
+laws pin snapped card, bar and leaf bounds. Cross-toolkit pixel equality is unverified.
+
+```sh
+mkdir -p out
+cp examples/bench/Inter-Regular.ttf out/
+hirsel build --release -o out/bench examples/bench
+hirsel build --release -o out/bench_gpu examples/bench_gpu
+set -- font=Inter-Regular.ttf strong=Inter-Regular.ttf
+out/bench check bamboui "$@"
+out/bench check inbox.blur "$@"
+for case in bamboui.dashboard.idle bamboui.dashboard.fixed bamboui.dashboard.reflow             bamboui.deep_tree.idle bamboui.deep_tree.fixed bamboui.deep_tree.reflow             inbox.blur.local inbox.blur.distant; do
+    out/bench run "$case" "$@" profile=release
+    out/bench_gpu run "$case" "$@" profile=release
+done
+```
+
+| Suffix | Work | Peer configuration |
+|---|---|---|
+| `idle` | Keep frame zero. Separately observe the quiescent process over 500 ms. | `BENCH_ANIM=0` |
+| `fixed` | Retain static regions, update live values and hold split gaps and weights at frame zero. Count any layout this still triggers. | Default animated path |
+| `reflow` | Rebuild the dashboard and request full layout with the original fixed grid. In the deep tree vary gaps 2–4 and swap grow weights 5/6 across the first five of twelve levels. | `BENCH_LEGACY_REBUILD=1` |
+
+Do not compare one suffix with another. The dynamic tree in
+[the earlier report](https://github.com/Scrakk-Team/bamboui/blob/ca63684ee48a6bdbeffce7cd3bd55f5771c33708/docs/en/benchmarks/vs/gpui/gpui_03.md)
+differs from today’s default. Replay checks the timed draw list, pixel hash, hit
+geometry, commands, focus and accessibility against a new render. The GPU additionally
+compares readback bytes against a fresh session. Failures make the command fail.
+`work` counts visits, glyphs shaped and changed scene records over measured frames.
+`observed.rebuilt_nodes` counts constructed view nodes including region wrappers and
+kept placeholders in the untimed replay. Changed records estimate upload demand.
+
+Both blink cases render [the real inbox](../examples/review_inbox/inbox.hirsel) at 1100 × 720.
+An identical 4 × 16 marker precedes its radius-10 overlay, either beneath it or 286 px
+higher. Checks cover both phases, including changed local toolbar pixels and unchanged
+distant toolbar pixels. `observed.blur_model` labels a **derived baseline** for Vulkan at
+`71175bf`. It reads the actual blur record and models full RGBA8 copies, the horizontal
+target plus vertical pixel centers inside the rounded shader mask, and peak image
+storage for two scratch images per in-flight slot. Copied bytes and filtered pixels
+are totals. Scratch bytes exclude driver padding. CPU rows project the same work.
+A host optimization needs actual per-submit copy, filter and peak allocation counters
+to replace this baseline. These figures cannot detect a cache hit on their own.
+
+### Process and host clocks
+
+Start a separate process per case. Only the first case of the first round has startup
+observations. The program reads Linux `/proc/self` through a read-only grant. It subtracts
+the process start tick from boot-clock timestamps at the first view construction
+and just after Vulkan submission. The start tick has 10 ms resolution and includes
+time before exec. `main_to_build_entry_ns` separately starts at program entry. CPU
+draw-list completion has no submit time. No offscreen run observes presentation.
+
+Idle CPU counts process user and system ticks, also at 10 ms resolution. Voluntary
+switches across a stable set of threads approximate wakeups and include the sampler’s
+own sleep. Involuntary switches are separate. The short `ns` samples for idle time only
+the no-change frame check. Memory comes from smaps_rollup (RSS, PSS and anonymous)
+and status (RssFile) before the parity replay. Mapped libraries do not prove which
+device rendered. Check `renderer` too. Compare repeat runs under identical ICD settings.
+For example, on hosts providing these manifests, run each command in its own process.
+
+```sh
+VK_DRIVER_FILES=/usr/share/vulkan/icd.d/intel_icd.json out/bench_gpu run bamboui.deep_tree.idle "$@" profile=release
+VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json out/bench_gpu run bamboui.deep_tree.idle "$@" profile=release
+```
+
+Omit the prefix to preserve loader defaults or your existing choice. The library never
+changes driver selection here. Hardware frame durations appear in `gpu_ns` when
+available. Software Vulkan timestamps go in `observed.software_vulkan_ns`. Neither
+time isolates blur. Absent hardware, upload and presentation observations are listed
+under `unavailable`.
+
+`observed.host_clock` binds a host-monotonic input and draw to a local frame and
+workload profile. `out/bench receipt incremental FILE` and `full_recompute` validate
+a Shared Writer host observation under `out/` and print the collab-writing JSON on
+the last line. Supply `source=shared_writer`, `host=native` or `web`, matching
+`profile`, distinct `local_frame` and `peer_frame`, `local_input_ns`, `local_draw_ns`,
+`peer_edit_ns` and `peer_draw_ns`. Pass both presentation timestamps
+(`local_present_ns`, `peer_present_ns`) only with real host feedback in the same
+clock domain and `presentation_callback` set to `wp_presentation.presented` or
+`MTLDrawable.presentedTime`. The importer checks the declaration and order.
+Only the platform can establish the observation. Draw-only receipts lack presentation
+and cannot feed the complete collab-writing paint comparison. Neither GPU submission
+nor requestAnimationFrame counts as a presentation callback.
+
+### Import a BamboUI log
+
+Use `bench import` as below with `peer=bamboui`, `license=Apache-2.0`, the full pin,
+`source=examples/random_bench/view.cpp` or `examples/deep_tree_bench/view.cpp`,
+and `benchmark` set to that example directory followed by the mode, e.g.
+`deep_tree_bench.fixed` for `bamboui.deep_tree.fixed`. Use the two Inter hashes,
+width 1080, height 760, scale 1, zero warmups, one sample, one operation and
+`growing=false`. Set `clock` to `FIRST_RENDER_US` and `boundary` to
+`main to build() entry (FIRST_RENDER_US)`. Each raw log must have exactly one such
+line. `pair` prints entry times separately and refuses ratios, including for three
+valid rounds. The FPS log cannot supply per-frame timings.
+
+The existing [portable workload](../workload.json) runs the six CPU cases, two
+Vulkan blur cases and a separate Vulkan startup/memory/driver row. Select e.g.
+`--rows ui/deep-tree-fixed --rows ui/inbox-blur-local --rows ui/startup-memory-driver`.
+The UI suite also accepts offscreen receipts with per-frame hardware times when present.
+
 ## Beside other toolkits
 
 Some workloads repeat, step for step, a case of another toolkit's own benchmark:

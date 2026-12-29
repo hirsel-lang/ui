@@ -148,9 +148,11 @@ pub fn main(
     clk: Clock,
     out: Stdout,
     out_dir: Dir,
+    proc: Dir,
     gpu_cap: Foreign[ui_host_linux.host.LinuxVulkan],
     argv: Args,
 ) -> Result[(), bench.cli.Failed] waits {
+    let mut start = Some(host.boot_ns(clk))
     match args.get(argv, 0) {
         Some("list") => {
             for s in bench.stage.submitted() {
@@ -173,7 +175,13 @@ pub fn main(
     )?
     for _ in 0 .. ask.rounds {
         for s in ask.specs {
-            match measured(clk, gpu_cap, s, ask) {
+            let result = if let Experiment(c) = s.kind {
+                experiment(clk, proc, start, gpu_cap, s, c, ask)
+            } else {
+                measured(clk, gpu_cap, s, ask)
+            }
+            start = None
+            match result {
                 Ok(r) => bench.cli.keep(out, out_dir, ask, r)?,
                 Error(_) => {
                     bench.cli.say(out, "\(s.name): no Vulkan 1.3 device drew it\n")?
@@ -183,4 +191,112 @@ pub fn main(
         }
     }
     Ok(())
+}
+
+fn experiment(
+    clk: Clock,
+    proc: Dir,
+    main: Option[u64],
+    cap: Foreign[ui_host_linux.host.LinuxVulkan],
+    s: bench.stage.Spec,
+    c: bench.bamboo.Case,
+    ask: bench.cli.Ask,
+) -> Result[bench.record.Record, ui_host_linux.host.HostError] waits {
+    let w: u32 = int.narrow(s.width)
+    let h: u32 = int.narrow(s.height)
+    let mut gpu = ui_host_linux.host.open_offscreen(cap, w, h, [], [])?
+    let build = host.boot_ns(clk)
+    let mut p = bench.bamboo.open(c, ask.files, 0)
+    ui_host_linux.host.submit(mut gpu, p.rr, paper())?
+    let submit = host.boot_ns(clk)
+    let idle = bench.bamboo.idle(c)
+    if idle {
+        let _ = ui_host_linux.host.read_back(mut gpu)?
+    }
+    let mut ns: List[u64] = list.with_capacity(s.samples)
+    let mut times: List[u64] = list.with_capacity(s.samples)
+    let mut held = 0u64
+    let mut start = 0u64
+    let mut drawn = 0u64
+    for i in 0 .. s.warmup + s.samples {
+        if !idle {
+            if ui_host_linux.host.make_room(mut gpu)? && i >= s.warmup {
+                held += 1
+            }
+            if let Some(took) = ui_host_linux.host.drawn_ns(mut gpu) {
+                if i >= s.warmup + 2 {
+                    list.push(mut times, took)
+                }
+            }
+        }
+        start = host.mono_ns(clk)
+        bench.bamboo.step(mut p, false)
+        drawn = host.mono_ns(clk)
+        if !idle {
+            ui_host_linux.host.submit(mut gpu, p.rr, paper())?
+        }
+        let spent = host.mono_ns(clk) - start
+        if i >= s.warmup {
+            list.push(mut ns, spent)
+        }
+    }
+    let mut report = bench.probe.observe(clk, proc, main, build, Some(submit), idle)
+    let pixels = ui_host_linux.host.read_back(mut gpu)?
+    if !idle {
+        report.host_clock = Some(bench.probe.clock(s.name, p.frame, start, drawn))
+        // Retire both sampled slots outside the clock. A throwaway submit advances the ring.
+        let _ = ui_host_linux.host.make_room(mut gpu)?
+        if let Some(took) = ui_host_linux.host.drawn_ns(mut gpu) {
+            if s.samples >= 2 {
+                list.push(mut times, took)
+            }
+        }
+        ui_host_linux.host.submit(mut gpu, p.rr, paper())?
+        let _ = ui_host_linux.host.make_room(mut gpu)?
+        if let Some(took) = ui_host_linux.host.drawn_ns(mut gpu) {
+            list.push(mut times, took)
+        }
+    }
+    let mut faults: List[String] = []
+    let shown = bench.page.shown_by(p.rr)
+    let fresh = bench.bamboo.open(c, ask.files, p.frame)
+    let mut clean = ui_host_linux.host.open_offscreen(cap, w, h, [], [])?
+    ui_host_linux.host.submit(mut clean, fresh.rr, paper())?
+    let expected = ui_host_linux.host.read_back(mut clean)?
+    if pixels != expected {
+        list.push(mut faults, "retained GPU pixels differ from fresh GPU frame")
+    }
+    if let Blur(local) = c {
+        bench.bamboo.step(mut p, false)
+        ui_host_linux.host.submit(mut gpu, p.rr, paper())?
+        let opposite = ui_host_linux.host.read_back(mut gpu)?
+        let other = bench.bamboo.open(c, ask.files, p.frame)
+        let mut anew = ui_host_linux.host.open_offscreen(cap, w, h, [], [])?
+        ui_host_linux.host.submit(mut anew, other.rr, paper())?
+        if opposite != ui_host_linux.host.read_back(mut anew)? {
+            list.push(mut faults, "opposite blink differs from fresh GPU frame")
+        }
+        if let Some(reason) = bench.bamboo.changed(local, pixels, opposite) {
+            list.push(mut faults, take reason)
+        }
+    }
+    let renderer = ui_host_linux.host.renderer(gpu)
+    if bench.probe.software(renderer) {
+        report.software_vulkan_ns = replace(mut times, [])
+    }
+    let t = bench.stage.Timed(ns: take ns, shown: take shown)
+    Ok(bench.cli.recorded(
+        s,
+        ask.seed,
+        ask.files,
+        clone(ask.origin),
+        bench.stage.verified_experiment(s, c, ask.files, take t, take report),
+        bench.cli.End(
+            boundary: bench.stage.SUBMITTED,
+            renderer: take renderer,
+            held_back: held,
+            gpu_ns: take times,
+        ),
+        take faults,
+    ))
 }

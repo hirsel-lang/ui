@@ -12,13 +12,14 @@ pub type Failed: key =
 fn usage() -> List[String] {
     [
         "bench list",
-        "bench check [WORKLOAD] [seed=N]",
+        "bench check [WORKLOAD] [seed=N] [font=FILE strong=FILE]",
         "    every workload briefly, twice: what it shows and what it counts",
         "bench run WORKLOAD [key=value]...",
         "    measures; the last line is the record",
         "    to=FILE adds the record to a file; samples=N rounds=N seed=N; font=FILE strong=FILE",
         "    rev= toolchain= profile= host= say where the record came from",
         "bench compare BASE CANDIDATE [slack=PERCENT] [noise=FILE]",
+        "bench receipt PROFILE FILE",
         "bench import PEER RAW... to=FILE",
         "bench pair OURS PEERS",
         "WORKLOAD is a name from the list, the start of some, or all.",
@@ -135,17 +136,19 @@ fn font_name(raw: Bytes) -> String {
 
 fn measured(
     clk: Clock,
+    proc: Dir,
+    main: Option[u64],
     s: stage.Spec,
     seed: u64,
     files: page.Files,
     take origin: record.Origin,
-) -> record.Record {
+) -> record.Record waits {
     recorded(
         s,
         seed,
         files,
         take origin,
-        stage.take_samples(clk, s, files),
+        stage.take_samples(clk, proc, main, s, files),
         End(
             boundary: string.from(stage.BOUNDARY),
             renderer: string.from(stage.NO_RENDERER),
@@ -181,6 +184,7 @@ pub fn recorded(
         held_last,
         picture: take picture,
         faults: take seen,
+        observed: take observed,
     ) = take taken
     let mut faults = take seen
     for take f in take also {
@@ -192,11 +196,19 @@ pub fn recorded(
         held_back,
         gpu_ns: take gpu_ns,
     ) = take end
+    let unavailable = match observed {
+        Some(r) => probe.unavailable(r, renderer, gpu_ns),
+        None => record.unseen(),
+    }
     record.Record(
         schema: record.SCHEMA,
         workload: string.from(s.name),
         version: stage.VERSION,
-        seed: seed,
+        seed: if string.starts_with(s.name, "bamboui.") {
+            bamboo.SEED
+        } else {
+            seed
+        },
         boundary: take boundary,
         renderer: take renderer,
         clock: stage.CLOCK,
@@ -211,7 +223,8 @@ pub fn recorded(
         gpu_ns: take gpu_ns,
         picture: take picture,
         faults: take faults,
-        unavailable: record.unseen(),
+        unavailable: take unavailable,
+        observed: take observed,
     )
 }
 
@@ -222,7 +235,13 @@ fn nowhere() -> record.Origin {
 // Enough samples to see every page change and go back.
 const BRIEF: u64 = 12
 
-pub fn check(clk: Clock, s: stage.Spec, seed: u64) -> compare.Verdict {
+fn check(
+    clk: Clock,
+    proc: Dir,
+    s: stage.Spec,
+    seed: u64,
+    files: page.Files,
+) -> compare.Verdict waits {
     let whole = if let Mail(..) = s.kind {
         true
     } else {
@@ -233,9 +252,7 @@ pub fn check(clk: Clock, s: stage.Spec, seed: u64) -> compare.Verdict {
         short.warmup = std.order.min(s.warmup, BRIEF)
         short.samples = std.order.min(s.samples, BRIEF)
     }
-    let files = page.no_files()
-    let one = measured(clk, short, seed, files, nowhere())
-    let two = measured(clk, short, seed, files, nowhere())
+    let one = measured(clk, proc, None, short, seed, files, nowhere())
     if let Some(what) = record.unsound(one) {
         return compare.Verdict(
             lines: ["WRONG \(what)\n    again with: bench check \(s.name) seed=\(seed)"],
@@ -243,6 +260,7 @@ pub fn check(clk: Clock, s: stage.Spec, seed: u64) -> compare.Verdict {
             worse: 0,
         )
     }
+    let two = measured(clk, proc, None, short, seed, files, nowhere())
     let said = record.brief(one)
     let mut v = compare.compare([take one], [take two], list.new(), 0)
     v.lines = if v.refused + v.worse == 0 {
@@ -253,8 +271,8 @@ pub fn check(clk: Clock, s: stage.Spec, seed: u64) -> compare.Verdict {
     v
 }
 
-fn run_check(clk: Clock, out: Stdout, o: Options) -> Result[(), Failed] waits {
-    if !known_keys(o, [string.from("seed")]) || list.len(o.words) > 1 {
+fn run_check(clk: Clock, out: Stdout, d: Dir, proc: Dir, o: Options) -> Result[(), Failed] waits {
+    if !known_keys(o, ["seed", "font", "strong"]) || list.len(o.words) > 1 {
         return Error(BadArguments)
     }
     let seed = number(o, "seed", 1)?
@@ -268,13 +286,19 @@ fn run_check(clk: Clock, out: Stdout, o: Options) -> Result[(), Failed] waits {
     if list.is_empty(at) {
         return Error(BadArguments)
     }
+    let files = fonts(d, o)?
     let mut bad: u64 = 0
     for i in at {
-        let v = check(clk, specs[i], seed)
+        let v = check(clk, proc, specs[i], seed, files)
         for l in v.lines {
             say(out, "\(std.string.trim(l))\n")?
         }
         bad += v.refused + v.worse
+        if let Experiment(_) = specs[i].kind {
+            if bad > 0 {
+                return Error(Wrong)
+            }
+        }
     }
     say(out, "\(list.len(at)) workloads, \(bad) wrong\n")?
     if bad == 0 {
@@ -294,6 +318,19 @@ pub type Ask {
     origin: record.Origin,
 }
 
+fn fonts(d: Dir, o: Options) -> Result[page.Files, Failed] waits {
+    Ok(page.Files(
+        regular: match value(o, "font") {
+            Some(name) => bytes_of(d, name)?,
+            None => list.new(),
+        },
+        strong: match value(o, "strong") {
+            Some(name) => bytes_of(d, name)?,
+            None => list.new(),
+        },
+    ))
+}
+
 pub fn asked(d: Dir, o: Options, all: fn(u64) -> List[stage.Spec]) -> Result[Ask, Failed] waits {
     let keys: List[
         String,
@@ -307,6 +344,9 @@ pub fn asked(d: Dir, o: Options, all: fn(u64) -> List[stage.Spec]) -> Result[Ask
     for i in chosen(every, o.words[0]) {
         let mut s = clone(every[i])
         s.samples = number(o, "samples", s.samples)?
+        if s.samples == 0 {
+            return Error(BadArguments)
+        }
         list.push(mut specs, take s)
     }
     let rounds = number(o, "rounds", 1)?
@@ -315,16 +355,7 @@ pub fn asked(d: Dir, o: Options, all: fn(u64) -> List[stage.Spec]) -> Result[Ask
     }
     Ok(Ask(
         specs: take specs,
-        files: page.Files(
-            regular: match value(o, "font") {
-                Some(name) => bytes_of(d, name)?,
-                None => list.new(),
-            },
-            strong: match value(o, "strong") {
-                Some(name) => bytes_of(d, name)?,
-                None => list.new(),
-            },
-        ),
+        files: fonts(d, o)?,
         seed: seed,
         rounds: rounds,
         to: value(o, "to"),
@@ -352,11 +383,25 @@ pub fn keep(out: Stdout, d: Dir, ask: Ask, r: record.Record) -> Result[(), Faile
     }
 }
 
-fn run_measure(clk: Clock, out: Stdout, d: Dir, o: Options) -> Result[(), Failed] waits {
+fn run_measure(
+    clk: Clock,
+    out: Stdout,
+    d: Dir,
+    proc: Dir,
+    main: u64,
+    o: Options,
+) -> Result[(), Failed] waits {
     let ask = asked(d, o, stage.all)?
+    let mut start = Some(main)
     for _ in 0 .. ask.rounds {
         for s in ask.specs {
-            keep(out, d, ask, measured(clk, s, ask.seed, ask.files, clone(ask.origin)))?
+            keep(
+                out,
+                d,
+                ask,
+                measured(clk, proc, start, s, ask.seed, ask.files, clone(ask.origin)),
+            )?
+            start = None
         }
     }
     Ok(())
@@ -451,7 +496,14 @@ fn run_pair(out: Stdout, d: Dir, o: Options) -> Result[(), Failed] waits {
     }
 }
 
-pub fn command(clk: Clock, out: Stdout, d: Dir, argv: Args) -> Result[(), Failed] waits {
+pub fn command(
+    clk: Clock,
+    out: Stdout,
+    d: Dir,
+    proc: Dir,
+    main: u64,
+    argv: Args,
+) -> Result[(), Failed] waits {
     let o = options(argv)
     let done = match args.get(argv, 0) {
         Some("list") => {
@@ -462,8 +514,32 @@ pub fn command(clk: Clock, out: Stdout, d: Dir, argv: Args) -> Result[(), Failed
             }
             Ok(())
         },
-        Some("check") => run_check(clk, out, o),
-        Some("run") => run_measure(clk, out, d, o),
+        Some("check") => run_check(clk, out, d, proc, o),
+        Some("run") => run_measure(clk, out, d, proc, main, o),
+        Some("receipt") => {
+            if list.len(o.words) != 2 || !list.is_empty(o.pairs) {
+                return Error(BadArguments)
+            }
+            match probe.writer(text_of(d, o.words[1])?, o.words[0]) {
+                Ok(r) => {
+                    let mut line = string.new()
+                    let how: std.json.Format[
+                        probe.HostClock,
+                    ] = result.unwrap(std.json.interop(RejectUnknown))
+                    let Ok(()) = std.json.push_typed(mut line, how, r) else {
+                        return Error(NotWritten)
+                    }
+                    if r.local_present_ns == None {
+                        say(out, "unavailable: local_present_ns peer_present_ns\n")?
+                    }
+                    say(out, "\(line)\n")
+                },
+                Error(reason) => {
+                    say(out, "\(reason)\n")?
+                    Error(Refused)
+                },
+            }
+        },
         Some("compare") => run_compare(out, d, o),
         Some("import") => run_import(out, d, o),
         Some("pair") => run_pair(out, d, o),

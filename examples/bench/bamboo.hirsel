@@ -1,0 +1,650 @@
+// Inputs from Scrakk-Team/bamboui ca63684ee48a6bdbeffce7cd3bd55f5771c33708,
+// examples/{random_bench,deep_tree_bench}/view.cpp, Apache-2.0, BamboUI Contributors.
+pub const SEED: u64 = 0x5EED1234
+
+pub type Mode: key + plain = Idle | Fixed | Reflow
+
+pub type Case: key + plain = Dashboard(Mode) | DeepTree(Mode) | Blur(local: bool)
+
+pub fn idle(c: Case) -> bool noalloc {
+    c == Dashboard(Idle) || c == DeepTree(Idle)
+}
+
+pub type Datum: plain + key {
+    value: u64,
+    progress: u64,
+    accent: u32,
+}
+
+fn next(mut state: u32) -> u64 noalloc {
+    state ^= state << 13
+    state ^= state >> 17
+    state ^= state << 5
+    int.widen(state)
+}
+
+fn accent(i: u64) -> u32 {
+    let colors: List[
+        u32,
+    ] = [0x60A5FA, 0xF472B6, 0x34D399, 0xFBBF24, 0xA78BFA, 0xFB7185, 0x22D3EE, 0xFB923C]
+    colors[i % 8]
+}
+
+pub fn data(c: Case) -> List[Datum] {
+    let mut seed: u32 = int.narrow(SEED)
+    let mut items: List[Datum] = []
+    let count: u64 = match c {
+        Dashboard(_) => 25,
+        DeepTree(_) => 32,
+        Blur(..) => 0,
+    }
+    for _ in 0 .. count {
+        let v = next(mut seed) % 1000
+        let p = next(mut seed) % 101
+        let a = next(mut seed) % 8
+        if count == 25 {
+            let _ = next(mut seed)
+        }
+        list.push(mut items, Datum(value: v, progress: p, accent: accent(a)))
+    }
+    items
+}
+
+pub type Page {
+    rr: ui_core.root.RenderRoot[review_inbox.inbox.Msg],
+    faces: page.Faces,
+    case: Case,
+    items: List[Datum],
+    frame: u64,
+    inbox: Option[review_inbox.inbox.State],
+    built: u64,
+}
+
+fn digits(n: u64, width: u64) -> String {
+    let mut s = "\(n)"
+    while string.byte_len(s) < width {
+        s = "0\(s)"
+    }
+    s
+}
+
+fn label(
+    take text: String,
+    face: u32,
+    size: f32,
+    rgb: u32,
+) -> ui_core.vnode.Element[review_inbox.inbox.Msg] {
+    ui_core.vnode.text_v(
+        take text,
+        [FontId(face), FontSize(size), TextColor(ui_core.geom.hex(rgb))],
+    )
+}
+
+fn pill(f: page.Faces, frame: u64, deep: bool) -> ui_core.vnode.Element[review_inbox.inbox.Msg] {
+    let (h, pad, r, size) = if deep {
+        (26.0f32, 11.0f32, 8.0f32, 11.0f32)
+    } else {
+        (30.0f32, 13.0f32, 9.0f32, 12.0f32)
+    }
+    ui_core.vnode.row(
+        [
+            AlignItems(AlignCenter),
+            H(h),
+            PadXY(x: pad, y: 1.0),
+            Radius(r),
+            Bg(ui_core.geom.hex(0x121B26)),
+            Border(width: 1.0, color: ui_core.geom.hex(0x243446)),
+        ],
+        [
+            ui_core.vnode.text_keyed(
+                ui_core.vnode.key_str("frame"), "FRAME \(digits(frame, 4))",
+                [FontId(f.strong), FontSize(size), TextColor(ui_core.geom.hex(0x9FB3C8))],
+            ),
+        ],
+    )
+}
+
+fn header(
+    mut held: ui_core.reuse.Regions,
+    f: page.Faces,
+    frame: u64,
+    deep: bool,
+    keep: bool,
+) -> ui_core.vnode.Element[review_inbox.inbox.Msg] {
+    let title = fn(mut _: ui_core.reuse.Regions) -> ui_core.vnode.Element[review_inbox.inbox.Msg] {
+        if deep {
+            ui_core.vnode.col(
+                [Gap(1.0)],
+                [
+                    label("Deep Tree Benchmark", f.strong, 20.0, 0xF1F5F9),
+                    label(
+                        "seed 0x5EED1234 · depth 12 · 383 nodes · 32 leaves",
+                        f.regular,
+                        10.0,
+                        0x7C8CA0,
+                    ),
+                ],
+            )
+        } else {
+            ui_core.vnode.col(
+                [Gap(2.0)],
+                [
+                    label("Random UI Benchmark", f.strong, 24.0, 0xF1F5F9),
+                    label("seed 0x5EED1234 · 25 cards · 32 bars", f.regular, 11.0, 0x7C8CA0),
+                ],
+            )
+        }
+    }
+    let left = if keep {
+        let input = ui_core.reuse.of(mut held, (f.regular, f.strong, deep))
+        ui_core.reuse.keep(mut held, ui_core.vnode.key_str("title"), take input, title)
+    } else {
+        title(mut held)
+    }
+    ui_core.vnode.row(
+        [
+            H(
+                if deep {
+                    38.0
+                } else {
+                    46.0
+                },
+            ),
+            WPct(1.0),
+            AlignItems(AlignCenter),
+            JustifyContent(JustifyBetween),
+        ],
+        [take left, pill(f, frame, deep)],
+    )
+}
+
+fn card(f: page.Faces, i: u64, d: Datum) -> ui_core.vnode.Element[review_inbox.inbox.Msg] {
+    let color = ui_core.geom.hex(d.accent)
+    let pct: f32 = float.from_int(d.progress)
+    ui_core.vnode.keyed_box(
+        ui_core.vnode.key_indexed("card", i),
+        [
+            Col,
+            JustifyContent(JustifyBetween),
+            WGrow(1.0),
+            H(100.0),
+            Pad(13.0),
+            Radius(12.0),
+            Bg(ui_core.geom.hex(0x111A24)),
+            Border(width: 1.0, color: ui_core.geom.hex(0x1E2C3B)),
+        ],
+        [
+            ui_core.vnode.row(
+                [AlignItems(AlignCenter), JustifyContent(JustifyBetween)],
+                [
+                    label("Item \(digits(i + 1, 2))", f.regular, 11.0, 0x8FA3B8),
+                    ui_core.vnode.box_v([W(8.0), H(8.0), Radius(4.0), Bg(color)], []),
+                ],
+            ),
+            label(digits(d.value, 3), f.strong, 24.0, 0xE8F1FA),
+            ui_core.vnode.row(
+                [AlignItems(AlignCenter), Gap(8.0), WPct(1.0)],
+                [
+                    ui_core.vnode.row(
+                        [WGrow(1.0), H(5.0), Radius(2.5), Bg(ui_core.geom.hex(0x1C2836)), Clip],
+                        [
+                            ui_core.vnode.box_v(
+                                [H(5.0), WPct(pct / 100.0), Radius(2.5), Bg(color)],
+                                [],
+                            ),
+                        ],
+                    ),
+                    label("\(digits(d.progress, 3))%", f.regular, 10.0, 0x8FA3B8),
+                ],
+            ),
+        ],
+    )
+}
+
+fn grid(f: page.Faces, items: List[Datum]) -> ui_core.vnode.Element[review_inbox.inbox.Msg] {
+    let mut rows: List[ui_core.vnode.Element[review_inbox.inbox.Msg]] = []
+    for row in 0u64 .. 5 {
+        let mut cards: List[ui_core.vnode.Element[review_inbox.inbox.Msg]] = []
+        for i in row * 5 .. row * 5 + 5 {
+            list.push(mut cards, card(f, i, items[i]))
+        }
+        list.push(mut rows, ui_core.vnode.row([Gap(12.0), H(100.0), WPct(1.0)], take cards))
+    }
+    ui_core.vnode.col([Gap(12.0), WPct(1.0)], take rows)
+}
+
+fn dashboard(
+    mut held: ui_core.reuse.Regions,
+    f: page.Faces,
+    items: List[Datum],
+    frame: u64,
+    keep: bool,
+) -> ui_core.vnode.Element[review_inbox.inbox.Msg] {
+    let top = header(mut held, f, frame, false, keep)
+    let cards = if keep {
+        let input = ui_core.reuse.of(mut held, (f.regular, f.strong, SEED))
+        ui_core.reuse.keep(
+            mut held,
+            ui_core.vnode.key_str("cards"),
+            take input,
+            fn(mut _: ui_core.reuse.Regions) -> ui_core.vnode.Element[review_inbox.inbox.Msg] {
+                grid(f, items)
+            },
+        )
+    } else {
+        grid(f, items)
+    }
+    let mut bars: List[ui_core.vnode.Element[review_inbox.inbox.Msg]] = []
+    for i in 0u64 .. 32 {
+        let h: f32 = float.from_int(8 + (i * 17 + frame * 7) % 37)
+        list.push(
+            mut bars,
+            ui_core.vnode.keyed_box(
+                ui_core.vnode.key_indexed("bar", i),
+                [WGrow(1.0), H(h), Radius(3.0), Bg(ui_core.geom.hex(accent(i)))],
+                [],
+            ),
+        )
+    }
+    let footer = ui_core.vnode.row(
+        [
+            AlignItems(AlignCenter),
+            Gap(14.0),
+            H(78.0),
+            Pad(15.0),
+            Radius(14.0),
+            Bg(ui_core.geom.hex(0x111A24)),
+            Border(width: 1.0, color: ui_core.geom.hex(0x1E2C3B)),
+        ],
+        [
+            ui_core.vnode.col(
+                [Gap(2.0), W(118.0)],
+                [
+                    label("LIVE SIGNAL", f.strong, 9.5, 0x8FA3B8),
+                    label("frame \(digits(frame, 4))", f.regular, 11.0, 0xD7E3EF),
+                ],
+            ),
+            ui_core.vnode.row(
+                [AlignItems(AlignEnd), Gap(3.0), WGrow(1.0), H(46.0), Clip],
+                take bars,
+            ),
+        ],
+    )
+    ui_core.vnode.col(
+        [W(1080.0), H(760.0), Pad(24.0), Gap(14.0), Bg(ui_core.geom.hex(0x0B1018))],
+        [take top, take cards, take footer],
+    )
+}
+
+pub fn leaf_value(d: Datum, i: u64, frame: u64) -> u64 noalloc {
+    let ticks = (frame + 7 - (i + 7) % 8) / 8
+    (d.value + ticks * (1 + i % 7)) % 1000
+}
+
+fn node(
+    mut held: ui_core.reuse.Regions,
+    f: page.Faces,
+    items: List[Datum],
+    frame: u64,
+    dynamic: bool,
+    depth: u64,
+    i: u64,
+    grow: f32,
+) -> ui_core.vnode.Element[review_inbox.inbox.Msg] {
+    if depth == 12 {
+        let d = items[i]
+        let pct: f32 = float.from_int((d.progress + frame * (1 + i % 5)) % 101)
+        let v = leaf_value(d, i, frame)
+        let text = fn(
+            mut _: ui_core.reuse.Regions,
+        ) -> ui_core.vnode.Element[review_inbox.inbox.Msg] {
+            ui_core.vnode.text_keyed(
+                ui_core.vnode.key_indexed("leaf_text", i), "L\(digits(i, 3)) \(digits(v, 3))",
+                [FontId(f.strong), FontSize(8.5), TextColor(ui_core.geom.hex(0xE8F1FA))],
+            )
+        }
+        let line = if dynamic {
+            text(mut held)
+        } else {
+            let input = ui_core.reuse.of(mut held, (v, f.strong))
+            ui_core.reuse.keep(mut held, ui_core.vnode.key_indexed("label", i), take input, text)
+        }
+        return ui_core.vnode.keyed_box(
+            ui_core.vnode.key_indexed("leaf", i),
+            [
+                Col,
+                HGrow(grow),
+                Gap(1.0),
+                Pad(2.0),
+                Radius(4.0),
+                Bg(ui_core.geom.hex(0x111A24)),
+                Border(width: 1.0, color: ui_core.geom.hex(d.accent)),
+            ],
+            [
+                take line,
+                ui_core.vnode.row(
+                    [WPct(1.0), H(3.0), Bg(ui_core.geom.hex(0x1C2836))],
+                    [
+                        ui_core.vnode.keyed_box(
+                            ui_core.vnode.key_indexed("fill", i),
+                            [WPct(pct / 100.0), H(3.0), Bg(ui_core.geom.hex(d.accent))],
+                            [],
+                        ),
+                    ],
+                ),
+            ],
+        )
+    }
+    let phase = if dynamic {
+        frame
+    } else {
+        0
+    }
+        + depth
+    let gap: f32 = float.from_int(2 + phase % 3)
+    let mut ops: List[ui_core.style.StyleOp] = [Gap(gap)]
+    if depth % 6 == 0 {
+        list.push(mut ops, Pad(2.0))
+        list.push(mut ops, Radius(4.0))
+        list.push(mut ops, Border(width: 1.0, color: ui_core.geom.hex(0x1E2C3B)))
+    } else {
+        list.push(mut ops, Pad(1.0))
+    }
+    list.push(
+        mut ops,
+        if depth % 2 == 0 {
+            HGrow(grow)
+        } else {
+            WGrow(grow)
+        },
+    )
+    let mut children: List[ui_core.vnode.Element[review_inbox.inbox.Msg]] = []
+    if depth < 5 {
+        for j in 0u64 .. 2 {
+            let w: f32 = float.from_int(5 + (phase + j) % 2)
+            list.push(
+                mut children,
+                node(mut held, f, items, frame, dynamic, depth + 1, i * 2 + j, w),
+            )
+        }
+    } else {
+        list.push(mut children, node(mut held, f, items, frame, dynamic, depth + 1, i, 1.0))
+    }
+    if depth % 2 == 0 {
+        ui_core.vnode.row(ops, take children)
+    } else {
+        ui_core.vnode.col(ops, take children)
+    }
+}
+
+fn marker(
+    mut kids: List[ui_core.vnode.Element[review_inbox.inbox.Msg]],
+    local: bool,
+    frame: u64,
+) -> bool {
+    for i in 0 .. list.len(kids) {
+        if let OverlayNode(key, ..) = kids[i] {
+            if key == ui_core.vnode.key_str("inbox_toolbar") {
+                let color = if frame % 2 == 0 {
+                    0x101010u32
+                } else {
+                    0xFFFFFFu32
+                }
+                let y: f32 = if local {
+                    -34.0
+                } else {
+                    -320.0
+                }
+                list.insert(
+                    mut kids,
+                    i,
+                    ui_core.vnode.overlay(
+                        ui_core.vnode.key_str("blink_layer"),
+                        ui_core.vnode.spec_inline(AnchorBottomCenter, AnchorCenter, 0.0, y),
+                        [SemHidden],
+                        ui_core.vnode.keyed_box(
+                            ui_core.vnode.key_str("blink"),
+                            [W(4.0), H(16.0), Bg(ui_core.geom.hex(color))],
+                            [],
+                        ),
+                    ),
+                )
+                return true
+            }
+        }
+        if insert_marker(mut kids[i], local, frame) {
+            return true
+        }
+    }
+    false
+}
+
+fn insert_marker(
+    mut el: ui_core.vnode.Element[review_inbox.inbox.Msg],
+    local: bool,
+    frame: u64,
+) -> bool {
+    if let SimpleBoxNode(children: mut kids, ..) = el {
+        return marker(mut kids, local, frame)
+    }
+    if let BoxNode(children: mut kids, ..) = el {
+        return marker(mut kids, local, frame)
+    }
+    false
+}
+
+fn draw(mut p: Page, count: bool) {
+    let f = p.faces
+    let mut held = replace(mut p.rr.tree.regions, ui_core.reuse.regions_new())
+    let shown = match p.case {
+        Dashboard(mode) => dashboard(mut held, f, p.items, p.frame, mode != Reflow),
+        DeepTree(mode) => {
+            let top = header(mut held, f, p.frame, true, mode != Reflow)
+            let tree = node(mut held, f, p.items, p.frame, mode == Reflow, 0, 0, 1.0)
+            ui_core.vnode.col(
+                [W(1080.0), H(760.0), Pad(16.0), Gap(10.0), Bg(ui_core.geom.hex(0x0B1018))],
+                [take top, take tree],
+            )
+        },
+        Blur(local) => {
+            let Some(st) = p.inbox else {
+                fail("missing inbox")
+            }
+            let mut shown = review_inbox.inbox.render(mut held, st, 1100.0, 720.0)
+            if !insert_marker(mut shown, local, p.frame) {
+                fail("missing inbox toolbar")
+            }
+            shown
+        },
+    }
+    if count {
+        p.built += ui_core.vnode.node_count(shown)
+    }
+    p.rr.tree.regions = take held
+    ui_core.root.set_view(mut p.rr, take shown)
+    if p.case == Dashboard(Reflow) && p.frame > 0 {
+        for id in 0 .. list.len(p.rr.tree.links) {
+            if p.rr.tree.links[id].alive {
+                ui_core.arena.mark_dirty_layout(mut p.rr.tree, int.narrow(id))
+            }
+        }
+    }
+    page.draw_if_due(mut p.rr)
+}
+
+pub fn open(c: Case, files: page.Files, frame: u64) -> Page {
+    let blur = if let Blur(..) = c {
+        true
+    } else {
+        false
+    }
+    let mut rr: ui_core.root.RenderRoot[review_inbox.inbox.Msg] = if blur {
+        ui_core.root.root_new(1100.0, 720.0, 1.0)
+    } else {
+        ui_core.root.root_new(1080.0, 760.0, 1.0)
+    }
+    let f = page.faces_in(mut rr, files)
+    if (!list.is_empty(files.regular) && f.regular == 0)
+        || (!list.is_empty(files.strong) && f.strong == 0) {
+        fail("unreadable benchmark font")
+    }
+    let inbox = if blur {
+        Some(review_inbox.inbox.init(
+            1000,
+            review_inbox.inbox.Fonts(regular: f.regular, bold: f.strong, mono: f.regular),
+        ))
+    } else {
+        None
+    }
+    let mut p = Page(
+        rr: take rr,
+        faces: f,
+        case: c,
+        items: data(c),
+        frame: frame,
+        inbox: take inbox,
+        built: 0,
+    )
+    draw(mut p, false)
+    if blur {
+        for _ in 0u64 .. 8 {
+            if let Some(mut st) = p.inbox {
+                if !review_inbox.inbox.sync(mut st, mut p.rr, 0.0) {
+                    break
+                }
+            }
+            draw(mut p, false)
+        }
+    }
+    let _ = ui_core.root.sync_a11y(mut p.rr)
+    p
+}
+
+pub fn step(mut p: Page, count: bool) {
+    if idle(p.case) {
+        page.draw_if_due(mut p.rr)
+        return
+    }
+    p.frame += 1
+    draw(mut p, count)
+}
+
+pub fn parity(mut p: Page, files: page.Files, before: String) -> Option[String] {
+    let mut fresh = open(p.case, files, p.frame)
+    if before != page.picture(fresh.rr) {
+        return Some("retained pixels differ from fresh frame \(p.frame)")
+    }
+    if let Blur(local) = p.case {
+        let prior = ui_test.fresh.picture(fresh.rr)
+        let other = open(p.case, files, p.frame + 1)
+        let next = ui_test.fresh.picture(other.rr)
+        if let Some(reason) = changed(local, prior.pixels, next.pixels) {
+            return Some(take reason)
+        }
+    }
+    page.apart(
+        mut p.rr,
+        mut fresh.rr,
+        fn(a: review_inbox.inbox.Msg, b: review_inbox.inbox.Msg) -> bool {
+            a == b
+        },
+    )
+}
+
+// The 71175bf Vulkan path filters a full horizontal surface and then only covered
+// fragment centers vertically. The inbox uses four equal circular corners, scale 1.
+fn filtered(panel: ui_core.geom.Rect, r: f32) -> u64 {
+    let mut total = 0u64
+    for y in 0u64 .. 720 {
+        let py: f32 = float.from_int(y)
+        let dy = float.abs(py + 0.5 - panel.y - panel.h * 0.5) - panel.h * 0.5
+        if float.ge(dy, 0.4999) {
+            continue
+        }
+        for x in 0u64 .. 1100 {
+            let px: f32 = float.from_int(x)
+            let dx = float.abs(px + 0.5 - panel.x - panel.w * 0.5) - panel.w * 0.5
+            let a = std.float.max_f32(0.0, dx + r)
+            let b = std.float.max_f32(0.0, dy + r)
+            if float.lt(a * a + b * b, (r + 0.4999) * (r + 0.4999)) {
+                total += 1
+            }
+        }
+    }
+    total
+}
+
+pub fn blur(p: Page, mut report: probe.Report, frames: u64) -> Option[String] {
+    let Blur(local) = p.case else {
+        return None
+    }
+    let Some(blink) = ui_core.root.rect_of_key(p.rr, ui_core.vnode.key_str("blink")) else {
+        return Some("missing blink")
+    }
+    let words = view p.rr.scene.words
+    let mut marker_seen = false
+    let mut masks = 0u64
+    for i in 0 .. list.len(words) / ui_core.scene.INSTANCE_WORDS {
+        let at = i * ui_core.scene.INSTANCE_WORDS
+        let box = ui_core.geom.rect(
+            float.from_bits32(words[at]),
+            float.from_bits32(words[at + 1]),
+            float.from_bits32(words[at + 2]),
+            float.from_bits32(words[at + 3]),
+        )
+        if words[at + 17] == ui_core.scene.KIND_RECT
+            && float.eq(box.x, blink.x)
+            && float.eq(box.y, blink.y)
+            && float.eq(box.w, 4.0)
+            && float.eq(box.h, 16.0) {
+            marker_seen = true
+        }
+        if words[at + 17] != ui_core.scene.KIND_BACKDROP_BLUR {
+            continue
+        }
+        masks += 1
+        if !marker_seen || words[at + 18] != float.to_bits32(10.0) {
+            return Some("blink must precede the radius-10 toolbar")
+        }
+        for corner in 4u64 .. 8 {
+            if words[at + corner] != float.to_bits32(12.0) {
+                return Some("unexpected toolbar radius")
+            }
+        }
+        let support = ui_core.geom.rect(box.x - 11.0, box.y - 11.0, box.w + 22.0, box.h + 22.0)
+        if ui_core.geom.rects_meet(box, blink) != local
+            || ui_core.geom.rects_meet(support, blink) != local {
+            return Some("blink on wrong side of blur support")
+        }
+        let pixels = 1100u64 * 720
+        report.blur_model = Some("derived: Vulkan 71175bf RGBA8 full-target, two in-flight slots")
+        report.blur_copied_bytes = Some(frames * pixels * 4)
+        report.blur_filtered_pixels = Some(frames * (pixels + filtered(box, 12.0)))
+        report.blur_scratch_bytes = Some(2 * 2 * pixels * 4)
+    }
+    if masks != 1 {
+        return Some("expected one toolbar, got \(masks)")
+    }
+    None
+}
+
+pub fn changed(local: bool, a: Bytes, b: Bytes) -> Option[String] {
+    if a == b {
+        return Some("blink did not change any pixels")
+    }
+    // Both positions have the same x. The test strip covers the entire width of
+    // the list below the lower edge of the distant blink, including the toolbar.
+    for y in 640u64 .. 720 {
+        let start = y * 1100 * 4
+        if list.slice(a, start, start + 440 * 4) != list.slice(b, start, start + 440 * 4) {
+            if local {
+                return None
+            }
+            return Some("distant blink changed toolbar pixels")
+        }
+    }
+    if local {
+        return Some("local blink did not change toolbar pixels")
+    }
+    None
+}

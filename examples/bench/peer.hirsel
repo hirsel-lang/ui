@@ -64,7 +64,75 @@ const RUNE: String = "1d6ebfb311180ac2d591df58555df4571419e1d6"
 
 const GPUI: String = "2bb35aa7117c7b0ff138026fa4c451ed7e654ab6"
 
+pub const BAMBOO: String = "ca63684ee48a6bdbeffce7cd3bd55f5771c33708"
+
+pub const INTER: String = "40d692fce188e4471e2b3cba937be967878f631ad3ebbbdcd587687c7ebe0c82"
+
+pub const BUILD: String = "main to build() entry (FIRST_RENDER_US)"
+
+fn bamboo_entry(p: Peer, text: String) -> Result[u64, String] {
+    let Some(c) = case_of(p.workload) else {
+        return Error("unknown BamboUI workload")
+    }
+    let i = view p.inputs
+    if p.schema != SCHEMA
+        || c.peer != "bamboui"
+        || p.revision != BAMBOO
+        || p.benchmark != c.benchmark
+        || p.boundary != BUILD
+        || p.clock != "FIRST_RENDER_US"
+        || p.license != "Apache-2.0"
+        || !is_hash(p.binary_sha256, 64)
+        || i.width != 1080
+        || i.height != 760
+        || i.scale != 1
+        || i.fonts != [INTER, INTER]
+        || i.warmup != 0
+        || i.samples != 1
+        || i.ops != 1
+        || i.growing {
+        return Error("expected pinned BamboUI startup, one frame-zero build entry")
+    }
+    let Some((example, _)) = string.split_once(c.benchmark, ".") else {
+        return Error("missing example")
+    }
+    if p.source != "examples/\(example)/view.cpp" {
+        return Error("wrong example")
+    }
+    let mut at = 0u64
+    let mut ns = 0u64
+    while let Some((line, next)) = std.string.next_line(text, at) {
+        at = next
+        if let Some(raw) = string.strip_prefix(line, "FIRST_RENDER_US ") {
+            let Ok(us) = std.int.parse_uint(std.string.trim(raw), 10) else {
+                return Error("invalid FIRST_RENDER_US")
+            }
+            if ns != 0 || us == 0 || us > 18446744073709551 {
+                return Error("ambiguous FIRST_RENDER_US")
+            }
+            ns = us * 1000
+        }
+    }
+    if ns == 0 {
+        return Error("missing FIRST_RENDER_US")
+    }
+    Ok(ns)
+}
+
 fn case_of(workload: String) -> Option[Case] {
+    for (name, example) in [("dashboard", "random_bench"), ("deep_tree", "deep_tree_bench")] {
+        for mode in ["idle", "fixed", "reflow"] {
+            if workload == "bamboui.\(name).\(mode)" {
+                return Some(Case(
+                    workload: clone(workload),
+                    peer: "bamboui",
+                    benchmark: "\(example).\(mode)",
+                    revision: BAMBOO,
+                    boundary: BUILD,
+                ))
+            }
+        }
+    }
     let same: List[
         (String, String),
     ] = [
@@ -219,6 +287,7 @@ pub fn import(mut p: Peer, name: String, raw: Bytes) -> Result[(), String] {
         return Error("not text")
     }
     let ns = match p.peer {
+        "bamboui" => bamboo_entry(p, text)?,
         "rune" => rune_median(p, text)?,
         "gpui" => {
             if !string.ends_with(name, "/\(p.benchmark)/base/sample.json") {
@@ -253,6 +322,12 @@ fn is_hash(s: String, digits: u64) -> bool noalloc {
 // Why `ours` and `p` cannot be put into one ratio; nothing when they can.
 pub fn apart(ours: List[record.Record], p: Peer) -> List[String] {
     let mut why: List[String] = list.new()
+    if p.peer == "bamboui" || string.starts_with(p.workload, "bamboui.") {
+        list.push(
+            mut why,
+            "FIRST_RENDER_US ends at build() entry. It never measures a tick, submission or observed presentation.",
+        )
+    }
     if p.schema != SCHEMA {
         list.push(mut why, "the schema is \(p.schema)")
     }
@@ -344,6 +419,18 @@ pub fn apart(ours: List[record.Record], p: Peer) -> List[String] {
 // Both sides, and their ratio when there may be one.
 pub fn pair(ours: List[record.Record], p: Peer) -> (String, bool) {
     let mut out = "\(p.workload) and \(p.peer) \(p.benchmark)\n"
+    if p.peer == "bamboui" {
+        for round in p.rounds {
+            string.push(mut out, "    peer main to build() entry \(round.median_ns) ns\n")
+        }
+        for i in compare.rounds_of(ours, p.workload) {
+            if let Some(obs) = ours[i].observed {
+                if let Some(ns) = obs.main_to_build_entry_ns {
+                    string.push(mut out, "    our main to build entry \(ns) ns\n")
+                }
+            }
+        }
+    }
     let why = apart(ours, p)
     if !list.is_empty(why) {
         for w in why {
