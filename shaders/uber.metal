@@ -756,13 +756,14 @@ fragment float4 fs_frames(
 struct PostParams {
     float4 rect;
     float4 radii;
-    float2 viewport_sz;
+    uint2 origin;
     float  scale_factor;
     float  sigma;
     uint   mode;
-    uint   _pad0;
-    uint   _pad1;
-    uint   _pad2;
+    uint radius;
+    uint clip_flags;
+    uint pad;
+    float4 clip;
 };
 
 struct PostVertexOut {
@@ -789,36 +790,29 @@ fragment float4 fs_post(
         return layer * clamp(p.sigma, 0.0f, 1.0f);
     }
 
-    float2 tex_sz = float2(float(src_tex.get_width()), float(src_tex.get_height()));
-    float2 inv_tex = 1.0f / max(tex_sz, float2(1.0f));
-    int rad = clamp(int(round(p.sigma * max(p.scale_factor, 0.25f))), 1, 16);
-
-    if (p.mode == 0u) {
-        float3 acc = float3(0.0f);
-        float wsum = 0.0f;
-        for (int i = -rad; i <= rad; ++i) {
-            float2 suv = clamp(in.uv + float2(float(i) * inv_tex.x, 0.0f), float2(0.0f), float2(1.0f));
-            acc += src_tex.sample(src_samp, suv).rgb;
-            wsum += 1.0f;
+    bool horizontal = p.mode == 0u;
+    int2 pixel = int2(in.position.xy);
+    int2 center = horizontal ? pixel + int2(p.origin) : pixel - int2(p.origin);
+    int2 last = int2(src_tex.get_width(), src_tex.get_height()) - 1;
+    float cov = 1.0f;
+    if (!horizontal) {
+        float2 pos = in.position.xy / p.scale_factor;
+        float2 half_sz = p.rect.zw * 0.5f;
+        float d = rounded_box_sdf(pos - (p.rect.xy + half_sz), half_sz, p.radii);
+        cov = clamp(0.5f - d * max(p.scale_factor, 0.25f), 0.0f, 1.0f);
+        if (p.clip_flags != 0u) {
+            float4 radii = float4((uint4(p.clip_flags) >> uint4(4,11,18,25)) & 127u) * 0.5f;
+            float2 h = (p.clip.zw - p.clip.xy) * 0.5f;
+            float dc = rounded_box_sdf(pos - p.clip.xy - h, h, radii);
+            cov *= clamp(0.5f - dc * p.scale_factor, 0.0f, 1.0f);
         }
-        return float4(acc / max(wsum, 1.0f), 1.0f);
+        if (cov <= 1e-4f) discard_fragment();
     }
-
-    float2 logical_pos = in.uv * p.viewport_sz;
-    float2 half_sz = p.rect.zw * 0.5f;
-    float2 center = p.rect.xy + half_sz;
-    float d = rounded_box_sdf(logical_pos - center, half_sz, p.radii);
-    float cov = clamp(0.5f - d * max(p.scale_factor, 0.25f), 0.0f, 1.0f);
-    if (cov <= 1e-4f) {
-        discard_fragment();
-    }
+    int r = int(p.radius);
     float3 acc = float3(0.0f);
-    float wsum = 0.0f;
-    for (int i = -rad; i <= rad; ++i) {
-        float2 suv = clamp(in.uv + float2(0.0f, float(i) * inv_tex.y), float2(0.0f), float2(1.0f));
-        acc += src_tex.sample(src_samp, suv).rgb;
-        wsum += 1.0f;
+    for (int i = -r; i <= r; ++i) {
+        int2 tap = center + (horizontal ? int2(i, 0) : int2(0, i));
+        acc += src_tex.read(uint2(clamp(tap, int2(0), last))).rgb;
     }
-    float3 blurred = acc / max(wsum, 1.0f);
-    return float4(blurred * cov, cov);
+    return float4(acc / float(2 * r + 1) * cov, cov);
 }

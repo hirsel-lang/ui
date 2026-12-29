@@ -56,6 +56,7 @@ extern intptr_t dispatch_semaphore_signal(void *semaphore);
 #define KIND_LAYER_END 9u
 #define KIND_BACKDROP_BLUR 11u
 #define MAX_LAYER_DEPTH 4u
+#include "../../native/backdrop.h"
 
 enum {
     PIXEL_BGRA8_UNORM = 80,
@@ -80,13 +81,15 @@ enum {
 typedef struct {
     float rect[4];
     float radii[4];
-    float viewport_w;
-    float viewport_h;
+    uint32_t origin_x, origin_y;
     float scale_factor;
     float sigma;
-    uint32_t mode; // 0 horizontal blur, 1 vertical blur masked by the panel, 2 layer composite
-    uint32_t pad[3];
+    uint32_t mode;
+    uint32_t radius, clip_flags, pad;
+    float clip[4];
 } PostParams;
+typedef struct { uint64_t x, y, w, h; } Scissor;
+
 
 // Matches `struct Globals` in shaders/uber.metal.
 typedef struct {
@@ -155,8 +158,10 @@ typedef struct DarwinGpuState {
     id pipe_post_copy;
     id pipe_post_blend;
     id post_sampler;
-    // Open layers occupy the bottom slots. A blur borrows the next free slot.
-    id post_tex[MAX_LAYER_DEPTH + 1u];
+    Backdrop *panels;
+    id *crops;
+    uint64_t panel_count;
+    id post_tex[MAX_LAYER_DEPTH];
     uint32_t post_count;
     uint64_t post_w;
     uint64_t post_h;
@@ -332,34 +337,54 @@ static id make_color_texture(DarwinGpuState *st, uint64_t w, uint64_t h) {
 
 static void release_post_targets(DarwinGpuState *st) {
     while (st->post_count) release(&st->post_tex[--st->post_count]);
+    for (uint64_t i = 0; i < st->panel_count; ++i) release(&st->crops[i]);
+    free_backdrops(st->panels, st->panel_count);
+    free(st->crops);
+    st->crops = NULL;
+    st->panels = NULL;
+    st->panel_count = 0;
 }
 
-// Mirror the encoder's bounded layer stack. Serial layers and blur passes
-// can reuse a texture, but a blur inside a layer must not overwrite it.
-static uint32_t post_target_count(const uint32_t *words, uint64_t count) {
-    uint32_t depth = 0, peak = 0;
-    for (uint64_t i = 0; i < count; ++i) {
-        uint32_t kind = words[i * 32u + 17u];
-        if (kind == KIND_LAYER && depth < MAX_LAYER_DEPTH) ++depth;
-        if (kind == KIND_LAYER_END && depth) --depth;
-        uint32_t needed = depth + (kind == KIND_BACKDROP_BLUR);
-        if (needed > peak) peak = needed;
+// A command buffer retains the textures it uses, including across resize.
+static BOOL ensure_post_targets(DarwinGpuState *st, id color_tex, const uint32_t *words,
+                                uint64_t count, float scale) {
+    uint64_t n;
+    uint32_t needed = post_counts(words, count, &n);
+    if (!needed && !n) {
+        release_post_targets(st);
+        return 1;
     }
-    return peak;
-}
-
-// Reserve before encoding so allocation failure can still fall back to a
-// single pass. In-flight command buffers retain their own texture references.
-static BOOL ensure_post_targets(DarwinGpuState *st, id color_tex, uint32_t needed) {
-    while (st->post_count > needed) release(&st->post_tex[--st->post_count]);
-    if (!needed) return 1;
     uint64_t w = MSG0(uint64_t, color_tex, SEL_("width"));
     uint64_t h = MSG0(uint64_t, color_tex, SEL_("height"));
-    if (st->post_w != w || st->post_h != h) {
+    if (st->post_w != w || st->post_h != h || st->panel_count != n) {
         release_post_targets(st);
         st->post_w = w;
         st->post_h = h;
+        if (n) {
+            st->panels = calloc(n, sizeof(*st->panels));
+            st->crops = calloc(n, sizeof(*st->crops));
+            if (!st->panels || !st->crops) {
+                release_post_targets(st);
+                return 0;
+            }
+            st->panel_count = n;
+        }
     }
+    for (uint64_t i = 0, j = 0; j < n; ++i) {
+        const uint32_t *record = words + i * 32;
+        if (record[17] != KIND_BACKDROP_BLUR) continue;
+        BlurBox a = st->panels[j].box, b = blur_box(record, scale, w, h);
+        if (a.w != b.w || a.sh != b.sh) {
+            st->panels[j].valid = 0;
+            release(&st->crops[j]);
+            if (b.w && !(st->crops[j] = make_color_texture(st, b.w, b.sh))) {
+                release_post_targets(st);
+                return 0;
+            }
+        }
+        st->panels[j++].box = b;
+    }
+    while (st->post_count > needed) release(&st->post_tex[--st->post_count]);
     while (st->post_count < needed) {
         id tex = make_color_texture(st, w, h);
         if (!tex) {
@@ -431,9 +456,8 @@ static void encode_batch(
     MSG0(void, enc, SEL_("endEncoding"));
 }
 
-// A full-screen post pass (vs_post / fs_post) sampling `src` into `target`. `blend` composites
-// over what `target` holds; otherwise the pass overwrites it.
-static void encode_post(DarwinGpuState *st, id cmd, id target, id src, BOOL blend, const PostParams *pp) {
+static void encode_post(DarwinGpuState *st, id cmd, id target, id src, Scissor sc, const PostParams *pp) {
+    BOOL blend = pp->mode != 0;
     id pass = MSG0(id, (id)objc_getClass("MTLRenderPassDescriptor"), SEL_("renderPassDescriptor"));
     id color = MSG1(id, MSG0(id, pass, SEL_("colorAttachments")), SEL_("objectAtIndexedSubscript:"), uint64_t, 0ull);
     MTLClearColor none = { 0.0, 0.0, 0.0, 0.0 };
@@ -443,6 +467,7 @@ static void encode_post(DarwinGpuState *st, id cmd, id target, id src, BOOL blen
     MSG1(void, color, SEL_("setClearColor:"), MTLClearColor, none);
     id enc = MSG1(id, cmd, SEL_("renderCommandEncoderWithDescriptor:"), id, pass);
     if (!enc) return;
+    if (sc.w) MSG1(void, enc, SEL_("setScissorRect:"), Scissor, sc);
     MSG1(void, enc, SEL_("setRenderPipelineState:"), id, blend ? st->pipe_post_blend : st->pipe_post_copy);
     MSG3(void, enc, SEL_("setFragmentBytes:length:atIndex:"), const void *, pp, size_t, sizeof(*pp), uint64_t, 0ull);
     MSG2(void, enc, SEL_("setFragmentTexture:atIndex:"), id, src, uint64_t, 0ull);
@@ -450,6 +475,20 @@ static void encode_post(DarwinGpuState *st, id cmd, id target, id src, BOOL blen
     MSG3(void, enc, SEL_("drawPrimitives:vertexStart:vertexCount:"),
          uint64_t, 3ull /* MTLPrimitiveTypeTriangle */, uint64_t, 0ull, uint64_t, 3ull);
     MSG0(void, enc, SEL_("endEncoding"));
+}
+
+// Once vertical blending finishes the horizontal texture is dead. Keep
+// the exact composited RGBA in its top rows until a contributor changes.
+static void copy_panel(id cmd, id target, id crop, BlurBox b, BOOL restore) {
+    typedef struct { uint64_t x, y, z; } Triple;
+    typedef void (*Copy)(id, SEL, id, uint64_t, uint64_t, Triple, Triple, id, uint64_t, uint64_t, Triple);
+    Triple at = {b.x, b.y, 0}, zero = {0}, size = {b.w, b.h, 1};
+    id blit = MSG0(id, cmd, SEL_("blitCommandEncoder"));
+    ((Copy)(void *)objc_msgSend)(blit,
+        SEL_("copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:"),
+        restore ? crop : target, 0, 0, restore ? zero : at, size,
+        restore ? target : crop, 0, 0, restore ? at : zero);
+    MSG0(void, blit, SEL_("endEncoding"));
 }
 
 static float word_f32(uint32_t bits) {
@@ -797,7 +836,7 @@ static void encode_frame(
     // Blur and layer markers cut the stream into batches. Without the post pipelines or their
     // targets the markers are skipped and everything draws straight into the drawable.
     BOOL post_ok = st->pipe_post_copy && st->pipe_post_blend && st->post_sampler;
-    if (post_ok) post_ok = ensure_post_targets(st, color_tex, post_target_count(instances_ptr, inst_count));
+    if (post_ok) post_ok = ensure_post_targets(st, color_tex, instances_ptr, inst_count, scale_factor);
 
     // The render-target stack: the drawable, then one offscreen target per open layer.
     id stack_tex[MAX_LAYER_DEPTH + 1u];
@@ -809,6 +848,14 @@ static void encode_frame(
     stack_fresh[0] = 1;
     MTLClearColor transparent = { 0.0, 0.0, 0.0, 0.0 };
 
+    uint64_t starts[MAX_LAYER_DEPTH + 1u] = {0};
+    uint64_t panel_index = 0;
+    BlurResources resources = {0};
+    if (post_ok && st->panel_count) {
+        resources = (BlurResources){ MSG0(const uint32_t *, bufs.outlines, SEL_("contents")),
+            MSG0(const uint32_t *, bufs.images, SEL_("contents")), st->outlines.held, st->images.held,
+            bufs.has_frames };
+    }
     uint64_t batch_start = 0u;
     for (uint64_t i = 0; i <= inst_count; i++) {
         uint32_t kind = 0u;
@@ -831,29 +878,32 @@ static void encode_frame(
         if (i == inst_count) break;
 
         if (kind == KIND_BACKDROP_BLUR) {
-            // Sample the current target into a single horizontal blur texture,
-            // then composite vertically back into the original target.
-            id scratch = st->post_tex[top];
-            PostParams pp;
-            memset(&pp, 0, sizeof(pp));
-            for (int k = 0; k < 4; k++) {
-                pp.rect[k] = word_f32(w[k]);
-                pp.radii[k] = word_f32(w[4 + k]);
+            uint64_t index = panel_index++;
+            Backdrop *panel = &st->panels[index];
+            BlurBox box = panel->box;
+            if (!box.w) continue;
+            if (atomic_load(&st->frames_out->failed)) panel->valid = 0;
+            backdrop_update(st->panels, index, instances_ptr, starts[top], i, st->post_w, st->post_h,
+                            scale_factor, viewport_w, viewport_h, bg_rgba, resources);
+            id texture = st->crops[index];
+            if (!panel->hit) {
+                PostParams pp = {.origin_x = box.x, .origin_y = box.sy, .scale_factor = scale_factor,
+                                 .radius = box.radius, .clip_flags = w[30] & ~15u};
+                memcpy(pp.rect, w, 16);
+                memcpy(pp.radii, w + 4, 16);
+                memcpy(pp.clip, w + 24, 16);
+                encode_post(st, cmd, texture, stack_tex[top], (Scissor){0, 0, box.w, box.sh}, &pp);
+                pp.mode = 1;
+                encode_post(st, cmd, stack_tex[top], texture, (Scissor){box.x, box.y, box.w, box.h}, &pp);
             }
-            pp.viewport_w = viewport_w;
-            pp.viewport_h = viewport_h;
-            pp.scale_factor = scale_factor;
-            pp.sigma = word_f32(w[18]);
-            pp.mode = 0u;
-            encode_post(st, cmd, scratch, stack_tex[top], 0, &pp);
-            pp.mode = 1u;
-            encode_post(st, cmd, stack_tex[top], scratch, 1, &pp);
+            copy_panel(cmd, stack_tex[top], texture, box, panel->hit);
         } else if (kind == KIND_LAYER) {
             if (top < MAX_LAYER_DEPTH) {
                 stack_tex[top + 1u] = st->post_tex[top];
                 stack_opacity[top + 1u] = word_f32(w[18]);
                 stack_fresh[top + 1u] = 1;
                 top += 1u;
+                starts[top] = i + 1;
             }
         } else if (top > 0u) { // KIND_LAYER_END
             if (stack_fresh[top]) {
@@ -862,14 +912,12 @@ static void encode_frame(
             }
             PostParams pp;
             memset(&pp, 0, sizeof(pp));
-            pp.viewport_w = viewport_w;
-            pp.viewport_h = viewport_h;
             pp.scale_factor = scale_factor;
             pp.sigma = stack_opacity[top];
             pp.mode = 2u;
             id layer = stack_tex[top];
             top -= 1u;
-            encode_post(st, cmd, stack_tex[top], layer, 1, &pp);
+            encode_post(st, cmd, stack_tex[top], layer, (Scissor){0}, &pp);
         }
     }
     // Layers the stream left open are composited at full strength, so nothing is lost.
@@ -880,7 +928,7 @@ static void encode_frame(
         pp.mode = 2u;
         id layer = stack_tex[top];
         top -= 1u;
-        if (!stack_fresh[top + 1u]) encode_post(st, cmd, stack_tex[top], layer, 1, &pp);
+        if (!stack_fresh[top + 1u]) encode_post(st, cmd, stack_tex[top], layer, (Scissor){0}, &pp);
     }
 }
 

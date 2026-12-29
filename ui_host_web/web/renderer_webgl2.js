@@ -4,6 +4,8 @@
 // into an offscreen target, composites KIND_LAYER groups from offscreen layers at their
 // opacity, and blurs the backdrop for KIND_BACKDROP_BLUR in two separable passes.
 
+import { Backdrops } from './presenter.js';
+
 const TEX_W = 1024;
 const KIND_LAYER = 8;
 const KIND_LAYER_END = 9;
@@ -602,10 +604,15 @@ void main() {
 const POST_FS_SRC = `#version 300 es
 precision highp float;
 
-uniform sampler2D u_src;
+precision highp int;
+uniform highp sampler2D u_src;
 uniform vec4 u_rect;
 uniform vec4 u_radii;
-uniform vec2 u_viewport;
+uniform ivec2 u_origin;
+uniform int u_radius;
+uniform float u_height;
+uniform vec4 u_clip;
+uniform uint u_clip_flags;
 uniform float u_scale;
 uniform float u_sigma;
 uniform int u_mode;
@@ -633,27 +640,30 @@ void main() {
     out_color = texture(u_src, uv) * clamp(u_sigma, 0.0, 1.0);
     return;
   }
-  vec2 inv_tex = 1.0 / max(tex_sz, vec2(1.0));
-  int rad = clamp(int(round(u_sigma * max(u_scale, 0.25))), 1, 16);
-  if (u_mode == 0) {
-    vec3 acc = vec3(0.0);
-    for (int i = -rad; i <= rad; ++i) {
-      acc += texture(u_src, clamp(uv + vec2(float(i) * inv_tex.x, 0.0), vec2(0.0), vec2(1.0))).rgb;
+  bool horizontal = u_mode == 0;
+  ivec2 pixel = ivec2(gl_FragCoord.xy);
+  ivec2 center = horizontal ? pixel + u_origin : pixel - u_origin;
+  ivec2 last = textureSize(u_src, 0) - 1;
+  float cov = 1.0;
+  if (!horizontal) {
+    vec2 pos = vec2(gl_FragCoord.x, u_height - gl_FragCoord.y) / u_scale;
+    vec2 half_sz = u_rect.zw * 0.5;
+    float d = rounded_box_sdf(pos - (u_rect.xy + half_sz), half_sz, u_radii);
+    cov = clamp(0.5 - d * max(u_scale, 0.25), 0.0, 1.0);
+    if (u_clip_flags != 0u) {
+      vec4 radii = vec4((uvec4(u_clip_flags) >> uvec4(4,11,18,25)) & 127u) * 0.5;
+      vec2 h = (u_clip.zw - u_clip.xy) * 0.5;
+      float dc = rounded_box_sdf(pos - u_clip.xy - h, h, radii);
+      cov *= clamp(0.5 - dc * u_scale, 0.0, 1.0);
     }
-    out_color = vec4(acc / float(2 * rad + 1), 1.0);
-    return;
+    if (cov <= 1e-4) discard;
   }
-  // GL rows run bottom up; the scene's points run top down.
-  vec2 logical_pos = vec2(uv.x, 1.0 - uv.y) * u_viewport;
-  vec2 half_sz = u_rect.zw * 0.5;
-  float d = rounded_box_sdf(logical_pos - u_rect.xy - half_sz, half_sz, u_radii);
-  float cov = clamp(0.5 - d * max(u_scale, 0.25), 0.0, 1.0);
-  if (cov <= 1e-4) discard;
   vec3 acc = vec3(0.0);
-  for (int i = -rad; i <= rad; ++i) {
-    acc += texture(u_src, clamp(uv + vec2(0.0, float(i) * inv_tex.y), vec2(0.0), vec2(1.0))).rgb;
+  for (int i = -u_radius; i <= u_radius; ++i) {
+    ivec2 tap = center + (horizontal ? ivec2(i, 0) : ivec2(0, i));
+    acc += texelFetch(u_src, clamp(tap, ivec2(0), last), 0).rgb;
   }
-  out_color = vec4(acc / float(2 * rad + 1) * cov, cov);
+  out_color = vec4(acc / float(2 * u_radius + 1) * cov, cov);
 }
 `;
 
@@ -758,7 +768,11 @@ export function createWebGl2Renderer(canvas) {
     src: gl.getUniformLocation(postProg, 'u_src'),
     rect: gl.getUniformLocation(postProg, 'u_rect'),
     radii: gl.getUniformLocation(postProg, 'u_radii'),
-    viewport: gl.getUniformLocation(postProg, 'u_viewport'),
+    origin: gl.getUniformLocation(postProg, 'u_origin'),
+    radius: gl.getUniformLocation(postProg, 'u_radius'),
+    height: gl.getUniformLocation(postProg, 'u_height'),
+    clip: gl.getUniformLocation(postProg, 'u_clip'),
+    clipFlags: gl.getUniformLocation(postProg, 'u_clip_flags'),
     scale: gl.getUniformLocation(postProg, 'u_scale'),
     sigma: gl.getUniformLocation(postProg, 'u_sigma'),
     mode: gl.getUniformLocation(postProg, 'u_mode'),
@@ -766,16 +780,16 @@ export function createWebGl2Renderer(canvas) {
   gl.useProgram(postProg);
   gl.uniform1i(post.src, 3);
 
-  // Offscreen colour targets (the frame, the blur scratch and nested layers) share one depth
+  // The frame and nested layers share one depth
   // buffer, which each range of instances clears, as in renderer_webgpu.js.
   let texW = 0;
   let texH = 0;
   let depthRb = null;
   let mainTarget = null;
-  let blurTarget = null;
+  const panels = new Backdrops((w, h) => createTarget(w, h, false), destroyTarget);
   let layerTargets = [];
 
-  function createTarget() {
+  function createTarget(w = texW, h = texH, depth = true) {
     const tex = gl.createTexture();
     gl.activeTexture(gl.TEXTURE3);
     gl.bindTexture(gl.TEXTURE_2D, tex);
@@ -783,11 +797,11 @@ export function createWebGl2Renderer(canvas) {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, texW, texH);
+    gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, w, h);
     const fbo = gl.createFramebuffer();
     gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
-    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, depthRb);
+    if (depth) gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, depthRb);
     return { tex, fbo };
   }
 
@@ -799,7 +813,7 @@ export function createWebGl2Renderer(canvas) {
   function destroyTargets() {
     if (mainTarget) {
       destroyTarget(mainTarget);
-      destroyTarget(blurTarget);
+      panels.trim();
       for (const t of layerTargets) destroyTarget(t);
       gl.deleteRenderbuffer(depthRb);
     }
@@ -816,9 +830,7 @@ export function createWebGl2Renderer(canvas) {
     gl.bindRenderbuffer(gl.RENDERBUFFER, depthRb);
     gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, texW, texH);
     mainTarget = createTarget();
-    blurTarget = createTarget();
     layerTargets = [];
-    for (let i = 0; i < MAX_LAYERS; i++) layerTargets.push(createTarget());
   }
 
   return {
@@ -845,14 +857,15 @@ export function createWebGl2Renderer(canvas) {
       gl.clearColor(frame.bg[0], frame.bg[1], frame.bg[2], 1.0);
       gl.clear(gl.COLOR_BUFFER_BIT);
 
+      panels.begin();
       const count = scene.count;
       if (count > 0) {
         const words = scene.instances.words;
-        const fwords = new Float32Array(words.buffer);
+        const fwords = new Float32Array(words.buffer, words.byteOffset, words.length);
         const depthScale = 0.9 / Math.max(count + 2, 16);
 
         // The target being drawn into is the top of the stack; a layer begins cleared.
-        const stack = [{ target: mainTarget, opacity: 1.0 }];
+        const stack = [{ target: mainTarget, opacity: 1.0, start: 0 }];
         // Layers nested deeper than MAX_LAYERS draw straight into their parent.
         let flattened = 0;
 
@@ -887,25 +900,41 @@ export function createWebGl2Renderer(canvas) {
           gl.disable(gl.DEPTH_TEST);
         };
 
-        const postPass = (src, dst, mode, sigma, rect, radii, blend) => {
+        const postPass = (src, dst, mode, sigma, panel) => {
           gl.bindFramebuffer(gl.FRAMEBUFFER, dst.fbo);
           gl.useProgram(postProg);
           gl.activeTexture(gl.TEXTURE3);
           gl.bindTexture(gl.TEXTURE_2D, src.tex);
-          gl.uniform4f(post.rect, rect[0], rect[1], rect[2], rect[3]);
-          gl.uniform4f(post.radii, radii[0], radii[1], radii[2], radii[3]);
-          gl.uniform2f(post.viewport, frame.width, frame.height);
+          if (panel) {
+            const { at, x, y, w, h, sy, ey, radius } = panel;
+            gl.uniform4fv(post.rect, fwords, at, 4);
+            gl.uniform4fv(post.radii, fwords, at + 4, 4);
+            gl.uniform4fv(post.clip, fwords, at + 24, 4);
+            gl.uniform1ui(post.clipFlags, (words[at + 30] & ~15) >>> 0);
+            gl.uniform2i(post.origin, x, texH - ey);
+            gl.uniform1i(post.radius, radius);
+            gl.uniform1f(post.height, texH);
+            gl.enable(gl.SCISSOR_TEST);
+            if (mode === 0) {
+              gl.viewport(0, 0, w, ey - sy);
+              gl.scissor(0, 0, w, ey - sy);
+            } else {
+              gl.viewport(0, 0, texW, texH);
+              gl.scissor(x, texH - y - h, w, h);
+            }
+          }
           gl.uniform1f(post.scale, frame.scale);
           gl.uniform1f(post.sigma, sigma);
           gl.uniform1i(post.mode, mode);
           gl.disable(gl.DEPTH_TEST);
-          if (blend) {
+          if (mode !== 0) {
             gl.enable(gl.BLEND);
             gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
           } else {
             gl.disable(gl.BLEND);
           }
           gl.drawArrays(gl.TRIANGLES, 0, 3);
+          if (panel) gl.disable(gl.SCISSOR_TEST);
         };
 
         let batchStart = 0;
@@ -917,15 +946,24 @@ export function createWebGl2Renderer(canvas) {
           batchStart = i + 1;
           const active = stack[stack.length - 1].target;
           if (kind === KIND_BACKDROP_BLUR) {
-            const rect = [fwords[base], fwords[base + 1], fwords[base + 2], fwords[base + 3]];
-            const radii = [fwords[base + 4], fwords[base + 5], fwords[base + 6], fwords[base + 7]];
-            const sigma = fwords[base + 18];
-            postPass(active, blurTarget, 0, sigma, rect, radii, false);
-            postPass(blurTarget, active, 1, sigma, rect, radii, true);
+            const panel = panels.panel(scene, fwords, stack[stack.length - 1].start, base, texW, texH);
+            if (panel) {
+              const { x, y, w, h, texture } = panel;
+              const bottom = texH - y - h;
+              if (panel.hit) {
+                gl.bindFramebuffer(gl.READ_FRAMEBUFFER, texture.fbo);
+                gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, active.fbo);
+                gl.blitFramebuffer(0, 0, w, h, x, bottom, x + w, bottom + h, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+              } else {
+                postPass(active, texture, 0, 0, panel);
+                postPass(texture, active, 1, 0, panel);
+                gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, 0, 0, x, bottom, w, h);
+              }
+            }
           } else if (kind === KIND_LAYER) {
             if (stack.length <= MAX_LAYERS) {
-              const target = layerTargets[stack.length - 1];
-              stack.push({ target, opacity: fwords[base + 18] });
+              const target = layerTargets[stack.length - 1] ??= createTarget();
+              stack.push({ target, opacity: fwords[base + 18], start: base + INSTANCE_WORDS });
               gl.bindFramebuffer(gl.FRAMEBUFFER, target.fbo);
               gl.clearColor(0, 0, 0, 0);
               gl.clear(gl.COLOR_BUFFER_BIT);
@@ -936,12 +974,13 @@ export function createWebGl2Renderer(canvas) {
             flattened -= 1;
           } else if (stack.length > 1) {
             const done = stack.pop();
-            postPass(done.target, stack[stack.length - 1].target, 2, done.opacity, [0, 0, 0, 0], [0, 0, 0, 0], true);
+            postPass(done.target, stack[stack.length - 1].target, 2, done.opacity);
           }
         }
         drawRange(batchStart, count);
       }
 
+      panels.end();
       gl.bindFramebuffer(gl.READ_FRAMEBUFFER, mainTarget.fbo);
       gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
       gl.blitFramebuffer(0, 0, texW, texH, 0, 0, texW, texH, gl.COLOR_BUFFER_BIT, gl.NEAREST);

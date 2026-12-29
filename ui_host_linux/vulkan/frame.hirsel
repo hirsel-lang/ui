@@ -26,6 +26,59 @@ fn submit_info(cmd: u64, wait: u64, signal: u64) -> Packet {
     p
 }
 
+pub type FrameStats {
+    frame_token: u64,
+    upload_bytes: u64,
+    blur_copied_bytes: u64,
+    blur_horizontal_pixels: u64,
+    blur_vertical_pixels: u64,
+    scratch_bytes: u64,
+    scratch_high_water: u64,
+    reuse_hits: u64,
+    blur_ns: Option[u64],
+}
+
+fn empty_stats() -> FrameStats {
+    FrameStats(
+        frame_token: 0,
+        upload_bytes: 0,
+        blur_copied_bytes: 0,
+        blur_horizontal_pixels: 0,
+        blur_vertical_pixels: 0,
+        scratch_bytes: 0,
+        scratch_high_water: 0,
+        reuse_hits: 0,
+        blur_ns: None,
+    )
+}
+
+type Footprint {
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    sx: u32,
+    sy: u32,
+    sw: u32,
+    sh: u32,
+    radius: u32,
+}
+
+type Backdrop {
+    words: List[u32],
+    revision: u64,
+    bounds: Footprint,
+}
+
+type Blur {
+    pool: u64,
+    source: Target,
+    horizontal: Target,
+    bounds: Footprint,
+    revision: u64,
+    reuse: bool,
+}
+
 type Frame {
     cmd: u64,
     fence: u64,
@@ -34,13 +87,13 @@ type Frame {
     instances: Buffer,
     shadow: List[u32],
     images: Buffer,
-    version: u64,
-    image_len: u64,
+    image_shadow: List[u32],
     outlines: Buffer,
-    outline_len: u64,
+    outline_shadow: List[u32],
     colors: List[Target],
     depth: Target,
-    blur: List[Target],
+    blur: List[Blur],
+    stats: FrameStats,
 }
 
 pub opaque type Renderer {
@@ -49,6 +102,10 @@ pub opaque type Renderer {
     serial: u64,
     duration: u64,
     readback: Buffer,
+    previous: List[Backdrop],
+    completed: Option[FrameStats],
+    high_water: u64,
+    standard: bool,
 }
 
 fn frame(os: Service, c: Context) -> Result[Frame, Failure] waits {
@@ -64,13 +121,13 @@ fn frame(os: Service, c: Context) -> Result[Frame, Failure] waits {
         instances: empty_buffer(),
         shadow: [],
         images: empty_buffer(),
-        version: 0,
-        image_len: 0,
+        image_shadow: [],
         outlines: empty_buffer(),
-        outline_len: 0,
-        colors: [target_image(os, c, false, false)?],
+        outline_shadow: [],
+        colors: [target_image(os, c, false, true)?],
         depth: target_image(os, c, true, false)?,
         blur: [],
+        stats: empty_stats(),
     ))
 }
 
@@ -97,14 +154,41 @@ pub fn create(
         },
     )?
     let slots: List[Frame] = [frame(os, ctx)?]
-    Ok(Renderer(ctx: take ctx, slots: take slots, serial: 0, duration: 0, readback: empty_buffer()))
+    Ok(Renderer(
+        ctx: take ctx,
+        slots: take slots,
+        serial: 0,
+        duration: 0,
+        readback: empty_buffer(),
+        previous: [],
+        high_water: 0,
+        completed: None,
+        standard: (list.is_empty(vert) || vert == bytebuf.as_bytes(UBER_VERT))
+            && (list.is_empty(frag) || frag == bytebuf.as_bytes(UBER_FRAG)),
+    ))
 }
 
 pub fn describe(r: Renderer) -> String {
     clone(r.ctx.name)
 }
 
-fn elapsed(os: Service, c: Context, slot: u64) -> Result[u64, Failure] waits {
+fn interval(c: Context, data: Bytes, at: u64) -> Option[u64] {
+    if u64_at(data, at + 8) == 0 || u64_at(data, at + 24) == 0 {
+        return None
+    }
+    let mask = 0xffffffffffffffffu64 >> int.widen(64u32 - c.bits)
+    let diff = int.wrapping_sub(u64_at(data, at + 16), u64_at(data, at)) & mask
+    let ns: f64 = float.from_int(diff) * float.widen(c.period)
+    Some(result.unwrap_or(float.to_int(float.round(ns)), 0u64))
+}
+
+fn elapsed(
+    os: Service,
+    c: Context,
+    slot: u64,
+    mut stats: FrameStats,
+    passes: u64,
+) -> Result[u64, Failure] waits {
     if c.queries == 0 {
         return Ok(0)
     }
@@ -119,13 +203,22 @@ fn elapsed(os: Service, c: Context, slot: u64) -> Result[u64, Failure] waits {
     if rc > 1 {
         return Error(Native(VK_GET_QUERY_POOL_RESULTS, rc))
     }
-    if u64_at(q.data, 8) == 0 || u64_at(q.data, 24) == 0 {
-        return Ok(0)
+    let duration = option.unwrap_or(interval(c, q.data, 0), 0)
+    if passes > 0 && passes <= 31 {
+        let mut total = 0u64
+        for i in 1u64 .. passes + 1 {
+            let Some(ns) = interval(c, q.data, i * 32) else {
+                return Ok(duration)
+            }
+            total += ns
+        }
+        stats.blur_ns = Some(total)
     }
-    let mask = 0xffffffffffffffffu64 >> int.widen(64u32 - c.bits)
-    let diff = int.wrapping_sub(u64_at(q.data, 16), u64_at(q.data, 0)) & mask
-    let ns: f64 = float.from_int(diff) * float.widen(c.period)
-    Ok(result.unwrap_or(float.to_int(float.round(ns)), 0u64))
+    Ok(duration)
+}
+
+pub fn take_stats(mut r: Renderer) -> Option[FrameStats] {
+    replace(mut r.completed, None)
 }
 
 pub fn take_duration(mut r: Renderer) -> Option[u64] {
@@ -157,9 +250,223 @@ pub fn make_room(os: Service, mut r: Renderer) -> Result[bool, Failure] waits {
     } else if rc != 0 {
         return Error(Native(VK_GET_FENCE_STATUS, rc))
     }
-    r.duration = elapsed(os, r.ctx, i)?
+    let mut stats = r.slots[i].stats
+    r.duration = elapsed(os, r.ctx, i, mut stats, list.len(r.slots[i].blur) - stats.reuse_hits)?
+    r.completed = Some(stats)
     r.slots[i].pending = false
     Ok(rc == 1)
+}
+
+fn edge(v: f32, limit: u32) -> u32 {
+    result.unwrap_or(float.to_int(std.float.clamp(v, 0.0f32, float.from_int(limit))), 0u32)
+}
+
+fn footprint(c: Context, words: List[u32], at: u64, scale: f32) -> Footprint {
+    let filter = std.float.max_f32(scale, 0.25f32)
+    let r = std.order.max(1u32, edge(float.from_bits32(words[at + 18]) * filter + 0.5f32, 16))
+    let fringe = 0.5f32 * scale / filter
+    let x = float.from_bits32(words[at])
+    let y = float.from_bits32(words[at + 1])
+    let x1 = x + float.from_bits32(words[at + 2])
+    let y1 = y + float.from_bits32(words[at + 3])
+    let left = std.float.max_f32(x * scale - fringe, float.from_bits32(words[at + 24]) * scale)
+    let top = std.float.max_f32(y * scale - fringe, float.from_bits32(words[at + 25]) * scale)
+    let right = std.float.min_f32(x1 * scale + fringe, float.from_bits32(words[at + 26]) * scale)
+    let bottom = std.float.min_f32(y1 * scale + fringe, float.from_bits32(words[at + 27]) * scale)
+    let l = edge(float.ceil(left - 0.5f32), c.width)
+    let t = edge(float.ceil(top - 0.5f32), c.height)
+    let h = edge(float.floor(right - 0.5f32) + 1.0f32, c.width)
+    let k = edge(float.floor(bottom - 0.5f32) + 1.0f32, c.height)
+    let sx = l - std.order.min(l, r)
+    let sy = t - std.order.min(t, r)
+    Footprint(
+        x: l,
+        y: t,
+        w: std.order.max(l, h) - l,
+        h: std.order.max(t, k) - t,
+        sx: sx,
+        sy: sy,
+        sw: std.order.min(c.width, std.order.max(l, h) + r) - sx,
+        sh: std.order.min(c.height, std.order.max(t, k) + r) - sy,
+        radius: r,
+    )
+}
+
+fn touches(words: List[u32], at: u64, scale: f32, area: Footprint) -> bool {
+    let mut x = float.from_bits32(words[at])
+    let mut y = float.from_bits32(words[at + 1])
+    let space = words[at + 19]
+    if space != 0 {
+        let start = int.widen(space - 1) * 32u64
+        x += float.from_bits32(words[start])
+        y += float.from_bits32(words[start + 1])
+    }
+    x * scale < float.from_int(area.sx + area.sw)
+        && y * scale < float.from_int(area.sy + area.sh)
+        && (x + float.from_bits32(words[at + 2])) * scale > float.from_int(area.sx)
+        && (y + float.from_bits32(words[at + 3])) * scale > float.from_int(area.sy)
+}
+
+fn same_range(a: List[u32], b: List[u32], start: u64, n: u64) -> bool {
+    let end = start + n
+    end <= list.len(a)
+        && end <= list.len(b)
+        && list.slice(a, start, end) == list.slice(b, start, end)
+}
+
+fn same_glyph(a: List[u32], b: List[u32], base: u64, count: u64) -> bool {
+    if !same_range(a, b, base * 4, count * 4) {
+        return false
+    }
+    for i in base .. base + count {
+        if !same_range(a, b, int.widen(a[i * 4]) * 4, int.widen(a[i * 4 + 1]) * 8) {
+            return false
+        }
+    }
+    true
+}
+
+// A revision survives consecutive submissions only while every ordered contributor,
+// including the inputs to earlier overlapping blurs, is identical.
+fn backdrops(
+    c: Context,
+    previous: List[Backdrop],
+    prior: Frame,
+    stream: List[u32],
+    outlines: List[u32],
+    pixels: List[u32],
+    scale: f32,
+    bg: u32,
+    token: u64,
+    standard: bool,
+) -> List[Backdrop] {
+    let mut out: List[Backdrop] = []
+    let mut start = 0u64
+    let mut layers: List[u64] = []
+    for i in 0u64 .. list.len(stream) / 32 {
+        let at = i * 32
+        let kind = stream[at + 17]
+        if kind == ui_core.scene.KIND_LAYER {
+            list.push(mut layers, start)
+            start = i + 1
+        } else if kind == ui_core.scene.KIND_LAYER_END {
+            start = option.unwrap_or(list.pop(mut layers), 0)
+        }
+        if kind != ui_core.scene.KIND_BACKDROP_BLUR {
+            continue
+        }
+        let area = footprint(c, stream, at, scale)
+        if area.w == 0 || area.h == 0 {
+            continue
+        }
+        let mut key: List[u32] = [
+            float.to_bits32(scale),
+            if start == 0 {
+                bg
+            } else {
+                0
+            },
+        ]
+        list.append(mut key, list.slice(stream, at, at + 32))
+        let mut valid = standard
+        let mut earlier = 0u64
+        for j in 0u64 .. i {
+            let a = j * 32
+            let k = stream[a + 17]
+            if k == ui_core.scene.KIND_BACKDROP_BLUR {
+                let b = footprint(c, stream, a, scale)
+                if b.w == 0 || b.h == 0 {
+                    continue
+                }
+                if j >= start
+                    && b.x < area.sx + area.sw
+                    && b.x + b.w > area.sx
+                    && b.y < area.sy + area.sh
+                    && b.y + b.h > area.sy {
+                    let v = out[earlier].revision
+                    list.append(
+                        mut key,
+                        [k, int.truncate(earlier), int.truncate(v), int.truncate(v >> 32)],
+                    )
+                }
+                earlier += 1
+                continue
+            }
+            if j < start || k == ui_core.scene.KIND_SPACE || k == ui_core.scene.KIND_FIELD_DATA {
+                continue
+            }
+            if k != ui_core.scene.KIND_LAYER
+                && k != ui_core.scene.KIND_LAYER_END
+                && !touches(stream, a, scale, area) {
+                continue
+            }
+            list.push(mut key, k)
+            list.append(mut key, list.slice(stream, a, a + 32))
+            if stream[a + 19] != 0 {
+                let pos = int.widen(stream[a + 19] - 1) * 32u64
+                list.append(mut key, list.slice(stream, pos, pos + 32))
+            }
+            let addr: u64 = int.widen(stream[a + 28])
+            let size: u64 = int.widen(stream[a + 29])
+            if k == ui_core.scene.KIND_IMAGE {
+                valid = valid
+                    && same_range(pixels, prior.image_shadow, addr, (size & 65535) * (size >> 16))
+            } else if k == ui_core.scene.KIND_GLYPH {
+                valid = valid && same_glyph(outlines, prior.outline_shadow, addr, size)
+            } else if k == ui_core.scene.KIND_CARD_FIELD {
+                let waves: u64 = int.widen(stream[a + 31] & 255)
+                let digits: u64 = int.widen(stream[a + 31] >> 8)
+                let end = j + 1 + waves + digits
+                if end > i {
+                    valid = false
+                } else {
+                    list.append(mut key, list.slice(stream, a + 32, end * 32))
+                    for digit in end - digits .. end {
+                        let d = digit * 32
+                        valid = valid
+                            && same_glyph(
+                                outlines,
+                                prior.outline_shadow,
+                                int.widen(stream[d + 28]),
+                                int.widen(stream[d + 29]),
+                            )
+                    }
+                }
+            }
+        }
+        let n = list.len(out)
+        let revision = if valid && n < list.len(previous) && previous[n].words == key {
+            previous[n].revision
+        } else {
+            token
+        }
+        list.push(mut out, Backdrop(words: take key, revision: revision, bounds: area))
+    }
+    out
+}
+
+fn free_target(os: Service, c: Context, t: Target) waits {
+    dispose(os, VK_DESTROY_IMAGE_VIEW, c.device, t.image_view)
+    dispose(os, VK_DESTROY_IMAGE, c.device, t.image)
+    dispose(os, VK_FREE_MEMORY, c.device, t.memory)
+}
+
+fn allocate_blur(os: Service, c: Context, b: Footprint) -> Result[Blur, Failure] waits {
+    let mut info = block(64)
+    word(mut info, 0, 33)
+    words(mut info, 20, [2, 3])
+    ptr(mut info, 32, 40)
+    words(mut info, 40, [7, 1, 2, 2, 0, 2])
+    let mut ctx = clone(c)
+    ctx.descriptors = create_handle(os, VK_CREATE_DESCRIPTOR_POOL, c.device, mut info)?
+    Ok(Blur(
+        pool: ctx.descriptors,
+        source: target_image_size(os, ctx, false, true, b.sw, b.sh)?,
+        horizontal: target_image_size(os, ctx, false, true, b.w, b.sh)?,
+        bounds: b,
+        revision: 0,
+        reuse: false,
+    ))
 }
 
 fn prepare_targets(
@@ -167,13 +474,12 @@ fn prepare_targets(
     c: Context,
     mut f: Frame,
     instances: List[u32],
+    next: List[Backdrop],
+    mut stats: FrameStats,
 ) -> Result[(), Failure] waits {
-    if list.len(instances) % ui_core.scene.INSTANCE_WORDS != 0 {
-        return Error(Invalid)
-    }
     let mut depth = 0u64
-    for i in 0u64 .. list.len(instances) / ui_core.scene.INSTANCE_WORDS {
-        let kind = instances[i * ui_core.scene.INSTANCE_WORDS + 17]
+    for i in 0u64 .. list.len(instances) / 32 {
+        let kind = instances[i * 32 + 17]
         if kind == ui_core.scene.KIND_LAYER {
             depth += 1
             if depth > 4 {
@@ -187,14 +493,37 @@ fn prepare_targets(
                 return Error(Invalid)
             }
             depth -= 1
-        } else if kind == ui_core.scene.KIND_BACKDROP_BLUR {
-            while list.len(f.blur) < 2 {
-                list.push(mut f.blur, target_image(os, c, false, true)?)
-            }
         }
     }
     if depth != 0 {
         return Error(Invalid)
+    }
+    let old = replace(mut f.blur, [])
+    for i in 0u64 .. std.order.max(list.len(old), list.len(next)) {
+        if i < list.len(old) {
+            let mut item = old[i]
+            let a = item.bounds
+            if i < list.len(next) {
+                let b = next[i].bounds
+                if a.sw == b.sw && a.sh == b.sh && a.w == b.w {
+                    item.reuse = item.revision == next[i].revision
+                    item.revision = 0
+                    item.bounds = b
+                    list.push(mut f.blur, item)
+                    continue
+                }
+            }
+            dispose(os, VK_DESTROY_DESCRIPTOR_POOL, c.device, item.pool)
+            free_target(os, c, item.source)
+            free_target(os, c, item.horizontal)
+            stats.scratch_bytes -= item.source.allocation + item.horizontal.allocation
+        }
+        if i < list.len(next) {
+            let item = allocate_blur(os, c, next[i].bounds)?
+            stats.scratch_bytes += item.source.allocation + item.horizontal.allocation
+            stats.scratch_high_water = std.order.max(stats.scratch_high_water, stats.scratch_bytes)
+            list.push(mut f.blur, item)
+        }
     }
     Ok(())
 }
@@ -207,6 +536,7 @@ fn record(
     instances: List[u32],
     scale: f32,
     bg: u32,
+    mut stats: FrameStats,
 ) -> Result[(), Failure] waits {
     let cmd = f.cmd
     simple(os, VK_RESET_COMMAND_BUFFER, [cmd, 0])?
@@ -218,7 +548,7 @@ fn record(
         simple(os, VK_CMD_RESET_QUERY_POOL, [cmd, c.queries, i * 64, 64])?
         simple(os, VK_CMD_WRITE_TIMESTAMP2, [cmd, 1, c.queries, i * 64])?
     }
-    record_scene(os, c, f, instances, scale, bg)?
+    record_scene(os, c, f, instances, scale, bg, i * 64, mut stats)?
     if c.queries != 0 {
         simple(os, VK_CMD_WRITE_TIMESTAMP2, [cmd, 0x2000, c.queries, i * 64 + 1])?
     }
@@ -236,15 +566,49 @@ pub fn submit(
 ) -> Result[(), Failure] waits {
     let _ = make_room(os, mut r)?
     let i = r.serial % 2
-    prepare_targets(os, r.ctx, mut r.slots[i], instances)?
-    send_scene(os, r.ctx, mut r.slots[i], instances, outlines, images)?
-    record(os, r.ctx, r.slots[i], i, instances, scale, bg)?
+    if list.len(instances) % ui_core.scene.INSTANCE_WORDS != 0 || !(scale > 0.0) {
+        return Error(Invalid)
+    }
+    let mut stats = empty_stats()
+    stats.frame_token = r.serial + 1
+    let prior = if r.serial == 0 {
+        0u64
+    } else {
+        1 - i
+    }
+    let next = backdrops(
+        r.ctx,
+        r.previous,
+        r.slots[prior],
+        instances,
+        outlines,
+        images.pixels,
+        scale,
+        bg,
+        stats.frame_token,
+        r.standard,
+    )
+    for slot in r.slots {
+        for pass in slot.blur {
+            stats.scratch_bytes += pass.source.allocation + pass.horizontal.allocation
+        }
+    }
+    stats.scratch_high_water = r.high_water
+    prepare_targets(os, r.ctx, mut r.slots[i], instances, next, mut stats)?
+    send_scene(os, r.ctx, mut r.slots[i], instances, outlines, images, mut stats)?
+    record(os, r.ctx, r.slots[i], i, instances, scale, bg, mut stats)?
     let fence = r.slots[i].fence
     let mut fences = block(8)
     wide(mut fences, 0, fence)
     issue(os, VK_RESET_FENCES, [r.ctx.device, 1, 0], 4, mut fences)?
     let mut info = submit_info(r.slots[i].cmd, 0, 0)
     issue(os, VK_QUEUE_SUBMIT, [r.ctx.queue, 1, 0, fence], 4, mut info)?
+    for j in 0u64 .. list.len(next) {
+        r.slots[i].blur[j].revision = next[j].revision
+    }
+    r.previous = take next
+    r.high_water = stats.scratch_high_water
+    r.slots[i].stats = stats
     r.slots[i].pending = true
     r.serial += 1
     Ok(())

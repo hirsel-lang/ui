@@ -3,13 +3,14 @@
 struct PostParams {
     rect: vec4<f32>,
     radii: vec4<f32>,
-    viewport_sz: vec2<f32>,
+    origin: vec2<u32>,
     scale_factor: f32,
     sigma: f32,
     mode: u32,
-    _pad0: u32,
-    _pad1: u32,
-    _pad2: u32,
+    radius: u32,
+    clip_flags: u32,
+    pad: u32,
+    clip: vec4<f32>,
 }
 
 @group(0) @binding(0) var src_tex: texture_2d<f32>;
@@ -59,36 +60,30 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         return layer * clamp(p.sigma, 0.0, 1.0);
     }
 
-    let dims = vec2<f32>(textureDimensions(src_tex, 0));
-    let inv_tex = 1.0 / max(dims, vec2<f32>(1.0));
-    let rad = clamp(i32(round(p.sigma * max(p.scale_factor, 0.25))), 1, 16);
-
-    if (p.mode == 0u) {
-        var acc = vec3<f32>(0.0);
-        var wsum = 0.0;
-        for (var i: i32 = -rad; i <= rad; i = i + 1) {
-            let suv = clamp(in.uv + vec2<f32>(f32(i) * inv_tex.x, 0.0), vec2<f32>(0.0), vec2<f32>(1.0));
-            acc = acc + textureSampleLevel(src_tex, src_samp, suv, 0.0).rgb;
-            wsum = wsum + 1.0;
+    let horizontal = p.mode == 0u;
+    let pixel = vec2<i32>(in.pos.xy);
+    let origin = vec2<i32>(p.origin);
+    let center = select(pixel - origin, pixel + origin, horizontal);
+    let last = vec2<i32>(textureDimensions(src_tex, 0)) - vec2<i32>(1);
+    var cov = 1.0;
+    if (!horizontal) {
+        let pos = in.pos.xy / p.scale_factor;
+        let half_sz = p.rect.zw * 0.5;
+        let d = rounded_box_sdf(pos - (p.rect.xy + half_sz), half_sz, p.radii);
+        cov = clamp(0.5 - d * max(p.scale_factor, 0.25), 0.0, 1.0);
+        if (p.clip_flags != 0u) {
+            let radii = vec4<f32>((vec4<u32>(p.clip_flags) >> vec4<u32>(4,11,18,25)) & vec4<u32>(127)) * 0.5;
+            let h = (p.clip.zw - p.clip.xy) * 0.5;
+            let dc = rounded_box_sdf(pos - p.clip.xy - h, h, radii);
+            cov *= clamp(0.5 - dc * p.scale_factor, 0.0, 1.0);
         }
-        return vec4<f32>(acc / max(wsum, 1.0), 1.0);
+        if (cov <= 1e-4) { discard; }
     }
-
-    let logical_pos = in.uv * p.viewport_sz;
-    let half_sz = p.rect.zw * 0.5;
-    let center = p.rect.xy + half_sz;
-    let d = rounded_box_sdf(logical_pos - center, half_sz, p.radii);
-    let cov = clamp(0.5 - d * max(p.scale_factor, 0.25), 0.0, 1.0);
-    if (cov <= 1e-4) {
-        discard;
-    }
+    let r = i32(p.radius);
     var acc = vec3<f32>(0.0);
-    var wsum = 0.0;
-    for (var i: i32 = -rad; i <= rad; i = i + 1) {
-        let suv = clamp(in.uv + vec2<f32>(0.0, f32(i) * inv_tex.y), vec2<f32>(0.0), vec2<f32>(1.0));
-        acc = acc + textureSampleLevel(src_tex, src_samp, suv, 0.0).rgb;
-        wsum = wsum + 1.0;
+    for (var i = -r; i <= r; i++) {
+        let tap = center + select(vec2<i32>(0, i), vec2<i32>(i, 0), horizontal);
+        acc += textureLoad(src_tex, clamp(tap, vec2<i32>(0), last), 0).rgb;
     }
-    let blurred = acc / max(wsum, 1.0);
-    return vec4<f32>(blurred * cov, cov);
+    return vec4<f32>(acc / f32(2 * r + 1) * cov, cov);
 }

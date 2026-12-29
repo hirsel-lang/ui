@@ -168,3 +168,132 @@ export async function createPresenter({ canvas, webGpu, webGl2, size, sleep = wa
 function wait(ms) {
   return new Promise((done) => setTimeout(done, ms));
 }
+
+// Device pixels, top left origin, half-open rectangles. Keep every covered
+// pixel centre, including the SDF fringe. Horizontal writes [x,x+w) × [sy,ey).
+// The source includes r more integer taps on either side of that rectangle.
+function footprint(f, at, scale, width, height) {
+  const fp = Math.fround;
+  const filter = Math.max(scale, 0.25);
+  const radius = Math.max(1, Math.min(16, Math.floor(fp(fp(f[at + 18] * filter) + 0.5))));
+  const fringe = fp(0.5 * scale / filter);
+  function axis(i, limit) {
+    const l = Math.max(fp(fp(f[at + i] * scale) - fringe), fp(f[at + 24 + i] * scale));
+    const r = Math.min(fp(fp(fp(f[at + i] + f[at + i + 2]) * scale) + fringe), fp(f[at + 26 + i] * scale));
+    return [Math.max(0, Math.ceil(fp(l - 0.5))), Math.min(limit, Math.floor(fp(r - 0.5)) + 1)];
+  }
+  const [x, right] = axis(0, width);
+  const [y, bottom] = axis(1, height);
+  if (!(x < right && y < bottom)) return null;
+  return { x, y, w: right - x, h: bottom - y, radius,
+    sx: Math.max(0, x - radius), sy: Math.max(0, y - radius),
+    ex: Math.min(width, right + radius), ey: Math.min(height, bottom + radius) };
+}
+
+// Regions are mutated in place. Compare ordered records and referenced atlas
+// ranges with owned snapshots, including the effects of earlier panels.
+export class Backdrops {
+  constructor(create, destroy) {
+    this.create = create;
+    this.destroy = destroy;
+    this.panels = [];
+    this.used = 0;
+  }
+
+  trim(count = 0) {
+    while (this.panels.length > count) this.destroy(this.panels.pop().texture);
+  }
+
+  begin() {
+    this.used = 0;
+  }
+
+  end() {
+    this.trim(this.used);
+  }
+
+  panel(scene, f, start, at, width, height) {
+    const { instances, outlines, images, view } = scene;
+    const words = instances.words;
+    const scale = Math.fround(view.scale);
+    const b = footprint(f, at, scale, width, height);
+    if (!b) return null;
+    const index = this.used++;
+    let panel = this.panels[index];
+    let hit = !!panel && panel.valid;
+    if (!panel || panel.w !== b.w || panel.ey - panel.sy !== b.ey - b.sy) {
+      if (panel) this.destroy(panel.texture);
+      panel = { texture: this.create(b.w, b.ey - b.sy), parts: [] };
+      this.panels[index] = panel;
+      hit = false;
+    }
+    Object.assign(panel, b, { at, valid: false });
+    let count = 0;
+    let valid = true;
+    const compare = (source, offset, length) => {
+      if (offset + length > source.length) { valid = false; return; }
+      let part = panel.parts[count++];
+      if (!part || part.length !== length) {
+        part = new Uint32Array(length);
+        panel.parts[count - 1] = part;
+        hit = false;
+      }
+      const data = source.words ?? source;
+      for (let j = 0; j < length; j++) {
+        const word = data[offset + j];
+        if (part[j] !== word) { part[j] = word; hit = false; }
+      }
+    };
+    const glyph = (base, size) => {
+      compare(outlines, base * 4, size * 4);
+      for (let j = base; valid && j < base + size; j++) {
+        compare(outlines, outlines.words[j * 4] * 4, outlines.words[j * 4 + 1] * 8);
+      }
+    };
+    const globals = new Float32Array([width, height, view.width, view.height, scale, start ? 0 : 1,
+      ...(start ? [0, 0, 0] : view.bg)]);
+    compare(new Uint32Array(globals.buffer), 0, globals.length);
+    compare(words, at, INSTANCE_WORDS);
+    const intersects = (x, y, right, bottom) => x < b.ex && right > b.sx && y < b.ey && bottom > b.sy;
+    let prior = 0;
+    for (let i = start; i < at; i += INSTANCE_WORDS) {
+      const kind = words[i + 17];
+      if (kind === 11) {
+        while (prior < index && this.panels[prior].at < i) prior++;
+        if (prior === index || this.panels[prior].at !== i) continue;
+        const p = this.panels[prior];
+        if (intersects(p.x, p.y, p.x + p.w, p.y + p.h)) {
+          if (!p.hit) hit = false;
+          compare([kind, prior], 0, 2);
+        }
+        continue;
+      }
+      if (kind === 15 || kind === 13) continue;
+      const space = (words[i + 19] - 1) * INSTANCE_WORDS;
+      const x = Math.fround(f[i] + (space >= 0 ? f[space] : 0));
+      const y = Math.fround(f[i + 1] + (space >= 0 ? f[space + 1] : 0));
+      if (kind !== 8 && kind !== 9 && !intersects(x * scale, y * scale,
+        Math.fround(x + f[i + 2]) * scale, Math.fround(y + f[i + 3]) * scale)) continue;
+      compare(words, i, INSTANCE_WORDS);
+      if (space >= 0) compare(words, space, INSTANCE_WORDS);
+      const base = words[i + 28], size = words[i + 29];
+      if (kind === 7) {
+        compare(images, base, (size & 65535) * (size >>> 16));
+      } else if (kind === 2) {
+        glyph(base, size);
+      } else if (kind === 12) {
+        const waves = words[i + 31] & 255, digits = words[i + 31] >>> 8;
+        const end = i + (1 + waves + digits) * INSTANCE_WORDS;
+        if (end > at) { valid = false; continue; }
+        compare(words, i + INSTANCE_WORDS, (waves + digits) * INSTANCE_WORDS);
+        for (let d = end - digits * INSTANCE_WORDS; d < end; d += INSTANCE_WORDS) {
+          glyph(words[d + 28], words[d + 29]);
+        }
+      }
+    }
+    panel.hit = valid && hit && count === panel.parts.length;
+    panel.parts.length = count;
+    panel.valid = valid;
+    return panel;
+  }
+}

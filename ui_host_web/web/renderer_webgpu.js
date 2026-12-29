@@ -2,11 +2,12 @@
 // Implements early-Z opaque pre-pass, translucent painter's pass, Windfoil GPU glyph curves,
 // bilinear images, multi-pass BackdropBlur frosted glass, and offscreen KIND_LAYER group opacity.
 
+import { Backdrops } from './presenter.js';
+
 const KIND_LAYER = 8;
 const KIND_LAYER_END = 9;
 const KIND_BACKDROP_BLUR = 11;
 const INSTANCE_WORDS = 32;
-const MAX_POST_SLOTS = 64;
 const POST_SLOT_STRIDE = 256;
 
 function align16(n) {
@@ -130,10 +131,11 @@ async function configure(canvas, shaderBaseUrl, device, signal) {
     size: 32,
     usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
   });
-  const postParamsBuf = device.createBuffer({
-    size: MAX_POST_SLOTS * POST_SLOT_STRIDE,
-    usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-  });
+  let postParamsBuf;
+  const colorUsage = GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING |
+    GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST;
+  const colorTexture = (w, h) => device.createTexture({ size: [w, h], format, usage: colorUsage });
+  const panels = new Backdrops(colorTexture, texture => texture.destroy());
 
   const createStorage = (size) =>
     device.createBuffer({ size, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
@@ -168,31 +170,26 @@ async function configure(canvas, shaderBaseUrl, device, signal) {
   let texW = 0;
   let texH = 0;
   let mainTex = null;
-  let blurTex = null;
   let depthTex = null;
   let layerTexs = [];
 
   function ensureTargets(pw, ph) {
     if (pw === texW && ph === texH && mainTex) return;
     if (mainTex) mainTex.destroy();
-    if (blurTex) blurTex.destroy();
+    panels.trim();
     if (depthTex) depthTex.destroy();
     for (const lt of layerTexs) lt.destroy();
     layerTexs = [];
 
     texW = Math.max(1, pw | 0);
     texH = Math.max(1, ph | 0);
-    const colorUsage = GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC;
-    mainTex = device.createTexture({ size: [texW, texH], format, usage: colorUsage });
-    blurTex = device.createTexture({ size: [texW, texH], format, usage: colorUsage });
+    mainTex = colorTexture(texW, texH);
     depthTex = device.createTexture({
       size: [texW, texH],
       format: 'depth32float',
       usage: GPUTextureUsage.RENDER_ATTACHMENT,
     });
-    for (let i = 0; i < 4; i++) {
-      layerTexs.push(device.createTexture({ size: [texW, texH], format, usage: colorUsage }));
-    }
+
   }
 
   // Writes what changed in a region of the scene, or all of it into a larger buffer.
@@ -221,7 +218,7 @@ async function configure(canvas, shaderBaseUrl, device, signal) {
   const globalsScratch = new ArrayBuffer(32);
   const globalsF32 = new Float32Array(globalsScratch);
   const globalsU32 = new Uint32Array(globalsScratch);
-  const postScratch = new ArrayBuffer(64);
+  const postScratch = new ArrayBuffer(80);
   const postF32 = new Float32Array(postScratch);
   const postU32 = new Uint32Array(postScratch);
 
@@ -229,6 +226,7 @@ async function configure(canvas, shaderBaseUrl, device, signal) {
     backend: 'WebGPU',
     lost: device.lost,
     dispose() {
+      panels.trim();
       context.unconfigure();
       device.destroy();
     },
@@ -250,34 +248,55 @@ async function configure(canvas, shaderBaseUrl, device, signal) {
       device.queue.writeBuffer(globalsBlendBuf, 0, globalsScratch);
 
       const words = scene.instances.words;
-      const fwords = new Float32Array(words.buffer);
+      const fwords = new Float32Array(words.buffer, words.byteOffset, words.length);
+      panels.begin();
+      let slots = 0;
+      for (let i = 17; i < count * INSTANCE_WORDS; i += INSTANCE_WORDS) {
+        if (words[i] === KIND_BACKDROP_BLUR) slots += 2;
+        if (words[i] === KIND_LAYER_END) slots++;
+      }
+      const bytes = slots * POST_SLOT_STRIDE;
+      if (bytes > (postParamsBuf?.size ?? 0)) {
+        postParamsBuf?.destroy();
+        postParamsBuf = device.createBuffer({ size: bytes, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+      }
 
       const encoder = device.createCommandEncoder();
-      const targetStack = [{ tex: mainTex, clear: true, opacity: 1.0 }];
+      const targetStack = [{ tex: mainTex, clear: true, opacity: 1.0, start: 0 }];
       let mainCleared = false;
       let postSlot = 0;
 
-      function writePostParams(rect, radii, sigma, mode) {
-        const slot = postSlot;
-        postSlot = Math.min(postSlot + 1, MAX_POST_SLOTS - 1);
-        postF32[0] = rect[0];
-        postF32[1] = rect[1];
-        postF32[2] = rect[2];
-        postF32[3] = rect[3];
-        postF32[4] = radii[0];
-        postF32[5] = radii[1];
-        postF32[6] = radii[2];
-        postF32[7] = radii[3];
-        postF32[8] = frame.width;
-        postF32[9] = frame.height;
+      function post(src, dst, mode, sigma, panel) {
+        const offset = postSlot++ * POST_SLOT_STRIDE;
+        if (panel) {
+          postU32.set(words.subarray(panel.at, panel.at + 8));
+          postU32.set(words.subarray(panel.at + 24, panel.at + 28), 16);
+          postU32[8] = panel.x;
+          postU32[9] = panel.sy;
+          postU32[13] = panel.radius;
+          postU32[14] = words[panel.at + 30] & ~15;
+        }
         postF32[10] = frame.scale;
         postF32[11] = sigma;
         postU32[12] = mode;
-        postU32[13] = 0;
-        postU32[14] = 0;
-        postU32[15] = 0;
-        device.queue.writeBuffer(postParamsBuf, slot * POST_SLOT_STRIDE, postScratch);
-        return slot * POST_SLOT_STRIDE;
+        device.queue.writeBuffer(postParamsBuf, offset, postScratch);
+        const group = device.createBindGroup({
+          layout: postBgl,
+          entries: [
+            { binding: 0, resource: src.createView() },
+            { binding: 1, resource: sampler },
+            { binding: 2, resource: { buffer: postParamsBuf, size: postScratch.byteLength } },
+          ],
+        });
+        const pass = encoder.beginRenderPass({
+          colorAttachments: [{ view: dst.createView(), loadOp: mode === 0 ? 'clear' : 'load', storeOp: 'store' }],
+        });
+        if (mode === 0) pass.setScissorRect(0, 0, panel.w, panel.ey - panel.sy);
+        if (mode === 1) pass.setScissorRect(panel.x, panel.y, panel.w, panel.h);
+        pass.setPipeline(mode === 0 ? pipePostReplace : pipePostBlend);
+        pass.setBindGroup(0, group, [offset]);
+        pass.draw(3);
+        pass.end();
       }
 
       function drawRange(start, end) {
@@ -319,93 +338,42 @@ async function configure(canvas, shaderBaseUrl, device, signal) {
       }
 
       let batchStart = 0;
+      let flattened = 0;
       for (let i = 0; i < count; i++) {
         const base = i * INSTANCE_WORDS;
         const kind = words[base + 17];
         if (kind !== KIND_BACKDROP_BLUR && kind !== KIND_LAYER && kind !== KIND_LAYER_END) {
           continue;
         }
-        if (i > batchStart || !mainCleared) {
-          drawRange(batchStart, i);
-        }
-
-        if (kind === KIND_BACKDROP_BLUR && postSlot + 2 < MAX_POST_SLOTS) {
-          const active = targetStack[targetStack.length - 1];
-          const rect = [fwords[base + 0], fwords[base + 1], fwords[base + 2], fwords[base + 3]];
-          const radii = [fwords[base + 4], fwords[base + 5], fwords[base + 6], fwords[base + 7]];
-          const sigma = fwords[base + 18];
-
-          // Horizontal blur pass: active -> blurTex
-          const offH = writePostParams(rect, radii, sigma, 0);
-          const bgH = device.createBindGroup({
-            layout: postBgl,
-            entries: [
-              { binding: 0, resource: active.tex.createView() },
-              { binding: 1, resource: sampler },
-              { binding: 2, resource: { buffer: postParamsBuf, size: 64 } },
-            ],
-          });
-          const pH = encoder.beginRenderPass({
-            colorAttachments: [{
-              view: blurTex.createView(),
-              loadOp: 'clear',
-              storeOp: 'store',
-              clearValue: { r: 0, g: 0, b: 0, a: 1 },
-            }],
-          });
-          pH.setPipeline(pipePostReplace);
-          pH.setBindGroup(0, bgH, [offH]);
-          pH.draw(3);
-          pH.end();
-
-          // Vertical blur + rounded-box SDF mask: blurTex -> active
-          const offV = writePostParams(rect, radii, sigma, 1);
-          const bgV = device.createBindGroup({
-            layout: postBgl,
-            entries: [
-              { binding: 0, resource: blurTex.createView() },
-              { binding: 1, resource: sampler },
-              { binding: 2, resource: { buffer: postParamsBuf, size: 64 } },
-            ],
-          });
-          const pV = encoder.beginRenderPass({
-            colorAttachments: [{
-              view: active.tex.createView(),
-              loadOp: 'load',
-              storeOp: 'store',
-            }],
-          });
-          pV.setPipeline(pipePostBlend);
-          pV.setBindGroup(0, bgV, [offV]);
-          pV.draw(3);
-          pV.end();
-        } else if (kind === KIND_LAYER && targetStack.length <= layerTexs.length) {
-          const opacity = fwords[base + 18];
-          const ltex = layerTexs[targetStack.length - 1];
-          targetStack.push({ tex: ltex, clear: true, opacity });
-        } else if (kind === KIND_LAYER_END && targetStack.length > 1 && postSlot < MAX_POST_SLOTS) {
+        const active = targetStack[targetStack.length - 1];
+        if (i > batchStart || active.clear) drawRange(batchStart, i);
+        if (kind === KIND_BACKDROP_BLUR) {
+          const panel = panels.panel(scene, fwords, active.start, base, texW, texH);
+          if (panel) {
+            const region = { texture: active.tex, origin: [panel.x, panel.y] };
+            const crop = { texture: panel.texture };
+            const size = [panel.w, panel.h, 1];
+            if (panel.hit) {
+              encoder.copyTextureToTexture(crop, region, size);
+            } else {
+              post(active.tex, panel.texture, 0, 0, panel);
+              post(panel.texture, active.tex, 1, 0, panel);
+              encoder.copyTextureToTexture(region, crop, size);
+            }
+          }
+        } else if (kind === KIND_LAYER) {
+          if (targetStack.length <= 4) {
+            const index = targetStack.length - 1;
+            const tex = layerTexs[index] ??= colorTexture(texW, texH);
+            targetStack.push({ tex, clear: true, opacity: fwords[base + 18], start: base + INSTANCE_WORDS });
+          } else {
+            flattened++;
+          }
+        } else if (flattened) {
+          flattened--;
+        } else if (targetStack.length > 1) {
           const finished = targetStack.pop();
-          const parent = targetStack[targetStack.length - 1];
-          const offC = writePostParams([0, 0, frame.width, frame.height], [0, 0, 0, 0], finished.opacity, 2);
-          const bgC = device.createBindGroup({
-            layout: postBgl,
-            entries: [
-              { binding: 0, resource: finished.tex.createView() },
-              { binding: 1, resource: sampler },
-              { binding: 2, resource: { buffer: postParamsBuf, size: 64 } },
-            ],
-          });
-          const pC = encoder.beginRenderPass({
-            colorAttachments: [{
-              view: parent.tex.createView(),
-              loadOp: 'load',
-              storeOp: 'store',
-            }],
-          });
-          pC.setPipeline(pipePostBlend);
-          pC.setBindGroup(0, bgC, [offC]);
-          pC.draw(3);
-          pC.end();
+          post(finished.tex, targetStack[targetStack.length - 1].tex, 2, finished.opacity);
         }
         batchStart = i + 1;
       }
@@ -414,6 +382,7 @@ async function configure(canvas, shaderBaseUrl, device, signal) {
         drawRange(batchStart, count);
       }
 
+      panels.end();
       const swapTex = context.getCurrentTexture();
       encoder.copyTextureToTexture(
         { texture: mainTex },

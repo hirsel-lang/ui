@@ -210,6 +210,8 @@ typedef void   (*PFN_vkVoidFunction)(void);
 #define FLAG_OPAQUE 1u // of a record's word 30
 #define MAX_LAYER_DEPTH    4u
 
+#include "../../native/backdrop.h"
+
 typedef struct { uint32_t width; uint32_t height; } VkExtent2D;
 typedef struct { uint32_t width; uint32_t height; uint32_t depth; } VkExtent3D;
 typedef struct { int32_t x; int32_t y; } VkOffset2D;
@@ -918,9 +920,10 @@ typedef struct {
     float scale_factor;
     float sigma;
     uint32_t mode;
-    uint32_t _pad0;
-    uint32_t _pad1;
-    uint32_t _pad2;
+    uint32_t inset;
+    uint32_t clip_flags;
+    uint32_t radius;
+    float clip[4];
 } PostParams;
 
 typedef VkResult (*PFN_vkCreateSampler)(VkDevice, const VkSamplerCreateInfo *, const void *, VkSampler *);
@@ -1110,8 +1113,11 @@ typedef struct {
     VkPipelineLayout post_pl;
     VkPipeline pipe_post_copy;
     VkPipeline pipe_post_blend;
-    OffscreenTarget blur_a;
-    OffscreenTarget blur_b;
+    VkPipeline pipe_post_restore;
+    Backdrop *panels;
+    OffscreenTarget *crops;
+    uint64_t panel_count;
+    uint32_t layer_count;
     OffscreenTarget layer_pool[MAX_LAYER_DEPTH];
     uint32_t post_width;
     uint32_t post_height;
@@ -1620,8 +1626,12 @@ static void destroy_offscreen_target(LinuxGpuState *st, OffscreenTarget *t) {
 }
 
 static void destroy_post_targets(LinuxGpuState *st) {
-    destroy_offscreen_target(st, &st->blur_a);
-    destroy_offscreen_target(st, &st->blur_b);
+    for (uint64_t i = 0; i < st->panel_count * 2; ++i) destroy_offscreen_target(st, st->crops + i);
+    free_backdrops(st->panels, st->panel_count);
+    free(st->crops);
+    st->crops = NULL;
+    st->panels = NULL;
+    st->panel_count = st->layer_count = 0;
     for (uint32_t i = 0; i < MAX_LAYER_DEPTH; i++) {
         destroy_offscreen_target(st, &st->layer_pool[i]);
     }
@@ -1705,15 +1715,32 @@ static int create_offscreen_target(LinuxGpuState *st, OffscreenTarget *t, uint32
     return 0;
 }
 
-static int ensure_post_targets(LinuxGpuState *st, uint32_t w, uint32_t h, uint32_t fmt) {
+static int ensure_post_targets(LinuxGpuState *st, uint32_t w, uint32_t h, uint32_t fmt,
+    const uint32_t *words, uint32_t count, float scale) {
     if (!st->device || !st->post_dsl || !st->post_sampler) return -1;
-    if (st->post_width == w && st->post_height == h && st->post_format == fmt && st->blur_a.image) {
-        return 0;
+    uint64_t n;
+    uint32_t layers = post_counts(words, count, &n);
+    if (n > (UINT32_MAX - layers) / 2) return -1;
+    int same = st->post_width == w && st->post_height == h && st->post_format == fmt
+        && st->panel_count == n && st->layer_count == layers;
+    for (uint64_t i = 0, j = 0; same && i < count; ++i) {
+        const uint32_t *record = words + i * 32;
+        if (record[17] != KIND_BACKDROP_BLUR) continue;
+        BlurBox a = st->panels[j].box, b = blur_box(record, scale, w, h);
+        if (a.sw != b.sw || a.sh != b.sh || a.w != b.w) same = 0;
+        st->panels[j++].box = b;
     }
+    if (same) return 0;
     st->pfn_wait_idle(st->device);
     destroy_post_targets(st);
-
-    uint32_t total_sets = 2u + MAX_LAYER_DEPTH;
+    if (n) {
+        st->panels = calloc(n, sizeof(*st->panels));
+        st->crops = calloc(n * 2, sizeof(*st->crops));
+        if (!st->panels || !st->crops) return -1;
+    }
+    st->panel_count = n;
+    st->layer_count = layers;
+    uint32_t total_sets = (uint32_t)(n * 2) + layers;
     VkDescriptorPoolSize sizes[2] = {
         { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, total_sets },
         { VK_DESCRIPTOR_TYPE_SAMPLER, total_sets },
@@ -1725,9 +1752,17 @@ static int ensure_post_targets(LinuxGpuState *st, uint32_t w, uint32_t h, uint32
     dpci.pPoolSizes = sizes;
     if (st->pfn_create_dp(st->device, &dpci, NULL, &st->post_dp) != VK_SUCCESS) return -2;
 
-    if (create_offscreen_target(st, &st->blur_a, w, h, fmt) != 0) return -3;
-    if (create_offscreen_target(st, &st->blur_b, w, h, fmt) != 0) return -4;
-    for (uint32_t i = 0; i < MAX_LAYER_DEPTH; i++) {
+    for (uint64_t i = 0, j = 0; i < count; ++i) {
+        const uint32_t *record = words + i * 32;
+        if (record[17] != KIND_BACKDROP_BLUR) continue;
+        BlurBox box = blur_box(record, scale, w, h);
+        st->panels[j].box = box;
+        OffscreenTarget *pair = st->crops + 2 * j++;
+        if (!box.w) continue;
+        if (create_offscreen_target(st, pair, box.sw, box.sh, fmt) != 0 ||
+            create_offscreen_target(st, pair + 1, box.w, box.sh, fmt) != 0) return -3;
+    }
+    for (uint32_t i = 0; i < layers; i++) {
         if (create_offscreen_target(st, &st->layer_pool[i], w, h, fmt) != 0) return -5;
     }
     st->post_width = w;
@@ -1860,9 +1895,12 @@ static int create_post_pipelines(LinuxGpuState *st, VkShaderModule vert, VkShade
     gp_blend.pNext = &prci_blend;
     gp_blend.pColorBlendState = &cb_blend;
 
-    VkGraphicsPipelineCreateInfo infos[2] = { gp_copy, gp_blend };
-    VkPipeline out_pipes[2] = { 0, 0 };
-    if (st->pfn_create_pipes(st->device, 0, 2u, infos, NULL, out_pipes) != VK_SUCCESS) return -6;
+    VkGraphicsPipelineCreateInfo gp_restore = gp_blend;
+    gp_restore.pColorBlendState = &cb_copy;
+    VkGraphicsPipelineCreateInfo infos[3] = { gp_copy, gp_blend, gp_restore };
+    VkPipeline out_pipes[3] = {0};
+    if (st->pfn_create_pipes(st->device, 0, 3u, infos, NULL, out_pipes) != VK_SUCCESS) return -6;
+    st->pipe_post_restore = out_pipes[2];
     st->pipe_post_copy = out_pipes[0];
     st->pipe_post_blend = out_pipes[1];
     return 0;
@@ -1937,6 +1975,21 @@ static void flush_uber_batch(
     st->pfn_cmd_draw(cmd, 4u, batch_count, 0u, batch_start);
 }
 
+static void draw_post(LinuxGpuState *st, VkCommandBuffer cmd, VkPipeline pipe,
+                      OffscreenTarget *texture, const PostParams *params) {
+    st->pfn_cmd_bind_pipe(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+    st->pfn_cmd_bind_ds(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, st->post_pl, 0, 1, &texture->desc_set, 0, NULL);
+    st->pfn_cmd_push(cmd, st->post_pl, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(*params), params);
+    st->pfn_cmd_draw(cmd, 3, 1, 0, 0);
+}
+
+static void sample_target(LinuxGpuState *st, VkCommandBuffer cmd, OffscreenTarget *texture) {
+    barrier_image(st, cmd, texture->image, VK_IMAGE_ASPECT_COLOR_BIT,
+        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+}
+
 // Unified multi-pass Vulkan 1.3 recorder used by both live swapchain and offscreen readback.
 // Leaves `root_img` in VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL on return.
 static void record_scene_passes(
@@ -1972,7 +2025,7 @@ static void record_scene_passes(
         if (kind >= 16u || ((1u << kind) & FAST_ALPHA_KIND_MASK) == 0u) complex_alpha = 1;
         flags |= w[30];
     }
-    int can_multipass = has_special && (ensure_post_targets(st, extent.width, extent.height, color_fmt) == 0);
+    int can_multipass = has_special && (ensure_post_targets(st, extent.width, extent.height, color_fmt, instances_ptr, inst_count, scale_factor) == 0);
 
     if (!root_ready) {
         barrier_image(st, cmd, root_img, VK_IMAGE_ASPECT_COLOR_BIT,
@@ -2034,6 +2087,10 @@ static void record_scene_passes(
     VkImageView stack_view[MAX_LAYER_DEPTH + 1u];
     float stack_opacity[MAX_LAYER_DEPTH + 1u];
     uint32_t stack_top = 0u;
+    uint32_t starts[MAX_LAYER_DEPTH + 1u] = {0};
+    uint64_t panel_index = 0;
+    BlurResources resources = { st->outlines.buf.mapped, st->images.buf.mapped,
+        st->outlines.held, st->images.held, 0 };
     stack_img[0] = root_img;
     stack_view[0] = root_view;
     stack_opacity[0] = 1.0f;
@@ -2055,102 +2112,107 @@ static void record_scene_passes(
         complex_alpha = 0;
 
         if (kind == KIND_BACKDROP_BLUR) {
-            VkImage cur_img = stack_img[stack_top];
-            VkImageView cur_view = stack_view[stack_top];
-            st->pfn_cmd_end_rendering(cmd);
+            uint64_t index = panel_index++;
+            Backdrop *panel = &st->panels[index];
+            BlurBox box = panel->box;
+            if (!box.w) continue;
+            backdrop_update(st->panels, index, instances_ptr, starts[stack_top], i,
+                extent.width, extent.height, scale_factor, viewport_w, viewport_h, bg_rgba, resources);
+            if (st->vert_spv.words != k_uber_vert_spv || st->frag_spv.words != k_uber_frag_spv)
+                panel->hit = 0;
+            OffscreenTarget *source = st->crops + index * 2, *horizontal = source + 1;
+            PostParams pp = {.viewport_w = box.sx, .viewport_h = box.sy, .scale_factor = scale_factor,
+                .inset = box.x - box.sx, .clip_flags = w[30] & ~15u, .radius = box.radius};
+            memcpy(pp.rect, w, 16);
+            memcpy(pp.radii, w + 4, 16);
+            memcpy(pp.clip, w + 24, 16);
+            if (!panel->hit) {
+                VkImage cur_img = stack_img[stack_top];
+                st->pfn_cmd_end_rendering(cmd);
+                barrier_image(st, cmd, cur_img, VK_IMAGE_ASPECT_COLOR_BIT,
+                    VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                    VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                    VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+                barrier_image(st, cmd, source->image, VK_IMAGE_ASPECT_COLOR_BIT,
+                    VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0,
+                    VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
 
-            // 1. Copy active target -> blur_a.
-            barrier_image(st, cmd, cur_img, VK_IMAGE_ASPECT_COLOR_BIT,
-                VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-                VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
-            barrier_image(st, cmd, st->blur_a.image, VK_IMAGE_ASPECT_COLOR_BIT,
-                VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0,
-                VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+                VkImageCopy icopy = {0};
+                icopy.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+                icopy.srcSubresource.layerCount = 1u;
+                icopy.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+                icopy.dstSubresource.layerCount = 1u;
+                icopy.srcOffset = (VkOffset3D){box.sx, box.sy, 0};
+                icopy.extent.width = box.sw;
+                icopy.extent.height = box.sh;
+                icopy.extent.depth = 1u;
+                st->pfn_cmd_copy_image(cmd, cur_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                    source->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &icopy);
 
-            VkImageCopy icopy = {0};
-            icopy.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-            icopy.srcSubresource.layerCount = 1u;
-            icopy.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-            icopy.dstSubresource.layerCount = 1u;
-            icopy.extent.width = extent.width;
-            icopy.extent.height = extent.height;
-            icopy.extent.depth = 1u;
-            st->pfn_cmd_copy_image(cmd, cur_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                st->blur_a.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &icopy);
+                barrier_image(st, cmd, source->image, VK_IMAGE_ASPECT_COLOR_BIT,
+                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                    VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                    VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+                barrier_image(st, cmd, horizontal->image, VK_IMAGE_ASPECT_COLOR_BIT,
+                    VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                    VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0,
+                    VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
 
-            // 2. Horizontal blur: blur_a -> blur_b.
-            barrier_image(st, cmd, st->blur_a.image, VK_IMAGE_ASPECT_COLOR_BIT,
-                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-            barrier_image(st, cmd, st->blur_b.image, VK_IMAGE_ASPECT_COLOR_BIT,
-                VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0,
-                VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+                VkRenderingAttachmentInfo att = color_att;
+                att.imageView = horizontal->view;
+                att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+                VkRenderingInfo pass = rinfo;
+                pass.pColorAttachments = &att;
+                pass.pDepthAttachment = NULL;
+                pass.renderArea.extent = (VkExtent2D){box.w, box.sh};
+                VkViewport crop = {0, 0, box.w, box.sh, 0, 1};
+                st->pfn_cmd_begin_rendering(cmd, &pass);
+                st->pfn_cmd_viewport(cmd, 0, 1, &crop);
+                st->pfn_cmd_scissor(cmd, 0, 1, &pass.renderArea);
+                draw_post(st, cmd, st->pipe_post_copy, source, &pp);
+                st->pfn_cmd_end_rendering(cmd);
 
-            VkRenderingAttachmentInfo b_att = {0};
-            b_att.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
-            b_att.imageView = st->blur_b.view;
-            b_att.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-            b_att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-            b_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-            VkRenderingInfo brinfo = {0};
-            brinfo.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
-            brinfo.renderArea.extent = extent;
-            brinfo.layerCount = 1u;
-            brinfo.colorAttachmentCount = 1u;
-            brinfo.pColorAttachments = &b_att;
-            st->pfn_cmd_begin_rendering(cmd, &brinfo);
-            st->pfn_cmd_viewport(cmd, 0u, 1u, &vp);
-            st->pfn_cmd_scissor(cmd, 0u, 1u, &sc);
+                sample_target(st, cmd, horizontal);
+                barrier_image(st, cmd, source->image, VK_IMAGE_ASPECT_COLOR_BIT,
+                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                    VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                    VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                    VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+                att.imageView = source->view;
+                att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+                pass.pDepthAttachment = &depth_att;
+                pass.renderArea.extent.width = box.sw;
+                crop.width = box.sw;
+                VkRect2D mask = {{box.x - box.sx, box.y - box.sy}, {box.w, box.h}};
+                st->pfn_cmd_begin_rendering(cmd, &pass);
+                st->pfn_cmd_viewport(cmd, 0, 1, &crop);
+                st->pfn_cmd_scissor(cmd, 0, 1, &mask);
+                pp.mode = 1;
+                draw_post(st, cmd, st->pipe_post_blend, horizontal, &pp);
+                st->pfn_cmd_end_rendering(cmd);
+                sample_target(st, cmd, source);
 
-            PostParams pp = {0};
-            pp.rect[0] = bits_to_f32(w[0]);
-            pp.rect[1] = bits_to_f32(w[1]);
-            pp.rect[2] = bits_to_f32(w[2]);
-            pp.rect[3] = bits_to_f32(w[3]);
-            pp.radii[0] = bits_to_f32(w[4]);
-            pp.radii[1] = bits_to_f32(w[5]);
-            pp.radii[2] = bits_to_f32(w[6]);
-            pp.radii[3] = bits_to_f32(w[7]);
-            pp.viewport_w = viewport_w;
-            pp.viewport_h = viewport_h;
-            pp.scale_factor = scale_factor;
-            pp.sigma = bits_to_f32(w[18]);
-            pp.mode = 0u;
-            st->pfn_cmd_bind_pipe(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, st->pipe_post_copy);
-            st->pfn_cmd_bind_ds(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, st->post_pl, 0u, 1u, &st->blur_a.desc_set, 0u, NULL);
-            st->pfn_cmd_push(cmd, st->post_pl, VK_SHADER_STAGE_FRAGMENT_BIT, 0u, (uint32_t)sizeof(pp), &pp);
-            st->pfn_cmd_draw(cmd, 3u, 1u, 0u, 0u);
-            st->pfn_cmd_end_rendering(cmd);
-
-            // 3. Vertical blur masked by rounded-box SDF: blur_b -> cur_img (LOAD_OP_LOAD).
-            barrier_image(st, cmd, st->blur_b.image, VK_IMAGE_ASPECT_COLOR_BIT,
-                VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-                VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-            barrier_image(st, cmd, cur_img, VK_IMAGE_ASPECT_COLOR_BIT,
-                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
-                VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
-
-            color_att.imageView = cur_view;
-            color_att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-            depth_att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-            st->pfn_cmd_begin_rendering(cmd, &rinfo);
-            st->pfn_cmd_viewport(cmd, 0u, 1u, &vp);
-            st->pfn_cmd_scissor(cmd, 0u, 1u, &sc);
-            pp.mode = 1u;
-            st->pfn_cmd_bind_pipe(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, st->pipe_post_blend);
-            st->pfn_cmd_bind_ds(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, st->post_pl, 0u, 1u, &st->blur_b.desc_set, 0u, NULL);
-            st->pfn_cmd_push(cmd, st->post_pl, VK_SHADER_STAGE_FRAGMENT_BIT, 0u, (uint32_t)sizeof(pp), &pp);
-            st->pfn_cmd_draw(cmd, 3u, 1u, 0u, 0u);
+                barrier_image(st, cmd, cur_img, VK_IMAGE_ASPECT_COLOR_BIT,
+                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                    VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
+                    VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                    VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+                color_att.imageView = stack_view[stack_top];
+                color_att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+                st->pfn_cmd_begin_rendering(cmd, &rinfo);
+                st->pfn_cmd_viewport(cmd, 0, 1, &vp);
+            }
+            VkRect2D region = {{box.x, box.y}, {box.w, box.h}};
+            st->pfn_cmd_scissor(cmd, 0, 1, &region);
+            pp.mode = 3;
+            draw_post(st, cmd, st->pipe_post_restore, source, &pp);
+            st->pfn_cmd_scissor(cmd, 0, 1, &sc);
         } else if (kind == KIND_LAYER && stack_top < MAX_LAYER_DEPTH) {
             st->pfn_cmd_end_rendering(cmd);
             OffscreenTarget *lt = &st->layer_pool[stack_top];
             stack_top += 1u;
+            starts[stack_top] = i + 1;
             stack_img[stack_top] = lt->image;
             stack_view[stack_top] = lt->view;
             stack_opacity[stack_top] = bits_to_f32(w[18]);
@@ -2194,10 +2256,7 @@ static void record_scene_passes(
             pp.scale_factor = scale_factor;
             pp.sigma = layer_op;
             pp.mode = 2u;
-            st->pfn_cmd_bind_pipe(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, st->pipe_post_blend);
-            st->pfn_cmd_bind_ds(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, st->post_pl, 0u, 1u, &lt->desc_set, 0u, NULL);
-            st->pfn_cmd_push(cmd, st->post_pl, VK_SHADER_STAGE_FRAGMENT_BIT, 0u, (uint32_t)sizeof(pp), &pp);
-            st->pfn_cmd_draw(cmd, 3u, 1u, 0u, 0u);
+            draw_post(st, cmd, st->pipe_post_blend, lt, &pp);
         }
     }
 
@@ -2508,6 +2567,7 @@ static void close_device(LinuxGpuState *st) {
     destroy_post_targets(st);
     destroy_still(st);
     destroy_swapchain_resources(st);
+    if (st->pipe_post_restore) st->pfn_destroy_pipe(d, st->pipe_post_restore, NULL);
     if (st->pipe_post_copy) st->pfn_destroy_pipe(d, st->pipe_post_copy, NULL);
     if (st->pipe_post_blend) st->pfn_destroy_pipe(d, st->pipe_post_blend, NULL);
     if (st->post_pl) st->pfn_destroy_pl(d, st->post_pl, NULL);

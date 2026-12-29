@@ -27,7 +27,7 @@ fn allocate(
     handle: u64,
     image: bool,
     cached: bool,
-) -> Result[u64, Failure] waits {
+) -> Result[(u64, u64), Failure] waits {
     let mut req = block(24)
     let query = if image {
         VK_GET_IMAGE_MEMORY_REQUIREMENTS
@@ -35,6 +35,7 @@ fn allocate(
         VK_GET_BUFFER_MEMORY_REQUIREMENTS
     }
     issue(os, query, [c.device, handle, 0], 4, mut req)?
+    let allocation = u64_at(req.data, 0)
     let kind = memory_type(
         c.memory,
         u32_at(req.data, 16),
@@ -51,7 +52,7 @@ fn allocate(
     )?
     let mut info = block(32)
     word(mut info, 0, 5)
-    wide(mut info, 16, u64_at(req.data, 0))
+    wide(mut info, 16, allocation)
     word(mut info, 24, kind)
     let mem = create_handle(os, VK_ALLOCATE_MEMORY, c.device, mut info)?
     let bind = if image {
@@ -60,7 +61,7 @@ fn allocate(
         VK_BIND_BUFFER_MEMORY
     }
     match simple(os, bind, [c.device, handle, mem, 0]) {
-        Ok(()) => Ok(mem),
+        Ok(()) => Ok((mem, allocation)),
         Error(e) => {
             dispose(os, VK_FREE_MEMORY, c.device, mem)
             Error(e)
@@ -83,7 +84,8 @@ fn buffer(os: Service, c: Context, size: u64, usage: u32) -> Result[Buffer, Fail
     wide(mut info, 24, b.size)
     word(mut info, 32, usage)
     b.handle = create_handle(os, VK_CREATE_BUFFER, c.device, mut info)?
-    b.memory = allocate(os, c, b.handle, false, usage == 2)?
+    let (memory, _) = allocate(os, c, b.handle, false, usage == 2)?
+    b.memory = memory
     let mut mapped = block(8)
     issue(os, VK_MAP_MEMORY, [c.device, b.memory, 0, size, 0, 0], 32, mut mapped)?
     b.mapped = u64_at(mapped.data, 0)
@@ -106,6 +108,7 @@ type Target {
     memory: u64,
     image_view: u64,
     set: u64,
+    allocation: u64,
 }
 
 fn target_image(
@@ -114,6 +117,17 @@ fn target_image(
     depth: bool,
     sampled: bool,
 ) -> Result[Target, Failure] waits {
+    target_image_size(os, c, depth, sampled, c.width, c.height)
+}
+
+fn target_image_size(
+    os: Service,
+    c: Context,
+    depth: bool,
+    sampled: bool,
+    width: u32,
+    height: u32,
+) -> Result[Target, Failure] waits {
     let format = if depth {
         126u32
     } else {
@@ -121,7 +135,7 @@ fn target_image(
     }
     let mut p = block(88)
     word(mut p, 0, 14)
-    words(mut p, 20, [1, format, c.width, c.height, 1, 1, 1, 1])
+    words(mut p, 20, [1, format, width, height, 1, 1, 1, 1])
     word(
         mut p,
         56,
@@ -134,7 +148,7 @@ fn target_image(
         },
     )
     let image = create_handle(os, VK_CREATE_IMAGE, c.device, mut p)?
-    let memory = allocate(os, c, image, true, false)?
+    let (memory, allocation) = allocate(os, c, image, true, false)?
     let mut info = block(80)
     word(mut info, 0, 15)
     wide(mut info, 24, image)
@@ -161,7 +175,13 @@ fn target_image(
         descriptor(os, c, set, 0, 2, image_view, 0)?
         descriptor(os, c, set, 1, 0, c.sampler, 0)?
     }
-    Ok(Target(image: image, memory: memory, image_view: image_view, set: set))
+    Ok(Target(
+        image: image,
+        memory: memory,
+        image_view: image_view,
+        set: set,
+        allocation: allocation,
+    ))
 }
 
 fn upload(
@@ -171,6 +191,7 @@ fn upload(
     src: List[u32],
     start: u64,
     end: u64,
+    mut stats: FrameStats,
 ) -> Result[(), Failure] waits {
     if end > list.len(src) || end > b.size / 4 {
         return Error(Invalid)
@@ -181,6 +202,7 @@ fn upload(
         let mut p = block(n * 4)
         words(mut p, 0, list.slice(src, at, at + n))
         issue(os, MAPPED_WRITE, [b.mapped + at * 4, 0, n * 4, fence], 2, mut p)?
+        stats.upload_bytes += n * 4
         at += n
     }
     Ok(())
@@ -215,6 +237,7 @@ fn send_scene(
     instances: List[u32],
     outlines: List[u32],
     images: ui_core.image.ImageStore,
+    mut stats: FrameStats,
 ) -> Result[(), Failure] waits {
     let n = list.len(instances)
     if ensure_buffer(os, c, f.set, 0, mut f.instances, n)? {
@@ -225,7 +248,7 @@ fn send_scene(
         let end = std.order.min(at + 1024, n)
         if end > list.len(f.shadow)
             || list.slice(instances, at, end) != list.slice(f.shadow, at, end) {
-            upload(os, f.instances, f.fence, instances, at, end)?
+            upload(os, f.instances, f.fence, instances, at, end, mut stats)?
             if end > list.len(f.shadow) {
                 list.fill(mut f.shadow, end - list.len(f.shadow), 0)
             }
@@ -233,23 +256,41 @@ fn send_scene(
         }
         at = end
     }
-    let m = list.len(outlines)
-    if ensure_buffer(os, c, f.set, 1, mut f.outlines, m)? || m < f.outline_len {
-        f.outline_len = 0
+    send_store(os, c, f.set, 1, f.fence, mut f.outlines, mut f.outline_shadow, outlines, mut stats)?
+    send_store(os, c, f.set, 2, f.fence, mut f.images, mut f.image_shadow, images.pixels, mut stats)
+}
+
+// Offscreen sessions can switch roots with the same atlas length and edit version.
+fn send_store(
+    os: Service,
+    c: Context,
+    set: u64,
+    binding: u32,
+    fence: u64,
+    mut buffer: Buffer,
+    mut shadow: List[u32],
+    data: List[u32],
+    mut stats: FrameStats,
+) -> Result[(), Failure] waits {
+    let n = list.len(data)
+    if ensure_buffer(os, c, set, binding, mut buffer, n)? {
+        list.clear(mut shadow)
     }
-    upload(os, f.outlines, f.fence, outlines, f.outline_len, m)?
-    f.outline_len = m
-    let k = list.len(images.pixels)
-    if ensure_buffer(os, c, f.set, 2, mut f.images, k)? || k < f.image_len {
-        f.image_len = 0
+    if shadow == data {
+        return Ok(())
     }
-    if f.version != images.version && f.image_len != 0 {
-        for (start, end) in ui_core.image.edits_since(images, f.version, f.image_len) {
-            upload(os, f.images, f.fence, images.pixels, start, end)?
+    let held = std.order.min(n, list.len(shadow))
+    if list.slice(shadow, 0, held) != list.slice(data, 0, held) {
+        let mut at = 0u64
+        while at < held {
+            let end = std.order.min(held, at + 1024)
+            if list.slice(shadow, at, end) != list.slice(data, at, end) {
+                upload(os, buffer, fence, data, at, end, mut stats)?
+            }
+            at = end
         }
     }
-    upload(os, f.images, f.fence, images.pixels, f.image_len, k)?
-    f.image_len = k
-    f.version = images.version
+    upload(os, buffer, fence, data, held, n, mut stats)?
+    shadow = clone(data)
     Ok(())
 }

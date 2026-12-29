@@ -8,13 +8,14 @@ layout(set = 0, binding = 1) uniform sampler src_samp;
 layout(push_constant) uniform PostParams {
     vec4  rect;        // logical rect (x, y, w, h)
     vec4  radii;       // signed corner radii (negative = Apple continuous squircle)
-    vec2  viewport_sz; // logical viewport (w, h)
+    vec2  origin;      // device-pixel source origin
     float scale_factor;
-    float sigma;       // blur radius in logical px (mode 0/1) OR opacity (mode 2)
-    uint  mode;        // 0 = horizontal blur, 1 = vertical blur + SDF mask, 2 = layer composite
-    uint  _pad0;
-    uint  _pad1;
-    uint  _pad2;
+    float sigma;       // layer opacity (mode 2)
+    uint  mode;        // 0 horizontal, 1 vertical, 2 layer, 3 restore, 4 source copy
+    uint  inset;
+    uint  clip_flags;
+    uint  radius;
+    vec4  clip;
 } p;
 
 layout(location = 0) in vec2 v_uv;
@@ -42,40 +43,38 @@ void main() {
         return;
     }
 
-    vec2 tex_sz = vec2(textureSize(sampler2D(src_tex, src_samp), 0));
-    vec2 inv_tex = 1.0 / max(tex_sz, vec2(1.0));
-    int rad = clamp(int(round(p.sigma * max(p.scale_factor, 0.25))), 1, 16);
-
-    if (p.mode == 0u) {
-        // Horizontal separable blur pass (writes blurred RGB into scratch target).
-        vec3 acc = vec3(0.0);
-        float wsum = 0.0;
-        for (int i = -rad; i <= rad; ++i) {
-            vec2 suv = clamp(v_uv + vec2(float(i) * inv_tex.x, 0.0), vec2(0.0), vec2(1.0));
-            acc += texture(sampler2D(src_tex, src_samp), suv).rgb;
-            wsum += 1.0;
-        }
-        out_color = vec4(acc / max(wsum, 1.0), 1.0);
+    ivec2 pixel = ivec2(gl_FragCoord.xy);
+    if (p.mode == 4u) {
+        out_color = texelFetch(sampler2D(src_tex, src_samp), pixel + ivec2(p.origin), 0);
         return;
     }
-
-    // Mode 1: vertical separable blur masked by rounded-box SDF (blended onto active target).
-    vec2 logical_pos = v_uv * p.viewport_sz;
-    vec2 half_sz = p.rect.zw * 0.5;
-    vec2 center = p.rect.xy + half_sz;
-    float d = rounded_box_sdf(logical_pos - center, half_sz, p.radii);
-    float cov = clamp(0.5 - d * max(p.scale_factor, 0.25), 0.0, 1.0);
-    if (cov <= 1e-4) {
-        out_color = vec4(0.0);
+    if (p.mode == 3u) {
+        out_color = texelFetch(sampler2D(src_tex, src_samp), pixel - ivec2(p.origin), 0);
         return;
     }
+    ivec2 last = textureSize(sampler2D(src_tex, src_samp), 0) - 1;
+    bool horizontal = p.mode == 0u;
+    ivec2 center = pixel + ivec2(horizontal ? int(p.inset) : -int(p.inset), 0);
+    int r = int(p.radius);
     vec3 acc = vec3(0.0);
-    float wsum = 0.0;
-    for (int i = -rad; i <= rad; ++i) {
-        vec2 suv = clamp(v_uv + vec2(0.0, float(i) * inv_tex.y), vec2(0.0), vec2(1.0));
-        acc += texture(sampler2D(src_tex, src_samp), suv).rgb;
-        wsum += 1.0;
+    for (int i = -r; i <= r; ++i) {
+        ivec2 sample_at = center + (horizontal ? ivec2(i, 0) : ivec2(0, i));
+        acc += texelFetch(sampler2D(src_tex, src_samp), clamp(sample_at, ivec2(0), last), 0).rgb;
     }
-    vec3 blurred = acc / max(wsum, 1.0);
-    out_color = vec4(blurred * cov, cov);
+    vec3 blurred = acc / float(2 * r + 1);
+    if (horizontal) {
+        out_color = vec4(blurred, 1.0);
+        return;
+    }
+    vec2 pos = (gl_FragCoord.xy + p.origin) / p.scale_factor;
+    vec2 half_sz = p.rect.zw * 0.5;
+    float d = rounded_box_sdf(pos - (p.rect.xy + half_sz), half_sz, p.radii);
+    float cov = clamp(0.5 - d * max(p.scale_factor, 0.25), 0.0, 1.0);
+    if (p.clip_flags != 0u) {
+        vec4 radii = vec4((uvec4(p.clip_flags) >> uvec4(4,11,18,25)) & 127u) * 0.5;
+        vec2 half_clip = (p.clip.zw - p.clip.xy) * 0.5;
+        float dc = rounded_box_sdf(pos - p.clip.xy - half_clip, half_clip, radii);
+        cov *= clamp(0.5 - dc * p.scale_factor, 0.0, 1.0);
+    }
+    out_color = cov <= 1e-4 ? vec4(0.0) : vec4(blurred * cov, cov);
 }
