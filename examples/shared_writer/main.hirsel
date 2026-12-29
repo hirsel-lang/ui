@@ -48,6 +48,16 @@ pub fn main(
     fonts: Dir,
     shaders: Dir,
 ) -> Result[(), ui_host_linux.host.HostError] waits {
+    let site = if args.get(argv, 0) == Some("2") {
+        2u32
+    } else {
+        1u32
+    }
+    let trace = args.get(argv, 1) == Some("--trace")
+    let mut observations: List[writer.writer.Observation] = list.new()
+    if trace && !save_receipts(out_dir, site, observations, "") {
+        fail("Could not clear previous edit receipts")
+    }
     let mut vert: Bytes = list.new()
     let mut frag: Bytes = list.new()
     let _ = std.file.read(shaders, mut vert, "uber.vert.spv")
@@ -74,19 +84,8 @@ pub fn main(
         writer.writer.Msg,
     ] = ui_core.app.session_new(1180.0, 760.0, ui_host_linux.host.scale_factor(win))
     let faces = load_fonts(mut sess.root, fonts)
-    let site = if args.get(argv, 0) == Some("2") {
-        2u32
-    } else {
-        1u32
-    }
-    let trace = args.get(argv, 1) == Some("--trace")
     let mut events: List[String] = list.new()
     let mut capture = 0u64
-    let mut observations: List[writer.writer.Observation] = list.new()
-    let receipt_file = "writer-\(site).receipt.json"
-    if trace {
-        let _ = std.file.remove(out_dir, receipt_file)
-    }
     let file = "writer-\(site).draft"
     let mut raw: Bytes = list.new()
     let mut st = match std.file.read(out_dir, mut raw, file) {
@@ -125,6 +124,11 @@ pub fn main(
         let mut local_at = 0u64
         let mut peer_at = 0u64
         let sigs = ui_core.root.drain_signals(mut sess.root)
+        let profile = if trace && !list.is_empty(sigs) {
+            writer.writer.trace_profile(st)
+        } else {
+            None
+        }
         for take sig in take sigs {
             let at = if trace {
                 host.mono_ns(clock)
@@ -223,12 +227,19 @@ pub fn main(
             ui_core.geom.hex(0x171A21),
         )?
         if trace && drawn && ui_host_linux.host.frame_shown(win) {
-            let frame = writer.writer.NativeDraw(begin_ns: before, end_ns: host.mono_ns(clock))
+            let frame = writer.writer.NativeDraw(
+                begin_ns: before,
+                end_ns: host.mono_ns(clock),
+                profile,
+            )
             writer.writer.observe(mut observations, frame, local_at != 0, local_at, peer_at)
         }
         let _ = writer.writer.after_layout(mut st, sess.root)
         if trace && capture != 0 && tick >= capture {
             let frames = ui_host_linux.host.trace_snapshot(win)
+            if !save_receipts(out_dir, site, observations, frames) {
+                st.status = "Could not save edit receipts"
+            }
             if !string.is_empty(frames) {
                 let mut lines = string.new()
                 for event in events {
@@ -242,15 +253,6 @@ pub fn main(
                     out_dir, "writer-\(site).frames.json",
                     string.as_bytes(frames),
                 )
-                if let Some(report) = writer.writer.receipt(observations, frames, None) {
-                    if let Error(
-                        _,
-                    ) = std.file.replace(out_dir, receipt_file, string.as_bytes(report)) {
-                        st.status = "Could not write the edit receipt"
-                    }
-                } else {
-                    let _ = std.file.remove(out_dir, receipt_file)
-                }
                 if let (Ok(()), Ok(())) = (log, snapshot) {} else {
                     st.status = "Could not write the frame trace"
                 }
@@ -266,6 +268,34 @@ pub fn main(
     }
     ui_host_linux.host.close_window(take win)
     Ok(())
+}
+
+pub fn save_receipts(
+    dir: Dir,
+    site: u32,
+    observations: List[writer.writer.Observation],
+    frames: String,
+) -> bool waits {
+    let draw = "writer-\(site).receipt.json"
+    let paint = "writer-\(site).paint.json"
+    for path in [clone(paint), clone(draw)] {
+        match std.file.remove(dir, path) {
+            Ok(()) | Error(NotFound) => {},
+            Error(Denied | Exists | Closed | Other(..) | NoSpace) => return false,
+        }
+    }
+    if string.is_empty(frames) {
+        return true
+    }
+    if let Some(reports) = writer.writer.receipts(observations, frames, None) {
+        if let Error(_) = std.file.replace(dir, draw, string.as_bytes(reports.bench)) {
+            return false
+        }
+        if let Some(proof) = reports.paint {
+            return result.is_ok(std.file.replace(dir, paint, string.as_bytes(proof)))
+        }
+    }
+    true
 }
 
 fn record(mut entries: List[String], time: u64, source: String, id: u64) {

@@ -54,6 +54,35 @@ The native receipt includes presentation only when both frames have timed Waylan
 presentation feedback on the same monotonic clock. A callback without a hardware
 timestamp leaves both presentation fields null.
 
+## Supply a portable paint observation
+
+The same native trace can also produce `out/writer-2.paint.json`. This file describes
+the document immediately before the local edit. The portable workload identifies a
+shape by its initial Unicode scalar and paragraph counts.
+
+| Initial scalars | Paragraphs | Profile |
+| ---: | ---: | --- |
+| 100,000 | 1,000 | `100k_chars` |
+| 100,000 | 10,000 | `10k_short_paragraphs` |
+| 100,000 | 1 | `one_giant_paragraph` |
+
+Use the corresponding draft and make the local edit first. The peer must edit in a
+later frame. Both frames must have increasing display times from Wayland hardware
+completion feedback on `CLOCK_MONOTONIC`. The Linux recorder attaches each callback
+to its frame number. Its display timestamp supplies the presentation time, even
+when the callback arrives much later.
+
+For the first row, pass the file contents to the portable workload executable.
+
+```bash
+writing 100k_chars incremental "$(<out/writer-2.paint.json)"
+```
+
+The shape identifies the host observation. It does not verify the draft's wording,
+formatting or edit sequence. The starter draft has no matching shape. Starting a
+trace clears previous receipts, and each capture removes the paint file if the
+shape or timing evidence is missing. Web and headless runs cannot produce this file.
+
 ## Open a browser instead
 
 With the Place still running, stage the browser assets and serve them locally.

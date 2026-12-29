@@ -20,7 +20,36 @@ type Receipt: codec {
     presentation_callback: std.presence.Presence[String],
 }
 
-pub type Draw = WebFrame(u64) | NativeDraw(begin_ns: u64, end_ns: u64)
+type Paint: codec {
+    source: String,
+    host: String,
+    profile: String,
+    observed_by: String,
+    clock: String,
+    local_frame: u64,
+    local_input_ns: u64,
+    local_draw_ns: u64,
+    local_present_ns: u64,
+    local_present_frame: u64,
+    local_present_clock: String,
+    local_hw_completion: bool,
+    peer_frame: u64,
+    peer_edit_ns: u64,
+    peer_draw_ns: u64,
+    peer_present_ns: u64,
+    peer_present_frame: u64,
+    peer_present_clock: String,
+    peer_hw_completion: bool,
+}
+
+pub type Receipts {
+    bench: String,
+    paint: Option[String],
+}
+
+pub type Shape = Wrapped | ShortParagraphs | GiantParagraph
+
+pub type Draw = WebFrame(u64) | NativeDraw(begin_ns: u64, end_ns: u64, profile: Option[Shape])
 
 pub type Observation {
     draw: Draw,
@@ -28,11 +57,29 @@ pub type Observation {
     at_ns: u64,
 }
 
+type Feedback {
+    frame: u64,
+    display: u64,
+}
+
 type Sample {
     frame: u64,
     input: u64,
     drawn: u64,
-    presented: Option[u64],
+    presented: Option[Feedback],
+    profile: Option[Shape],
+}
+
+pub fn trace_profile(s: State) -> Option[Shape] {
+    if crdt.len(s.replica.optimistic) != 100000 {
+        return None
+    }
+    match ui_edit.edit.line_count(s.area.edit) {
+        1000 => Some(Wrapped),
+        10000 => Some(ShortParagraphs),
+        1 => Some(GiantParagraph),
+        _ => None,
+    }
 }
 
 pub fn wrote(s: State, first: u64) -> bool {
@@ -76,6 +123,7 @@ fn sample(o: Observation, row: List[u64], base: u64, web: bool) -> Option[Sample
     }
     let drawn = (base + row[8]) * 1000
     let mut at = o.at_ns
+    let mut profile: Option[Shape] = None
     match o.draw {
         WebFrame(seq) => {
             if !web || row[0] != seq {
@@ -88,21 +136,59 @@ fn sample(o: Observation, row: List[u64], base: u64, web: bool) -> Option[Sample
                 at = (base + row[3]) * 1000
             }
         },
-        NativeDraw(begin_ns, end_ns) => {
+        NativeDraw(begin_ns, end_ns, profile: shape) => {
             if web || drawn / 1000 < begin_ns / 1000 || drawn > end_ns {
                 return None
             }
+            profile = shape
         },
     }
     if at == 0 || at >= drawn {
         return None
     }
-    let presented = if !web && row[35] == 2 && row[34] != 0 && row[11] > row[8] {
-        Some((base + row[11]) * 1000)
+    let presented = if !web && row[35] == 2 && row[34] >= row[11] && row[11] > row[8] {
+        Some(Feedback(frame: row[0], display: (base + row[11]) * 1000))
     } else {
         None
     }
-    Some(Sample(frame: row[0], input: at, drawn, presented))
+    Some(Sample(frame: row[0], input: at, drawn, presented, profile))
+}
+
+fn paint_receipt(a: Sample, b: Sample) -> Option[String] {
+    let local = a.presented?
+    let peer = b.presented?
+    if a.frame >= b.frame || local.display >= peer.display {
+        return None
+    }
+    let report = Paint(
+        source: "shared_writer",
+        host: "native",
+        profile: match a.profile? {
+            Wrapped => "100k_chars",
+            ShortParagraphs => "10k_short_paragraphs",
+            GiantParagraph => "one_giant_paragraph",
+        },
+        observed_by: "wp_presentation_feedback",
+        clock: "CLOCK_MONOTONIC",
+        local_frame: a.frame,
+        local_input_ns: a.input,
+        local_draw_ns: a.drawn,
+        local_present_ns: local.display,
+        local_present_frame: local.frame,
+        local_present_clock: "CLOCK_MONOTONIC",
+        local_hw_completion: true,
+        peer_frame: b.frame,
+        peer_edit_ns: b.input,
+        peer_draw_ns: b.drawn,
+        peer_present_ns: peer.display,
+        peer_present_frame: peer.frame,
+        peer_present_clock: "CLOCK_MONOTONIC",
+        peer_hw_completion: true,
+    )
+    let mut out = string.new()
+    let fmt: std.json.Format[Paint] = result.unwrap(std.json.interop(RejectUnknown))
+    result.ok(std.json.push_typed(mut out, fmt, report))?
+    Some(take out)
 }
 
 pub fn receipt(
@@ -110,6 +196,16 @@ pub fn receipt(
     trace: String,
     web_origin_us: Option[u64],
 ) -> Option[String] {
+    let reports = receipts(observations, trace, web_origin_us)?
+    let Receipts(bench: take bench, ..) = take reports
+    Some(take bench)
+}
+
+pub fn receipts(
+    observations: List[Observation],
+    trace: String,
+    web_origin_us: Option[u64],
+) -> Option[Receipts] {
     let how: std.json.Format[Capture] = result.unwrap(std.json.interop(RejectUnknown))
     let parsed = result.ok(std.json.from_string(how, trace, 2097152u64))?
     let origin = option.unwrap_or(web_origin_us, 0u64)
@@ -155,7 +251,7 @@ pub fn receipt(
         local_input_ns: a.input,
         local_draw_ns: a.drawn,
         local_present_ns: if timed {
-            Value(option.unwrap(a.presented))
+            Value(option.unwrap(a.presented).display)
         } else {
             Null
         },
@@ -163,7 +259,7 @@ pub fn receipt(
         peer_edit_ns: b.input,
         peer_draw_ns: b.drawn,
         peer_present_ns: if timed {
-            Value(option.unwrap(b.presented))
+            Value(option.unwrap(b.presented).display)
         } else {
             Null
         },
@@ -176,5 +272,5 @@ pub fn receipt(
     let mut out = string.new()
     let fmt: std.json.Format[Receipt] = result.unwrap(std.json.interop(RejectUnknown))
     result.ok(std.json.push_typed(mut out, fmt, report))?
-    Some(take out)
+    Some(Receipts(bench: take out, paint: paint_receipt(a, b)))
 }

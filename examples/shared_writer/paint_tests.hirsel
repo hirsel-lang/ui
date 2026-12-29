@@ -1,0 +1,78 @@
+fn frame(seq: u64, draw: u64, display: u64, arrival: u64, result: u64) -> String {
+    "[\(seq),1,0,1,2,3,4,5,\(draw),\(draw),\(draw),\(display),1,1,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,2,0,\(arrival),\(result),0,1,0,0,1,0]"
+}
+
+fn trace(a: String, b: String) -> String {
+    "{\"format\":\"hirsel.frame-trace.v5\",\"window\":1,\"origin\":100,\"frames\":[\(a),\(b)]}"
+}
+
+fn file(dir: Dir, path: String) -> String waits {
+    let mut raw: Bytes = list.new()
+    result.unwrap(std.file.read(dir, mut raw, path))
+    result.unwrap(string.from_utf8(take raw))
+}
+
+@test
+fn paint_requires_two_timed_native_frames(parent: Dir) waits {
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let dir = result.unwrap(host.mkdtemp(parent, mut name))
+    let mut pair: List[writer.writer.Observation] = list.new()
+    let local = writer.writer.NativeDraw(begin_ns: 109000, end_ns: 111000, profile: Some(Wrapped))
+    let peer = writer.writer.NativeDraw(begin_ns: 129000, end_ns: 131000, profile: None)
+    writer.writer.observe(mut pair, local, true, 105100, 0)
+    writer.writer.observe(mut pair, peer, false, 0, 123400)
+    let a = frame(3, 10, 15, 21, 2)
+    let b = frame(5, 30, 37, 46, 2)
+    let timed = trace(a, b)
+    assert(main.save_receipts(dir, 1, pair, timed))
+    let proof = file(dir, "writer-1.paint.json")
+    assert(string.byte_len(proof) <= 1024)
+    region r {
+        let Ok(doc) = std.json.parse(r, proof) else {
+            fail("Invalid paint receipt")
+        }
+        assert(std.json.text_field(doc, "profile") == Ok("100k_chars"))
+        assert(std.json.text_field(doc, "observed_by") == Ok("wp_presentation_feedback"))
+        assert(std.json.text_field(doc, "clock") == Ok("CLOCK_MONOTONIC"))
+        for side in ["local", "peer"] {
+            assert(std.json.text_field(doc, "\(side)_present_clock") == Ok("CLOCK_MONOTONIC"))
+            assert(std.json.bool_field(doc, "\(side)_hw_completion") == Ok(true))
+        }
+        assert(std.json.u64_field(doc, "local_present_frame") == Ok(3))
+        assert(std.json.u64_field(doc, "peer_present_frame") == Ok(5))
+        assert(std.json.u64_field(doc, "local_present_ns") == Ok(115000))
+        assert(std.json.u64_field(doc, "peer_present_ns") == Ok(137000))
+    }
+    let untimed = trace(frame(3, 10, 0, 21, 3), frame(5, 30, 0, 46, 3))
+    assert(main.save_receipts(dir, 1, pair, untimed))
+    let Error(NotFound) = std.dir.stat(dir, "writer-1.paint.json") else {
+        fail("Untimed capture retained a paint receipt")
+    }
+    let bench = file(dir, "writer-1.receipt.json")
+    assert(string.contains(bench, "\"profile\":\"incremental\""))
+    assert(string.contains(bench, "\"local_present_ns\":null"))
+    assert(string.contains(bench, "\"peer_present_ns\":null"))
+    for rejected in [
+        trace(a, frame(5, 30, 0, 46, 3)),
+        trace(frame(3, 10, 15, 0, 2), b),
+        trace(frame(3, 10, 15, 21, 1), b),
+        trace(frame(3, 10, 38, 42, 2), b),
+        trace(frame(6, 10, 15, 21, 2), b),
+        trace(a, frame(5, 30, 30, 46, 2)),
+    ] {
+        let reports = option.unwrap(writer.writer.receipts(pair, rejected, None))
+        assert(option.is_none(reports.paint))
+    }
+    let mut web: List[writer.writer.Observation] = list.new()
+    writer.writer.observe(mut web, WebFrame(3), true, 0, 0)
+    writer.writer.observe(mut web, WebFrame(5), false, 0, 123400)
+    let browser = option.unwrap(writer.writer.receipts(web, timed, Some(0)))
+    assert(option.is_none(browser.paint))
+    assert(string.contains(browser.bench, "\"presentation_callback\":null"))
+    let starter = writer.writer.trace_profile(writer.writer.init(1))
+    pair[0].draw = writer.writer.NativeDraw(begin_ns: 109000, end_ns: 111000, profile: starter)
+    let small = option.unwrap(writer.writer.receipts(pair, timed, None))
+    assert(option.is_none(small.paint))
+    assert(string.contains(small.bench, "\"local_present_ns\":115000"))
+    result.unwrap(std.dir.remove_all(parent, name))
+}
