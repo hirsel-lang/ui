@@ -79,6 +79,9 @@ pub fn main(
     } else {
         1u32
     }
+    let trace = args.get(argv, 1) == Some("--trace")
+    let mut events: List[String] = list.new()
+    let mut capture = 0u64
     let file = "writer-\(site).draft"
     let mut raw: Bytes = list.new()
     let mut st = match std.file.read(out_dir, mut raw, file) {
@@ -95,12 +98,25 @@ pub fn main(
     let mut link: Option[Link] = None
     let mut retry = 0u64
     ui_core.root.set_view(mut sess.root, writer.writer.render(st, 1180.0, 760.0))
-    ui_core.root.redraw(mut sess.root)
     let _ = ui_host_linux.host.present_root(mut win, mut sess.root, ui_core.geom.hex(0x171A21))?
+    let _ = writer.writer.after_layout(mut st, sess.root)
     while !ui_host_linux.host.should_close(win) {
-        ui_host_linux.host.pump_into_root(mut win, mut sess.root, clock, 50u32)
-        let now: f64 = float.from_int(host.mono_ns(clock)) / 1000000000.0
-        ui_core.root.tick(mut sess.root, now)
+        if trace {
+            let count = ui_host_linux.host.poll_traced(mut win, 50u32)
+            ui_core.root.reset_stats(mut sess.root)
+            let ns: f64 = float.from_int(host.mono_ns(clock))
+            ui_core.root.tick(mut sess.root, ns / 1000000000.0)
+            for i in 0 .. count {
+                ui_host_linux.host.dispatch(mut win, mut sess.root, i)
+            }
+            ui_host_linux.host.deliver(mut win, mut sess.root)
+            ui_host_linux.host.trace_dispatch(win)
+        } else {
+            ui_host_linux.host.pump_into_root(mut win, mut sess.root, clock, 50u32)
+        }
+        let now = sess.root.now
+        let first = st.replica.next_batch
+        let peer = st.peer_edit
         let sigs = ui_core.root.drain_signals(mut sess.root)
         for take sig in take sigs {
             match writer.writer.on_signal(mut st, mut sess.root, take sig, now) {
@@ -112,6 +128,16 @@ pub fn main(
         }
         let _ = writer.writer.sync(mut st, mut sess.root, now)
         let tick = host.mono_ns(clock)
+        if trace && first != st.replica.next_batch {
+            for request in st.desk.pending {
+                if request.serial >= first {
+                    if let Write(_) = request.intent {
+                        record(mut events, tick, "local", request.serial)
+                        capture = tick + 500000000
+                    }
+                }
+            }
+        }
         if !st.saved {
             match std.file.replace(out_dir, file, writer.writer.draft(st)) {
                 Ok(()) => {
@@ -155,12 +181,43 @@ pub fn main(
                 writer.writer.disconnect(mut st)
             }
         }
+        if trace {
+            if peer != st.peer_edit {
+                let received = host.mono_ns(clock)
+                record(mut events, received, "peer", st.peer_edit)
+                capture = received + 500000000
+            }
+            ui_host_linux.host.trace_update(win)
+        }
         let w = sess.root.viewport.w
         let h = sess.root.viewport.h
         ui_core.root.set_view(mut sess.root, writer.writer.render(st, w, h))
-        ui_core.root.redraw(mut sess.root)
-        let _ = writer.writer.after_layout(mut st, sess.root)
+        if trace {
+            ui_host_linux.host.trace_layout(win)
+        }
         let _ = ui_host_linux.host.present_root(mut win, mut sess.root, ui_core.geom.hex(0x171A21))?
+        let _ = writer.writer.after_layout(mut st, sess.root)
+        if trace && capture != 0 && tick >= capture {
+            let frames = ui_host_linux.host.trace_snapshot(win)
+            if !string.is_empty(frames) {
+                let mut lines = string.new()
+                for event in events {
+                    string.push(mut lines, event)
+                }
+                let log = std.file.replace(
+                    out_dir, "writer-\(site).events.tsv",
+                    string.as_bytes(lines),
+                )
+                let snapshot = std.file.replace(
+                    out_dir, "writer-\(site).frames.json",
+                    string.as_bytes(frames),
+                )
+                if let (Ok(()), Ok(())) = (log, snapshot) {} else {
+                    st.status = "Could not write the frame trace"
+                }
+            }
+            capture = 0
+        }
     }
     if let Some(take old) = link {
         shut(take old)
@@ -170,6 +227,13 @@ pub fn main(
     }
     ui_host_linux.host.close_window(take win)
     Ok(())
+}
+
+fn record(mut entries: List[String], time: u64, source: String, id: u64) {
+    if list.len(entries) >= 128 {
+        let _ = list.remove(mut entries, 0)
+    }
+    list.push(mut entries, "\(time / 1000)\t\(source)\t\(id)\n")
 }
 
 fn load_fonts(mut root: ui_core.root.RenderRoot[writer.writer.Msg], fonts: Dir) -> List[u32] waits {

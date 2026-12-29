@@ -27,6 +27,17 @@ in only one active client. Linux needs Wayland, Vulkan and the Liberation TrueTy
 Without a compositor, the executable draws the initial screen in `out/shared_writer.png`
 and exits.
 
+## Inspect native presentation
+
+Start the second client with `./target/writer 2 --trace`. Make a text edit and let the
+other writer respond. After half a second without edits the client saves the host's recent
+frame trace in `out/writer-2.frames.json`. The accompanying `out/writer-2.events.tsv`
+holds up to 128 edit observations. Each row gives the monotonic time in microseconds, then
+`local` and the outgoing request number or `peer` and the last incoming edit revision in
+that update. These times record when the editor applied changes. Subtract the trace origin
+to compare them with frame times. Only a presentation callback provides evidence that a
+submitted frame reached the display. Some compositors omit this feedback.
+
 ## Open a browser instead
 
 With the Place still running, stage the browser assets and serve them locally.
