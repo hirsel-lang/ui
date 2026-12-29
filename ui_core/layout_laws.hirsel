@@ -158,3 +158,137 @@ fn sparse_rich_labels_keep_spacing_and_drop_empty_names() -> Result[(), ()] {
     }
     Ok(())
 }
+
+fn meter(mut held: reuse.Regions, step: u64, faded: bool) -> vnode.Element[u32] {
+    let input = reuse.of(mut held, (step, faded))
+    reuse.keep(
+        mut held,
+        100,
+        take input,
+        fn(mut _: reuse.Regions) -> vnode.Element[u32] {
+            let ratio: f32 = float.from_int(step % 5 + 1) / 5.0
+            let alpha = if faded {
+                0.5f32
+            } else {
+                1.0f32
+            }
+            let fill: vnode.Element[
+                u32,
+            ] = vnode.keyed_box(
+                2,
+                [W(120.0 * ratio), H(16.0), Opacity(alpha), Bg(geom.hex(0x55AAFF))],
+                [],
+            )
+            let track: vnode.Element[
+                u32,
+            ] = vnode.named(
+                vnode.row(
+                    [
+                        W(120.0),
+                        H(16.0),
+                        Clip,
+                        SemRole(RoleProgressBar),
+                        SemRange(now: ratio, min: 0.0, max: 1.0),
+                    ],
+                    [take fill],
+                ),
+                "Upload",
+            )
+            let label = if step == 2 {
+                "This label reaches past its fixed box"
+            } else {
+                "Step \(step)"
+            }
+            let value: vnode.Element[
+                u32,
+            ] = vnode.text_keyed(1, take label, [W(70.0), H(18.0), NoWrap])
+            let name = if step == 3 {
+                "A longer name"
+            } else {
+                "File"
+            }
+            let title: vnode.Element[u32] = vnode.text_keyed(3, string.from(name), [NoWrap])
+            let grow = if step >= 4 {
+                2.0f32
+            } else {
+                1.0f32
+            }
+            let spacer: vnode.Element[u32] = vnode.keyed_box(4, [WGrow(grow), H(16.0)], [])
+            let end: vnode.Element[
+                u32,
+            ] = vnode.clickable(5, [WGrow(1.0), H(16.0), Bg(geom.hex(0xEEDD00))], [], 9, [])
+            vnode.col(
+                [Gap(grow)],
+                [take value, take track, vnode.row([], [take title, take spacer, take end])],
+            )
+        },
+    )
+}
+
+fn meter_root(scale: f32) -> root.RenderRoot[u32] {
+    let mut rr: root.RenderRoot[u32] = root.root_checked(260.0, 100.0, scale)
+    // The draw list encodes glyph offsets in the order the font first saw them.
+    for cp in 32u32 .. 127 {
+        let _ = ui_text.text.ensure_glyph(mut rr.fonts, 0, cp)
+    }
+    rr
+}
+
+fn show_meter(mut rr: root.RenderRoot[u32], step: u64, sample: bool) {
+    let body = meter(mut rr.tree.regions, step, step == 2 && !sample)
+    let shown = vnode.col([], [vnode.col([], [take body])])
+    root.set_view(mut rr, take shown)
+    if step == 2 && sample {
+        root.set_opacity(mut rr, 2, 0.5)
+    }
+    if root.wants_frame(rr) {
+        root.redraw(mut rr)
+    }
+    let _ = root.sync_a11y(mut rr)
+}
+
+@test
+fn retained_labels_and_bars_match_fresh_frames_through_reflow() -> Result[(), ()] {
+    for scale in [1.0f32, 1.25f32, 1.5f32] {
+        let mut kept = meter_root(scale)
+        show_meter(mut kept, 0, true)
+        let mut previous = 0u64
+        let steps: List[u64] = [1, 1, 2, 3, 4, 5, 0, 1]
+        for step in steps {
+            let before = kept.frames
+            let built = kept.tree.regions.built
+            root.reset_stats(mut kept)
+            show_meter(mut kept, step, true)
+            if replace(mut previous, step) == step {
+                assert(kept.tree.regions.built == built)
+                assert(kept.frames == before && kept.stats.layout_nodes == 0)
+            } else if step == 1 || step == 2 {
+                assert(kept.stats.layout_nodes == 3)
+            } else if step == 3 || step == 4 {
+                assert(kept.stats.layout_nodes > 3)
+            }
+            let mut fresh = meter_root(scale)
+            show_meter(mut fresh, step, false)
+            assert(kept.scene.words == fresh.scene.words)
+            let a = a11y.pack_wire(kept.a11y)
+            let b = a11y.pack_wire(fresh.a11y)
+            assert(a.words == b.words && a.utf8 == b.utf8)
+            assert(hits.count(kept.hitboxes) == hits.count(fresh.hitboxes))
+            for i in 0 .. hits.count(fresh.hitboxes) {
+                let expected = fresh.hitboxes.boxes[i]
+                let actual = kept.hitboxes.boxes[i]
+                assert(
+                    geom.rect_eq(actual.bounds, expected.bounds)
+                        && geom.clip_eq(actual.clip, expected.clip),
+                )
+                assert(actual.node_id == expected.node_id && actual.behavior == expected.behavior)
+                let p = geom.Point(
+                    x: expected.bounds.x + expected.bounds.w * 0.5,
+                    y: expected.bounds.y + expected.bounds.h * 0.5,
+                )
+                assert(root.node_at(kept, p) == root.node_at(fresh, p))
+            }
+        }
+    }
+    Ok(())
+}

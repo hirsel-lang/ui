@@ -269,7 +269,9 @@ pub type RetainedTree[Msg] {
     by_key: Map[u64, u32],
     same_key: List[u32],
     // Per-pass invalidation bitsets (Masonry zombie-flag discipline: clear on visit!).
-    dirty_layout: std.bitset.BitSet,
+    // Nodes whose children or words can be placed in the rectangle they have.
+    local_layout: std.bitset.BitSet,
+    first_local: u32,
     dirty_compose: std.bitset.BitSet,
     dirty_paint: std.bitset.BitSet,
     dirty_a11y: std.bitset.BitSet,
@@ -409,7 +411,8 @@ pub fn tree_new[Msg]() -> RetainedTree[Msg] {
         free_list: take free_list,
         by_key: map.new(),
         same_key: list.new(),
-        dirty_layout: std.bitset.new(64),
+        local_layout: std.bitset.new(64),
+        first_local: NONE_NODE,
         dirty_compose: std.bitset.new(64),
         dirty_paint: std.bitset.new(64),
         dirty_a11y: std.bitset.new(64),
@@ -420,16 +423,16 @@ pub fn tree_new[Msg]() -> RetainedTree[Msg] {
 }
 
 fn ensure_bitset_capacity[Msg](mut t: RetainedTree[Msg], min_len: u64) {
-    if min_len <= std.bitset.len(t.dirty_layout) {
+    if min_len <= std.bitset.len(t.local_layout) {
         return
     }
-    let next_cap = std.bitset.len(t.dirty_layout) * 2
+    let next_cap = std.bitset.len(t.local_layout) * 2
     let cap = if next_cap < min_len {
         min_len
     } else {
         next_cap
     }
-    std.bitset.resize(mut t.dirty_layout, cap)
+    std.bitset.resize(mut t.local_layout, cap)
     std.bitset.resize(mut t.dirty_compose, cap)
     std.bitset.resize(mut t.dirty_paint, cap)
     std.bitset.resize(mut t.dirty_a11y, cap)
@@ -671,6 +674,7 @@ pub fn free_subtree[Msg](mut t: RetainedTree[Msg], id: u32) {
         }
     }
     forget_key(mut t, t.links[idx].key, id)
+    std.bitset.clear(mut t.local_layout, idx)
     t.links[idx].alive = false
     t.links[idx].first_child = NONE_NODE
     t.links[idx].next_sibling = NONE_NODE
@@ -725,7 +729,17 @@ fn set_aside[Msg](mut t: RetainedTree[Msg], id: u32) {
     }
 }
 
-// Bubbles `needs_*` flags up to the root and invalidates ancestor MeasurementCaches.
+fn place_here[Msg](mut t: RetainedTree[Msg], id: u32) noalloc {
+    std.bitset.set(mut t.local_layout, int.widen(id))
+    t.first_local = std.order.min(t.first_local, id)
+}
+
+pub fn layout_due[Msg](t: RetainedTree[Msg]) -> bool noalloc {
+    t.first_local != NONE_NODE || std.bitset.get(t.needs_layout, int.widen(t.root))
+}
+
+// A box with two definite axes reports the same size for every change inside it.
+// A change to the box itself still goes to its parent.
 pub fn bubble_layout[Msg](mut t: RetainedTree[Msg], id: u32) noalloc {
     let mut cur = id
     while cur != NONE_NODE {
@@ -734,6 +748,14 @@ pub fn bubble_layout[Msg](mut t: RetainedTree[Msg], id: u32) noalloc {
             break
         }
         std.bitset.set(mut t.needs_layout, idx)
+        if cur != id
+            && t.links[idx].kind == KindBox
+            && t.links[idx].parent != NONE_NODE
+            && layout.axis_is_definite(t.styles[idx].width)
+            && layout.axis_is_definite(t.styles[idx].height) {
+            place_here(mut t, cur)
+            break
+        }
         t.measure_caches[idx] = measure_cache_empty()
         cur = t.links[idx].parent
     }
@@ -939,12 +961,8 @@ pub fn clip_of[Msg](
 // anything around it, is worked out again as well is for layout to say: it is when a box or a
 // text's reach came out different.
 pub fn mark_dirty_layout[Msg](mut t: RetainedTree[Msg], id: u32) noalloc {
-    let idx: u64 = int.widen(id)
-    std.bitset.set(mut t.dirty_layout, idx)
-    std.bitset.set(mut t.dirty_paint, idx)
-    t.frag_ranges[idx].valid = false
     bubble_layout(mut t, id)
-    bubble_paint(mut t, id)
+    mark_dirty_paint_only(mut t, id)
 }
 
 // A layout style also says what composing reads: offsets, clips, hitboxes, layers.
@@ -1629,6 +1647,17 @@ fn drop_lines[Msg](mut t: RetainedTree[Msg], idx: u64, keep: u64) {
     }
 }
 
+fn change_label[Msg](mut t: RetainedTree[Msg], id: u32, restyled: bool) noalloc {
+    let idx: u64 = int.widen(id)
+    t.text_metrics[idx] = text_metrics_empty()
+    if restyled || std.bitset.get(t.needs_layout, idx) {
+        mark_dirty_layout(mut t, id)
+    } else {
+        place_here(mut t, id)
+        mark_dirty_paint_only(mut t, id)
+    }
+}
+
 fn view_kind[Msg](v: vnode.Element[Msg]) -> NodeKind noalloc {
     match v {
         Empty => KindEmpty,
@@ -2091,8 +2120,7 @@ fn reconcile_node[Msg](
                     t.texts[idx] = take content
                 }
                 t.text_layouts[idx] = None
-                t.text_metrics[idx] = text_metrics_empty()
-                mark_dirty_layout(mut t, id)
+                change_label(mut t, id, lay_dirty || font_changed)
             }
             let vis_touched = if (flags & vnode.ST_T_TEXT) != 0 {
                 style.VIS_TEXT
@@ -2195,8 +2223,7 @@ fn reconcile_node[Msg](
                 if text_changed {
                     t.texts[idx] = take content
                 }
-                t.text_metrics[idx] = text_metrics_empty()
-                mark_dirty_layout(mut t, id)
+                change_label(mut t, id, restyled || font_changed)
             }
             // BrushIndex indirection: color-only changes repaint without re-shaping text!
             set_looks_rs(mut t, id, rs, None, None, None)

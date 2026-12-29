@@ -53,7 +53,7 @@ fn resolve_axis(
     geom.within(raw, min_v, max_v)
 }
 
-fn axis_is_definite(spec: style.SizeSpec) -> bool noalloc {
+pub fn axis_is_definite(spec: style.SizeSpec) -> bool noalloc {
     match spec {
         SizePx(_) => true,
         SizePct(_) => true,
@@ -1413,8 +1413,81 @@ fn compose_new_reach[Msg](mut t: arena.RetainedTree[Msg], id: u32) noalloc {
     }
 }
 
-// Performs top-down final layout and physical-pixel placement, clearing `dirty_layout`/`needs_layout`.
-pub fn layout_node[Msg](
+// Every size used by a parent must still hold. Once the four slots have filled,
+// a parent can remember an older measurement that the label has evicted.
+fn label_keeps_size[Msg](
+    mut t: arena.RetainedTree[Msg],
+    mut fonts: ui_text.text.FontRegistry,
+    images: image.ImageStore,
+    idx: u64,
+    verify: bool,
+) -> bool {
+    if axis_is_definite(t.styles[idx].width) && axis_is_definite(t.styles[idx].height) {
+        return true
+    }
+    if !t.measure_caches[idx].entries[0].valid || t.measure_caches[idx].entries[3].valid {
+        return false
+    }
+    for i in 0u64 .. 3 {
+        let e = t.measure_caches[idx].entries[i]
+        if !e.valid {
+            break
+        }
+        let size = measure_node_uncached(
+            mut t,
+            mut fonts,
+            images,
+            int.narrow(idx),
+            float.from_bits32(e.avail_w_bits),
+            float.from_bits32(e.avail_h_bits),
+            verify,
+        )
+        if !float.eq(size.w, e.out_w) || !float.eq(size.h, e.out_h) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn layout_tree[Msg](
+    mut t: arena.RetainedTree[Msg],
+    mut fonts: ui_text.text.FontRegistry,
+    images: image.ImageStore,
+    viewport: geom.Rect,
+    scale: f32,
+    verify: bool,
+) -> u64 {
+    // Resolve the labels before any ancestor can consult its measurement cache.
+    let mut from: u64 = int.widen(t.first_local)
+    while let Some(i) = std.bitset.next_set(t.local_layout, from) {
+        from = i + 1
+        if !std.bitset.get(t.needs_layout, i) {
+            if label_keeps_size(mut t, mut fonts, images, i, verify) {
+                std.bitset.set(mut t.needs_layout, i)
+            } else {
+                arena.bubble_layout(mut t, int.narrow(i))
+            }
+        }
+    }
+    let mut laid = 0u64
+    let root = t.root
+    if std.bitset.get(t.needs_layout, int.widen(root)) {
+        laid = layout_node(mut t, mut fonts, images, root, viewport, scale, verify)
+    }
+    // A reflow above can already have placed some of the local roots.
+    from = int.widen(replace(mut t.first_local, arena.NONE_NODE))
+    while let Some(i) = std.bitset.next_set(t.local_layout, from) {
+        from = i + 1
+        std.bitset.clear(mut t.local_layout, i)
+        if std.bitset.get(t.needs_layout, i) {
+            let at = t.local_rects[i]
+            laid += place_node(mut t, mut fonts, images, int.narrow(i), at, scale, verify)
+        }
+    }
+    laid
+}
+
+fn layout_node[Msg](
     mut t: arena.RetainedTree[Msg],
     mut fonts: ui_text.text.FontRegistry,
     images: image.ImageStore,
@@ -1426,22 +1499,30 @@ pub fn layout_node[Msg](
     if id == arena.NONE_NODE {
         return 0
     }
+    place_node(mut t, mut fonts, images, id, geom.snap_rect(box_rect, scale), scale, verify_purity)
+}
+
+fn place_node[Msg](
+    mut t: arena.RetainedTree[Msg],
+    mut fonts: ui_text.text.FontRegistry,
+    images: image.ImageStore,
+    id: u32,
+    snapped: geom.Rect,
+    scale: f32,
+    verify_purity: bool,
+) -> u64 {
     let idx: u64 = int.widen(id)
-    let snapped = geom.snap_rect(box_rect, scale)
     let prev = t.local_rects[idx]
     let rect_changed = float.to_bits32(prev.x) != float.to_bits32(snapped.x)
         || float.to_bits32(prev.y) != float.to_bits32(snapped.y)
         || float.to_bits32(prev.w) != float.to_bits32(snapped.w)
         || float.to_bits32(prev.h) != float.to_bits32(snapped.h)
 
-    if !rect_changed
-        && !std.bitset.get(t.needs_layout, idx)
-        && !std.bitset.get(t.dirty_layout, idx) {
+    if !rect_changed && !std.bitset.get(t.needs_layout, idx) {
         return 0
     }
 
     t.local_rects[idx] = snapped
-    std.bitset.clear(mut t.dirty_layout, idx)
     std.bitset.clear(mut t.needs_layout, idx)
     std.bitset.set(mut t.needs_paint, idx)
     let compose_due = std.bitset.get(t.dirty_compose, idx)
