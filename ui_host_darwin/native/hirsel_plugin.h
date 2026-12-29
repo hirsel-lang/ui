@@ -36,36 +36,36 @@ typedef struct {
 // If it fails after registration the host disposes the new descriptor.
 typedef uint32_t (*HirselPluginFactoryV1)(uint32_t window_id, uint32_t channel,
                                          const uint8_t *options, uint64_t size);
-uint32_t hdarw_register_factory_v1(HirselPluginFactoryV1 factory);
+__attribute__((visibility("hidden"))) uint32_t hdarw_register_factory_v1(HirselPluginFactoryV1 factory);
 
 // Copies the descriptor. Returns a nonzero event token on success. On
 // failure, the caller retains ownership. Channel zero is reserved.
-uint64_t hdarw_register_plugin_v1(uint32_t window_id, uint32_t channel, const HirselPluginV1 *plugin);
+__attribute__((visibility("hidden"))) uint64_t hdarw_register_plugin_v1(uint32_t window_id, uint32_t channel, const HirselPluginV1 *plugin);
 
 // Borrow the plugin's NSWindow on the initial thread for presentation.
 // Never store this pointer. Query the live token at the point of use.
-void *hdarw_plugin_window(uint64_t token);
+__attribute__((visibility("hidden"))) void *hdarw_plugin_window(uint64_t token);
 
 // Optionally handle one custom reverse-domain URL scheme per plugin.
 // The scheme is copied. The NSURL is borrowed during the callback only.
 // Return 1 to consume a URL, 0 to deliver the normal OpenUrl event.
 // Only one live handler may own a scheme across all windows.
 typedef uint32_t (*HirselPluginURLV1)(void *user, void *url);
-uint32_t hdarw_plugin_url_handler_v1(uint64_t token, const char *scheme, HirselPluginURLV1 handler);
+__attribute__((visibility("hidden"))) uint32_t hdarw_plugin_url_handler_v1(uint64_t token, const char *scheme, HirselPluginURLV1 handler);
 
 // Exactly one reply per accepted call. Copies the bytes before returning.
 // Duplicates, late completions and replies for retired windows are ignored.
-void hdarw_plugin_reply(uint64_t ticket, uint32_t status, const uint8_t *data, uint64_t size);
+__attribute__((visibility("hidden"))) void hdarw_plugin_reply(uint64_t ticket, uint32_t status, const uint8_t *data, uint64_t size);
 
 // Unsolicited events are best effort. Use replies for required completions.
 // Returns zero if the token expired or the payload cannot be queued.
-uint32_t hdarw_plugin_event(uint64_t token, uint32_t topic, const uint8_t *data, uint64_t size);
+__attribute__((visibility("hidden"))) uint32_t hdarw_plugin_event(uint64_t token, uint32_t topic, const uint8_t *data, uint64_t size);
 
 // Publish a completed, premultiplied 32BGRA or 420v/420f CVPixelBuffer on
 // the main thread. The host retains the latest frame until consumed,
 // replaced or disposed. Do not write to the buffer after publishing it.
 // NULL discards any unpublished pixels (for example, on source change).
-uint32_t hdarw_plugin_frame(uint64_t token, void *pixel_buffer);
+__attribute__((visibility("hidden"))) uint32_t hdarw_plugin_frame(uint64_t token, void *pixel_buffer);
 
 #ifdef __cplusplus
 }

@@ -190,7 +190,7 @@ static void unlock_layers(void) {
     atomic_flag_clear_explicit(&layers_lock, memory_order_release);
 }
 
-void *hdarg_take_pending_drawable(void *layer) {
+__attribute__((visibility("hidden"))) void *hdarg_take_pending_drawable(void *layer) {
     void *drawable = NULL;
     lock_layers();
     for (DarwinGpuState *st = layers; st; st = st->next) {

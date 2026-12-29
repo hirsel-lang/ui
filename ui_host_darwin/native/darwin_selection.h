@@ -110,7 +110,7 @@ static id copy_panel_url(uint32_t window_id, uint32_t request, uint32_t index,
     return result;
 }
 
-void *hdarw_copy_selected_url(uint32_t window_id, uint32_t request, uint32_t index, uint32_t *writable) {
+__attribute__((visibility("hidden"))) void *hdarw_copy_selected_url(uint32_t window_id, uint32_t request, uint32_t index, uint32_t *writable) {
     return copy_panel_url(window_id, request, index, writable, 0);
 }
 

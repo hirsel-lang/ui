@@ -131,7 +131,7 @@ static BOOL map_frame(DarwinGpuState *st, uint32_t channel, uint32_t base, uint3
 
 // Only the initial thread in darwin_frames.h calls these two entry points.
 // An app never receives a Core Video, IOSurface or Metal object.
-uint32_t hdarg_map_frame(id layer, uint32_t channel, uint32_t base, uint32_t dims,
+__attribute__((visibility("hidden"))) uint32_t hdarg_map_frame(id layer, uint32_t channel, uint32_t base, uint32_t dims,
                          void *pixels, uint32_t w, uint32_t h) {
     DarwinGpuState *st = acquire_layer_gpu(layer);
     BOOL ok = map_frame(st, channel, base, dims, pixels, w, h);
@@ -139,7 +139,7 @@ uint32_t hdarg_map_frame(id layer, uint32_t channel, uint32_t base, uint32_t dim
     return ok;
 }
 
-uint32_t hdarg_unmap_frame(id layer, uint32_t channel) {
+__attribute__((visibility("hidden"))) uint32_t hdarg_unmap_frame(id layer, uint32_t channel) {
     DirectFrame *old = NULL;
     lock_layers();
     for (DarwinGpuState *st = layers; st; st = st->next) {

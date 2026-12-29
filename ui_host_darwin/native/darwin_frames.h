@@ -17,7 +17,7 @@ extern uint32_t hdarg_unmap_frame(id layer, uint32_t channel);
 
 enum { FRAME_BGRA = 0x42475241, FRAME_420V = 0x34323076, FRAME_420F = 0x34323066, FRAME_READ_ONLY = 1 };
 
-uint32_t hdarw_plugin_frame(uint64_t token, void *frame) {
+__attribute__((visibility("hidden"))) uint32_t hdarw_plugin_frame(uint64_t token, void *frame) {
     if (!on_main_thread() || !token) return 0;
     for (DarwinWinState *st = g_windows; st; st = st->next) {
         if (st->closed) continue;

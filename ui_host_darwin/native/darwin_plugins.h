@@ -11,7 +11,7 @@
 // register static code from Any, then delegate construction to this host.
 static _Atomic(HirselPluginFactoryV1) factories[MAX_FACTORIES];
 
-uint32_t hdarw_register_factory_v1(HirselPluginFactoryV1 factory) {
+__attribute__((visibility("hidden"))) uint32_t hdarw_register_factory_v1(HirselPluginFactoryV1 factory) {
     if (!factory) return 0;
     for (uint32_t i = 0; i < MAX_FACTORIES; ++i) {
         HirselPluginFactoryV1 seen = NULL;
@@ -108,7 +108,7 @@ uint32_t hdarw_install_plugin(void *win, uint32_t handle, uint32_t channel,
     return ok && added;
 }
 
-uint64_t hdarw_register_plugin_v1(uint32_t window_id, uint32_t channel, const HirselPluginV1 *api) {
+__attribute__((visibility("hidden"))) uint64_t hdarw_register_plugin_v1(uint32_t window_id, uint32_t channel, const HirselPluginV1 *api) {
     if (!on_main_thread() || !channel || !api || (!api->invoke && !api->view)) return 0;
     DarwinWinState *st = for_id(window_id);
     if (!st || channel_in_use(st, channel) || plugin_serial == UINT64_MAX) return 0;
@@ -145,7 +145,7 @@ uint64_t hdarw_register_plugin_v1(uint32_t window_id, uint32_t channel, const Hi
 
 #include "darwin_frames.h"
 
-void *hdarw_plugin_window(uint64_t token) {
+__attribute__((visibility("hidden"))) void *hdarw_plugin_window(uint64_t token) {
     if (!on_main_thread() || !token) return NULL;
     for (DarwinWinState *st = g_windows; st; st = st->next) {
         if (st->closed) continue;
@@ -157,7 +157,7 @@ void *hdarw_plugin_window(uint64_t token) {
 
 // A single live plugin can claim a custom callback scheme. File and
 // standard web URLs always follow the ordinary Launch Services path.
-uint32_t hdarw_plugin_url_handler_v1(uint64_t token, const char *scheme, HirselPluginURLV1 handler) {
+__attribute__((visibility("hidden"))) uint32_t hdarw_plugin_url_handler_v1(uint64_t token, const char *scheme, HirselPluginURLV1 handler) {
     if (!on_main_thread() || !token || !scheme || !handler) return 0;
     size_t n = strnlen(scheme, 256);
     if (!n || n >= 256 || !strchr(scheme, '.') || scheme[n - 1] == '.') return 0;
@@ -221,7 +221,7 @@ static void reply_on_main(uint64_t ticket, uint32_t status, const uint8_t *data,
     }
 }
 
-void hdarw_plugin_reply(uint64_t ticket, uint32_t status, const uint8_t *data, uint64_t len) {
+__attribute__((visibility("hidden"))) void hdarw_plugin_reply(uint64_t ticket, uint32_t status, const uint8_t *data, uint64_t len) {
     if (!ticket) return;
     if (on_main_thread()) {
         reply_on_main(ticket, status, data, len);
@@ -242,7 +242,7 @@ void hdarw_plugin_reply(uint64_t ticket, uint32_t status, const uint8_t *data, u
     objc_autoreleasePoolPop(pool);
 }
 
-uint32_t hdarw_plugin_event(uint64_t token, uint32_t topic, const uint8_t *data, uint64_t len) {
+__attribute__((visibility("hidden"))) uint32_t hdarw_plugin_event(uint64_t token, uint32_t topic, const uint8_t *data, uint64_t len) {
     if (!on_main_thread() || !token || len > HIRSEL_PLUGIN_MAX_BYTES) return 0;
     for (DarwinWinState *st = g_windows; st; st = st->next) {
         for (NativePlugin *p = st->plugins; p; p = p->next) {
