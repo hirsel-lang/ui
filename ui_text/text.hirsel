@@ -1771,6 +1771,22 @@ pub fn paragraph_start(text: String, at: u64) -> u64 noalloc {
     from
 }
 
+fn same_tail(old: String, new: String, most: u64) -> u64 noalloc {
+    let a = string.as_bytes(old)
+    let b = string.as_bytes(new)
+    let n = list.len(a)
+    let m = list.len(b)
+    let mut same: u64 = 0
+    while same + 8 <= most
+        && list.word_le::[u64](a, n - same - 8) == list.word_le::[u64](b, m - same - 8) {
+        same += 8
+    }
+    while same < most && a[n - same - 1] == b[m - same - 1] {
+        same += 1
+    }
+    same
+}
+
 // The whole paragraphs two texts differ in: where they start in both, and where they end in the
 // old and in the new one. All three are the same when the texts are.
 fn changed_paragraphs(old: String, new: String) -> (u64, u64, u64) noalloc {
@@ -1784,14 +1800,7 @@ fn changed_paragraphs(old: String, new: String) -> (u64, u64, u64) noalloc {
         return (n, n, n)
     }
     let most = both - from
-    let mut same: u64 = 0
-    while same + 8 <= most
-        && list.word_le::[u64](a, n - same - 8) == list.word_le::[u64](b, m - same - 8) {
-        same += 8
-    }
-    while same < most && a[n - same - 1] == b[m - same - 1] {
-        same += 1
-    }
+    let same = same_tail(old, new, most)
     from = paragraph_start(old, from)
     let mut end = n - same
     while end < n && a[end] != LINE_FEED {
@@ -1936,6 +1945,27 @@ pub fn respace_lines(mut lay: TextLayout, line_h: f32) noalloc {
     lay.height = n_f * line_h
 }
 
+fn rich_metrics(reg: FontRegistry, spans: List[StyledSpan]) -> (f32, f32) noalloc {
+    let mut lh: f32 = 0.0
+    let mut asc: f32 = 0.0
+    for sp in spans {
+        lh = std.float.max_f32(lh, line_height_px(reg, sp.font_id, sp.size_px))
+        asc = std.float.max_f32(asc, ascent_px(reg, sp.font_id, sp.size_px))
+    }
+    (lh, asc)
+}
+
+fn wanted_height(line_height: Option[f32]) -> Option[f32] noalloc {
+    match line_height {
+        Some(h) => if float.gt(h, 0.0f32) {
+            Some(h)
+        } else {
+            None
+        },
+        None => None,
+    }
+}
+
 // Shapes styled spans (mixed fonts, sizes, brush indices) as one paragraph wrapped to
 // `max_width`. `line_height` sets the distance between lines; without it the tallest span's
 // own line height is used. Underlines, strikes and fills come back as runs, one per span
@@ -1946,18 +1976,11 @@ pub fn layout_rich_text(
     max_width: Option[f32],
     line_height: Option[f32],
 ) -> TextLayout {
-    let mut lh: f32 = 0.0
-    let mut asc: f32 = 0.0
-    for sp in spans {
-        lh = std.float.max_f32(lh, line_height_px(reg, sp.font_id, sp.size_px))
-        asc = std.float.max_f32(asc, ascent_px(reg, sp.font_id, sp.size_px))
-    }
+    let (lh, asc) = rich_metrics(reg, spans)
     let (content, runs) = joined(spans)
     let mut lay = lay_out(mut reg, content, runs, max_width, lh, asc, 0.0)
-    if let Some(want) = line_height {
-        if float.gt(want, 0.0f32) {
-            respace_lines(mut lay, want)
-        }
+    if let Some(want) = wanted_height(line_height) {
+        respace_lines(mut lay, want)
     }
     rich_marks(mut lay, spans, 0)
     lay
@@ -1981,6 +2004,230 @@ fn joined(spans: List[StyledSpan]) -> (String, List[Run]) {
     (content, runs)
 }
 
+fn independent_face(reg: FontRegistry, id: u32) -> bool noalloc {
+    let i: u64 = int.widen(id)
+    if i >= list.len(reg.faces) || !map.is_empty(reg.faces[i].pairs) {
+        return false
+    }
+    if let Some(tables) = view reg.faces[i].layout {
+        return tables.gsub.at == otl.NOWHERE
+            && tables.gpos.at == otl.NOWHERE
+            && option.is_none(tables.kern)
+    }
+    option.is_none(reg.faces[i].ttf)
+}
+
+fn independent_bytes(reg: FontRegistry, spans: List[StyledSpan]) -> Option[u64] noalloc {
+    let mut n = 0u64
+    for span in spans {
+        if !independent_face(reg, span.font_id) {
+            return None
+        }
+        let raw = string.as_bytes(span.text)
+        let mut i = 0u64
+        while list.len(raw) - i >= 32 {
+            let block: Simd[u8, 32] = list.lanes(raw, i)
+            if simd.bitmask(simd.lt(simd.wrapping_sub(block, simd.splat(32)), simd.splat(95)))
+                != 0xffffffff {
+                return None
+            }
+            i += 32
+        }
+        while i < list.len(raw) {
+            if raw[i] < 32 || raw[i] > 126 {
+                return None
+            }
+            i += 1
+        }
+        n += list.len(raw)
+    }
+    Some(n)
+}
+
+fn same_edge(a: List[StyledSpan], b: List[StyledSpan], back: bool) -> u64 noalloc {
+    let mut matched = 0u64
+    for i in 0 .. std.order.min(list.len(a), list.len(b)) {
+        let x = view a[
+            if back {
+                list.len(a) - i - 1
+            } else {
+                i
+            }
+        ]
+        let y = view b[
+            if back {
+                list.len(b) - i - 1
+            } else {
+                i
+            }
+        ]
+        if x.font_id != y.font_id
+            || float.to_bits32(x.size_px) != float.to_bits32(y.size_px)
+            || x.brush_index != y.brush_index {
+            break
+        }
+        let n = string.byte_len(x.text)
+        let m = string.byte_len(y.text)
+        let same = if back {
+            same_tail(x.text, y.text, std.order.min(n, m))
+        } else {
+            same_bytes(x.text, y.text)
+        }
+        matched += same
+        if n != same || m != same {
+            break
+        }
+    }
+    matched
+}
+
+fn rewrap_independent(
+    mut reg: FontRegistry,
+    mut lay: TextLayout,
+    content: String,
+    lh: f32,
+    asc: f32,
+    want: Option[f32],
+) {
+    let raw = string.as_bytes(content)
+    let n = list.len(raw)
+    let breaks = if float.ge(lay.limit, UNLIMITED) {
+        []
+    } else {
+        linebreak.opportunities(content)
+    }
+    let limit = lay.limit + 0.25
+    let mut bi = 0u64
+    let mut start = 0u64
+    list.clear(mut lay.lines)
+    lay.width = 0.0
+    while true {
+        let mut pen = 0.0f32
+        let mut shown = 0.0f32
+        let mut cut = start
+        let mut width = 0.0f32
+        let mut k = start
+        while k < n {
+            if bi < list.len(breaks) && breaks[bi] == k {
+                cut = k
+                width = shown
+                bi += 1
+            }
+            let reach = pen + lay.glyphs[k].advance
+            if float.gt(reach, limit) && k > start && raw[k] != b' ' {
+                if cut == start {
+                    cut = k
+                    width = shown
+                }
+                break
+            }
+            lay.glyphs[k].offset = int.narrow(k - start)
+            lay.glyphs[k].x = pen
+            pen = reach
+            if raw[k] != b' ' {
+                shown = pen
+            }
+            k += 1
+        }
+        if k == n {
+            cut = n
+            width = std.float.min_f32(pen, std.float.max_f32(shown, lay.limit))
+        }
+        let (y, height) = spaced(list.len(lay.lines), lh, asc, want)
+        reg.lines_made += 1
+        list.push(
+            mut lay.lines,
+            TextLine(
+                made: reg.lines_made,
+                glyph_start: int.narrow(start),
+                glyph_count: int.narrow(cut - start),
+                baseline_y: y,
+                x: 0.0,
+                width,
+                height,
+                byte_start: start,
+                byte_end: cut,
+                soft: cut < n,
+                rtl: false,
+                mixed: false,
+            ),
+        )
+        lay.width = std.float.max_f32(lay.width, width)
+        if cut == n {
+            break
+        }
+        start = cut
+    }
+    let rows: f32 = float.from_int(list.len(lay.lines))
+    lay.height = rows * option.unwrap_or(want, lh)
+}
+
+fn reuse_rich_glyphs(
+    mut reg: FontRegistry,
+    mut lay: TextLayout,
+    was: List[StyledSpan],
+    spans: List[StyledSpan],
+    max_width: Option[f32],
+    line_height: Option[f32],
+) -> bool {
+    if lay.fonts != fonts_state(reg) || !list.is_empty(lay.stops) {
+        return false
+    }
+    for id in reg.fallbacks {
+        if !independent_face(reg, id) {
+            return false
+        }
+    }
+    let Some(n) = independent_bytes(reg, was) else {
+        return false
+    }
+    let Some(m) = independent_bytes(reg, spans) else {
+        return false
+    }
+    let from = same_edge(was, spans, false)
+    let tail = std.order.min(std.order.min(n, m) - from, same_edge(was, spans, true))
+    if n != list.len(lay.glyphs) || from + tail == 0 {
+        return false
+    }
+    let (content, mut runs) = joined(spans)
+    for i in 0 .. list.len(runs) {
+        runs[i].end = std.order.max(from, runs[i].end) - from
+    }
+    let middle = shape(mut reg, string.slice(content, from, m - tail), runs, None)
+    if list.len(middle.glyphs) != m - from - tail || !list.is_empty(middle.stops) {
+        return false
+    }
+    let mut replacement: List[ShapedGlyph] = list.with_capacity(list.len(middle.glyphs))
+    for g in middle.glyphs {
+        list.push(mut replacement, placed(g, runs, 0.0, 0))
+    }
+    replace_range(mut lay.glyphs, from, n - tail, replacement)
+    lay.limit = option.unwrap_or(max_width, UNLIMITED)
+    let (lh, asc) = rich_metrics(reg, spans)
+    rewrap_independent(mut reg, mut lay, content, lh, asc, wanted_height(line_height))
+    list.clear(mut lay.underlines)
+    list.clear(mut lay.strikes)
+    list.clear(mut lay.fills)
+    rich_marks(mut lay, spans, 0)
+    true
+}
+
+/// Update a layout made from `was` in this registry. Shaping with contextual dependencies
+/// falls back to full layout. The new width, spacing and decorations apply to every line.
+pub fn relayout_rich_text(
+    mut reg: FontRegistry,
+    mut lay: TextLayout,
+    mut was: List[StyledSpan],
+    take spans: List[StyledSpan],
+    max_width: Option[f32],
+    line_height: Option[f32],
+) {
+    if !reuse_rich_glyphs(mut reg, mut lay, was, spans, max_width, line_height) {
+        lay = layout_rich_text(mut reg, spans, max_width, line_height)
+    }
+    was = take spans
+}
+
 // Makes `lay` the layout of a text that has the same first `from` bytes, in the same fonts, and
 // `spans` after them. A paragraph starts at `from`. `lh` and `asc` are the largest line height
 // and ascent of all its spans, `line_height` as for `layout_rich_text`. Says no, and leaves
@@ -1994,14 +2241,7 @@ pub fn replace_end(
     asc: f32,
     line_height: Option[f32],
 ) -> bool {
-    let want = match line_height {
-        Some(h) => if float.gt(h, 0.0f32) {
-            Some(h)
-        } else {
-            None
-        },
-        None => None,
-    }
+    let want = wanted_height(line_height)
     let rows = list.len(lay.lines)
     if lay.fonts != fonts_state(reg) || rows == 0 {
         return false

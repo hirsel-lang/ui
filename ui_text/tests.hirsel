@@ -1703,6 +1703,146 @@ fn an_edited_layout_is_the_layout_of_the_edited_text() -> Result[(), ()] {
     )
 }
 
+fn same_marks(a: List[text.UnderlineRun], b: List[text.UnderlineRun]) -> bool {
+    if list.len(a) != list.len(b) {
+        return false
+    }
+    for i in 0 .. list.len(a) {
+        let x = a[i]
+        let y = b[i]
+        if x.line != y.line
+            || x.brush_index != y.brush_index
+            || !float.eq(x.x0, y.x0)
+            || !float.eq(x.x1, y.x1)
+            || !float.eq(x.y, y.y) {
+            return false
+        }
+    }
+    true
+}
+
+fn check_rich_edit(
+    mut reg: text.FontRegistry,
+    mut lay: text.TextLayout,
+    mut was: List[text.StyledSpan],
+    next: List[text.StyledSpan],
+    width: Option[f32],
+    height: Option[f32],
+) -> u64 {
+    let count = reg.shaped
+    text.relayout_rich_text(mut reg, mut lay, mut was, clone(next), width, height)
+    let work = reg.shaped - count
+    let fresh = text.layout_rich_text(mut reg, next, width, height)
+    if let Some(what) = first_difference(lay, fresh) {
+        fail(what)
+    }
+    assert(lay.fonts == fresh.fonts && float.eq(lay.limit, fresh.limit))
+    assert(same_marks(lay.underlines, fresh.underlines) && same_marks(lay.strikes, fresh.strikes))
+    assert(list.len(lay.fills) == list.len(fresh.fills))
+    for i in 0 .. list.len(lay.fills) {
+        let x = lay.fills[i]
+        let y = fresh.fills[i]
+        assert(
+            x.line == y.line
+                && x.brush_index == y.brush_index
+                && float.eq(x.x0, y.x0)
+                && float.eq(x.x1, y.x1)
+                && float.eq(x.y0, y.y0)
+                && float.eq(x.y1, y.y1),
+        )
+    }
+    work
+}
+
+@test
+fn rich_reflow_matches_fresh_layout() -> Result[(), ()] {
+    let mut reg = text.registry_new()
+    let mut vectors: Map[u32, text.VectorGlyph] = map.new()
+    map.insert(mut vectors, 65, text.VectorGlyph(advance: 0.83, curves: []))
+    let vector = text.register_vectors(mut reg, 0.91, -0.24, 0.0, take vectors, map.new())
+    let mut font = testfont.minimal_ttf()
+    font[12 + 5 * 16] = b'X'
+    let simple = result.unwrap(text.register_ttf(mut reg, take font))
+    for face in [vector, simple] {
+        let mut a = plain_span("AA A AAAAA AA AA")
+        a.font_id = face
+        let mut was: List[text.StyledSpan] = [a]
+        let mut lay = text.layout_rich_text(mut reg, was, Some(40.0), None)
+        let mut b = plain_span("AA A AABAAA AA AA")
+        b.font_id = face
+        let work = check_rich_edit(mut reg, mut lay, mut was, [b], Some(50.0), Some(21.0))
+        assert(work == 1)
+        let mut marked = clone(was)
+        marked[0].underline = true
+        marked[0].strike = true
+        marked[0].fill = true
+        assert(check_rich_edit(mut reg, mut lay, mut was, marked, Some(14.0), None) == 0)
+    }
+    let mut was: List[text.StyledSpan] = [plain_span("AV fi")]
+    let mut lay = text.layout_rich_text(mut reg, was, None, None)
+    let ot = result.unwrap(text.register_ttf(mut reg, build_opentype_gpos_gsub_ttf()))
+    let mut next = plain_span("AV f")
+    next.font_id = ot
+    let _ = check_rich_edit(mut reg, mut lay, mut was, [next], None, None)
+    let mut ligature = plain_span("AV fi")
+    ligature.font_id = ot
+    let _ = check_rich_edit(mut reg, mut lay, mut was, [ligature], None, None)
+    assert(!list.is_empty(lay.stops))
+    text.enable_emoji(mut reg)
+    for part in EDIT_PIECES {
+        let _ = check_rich_edit(
+            mut reg,
+            mut lay,
+            mut was,
+            [plain_span("abc "), plain_span(part), plain_span(" אב")],
+            Some(26.0),
+            Some(17.0),
+        )
+    }
+    let mut c = std.prop.config()
+    c.cases = 128
+    c.case_bytes = 8388608
+    let inputs = std.prop.list_of(std.prop.u64_in(32, 126), 0, 100)
+    std.prop.check(
+        c,
+        std.prop.pair(take inputs, std.prop.u64_in(0, 250)),
+        fn(given: (List[u64], u64)) -> Result[(), String] {
+            let mut s = string.new()
+            for cp in given.0 {
+                string.push_char(mut s, option.unwrap(char.from_u32(int.narrow(cp))))
+            }
+            let width: f32 = float.from_int(given.1)
+            let mut reg = text.registry_new()
+            let mut was: List[
+                text.StyledSpan,
+            ] = [
+                plain_span("Start (  1/2 -"),
+                plain_span("ab"),
+                plain_span("(.32)100 a-b   end   "),
+            ]
+            let mut lay = text.layout_rich_text(mut reg, was, Some(width), None)
+            let mut middle = plain_span(s)
+            middle.size_px = 19.0
+            middle.brush_index = 7
+            middle.underline = true
+            let next: List[
+                text.StyledSpan,
+            ] = [plain_span("Start (  1/2 -"), take middle, plain_span("(.32)100 a-b   end   ")]
+            let shaped = check_rich_edit(mut reg, mut lay, mut was, next, Some(width), Some(22.5))
+            assert(shaped == string.byte_len(s))
+            let _ = check_rich_edit(
+                mut reg,
+                mut lay,
+                mut was,
+                [plain_span("Start (  1/2 -(.32)100 a-b   end   ")],
+                Some(width),
+                None,
+            )
+            Ok(())
+        },
+    )
+}
+
 @test
 fn outline_bands_keep_curve_order_and_include_both_margins() -> Result[(), ()] {
     let mut store = outline.store_new()
