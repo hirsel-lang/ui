@@ -1462,16 +1462,23 @@ fn compose_top_layers[Msg](mut rr: RenderRoot[Msg], vp: geom.Rect) -> u64 {
     visited
 }
 
-// Hitboxes below this index belong to the part of the view an open modal overlay makes inert.
-fn modal_floor[Msg](rr: RenderRoot[Msg]) -> u64 noalloc {
+fn top_modal[Msg](rr: RenderRoot[Msg], start: u64) -> Option[TopLayer] noalloc {
     let mut i = list.len(rr.top_layers)
-    while i > 0 {
+    while i > start {
         i -= 1
         if let DismissModal = rr.top_layers[i].dismiss {
-            return rr.top_layers[i].hit_start
+            return Some(rr.top_layers[i])
         }
     }
-    0
+    None
+}
+
+// Hitboxes below this index belong to the part of the view an open modal overlay makes inert.
+fn modal_floor[Msg](rr: RenderRoot[Msg]) -> u64 noalloc {
+    match top_modal(rr, 0) {
+        Some(layer) => layer.hit_start,
+        None => 0,
+    }
 }
 
 // The topmost overlay that hears Escape and presses outside it.
@@ -1880,12 +1887,58 @@ fn find_scroll_ancestor[Msg](rr: RenderRoot[Msg], start: u32) -> u32 noalloc {
     arena.NONE_NODE
 }
 
+fn hit_above[Msg](rr: RenderRoot[Msg], p: geom.Point, floor: u64) -> Option[u64] noalloc {
+    hits.below(rr.hitboxes, floor, hits.count(rr.hitboxes), p)
+}
+
 // The node a press at `p` would land on, or NONE_NODE.
 pub fn node_at[Msg](rr: RenderRoot[Msg], p: geom.Point) -> u32 noalloc {
-    match hits.below(rr.hitboxes, modal_floor(rr), hits.count(rr.hitboxes), p) {
+    match hit_above(rr, p, modal_floor(rr)) {
         Some(i) => rr.hitboxes.boxes[i].node_id,
         None => arena.NONE_NODE,
     }
+}
+
+// Bound the layer and hitbox searches separately. Never guess a target below a possible
+// modal or report an incomplete search as a miss. max_path counts the hit itself.
+pub fn geometry_at[Msg](
+    rr: RenderRoot[Msg],
+    point: geom.Point,
+    max_path: u64,
+    max_search: u64,
+) -> hits.Geometry {
+    let budget = std.order.min(max_search, 65536)
+    let layers = list.len(rr.top_layers)
+    let start = layers - std.order.min(layers, budget)
+    let (modal, floor) = match top_modal(rr, start) {
+        Some(layer) => (layer.node_id, layer.hit_start),
+        None => {
+            if start != 0 {
+                return hits.Geometry(
+                    hit: None,
+                    path: list.new(),
+                    modal: arena.NONE_NODE,
+                    limit: LayerLimit,
+                )
+            }
+            (arena.NONE_NODE, 0u64)
+        },
+    }
+    let top = hits.count(rr.hitboxes)
+    let from = std.order.max(floor, top - std.order.min(top, budget))
+    if let Some(i) = hit_above(rr, point, from) {
+        return hits.path(rr.tree, rr.hitboxes.boxes[i], modal, max_path)
+    }
+    hits.Geometry(
+        hit: None,
+        path: list.new(),
+        modal: modal,
+        limit: if from > floor {
+            HitLimit
+        } else {
+            Complete
+        },
+    )
 }
 
 fn hit_test_scroll_target[Msg](rr: RenderRoot[Msg], p: geom.Point) -> u32 noalloc {

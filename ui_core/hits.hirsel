@@ -186,3 +186,195 @@ pub fn below(h: Hits, floor: u64, top: u64, p: geom.Point) -> Option[u64] noallo
     }
     None
 }
+
+// Inspect only on request. The hitbox includes HitSlop. Node bounds never do.
+pub type Geometry {
+    hit: Option[Hitbox],
+    // Target first, then its logical parents, including the anchor of a floating layer.
+    path: List[NodeGeometry],
+    modal: u32,
+    limit: GeometryLimit,
+}
+
+pub type GeometryLimit: key = Complete | LayerLimit | HitLimit | PathLimit
+
+pub type Layer: key = InFlow | InlineOverlay | TopOverlay | Raised | Modal
+
+pub type ExcessKind: key = Fits | Scrolled | Clipped | Floating | Overflowing
+
+pub type NodeGeometry {
+    id: u32,
+    key: u64,
+    kind: arena.NodeKind,
+    bounds: geom.Rect,
+    clip: geom.Clip,
+    // Outside the inherited clip, including cuts made several ancestors away.
+    outside_clip: geom.Edges,
+    // Past the immediate parent's edges (its inner border if it clips), or the window
+    // for the root. A floating node may intentionally extend beyond its anchor.
+    excess: geom.Edges,
+    horizontal: ExcessKind,
+    vertical: ExcessKind,
+    layer: Layer,
+}
+
+pub type GeometryRow {
+    depth: u32,
+    node: NodeGeometry,
+}
+
+pub type GeometryTree {
+    rows: List[GeometryRow],
+    truncated: bool,
+}
+
+fn layer_of[Msg](t: arena.RetainedTree[Msg], id: u32) -> Layer noalloc {
+    let i: u64 = int.widen(id)
+    if t.styles[i].raised {
+        return Raised
+    }
+    if let Some(spec) = arena.top_overlay_spec(t, id) {
+        if let DismissModal = spec.dismiss {
+            return Modal
+        }
+        return TopOverlay
+    }
+    if t.links[i].kind == KindOverlay {
+        return InlineOverlay
+    }
+    InFlow
+}
+
+fn excess_kind(
+    before: f32,
+    after: f32,
+    layer: Layer,
+    clips: bool,
+    scrolls: bool,
+) -> ExcessKind noalloc {
+    if float.eq(before, 0.0f32) && float.eq(after, 0.0f32) {
+        Fits
+    } else if layer != InFlow {
+        Floating
+    } else if scrolls {
+        Scrolled
+    } else if clips {
+        Clipped
+    } else {
+        Overflowing
+    }
+}
+
+fn node_geometry[Msg](
+    t: arena.RetainedTree[Msg],
+    id: u32,
+    clip: geom.Clip,
+) -> NodeGeometry noalloc {
+    let i: u64 = int.widen(id)
+    let link = t.links[i]
+    let bounds = t.window_rects[i]
+    let layer = layer_of(t, id)
+    let mut frame = clip.rect
+    let mut clips = false
+    let mut scroll_x = false
+    let mut scroll_y = false
+    if link.parent != arena.NONE_NODE {
+        let p: u64 = int.widen(link.parent)
+        frame = t.window_rects[p]
+        clips = arena.clips(t, p)
+        if clips && layer == InFlow {
+            frame = arena.clip_of(t, p, frame, arena.shown_edge(t, p)).rect
+        }
+        if t.links[p].kind == KindScroll {
+            scroll_x = t.styles[p].overflow_x == OverflowScroll
+            scroll_y = t.styles[p].overflow_y == OverflowScroll
+        }
+    }
+    let excess = geom.rect_excess(bounds, frame)
+    NodeGeometry(
+        id: id,
+        key: link.key,
+        kind: link.kind,
+        bounds: bounds,
+        clip: clip,
+        outside_clip: geom.rect_excess(bounds, clip.rect),
+        excess: excess,
+        horizontal: excess_kind(excess.left, excess.right, layer, clips, scroll_x),
+        vertical: excess_kind(excess.top, excess.bottom, layer, clips, scroll_y),
+        layer: layer,
+    )
+}
+
+pub fn path[Msg](t: arena.RetainedTree[Msg], hit: Hitbox, modal: u32, max_nodes: u64) -> Geometry {
+    let mut nodes: List[NodeGeometry] = list.new()
+    let mut id = hit.node_id
+    while id != arena.NONE_NODE && list.len(nodes) < std.order.min(max_nodes, 128) {
+        let i: u64 = int.widen(id)
+        list.push(mut nodes, node_geometry(t, id, t.composed[i].clip))
+        id = t.links[i].parent
+    }
+    Geometry(
+        hit: Some(hit),
+        path: take nodes,
+        modal: modal,
+        limit: if id == arena.NONE_NODE {
+            Complete
+        } else {
+            PathLimit
+        },
+    )
+}
+
+pub fn contains_key(g: Geometry, key: u64) -> bool noalloc {
+    for node in g.path {
+        if node.key == key {
+            return true
+        }
+    }
+    false
+}
+
+// A bounded preorder for the scene tree. Even skipped subtrees cost a visit. Offscreen
+// descendants can move without being recomposed, so carry the current clip down the walk.
+pub fn geometry_tree[Msg](
+    t: arena.RetainedTree[Msg],
+    viewport: geom.Size,
+    max_nodes: u64,
+    omit_key: u64,
+) -> GeometryTree {
+    let window = geom.clip_rect(geom.rect(0.0, 0.0, viewport.w, viewport.h))
+    let mut pending: List[(u32, u32, geom.Clip)] = list.new()
+    if t.root != arena.NONE_NODE {
+        list.push(mut pending, (t.root, 0u32, window))
+    }
+    let mut rows: List[GeometryRow] = list.new()
+    for _ in 0 .. std.order.min(max_nodes, 16384) {
+        let Some((id, depth, inherited)) = list.pop(mut pending) else {
+            break
+        }
+        let i: u64 = int.widen(id)
+        let link = t.links[i]
+        if link.next_sibling != arena.NONE_NODE {
+            list.push(mut pending, (link.next_sibling, depth, inherited))
+        }
+        if !link.alive || t.flags[i].stashed || (omit_key != 0 && link.key == omit_key) {
+            continue
+        }
+        let clip = if arena.in_top_layer(t, id) {
+            window
+        } else {
+            inherited
+        }
+        let node = node_geometry(t, id, clip)
+        list.push(mut rows, GeometryRow(depth: depth, node: node))
+        if link.first_child != arena.NONE_NODE {
+            let inner = if arena.clips(t, i) {
+                geom.clip_intersect(clip, arena.clip_of(t, i, node.bounds, arena.shown_edge(t, i)))
+            } else {
+                clip
+            }
+            list.push(mut pending, (link.first_child, depth + 1, inner))
+        }
+    }
+    GeometryTree(rows: take rows, truncated: !list.is_empty(pending))
+}

@@ -220,13 +220,6 @@ pub type WorkbenchState {
     pg_shell: demo_shell.Demo,
 }
 
-pub type TreeRow {
-    id: u32,
-    depth: u32,
-    kind: ui_core.arena.NodeKind,
-    rect: ui_core.geom.Rect,
-}
-
 // What the host loop measured about the last frames; the view only reads it.
 pub type Live {
     capture: trace.Capture,
@@ -238,7 +231,8 @@ pub type Live {
     regions_kept: u64,
     stats: ui_core.root.PassStats,
     history_ms: List[f32],
-    tree_rows: List[TreeRow],
+    tree_rows: List[ui_core.hits.GeometryRow],
+    tree_truncated: bool,
 }
 
 // Spring-driven values for one frame.
@@ -1725,6 +1719,32 @@ fn kind_name(k: ui_core.arena.NodeKind) -> String {
     }
 }
 
+fn edge_pair(
+    mut s: String,
+    kind: ui_core.hits.ExcessKind,
+    first: String,
+    a: f32,
+    last: String,
+    b: f32,
+) {
+    let name = match kind {
+        Fits => {
+            return
+        },
+        Scrolled => "scroll",
+        Clipped => "clip",
+        Floating => "overlay",
+        Overflowing => "overflow",
+    }
+    string.push(mut s, "  \(name)")
+    if float.gt(a, 0.0f32) {
+        string.push(mut s, " \(first)\(a)")
+    }
+    if float.gt(b, 0.0f32) {
+        string.push(mut s, " \(last)\(b)")
+    }
+}
+
 fn tree_row(
     st: WorkbenchState,
     p: Pal,
@@ -1732,8 +1752,9 @@ fn tree_row(
     live: Live,
     i: u64,
 ) -> ui_core.vnode.Element[WorkbenchMsg] {
-    let r = live.tree_rows[i]
-    let depth_f: f32 = float.from_int(r.depth)
+    let row = live.tree_rows[i]
+    let r = row.node
+    let depth_f: f32 = float.from_int(row.depth)
     let is_container = r.kind == KindBox
         || r.kind == KindScroll
         || r.kind == KindOverlay
@@ -1763,31 +1784,35 @@ fn tree_row(
             },
         ),
     ]
-    let mut id_text = "#"
-    string.push(mut id_text, "\(r.id)")
-    list.push(mut left, label(take id_text, 11.0, fonts.mono, p.cmt))
-
-    let mut size = string.new()
-    string.push(mut size, "\(to_u64(r.rect.w))")
-    string.push(mut size, " x ")
-    string.push(mut size, "\(to_u64(r.rect.h))")
-    string.push(mut size, "  at ")
-    string.push(mut size, "\(to_u64(r.rect.x))")
-    string.push(mut size, ", ")
-    string.push(mut size, "\(to_u64(r.rect.y))")
+    list.push(mut left, label("#\(r.id)", 11.0, fonts.mono, p.cmt))
+    let b = r.bounds
+    let mut size = "\(b.w) × \(b.h)  at \(b.x), \(b.y)"
+    let e = r.excess
+    edge_pair(mut size, r.horizontal, "L", e.left, "R", e.right)
+    edge_pair(mut size, r.vertical, "T", e.top, "B", e.bottom)
+    let overflow = r.horizontal == Overflowing || r.vertical == Overflowing
 
     let mut kids: List[
         ui_core.vnode.Element[WorkbenchMsg],
     ] = [
         ui_core.vnode.row([Gap(6.0), AlignItems(AlignCenter)], take left),
-        label(take size, 11.0, fonts.mono, p.th.text_muted),
+        label(
+            take size,
+            11.0,
+            fonts.mono,
+            if overflow {
+                p.th.danger
+            } else {
+                p.th.text_muted
+            },
+        ),
     ]
     let on = st.inspect_on && st.inspect_row == i
     ui_core.vnode.clickable(
         ui_core.vnode.key_indexed("tree_row", i),
         [
             SemRole(RoleTreeItem),
-            SemLevel(r.depth + 1),
+            SemLevel(row.depth + 1),
             SemSelected(on),
             Row,
             H(st.tree.row_h),
@@ -1850,7 +1875,14 @@ fn tree_tab(
     let total = list.len(live.tree_rows)
     let mut title = "Retained tree · "
     string.push(mut title, "\(total)")
-    string.push(mut title, " nodes")
+    string.push(
+        mut title,
+        if live.tree_truncated {
+            "+ nodes"
+        } else {
+            " nodes"
+        },
+    )
     let mut hdr_left: List[
         ui_core.vnode.Element[WorkbenchMsg],
     ] = [
@@ -2424,6 +2456,7 @@ fn inspect_outline(st: WorkbenchState, p: Pal) -> ui_core.vnode.Element[Workbenc
         ui_core.vnode.spec_top(AnchorTopLeft, AnchorTopLeft, r.x, r.y, 40),
         [
             SemHidden,
+            NoPointer,
             W(std.float.max_f32(r.w, 2.0f32)),
             H(std.float.max_f32(r.h, 2.0f32)),
             Radius(3.0),
@@ -2666,7 +2699,7 @@ pub fn settled_anim(st: WorkbenchState) -> Anim {
 
 pub fn live_new() -> Live {
     let history: List[f32] = list.new()
-    let rows: List[TreeRow] = list.new()
+    let rows: List[ui_core.hits.GeometryRow] = list.new()
     Live(
         capture: trace.empty(),
         fps: 0u64,
@@ -2686,6 +2719,7 @@ pub fn live_new() -> Live {
         ),
         history_ms: take history,
         tree_rows: take rows,
+        tree_truncated: false,
     )
 }
 
@@ -2737,32 +2771,6 @@ pub fn animate(mut rr: ui_core.root.RenderRoot[WorkbenchMsg], st: WorkbenchState
     )
 }
 
-fn find_key(rr: ui_core.root.RenderRoot[WorkbenchMsg], key: u64) -> u32 {
-    let n = list.len(rr.tree.links)
-    for i in 0 .. n {
-        if rr.tree.links[i].alive && rr.tree.links[i].key == key {
-            return int.narrow(i)
-        }
-    }
-    ui_core.arena.NONE_NODE
-}
-
-// The nearest ancestor of `node` (inclusive) that carries `key`.
-fn ancestor_with_key(rr: ui_core.root.RenderRoot[WorkbenchMsg], node: u32, key: u64) -> u32 {
-    let mut cur = node
-    while cur != ui_core.arena.NONE_NODE {
-        let idx: u64 = int.widen(cur)
-        if idx >= list.len(rr.tree.links) {
-            return ui_core.arena.NONE_NODE
-        }
-        if rr.tree.links[idx].key == key {
-            return cur
-        }
-        cur = rr.tree.links[idx].parent
-    }
-    ui_core.arena.NONE_NODE
-}
-
 // Where a virtual list is scrolled, for its scrollbar.
 fn pos_of(l: ui_widgets.vlist.VList) -> ui_widgets.scrollbar.ScrollPos {
     ui_widgets.scrollbar.scroll_pos(
@@ -2781,7 +2789,7 @@ fn editor_look_in(
     rr: ui_core.root.RenderRoot[WorkbenchMsg],
     st: WorkbenchState,
 ) -> ui_widgets.textarea.TextAreaLook {
-    let node = find_key(rr, ui_core.vnode.key_str("editor"))
+    let node = ui_core.root.node_of_key(rr, ui_core.vnode.key_str("editor"))
     let mono = if node == ui_core.arena.NONE_NODE {
         0u32
     } else {
@@ -3561,7 +3569,7 @@ pub fn handle_drag(
         return true
     }
     if key == ui_core.vnode.key_str("editor") {
-        if find_key(rr, key) == ui_core.arena.NONE_NODE {
+        if ui_core.root.node_of_key(rr, key) == ui_core.arena.NONE_NODE {
             return false
         }
         let before = ui_widgets.textarea.textarea_selection(st.editor)
@@ -3757,17 +3765,15 @@ pub fn sync_from_root(
     let mut inspect_on = false
     let mut inspect_row = st.inspect_row
     let mut inspect_rect = st.inspect_rect
-    let hov = rr.hovered_node
-    if hov != ui_core.arena.NONE_NODE {
-        if st.page == nav.PAGE_TREE {
-            let vr = ui_widgets.vlist.window(tree_list(st, live))
-            for i in vr.start .. vr.end {
-                if ancestor_with_key(rr, hov, ui_core.vnode.key_indexed("tree_row", i))
-                    != ui_core.arena.NONE_NODE {
-                    inspect_on = true
-                    inspect_row = i
-                    inspect_rect = live.tree_rows[i].rect
-                }
+    if st.page == nav.PAGE_TREE && rr.hovered_node != ui_core.arena.NONE_NODE {
+        let query = ui_core.root.geometry_at(rr, rr.mouse_pos, 64, 16384)
+        let vr = ui_widgets.vlist.window(tree_list(st, live))
+        for i in vr.start .. vr.end {
+            if ui_core.hits.contains_key(query, ui_core.vnode.key_indexed("tree_row", i)) {
+                inspect_on = true
+                inspect_row = i
+                inspect_rect = live.tree_rows[i].node.bounds
+                break
             }
         }
     }
@@ -3796,7 +3802,7 @@ pub fn sync_from_root(
         && ui_widgets.table.sync(mut st.metrics_tbl, mut rr, metrics_tbl_key(), now_s) {
         changed = true
     }
-    let metrics_node = find_key(rr, metrics_scroll_key())
+    let metrics_node = ui_core.root.node_of_key(rr, metrics_scroll_key())
     if st.page == nav.PAGE_METRICS && metrics_node != ui_core.arena.NONE_NODE {
         let off = rr.tree.scrolls[int.widen(metrics_node)].offset_y
         if differs(off, st.metrics_scroll) {
@@ -3804,37 +3810,15 @@ pub fn sync_from_root(
             changed = true
         }
     }
-    if inspect_on != st.inspect_on || inspect_row != st.inspect_row {
+    if inspect_on != st.inspect_on
+        || inspect_row != st.inspect_row
+        || !ui_core.geom.rect_eq(inspect_rect, st.inspect_rect) {
         st.inspect_on = inspect_on
         st.inspect_row = inspect_row
         st.inspect_rect = inspect_rect
         changed = true
     }
     changed
-}
-
-fn push_tree_rows(
-    rr: ui_core.root.RenderRoot[WorkbenchMsg],
-    node: u32,
-    depth: u32,
-    mut out: List[TreeRow],
-) {
-    let mut cur = node
-    while cur != ui_core.arena.NONE_NODE {
-        let idx: u64 = int.widen(cur)
-        let link = rr.tree.links[idx]
-        // The inspector's own outline is left out, so it does not list itself while it moves.
-        if link.key != ui_core.vnode.key_str("inspect_outline") {
-            list.push(
-                mut out,
-                TreeRow(id: cur, depth: depth, kind: link.kind, rect: rr.tree.window_rects[idx]),
-            )
-            if link.first_child != ui_core.arena.NONE_NODE && depth < 48 {
-                push_tree_rows(rr, link.first_child, depth + 1, mut out)
-            }
-        }
-        cur = link.next_sibling
-    }
 }
 
 // Copies the root's counters into `live`, and its node tree when the Scene Tree tab shows it.
@@ -3844,19 +3828,18 @@ pub fn snapshot(rr: ui_core.root.RenderRoot[WorkbenchMsg], st: WorkbenchState, m
     live.hitboxes = ui_core.hits.count(rr.hitboxes)
     live.regions_kept = rr.tree.regions.kept
     live.stats = rr.stats
-    let n = list.len(rr.tree.links)
-    let mut alive: u64 = 0
-    for i in 0 .. n {
-        if rr.tree.links[i].alive {
-            alive += 1
-        }
-    }
-    live.nodes = alive
+    live.nodes = list.len(rr.tree.links) - list.len(rr.tree.free_list)
     if st.page == nav.PAGE_TREE {
-        let mut rows: List[TreeRow] = list.with_capacity(alive)
-        if rr.tree.root != ui_core.arena.NONE_NODE {
-            push_tree_rows(rr, rr.tree.root, 0, mut rows)
-        }
+        let GeometryTree(
+            rows: take rows,
+            truncated,
+        ) = ui_core.hits.geometry_tree(
+            rr.tree,
+            rr.viewport,
+            4096,
+            ui_core.vnode.key_str("inspect_outline"),
+        )
+        live.tree_truncated = truncated
         live.tree_rows = take rows
     }
 }
@@ -4010,7 +3993,7 @@ pub fn handle_right_click(mut st: WorkbenchState, live: Live, key: u64, x: f32, 
                 matched_row = i
                 st.inspect_on = true
                 st.inspect_row = i
-                st.inspect_rect = live.tree_rows[i].rect
+                st.inspect_rect = live.tree_rows[i].node.bounds
                 break
             }
         }
@@ -5209,7 +5192,12 @@ fn reorder_page_rows_are_lifted_carried_and_dropped_by_the_keyboard() -> Result[
     assert(float.lt(float.abs(carried.y - rest.y), 1.0f32))
     assert(float.lt(float.abs(pushed.y - (rest.y + pitch)), 1.0f32))
     assert(st.pg_lists.fav[0] == 0 && st.pg_lists.fav[2] == 2)
-    assert(rr.tree.styles[int.widen(find_key(rr, ui_core.vnode.key_indexed("fav_row", 2)))].raised)
+    assert(
+        rr.tree.styles[
+            int.widen(ui_core.root.node_of_key(rr, ui_core.vnode.key_indexed("fav_row", 2)))
+        ]
+            .raised,
+    )
 
     // Escape puts it back where it was lifted.
     key_down(mut rr, 0, ui_core.root.KEY_ESCAPE, 0)
@@ -6696,5 +6684,146 @@ fn every_workbench_page_passes_the_accessibility_audit() -> Result[(), ()] {
     settle(mut rr, mut st, fonts, live)
     let _ = ui_core.root.sync_a11y(mut rr)
     assert(a11y_node(rr, RoleListBox, "Today") != None)
+    Ok(())
+}
+
+fn inspected_controls(open: bool) -> ui_core.vnode.Element[WorkbenchMsg] {
+    let button = ui_core.vnode.button(
+        12,
+        "Theme",
+        [W(120.0), H(30.0), Offset(x: -4.0, y: 0.0), HitSlop(x: 6.0, y: 6.0)],
+        [],
+        ToggleTheme,
+    )
+    let port = ui_core.vnode.scroll(11, [W(120.0), H(20.0), Radius(6.0)], 0.0, 5.0, take button)
+    let mut kids: List[
+        ui_core.vnode.Element[WorkbenchMsg],
+    ] = [
+        take port,
+        ui_core.vnode.keyed_box(
+            13,
+            [W(40.0), H(20.0)],
+            [ui_core.vnode.keyed_box(14, [W(20.0), H(20.0), Offset(x: 30.0, y: 0.0)], [])],
+        ),
+        ui_core.vnode.keyed_box(
+            15,
+            [W(40.0), H(20.0), Clip],
+            [
+                ui_core.vnode.overlay(
+                    16,
+                    ui_core.vnode.spec_top(AnchorTopLeft, AnchorTopLeft, 30.0, 0.0, 10),
+                    [W(20.0), H(20.0)],
+                    ui_core.vnode.empty(),
+                ),
+            ],
+        ),
+    ]
+    if open {
+        list.push(
+            mut kids,
+            ui_core.vnode.popup(
+                17,
+                ui_core.vnode.spec_popup(AnchorTopLeft, AnchorTopLeft, 8.0, 8.0, 20, DismissModal),
+                [W(80.0), H(50.0)],
+                CloseModal,
+                ui_core.vnode.button(18, "Run", [W(60.0), H(24.0)], [], ConfirmRun),
+            ),
+        )
+    }
+    ui_core.vnode.keyed_box(10, [Col, W(240.0), H(140.0)], take kids)
+}
+
+@test
+fn scene_tree_and_harness_follow_the_composed_hit_path() -> Result[(), ()] {
+    let mut h: ui_test.harness.TestHarness[
+        WorkbenchMsg,
+    ] = ui_test.harness.harness_new(240.0, 140.0, 1.0)
+    ui_test.harness.set_view(mut h, inspected_controls(false))
+    let point = ui_core.geom.pt(118.0, 10.0)
+    let query = ui_test.harness.geometry_at(h, point, 8, 64)
+    let hit = option.unwrap(query.hit)
+    assert(query.limit == Complete && query.modal == ui_core.arena.NONE_NODE)
+    assert(hit.node_id == ui_core.root.node_at(h.root, point))
+    assert(list.len(query.path) == 3 && query.path[1].key == 11 && query.path[2].key == 10)
+    let button = query.path[0]
+    assert(button.id == hit.node_id && button.key == 12)
+    assert(ui_core.geom.rect_eq(button.bounds, ui_core.geom.rect(-4.0, -5.0, 120.0, 30.0)))
+    assert(
+        ui_core.geom.rect_contains(hit.bounds, point)
+            && !ui_core.geom.rect_contains(button.bounds, point),
+    )
+    assert(ui_core.geom.clip_eq(button.clip, hit.clip))
+    assert(ui_core.geom.rect_eq(hit.clip.rect, ui_core.geom.rect(0.0, 0.0, 120.0, 20.0)))
+    assert(float.eq(hit.clip.radii.tl, 6.0))
+    assert(button.horizontal == Clipped && button.vertical == Scrolled)
+    assert(float.eq(button.excess.left, 4.0) && float.eq(button.excess.right, 0.0))
+    assert(float.eq(button.excess.top, 5.0) && float.eq(button.excess.bottom, 5.0))
+    assert(float.eq(button.outside_clip.bottom, 5.0))
+    let actions = ui_test.harness.click(mut h, point.x, point.y)
+    assert(list.len(actions) == 1)
+    let ToggleTheme = actions[0] else {
+        fail("expected the clipped button")
+    }
+    for p in [ui_core.geom.pt(20.0, 22.0), ui_core.geom.pt(0.5, 0.5)] {
+        let q = ui_test.harness.geometry_at(h, p, 8, 64)
+        assert(!ui_core.hits.contains_key(q, 12))
+        assert(list.is_empty(ui_test.harness.click(mut h, p.x, p.y)))
+    }
+    let leak = ui_test.harness.geometry_at(h, ui_core.geom.pt(45.0, 30.0), 8, 64)
+    assert(leak.path[0].key == 14 && leak.path[0].horizontal == Overflowing)
+    assert(float.eq(leak.path[0].excess.right, 10.0))
+    let over = ui_test.harness.geometry_at(h, ui_core.geom.pt(45.0, 50.0), 8, 64)
+    assert(over.path[0].key == 16 && over.path[0].layer == TopOverlay)
+    assert(over.path[0].horizontal == Floating && float.eq(over.path[0].clip.rect.w, 240.0))
+    let short = ui_test.harness.geometry_at(h, point, 1, 64)
+    assert(short.limit == PathLimit && list.len(short.path) == 1 && short.path[0].key == 12)
+    assert(ui_test.harness.geometry_at(h, point, 8, 1).limit == HitLimit)
+    let partial = ui_core.hits.geometry_tree(h.root.tree, h.root.viewport, 2, 0)
+    assert(partial.truncated && list.len(partial.rows) == 2 && partial.rows[1].node.key == 11)
+
+    ui_test.harness.set_view(mut h, inspected_controls(true))
+    let blocked = ui_test.harness.geometry_at(h, point, 8, 64)
+    assert(blocked.limit == Complete && option.is_none(blocked.hit) && list.is_empty(blocked.path))
+    assert(blocked.modal == ui_core.root.node_of_key(h.root, 17))
+    assert(ui_test.harness.geometry_at(h, point, 8, 0).limit == LayerLimit)
+    let inside = ui_test.harness.geometry_at(h, ui_core.geom.pt(20.0, 10.0), 8, 64)
+    assert(ui_core.hits.contains_key(inside, 18) && !ui_core.hits.contains_key(inside, 12))
+    assert(inside.path[list.len(inside.path) - 2].layer == Modal)
+    let dismissed = ui_test.harness.click(mut h, point.x, point.y)
+    assert(list.len(dismissed) == 1)
+    let CloseModal = dismissed[0] else {
+        fail("the dialog must take the outside press")
+    }
+
+    let mut studio: ui_test.harness.TestHarness[
+        WorkbenchMsg,
+    ] = ui_test.harness.harness_new(1040.0, 640.0, 1.0)
+    let mut st = initial_state()
+    let mut live = live_new()
+    let fonts = FontSet(regular: 0, bold: 0, mono: 0, logo_img: 0, italic: 0)
+    select_page(mut st, nav.PAGE_TREE)
+    settle(mut studio.root, mut st, fonts, live)
+    snapshot(studio.root, st, mut live)
+    assert(
+        !live.tree_truncated
+            && live.tree_rows[0].node.key == ui_core.vnode.key_str("workbench_scope"),
+    )
+    settle(mut studio.root, mut st, fonts, live)
+    let row = ui_core.vnode.key_indexed("tree_row", 0)
+    let r = rect_of(studio.root, row)
+    let mouse = ui_core.geom.pt(mid_x(r), mid_y(r))
+    ui_core.root.handle_pointer_event(mut studio.root, PointerMove(x: mouse.x, y: mouse.y))
+    settle(mut studio.root, mut st, fonts, live)
+    assert(
+        st.inspect_on && st.inspect_row == 0 && ui_core.geom.rect_contains(st.inspect_rect, mouse),
+    )
+    let outline = ui_core.vnode.key_str("inspect_outline")
+    assert(ui_core.geom.rect_contains(rect_of(studio.root, outline), mouse))
+    let under = ui_test.harness.geometry_at(studio, mouse, 64, 16384)
+    assert(ui_core.hits.contains_key(under, row) && !ui_core.hits.contains_key(under, outline))
+    snapshot(studio.root, st, mut live)
+    for entry in live.tree_rows {
+        assert(entry.node.key != outline)
+    }
     Ok(())
 }
