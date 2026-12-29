@@ -60,6 +60,23 @@ pub fn writer(text: String, profile: String) -> Result[HostClock, String] {
     Ok(take r)
 }
 
+// One retirement from a single offscreen session. Option fields are absent in
+// JSON when no query result exists. A measured zero is present.
+pub type Retirement: codec {
+    frame_token: u64,
+    upload_bytes: u64,
+    blur_copied_bytes: u64,
+    blur_horizontal_pixels: u64,
+    blur_vertical_pixels: u64,
+    scratch_bytes: u64,
+    scratch_high_water: u64,
+    reuse_hits: u64,
+    blur_ns: Option[u64],
+    drawn_ns: Option[u64],
+    software_blur_ns: Option[u64],
+    software_drawn_ns: Option[u64],
+}
+
 pub type Report: codec {
     startup_to_build_entry_ns: Option[u64],
     startup_to_first_submit_ns: Option[u64],
@@ -78,7 +95,16 @@ pub type Report: codec {
     scene_frame: u64,
     software_vulkan_ns: List[u64],
     rebuilt_nodes: u64,
-    blur_model: Option[String],
+    frame_stats_source: Option[String],
+    frame_stats: Option[List[Retirement]],
+    upload_bytes: Option[u64],
+    blur_horizontal_pixels: Option[u64],
+    blur_vertical_pixels: Option[u64],
+    scratch_bytes: Option[u64],
+    scratch_high_water: Option[u64],
+    reuse_hits: Option[u64],
+    blur_median_ns: Option[u64],
+    software_blur_median_ns: Option[u64],
     blur_copied_bytes: Option[u64],
     blur_filtered_pixels: Option[u64],
     blur_scratch_bytes: Option[u64],
@@ -169,15 +195,8 @@ fn activity(d: Dir) -> Option[Activity] waits {
     Some(Activity(cpu: cpu, voluntary: v, involuntary: n, threads: take ids))
 }
 
-pub fn observe(
-    clk: Clock,
-    d: Dir,
-    main: Option[u64],
-    build: u64,
-    submit: Option[u64],
-    idle: bool,
-) -> Report waits {
-    let mut r = Report(
+pub fn empty_report() -> Report {
+    Report(
         startup_to_build_entry_ns: None,
         startup_to_first_submit_ns: None,
         startup_to_first_present_ns: None,
@@ -195,11 +214,31 @@ pub fn observe(
         scene_frame: 0,
         software_vulkan_ns: [],
         rebuilt_nodes: 0,
-        blur_model: None,
+        frame_stats_source: None,
+        frame_stats: None,
+        upload_bytes: None,
+        blur_horizontal_pixels: None,
+        blur_vertical_pixels: None,
+        scratch_bytes: None,
+        scratch_high_water: None,
+        reuse_hits: None,
+        blur_median_ns: None,
+        software_blur_median_ns: None,
         blur_copied_bytes: None,
         blur_filtered_pixels: None,
         blur_scratch_bytes: None,
     )
+}
+
+pub fn observe(
+    clk: Clock,
+    d: Dir,
+    main: Option[u64],
+    build: u64,
+    submit: Option[u64],
+    idle: bool,
+) -> Report waits {
+    let mut r = empty_report()
     if let Some(entry) = main {
         r.main_to_build_entry_ns = Some(build - entry)
         if let Some(s) = read(d, "stat") {
@@ -274,10 +313,19 @@ pub fn unavailable(r: Report, renderer: String, times: List[u64]) -> List[String
         "peer_draw_ns",
         "peer_present_ns",
         "presented_frames",
-        "upload_bytes",
         "allocations",
-        "blur_host_counters",
     ]
+    if option.is_none(r.frame_stats) {
+        list.push(mut out, "upload_bytes")
+        list.push(mut out, "blur_host_counters")
+    }
+    if r.blur_median_ns == None {
+        list.push(mut out, "blur_ns")
+        list.push(mut out, "blur_median_ns")
+    }
+    if r.software_blur_median_ns == None {
+        list.push(mut out, "software_blur_median_ns")
+    }
     if r.startup_to_build_entry_ns == None {
         list.push(mut out, "startup_to_build_entry_ns")
     }
@@ -314,4 +362,84 @@ pub fn unavailable(r: Report, renderer: String, times: List[u64]) -> List[String
         list.push(mut out, "hardware_gpu_ns")
     }
     out
+}
+
+// The initial mount is token 1. Keep the complete sequence for auditing, but
+// aggregate only frames after mount and warmup. Missing queries are not samples.
+pub fn retired(
+    mut report: Report,
+    take readings: List[Retirement],
+    warmup: u64,
+    samples: u64,
+    soft: bool,
+) -> Result[List[u64], String] {
+    let mut frames = take readings
+    if list.len(frames) != 1 + warmup + samples {
+        return Error("missing offscreen retirement")
+    }
+    let mut uploads = 0u64
+    let mut copied = 0u64
+    let mut horizontal = 0u64
+    let mut vertical = 0u64
+    let mut scratch = 0u64
+    let mut high = 0u64
+    let mut hits = 0u64
+    let mut blur: List[u64] = []
+    let mut drawn: List[u64] = []
+    for i in 0 .. list.len(frames) {
+        let f = frames[i]
+        if f.frame_token != i + 1
+            || f.scratch_high_water < high
+            || f.scratch_high_water < f.scratch_bytes {
+            return Error("invalid offscreen token or scratch high-water mark")
+        }
+        high = f.scratch_high_water
+        let filter = f.blur_ns
+        let duration = f.drawn_ns
+        if soft {
+            frames[i].software_blur_ns = filter
+            frames[i].software_drawn_ns = duration
+            frames[i].blur_ns = None
+            frames[i].drawn_ns = None
+        }
+        if i <= warmup {
+            continue
+        }
+        uploads += f.upload_bytes
+        copied += f.blur_copied_bytes
+        horizontal += f.blur_horizontal_pixels
+        vertical += f.blur_vertical_pixels
+        scratch = std.order.max(scratch, f.scratch_bytes)
+        hits += f.reuse_hits
+        if let Some(ns) = filter {
+            list.push(mut blur, ns)
+        }
+        if let Some(ns) = duration {
+            list.push(mut drawn, ns)
+        }
+    }
+    report.frame_stats_source = Some("ui_host_linux.host.frame_stats")
+    report.frame_stats = Some(take frames)
+    report.upload_bytes = Some(uploads)
+    report.blur_copied_bytes = Some(copied)
+    report.blur_horizontal_pixels = Some(horizontal)
+    report.blur_vertical_pixels = Some(vertical)
+    report.blur_filtered_pixels = Some(horizontal + vertical)
+    report.scratch_bytes = Some(scratch)
+    report.scratch_high_water = Some(high)
+    report.blur_scratch_bytes = Some(high)
+    report.reuse_hits = Some(hits)
+    if !list.is_empty(blur) {
+        let ns = ui_test.cost.percentile(ui_test.cost.in_order(blur), 50)
+        if soft {
+            report.software_blur_median_ns = Some(ns)
+        } else {
+            report.blur_median_ns = Some(ns)
+        }
+    }
+    if soft {
+        report.software_vulkan_ns = take drawn
+        return Ok([])
+    }
+    Ok(take drawn)
 }

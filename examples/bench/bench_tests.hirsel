@@ -605,3 +605,109 @@ fn host_receipt_requires_frame_profile_and_presentation_feedback() {
     }
     assert(r.local_present_ns == None && r.peer_present_ns == None)
 }
+
+fn retirement(token: u64, query: Option[u64]) -> probe.Retirement {
+    probe.Retirement(
+        frame_token: token,
+        upload_bytes: if token <= 2 {
+            494976
+        } else {
+            0
+        },
+        blur_copied_bytes: if token <= 2 {
+            55388
+        } else {
+            0
+        },
+        blur_horizontal_pixels: if token <= 2 {
+            12627
+        } else {
+            0
+        },
+        blur_vertical_pixels: if token <= 2 {
+            8487
+        } else {
+            0
+        },
+        scratch_bytes: if token == 1 {
+            123360
+        } else {
+            246720
+        },
+        scratch_high_water: if token == 1 {
+            123360
+        } else {
+            246720
+        },
+        reuse_hits: if token <= 2 {
+            0
+        } else {
+            1
+        },
+        blur_ns: query,
+        drawn_ns: Some(100 + token),
+        software_blur_ns: None,
+        software_drawn_ns: None,
+    )
+}
+
+@test
+fn retirement_counts_exclude_mount_and_warmup_and_keep_both_tail_slots() {
+    let mut r = probe.empty_report()
+    let frames: List[
+        probe.Retirement,
+    ] = [retirement(1, Some(10)), retirement(2, Some(12)), retirement(3, None), retirement(4, None)]
+    let gpu = result.unwrap(probe.retired(mut r, take frames, 1, 2, false))
+    holds(gpu == [103u64, 104u64], "final slots")
+    holds(r.upload_bytes == Some(0) && r.reuse_hits == Some(2), "warm hits")
+    holds(r.blur_filtered_pixels == Some(0) && r.blur_copied_bytes == Some(0), "warm traffic")
+    holds(r.scratch_high_water == Some(246720) && r.blur_median_ns == None, "no query")
+    holds(list.contains(probe.unavailable(r, "Intel", gpu), "blur_ns"), "mark absent")
+}
+
+@test
+fn software_and_measured_zero_are_distinct_from_absent_queries() {
+    for soft in [false, true] {
+        let mut r = probe.empty_report()
+        let gpu = result
+            .unwrap(probe.retired(mut r, [retirement(1, None), retirement(2, Some(0))], 0, 1, soft))
+        let Some(frames) = r.frame_stats else {
+            fail("missing frames")
+        }
+        holds(
+            r.blur_copied_bytes == Some(55388) && r.blur_filtered_pixels == Some(21114),
+            "filter work",
+        )
+        holds(frames[0].blur_ns == None && frames[0].software_blur_ns == None, "absent")
+        if soft {
+            holds(list.is_empty(gpu) && r.software_vulkan_ns == [102u64], "software frame")
+            holds(
+                frames[1].drawn_ns == None && frames[1].software_drawn_ns == Some(102),
+                "software clock",
+            )
+            holds(
+                frames[1].blur_ns == None && frames[1].software_blur_ns == Some(0),
+                "software zero",
+            )
+            holds(r.blur_median_ns == None && r.software_blur_median_ns == Some(0), "software only")
+        } else {
+            holds(gpu == [102u64] && list.is_empty(r.software_vulkan_ns), "device frame")
+            holds(frames[1].blur_ns == Some(0) && r.blur_median_ns == Some(0), "device zero")
+            holds(
+                !list.contains(probe.unavailable(r, "Intel", gpu), "blur_ns"),
+                "zero is available",
+            )
+        }
+    }
+}
+
+@test
+fn missing_or_repeated_retirement_is_a_fault() {
+    let mut r = probe.empty_report()
+    if let Ok(_) = probe.retired(mut r, [retirement(1, None)], 0, 1, false) {
+        fail("missing tail accepted")
+    }
+    if let Ok(_) = probe.retired(mut r, [retirement(1, None), retirement(1, None)], 0, 1, false) {
+        fail("duplicate accepted")
+    }
+}

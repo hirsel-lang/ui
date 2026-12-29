@@ -99,18 +99,43 @@ geometry, commands, focus and accessibility against a new render. The GPU additi
 compares readback bytes against a fresh session. Failures make the command fail.
 `work` counts visits, glyphs shaped and changed scene records over measured frames.
 `observed.rebuilt_nodes` counts constructed view nodes including region wrappers and
-kept placeholders in the untimed replay. Changed records estimate upload demand.
+kept placeholders in the untimed replay. Changed records count scene changes independently of uploads.
 
 Both blink cases render [the real inbox](../examples/review_inbox/inbox.hirsel) at 1100 × 720.
 An identical 4 × 16 marker precedes its radius-10 overlay, either beneath it or 286 px
 higher. Checks cover both phases, including changed local toolbar pixels and unchanged
-distant toolbar pixels. `observed.blur_model` labels a **derived baseline** for Vulkan at
-`71175bf`. It reads the actual blur record and models full RGBA8 copies, the horizontal
-target plus vertical pixel centers inside the rounded shader mask, and peak image
-storage for two scratch images per in-flight slot. Copied bytes and filtered pixels
-are totals. Scratch bytes exclude driver padding. CPU rows project the same work.
-A host optimization needs actual per-submit copy, filter and peak allocation counters
-to replace this baseline. These figures cannot detect a cache hit on their own.
+distant toolbar pixels.
+
+### Linux offscreen frame statistics
+
+For active dashboard, deep-tree and inbox runs, `bench_gpu` takes the host's
+`frame_stats` and `drawn_ns` once after each `make_room`. The two in-flight slots
+are allocated lazily. The last two measured submissions retire outside the timer.
+`observed.frame_stats` holds the complete ordered session through the final sample.
+Token 1 is the mount, tokens 2–5 are warmups, and tokens 6–125 are the 120 samples.
+Only those samples contribute to totals and timing summaries. CPU and idle rows
+leave the host counters unavailable.
+
+| Field in each retirement | Meaning |
+|---|---|
+| `upload_bytes` | Bytes written into GPU mappings |
+| `blur_copied_bytes` | Source texels copied in bytes, excluding cache restoration |
+| `blur_horizontal_pixels`, `blur_vertical_pixels` | Actual filter pass extents after scissoring |
+| `scratch_bytes`, `scratch_high_water` | Vulkan blur image allocations across both slots and the session peak |
+| `reuse_hits` | Cached panels restored in this frame |
+| `blur_ns`, `drawn_ns` | Device time for source copy and filter passes, and for the entire draw, respectively |
+
+The totals under `observed` sum uploads, copies, horizontal and vertical pixels and
+hits. `blur_filtered_pixels` sums both passes. `scratch_bytes` is the maximum sampled
+allocation. `blur_scratch_bytes` and `scratch_high_water` report the session peak.
+`frame_stats_source` identifies `ui_host_linux.host.frame_stats`.
+
+A hit-only frame has no `blur_ns`. Missing queries or more than 31 misses in a frame
+also leave it absent. A measured zero is written as 0. `blur_median_ns` is the
+nearest-rank p50 of present samples and is absent when there are none. Software
+timestamps use separate `software_blur_ns` and `software_drawn_ns` fields and
+`software_blur_median_ns` in the summary. The portable rows track the counters
+available on both renderers. The UI suite reader also accepts optional timings.
 
 ### Process and host clocks
 

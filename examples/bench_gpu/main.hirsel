@@ -47,6 +47,8 @@ fn timed(
             if ui_host_linux.host.make_room(mut p.gpu)? && i >= s.warmup {
                 held_back += 1
             }
+            // The older table schema carries only hardware draw times.
+            let _ = ui_host_linux.host.frame_stats(mut p.gpu)
             if let Some(took) = ui_host_linux.host.drawn_ns(mut p.gpu) {
                 // Room is made where the frame before the last one was drawn.
                 if i >= s.warmup + 2 {
@@ -61,6 +63,9 @@ fn timed(
         if i >= s.warmup {
             list.push(mut ns, spent)
         }
+    }
+    if bench.probe.software(ui_host_linux.host.renderer(p.gpu)) {
+        gpu_ns = []
     }
     let faults = unlike_cpu(mut p)?
     let (frames, words) = bench.page.shown_by(p.table.rr)
@@ -193,6 +198,36 @@ pub fn main(
     Ok(())
 }
 
+// Read each result exactly once, including the final two slots. A newly
+// allocated slot can be ready without having retired any submission.
+fn room(
+    mut gpu: ui_host_linux.host.Offscreen,
+    mut frames: List[bench.probe.Retirement],
+) -> Result[bool, ui_host_linux.host.HostError] waits {
+    let waited = ui_host_linux.host.make_room(mut gpu)?
+    let drawn = ui_host_linux.host.drawn_ns(mut gpu)
+    if let Some(s) = ui_host_linux.host.frame_stats(mut gpu) {
+        list.push(
+            mut frames,
+            bench.probe.Retirement(
+                frame_token: s.frame_token,
+                upload_bytes: s.upload_bytes,
+                blur_copied_bytes: s.blur_copied_bytes,
+                blur_horizontal_pixels: s.blur_horizontal_pixels,
+                blur_vertical_pixels: s.blur_vertical_pixels,
+                scratch_bytes: s.scratch_bytes,
+                scratch_high_water: s.scratch_high_water,
+                reuse_hits: s.reuse_hits,
+                blur_ns: s.blur_ns,
+                drawn_ns: drawn,
+                software_blur_ns: None,
+                software_drawn_ns: None,
+            ),
+        )
+    }
+    Ok(waited)
+}
+
 fn experiment(
     clk: Clock,
     proc: Dir,
@@ -214,20 +249,13 @@ fn experiment(
         let _ = ui_host_linux.host.read_back(mut gpu)?
     }
     let mut ns: List[u64] = list.with_capacity(s.samples)
-    let mut times: List[u64] = list.with_capacity(s.samples)
+    let mut frames: List[bench.probe.Retirement] = list.with_capacity(1 + s.warmup + s.samples)
     let mut held = 0u64
     let mut start = 0u64
     let mut drawn = 0u64
     for i in 0 .. s.warmup + s.samples {
-        if !idle {
-            if ui_host_linux.host.make_room(mut gpu)? && i >= s.warmup {
-                held += 1
-            }
-            if let Some(took) = ui_host_linux.host.drawn_ns(mut gpu) {
-                if i >= s.warmup + 2 {
-                    list.push(mut times, took)
-                }
-            }
+        if !idle && room(mut gpu, mut frames)? && i >= s.warmup {
+            held += 1
         }
         start = host.mono_ns(clk)
         bench.bamboo.step(mut p, false)
@@ -245,17 +273,9 @@ fn experiment(
     if !idle {
         report.host_clock = Some(bench.probe.clock(s.name, p.frame, start, drawn))
         // Retire both sampled slots outside the clock. A throwaway submit advances the ring.
-        let _ = ui_host_linux.host.make_room(mut gpu)?
-        if let Some(took) = ui_host_linux.host.drawn_ns(mut gpu) {
-            if s.samples >= 2 {
-                list.push(mut times, took)
-            }
-        }
+        let _ = room(mut gpu, mut frames)?
         ui_host_linux.host.submit(mut gpu, p.rr, paper())?
-        let _ = ui_host_linux.host.make_room(mut gpu)?
-        if let Some(took) = ui_host_linux.host.drawn_ns(mut gpu) {
-            list.push(mut times, took)
-        }
+        let _ = room(mut gpu, mut frames)?
     }
     let mut faults: List[String] = []
     let shown = bench.page.shown_by(p.rr)
@@ -281,8 +301,20 @@ fn experiment(
         }
     }
     let renderer = ui_host_linux.host.renderer(gpu)
-    if bench.probe.software(renderer) {
-        report.software_vulkan_ns = replace(mut times, [])
+    let mut times: List[u64] = []
+    if !idle {
+        match bench.probe.retired(
+            mut report,
+            take frames,
+            s.warmup,
+            s.samples,
+            bench.probe.software(renderer),
+        ) {
+            Ok(take values) => {
+                times = take values
+            },
+            Error(take why) => list.push(mut faults, take why),
+        }
     }
     let t = bench.stage.Timed(ns: take ns, shown: take shown)
     Ok(bench.cli.recorded(
