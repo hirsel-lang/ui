@@ -1,0 +1,57 @@
+fn plain(t: crdt.Text) -> String {
+    let mut out = string.new()
+    if !crdt.read(t, mut out, 0, crdt.len(t)) {
+        fail("CRDT read refused")
+    }
+    out
+}
+
+fn apply_all(mut t: crdt.Text, ops: List[crdt.Op]) {
+    let mut edits: List[crdt.Edit] = list.new()
+    for op in ops {
+        match crdt.apply(mut t, mut edits, op) {
+            Ok(()) => {},
+            Error(_) => fail("replica refused a valid operation"),
+        }
+    }
+}
+
+@test
+fn two_writers_converge_after_unicode_delayed_and_duplicate_delivery() -> Result[(), ()] {
+    let mut left = crdt.new(0)
+    let mut right = crdt.new(0)
+    let mut seed = crdt.Author(site: 7, counter: 0)
+    let mut seed_ops: List[crdt.Op] = list.new()
+    let mut a = crdt.Author(site: 11, counter: 0)
+    let mut b = crdt.Author(site: 22, counter: 0)
+    let mut from_left: List[crdt.Op] = list.new()
+    let mut from_right: List[crdt.Op] = list.new()
+
+    match crdt.insert(mut left, mut seed, mut seed_ops, 0, "Café ") {
+        Ok(()) => {},
+        Error(_) => return Error(()),
+    }
+    apply_all(mut right, seed_ops)
+    let left_end = crdt.len(left)
+    match crdt.insert(mut left, mut a, mut from_left, left_end, "世界") {
+        Ok(()) => {},
+        Error(_) => return Error(()),
+    }
+    // The second writer works from the same saved snapshot and is delivered later.
+    let right_end = crdt.len(right)
+    match crdt.insert(mut right, mut b, mut from_right, right_end, "🙂") {
+        Ok(()) => {},
+        Error(_) => return Error(()),
+    }
+    // Delivery order is intentionally delayed and duplicated. apply is idempotent.
+    apply_all(mut left, from_right)
+    apply_all(mut left, from_right)
+    apply_all(mut right, from_left)
+    apply_all(mut right, from_left)
+
+    assert(crdt.verify(left) && crdt.verify(right))
+    assert(plain(left) == plain(right))
+    assert(crdt.len(left) == 8u64)
+    assert(string.contains(plain(left), "Café ") && string.contains(plain(left), "世界") && string.contains(plain(left), "🙂"))
+    Ok(())
+}

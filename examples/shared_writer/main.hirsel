@@ -1,0 +1,95 @@
+fn load_font(mut rr: ui_core.root.RenderRoot[writer.Msg], fonts: Dir) -> u32 waits {
+    let mut raw: Bytes = list.new()
+    match std.file.read(fonts, mut raw, "LiberationSans-Regular.ttf") {
+        Ok(()) => match ui_text.text.register_ttf(mut rr.fonts, take raw) {
+            Ok(id) => id,
+            Error(_) => 0,
+        },
+        Error(_) => 0,
+    }
+}
+
+fn render_headless(out_dir: Dir, fonts: Dir) -> Result[(), ui_host_linux.host.HostError] waits {
+    let scale = 2.0f32
+    let mut rr: ui_core.root.RenderRoot[writer.Msg] = ui_core.root.root_new(1180.0, 760.0, scale)
+    let _ = load_font(mut rr, fonts)
+    let st = writer.init()
+    ui_core.root.set_view(mut rr, writer.render(st, 1180.0, 760.0))
+    ui_core.root.redraw(mut rr)
+    let fb = ui_test.raster.render_scene(
+        rr.scene,
+        rr.fonts.outlines,
+        2360u32,
+        1520u32,
+        scale,
+        ui_core.geom.hex(0x171A21),
+    )
+    match std.file.write(out_dir, "shared_writer.png", ui_test.png.encode_rgba(fb)) {
+        Ok(()) => Ok(()),
+        Error(_) => Error(FrameSubmitFailed(-10i32)),
+    }
+}
+
+pub fn main(
+    win_cap: Foreign[ui_host_linux.host.LinuxWin],
+    gpu_cap: Foreign[ui_host_linux.host.LinuxGpu],
+    clock: Clock,
+    out_dir: Dir,
+    fonts: Dir,
+    shaders: Dir,
+) -> Result[(), ui_host_linux.host.HostError] waits {
+    let mut vert: Bytes = list.new()
+    let mut frag: Bytes = list.new()
+    let _ = std.file.read(shaders, mut vert, "uber.vert.spv")
+    let _ = std.file.read(shaders, mut frag, "uber.frag.spv")
+    let opened = ui_host_linux.host.open_window(
+        win_cap,
+        gpu_cap,
+        "Shared Writer",
+        1180u32,
+        760u32,
+        vert,
+        frag,
+    )
+    let mut win = match opened {
+        Ok(take w) => take w,
+        Error(e) => {
+            if let WindowOpenFailed = e {
+                return render_headless(out_dir, fonts)
+            }
+            return Error(e)
+        },
+    }
+    let mut sess: ui_core.app.AppSession[
+        writer.Msg,
+    ] = ui_core.app.session_new(1180.0, 760.0, ui_host_linux.host.scale_factor(win))
+    let _ = load_font(mut sess.root, fonts)
+    let mut st = writer.init()
+    ui_core.root.set_view(mut sess.root, writer.render(st, 1180.0, 760.0))
+    ui_core.root.redraw(mut sess.root)
+    let _ = ui_host_linux.host.present_root(mut win, mut sess.root, ui_core.geom.hex(0x171A21))?
+    while !ui_host_linux.host.should_close(win) {
+        ui_host_linux.host.pump_into_root(mut win, mut sess.root, clock, 50u32)
+        let now: f64 = float.from_int(host.mono_ns(clock)) / 1000000000.0
+        ui_core.root.tick(mut sess.root, now)
+        let sigs = ui_core.root.drain_signals(mut sess.root)
+        for take sig in take sigs {
+            match writer.on_signal(mut st, mut sess.root, take sig, now) {
+                Some(
+                    take left,
+                ) => ui_host_linux.host.handle_host_signal(mut win, mut sess.root, left),
+                None => {},
+            }
+        }
+        let _ = writer.sync(mut st, mut sess.root, now)
+        ui_core.root.set_text_entry(mut sess.root, writer.text_entry_wanted(st))
+        let w = sess.root.viewport.w
+        let h = sess.root.viewport.h
+        ui_core.root.set_view(mut sess.root, writer.render(st, w, h))
+        ui_core.root.redraw(mut sess.root)
+        let _ = ui_host_linux.host.present_root(mut win, mut sess.root, ui_core.geom.hex(0x171A21))?
+    }
+    let _ = out_dir
+    ui_host_linux.host.close_window(take win)
+    Ok(())
+}

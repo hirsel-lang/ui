@@ -1,0 +1,118 @@
+pub type WebWriter {
+    host: ui_host_web.protocol.WebHostState,
+    sess: ui_core.app.AppSession[writer.Msg],
+    st: writer.State,
+    dirty: bool,
+    seen_w: f32,
+    seen_h: f32,
+}
+
+pub fn open(width: f32, height: f32, scale: f32) -> WebWriter {
+    let host = ui_host_web.protocol.host_new(width, height, scale, "Shared Writer")
+    let sess: ui_core.app.AppSession[writer.Msg] = ui_core.app.session_new(width, height, scale)
+    WebWriter(host: take host, sess: take sess, st: writer.init(), dirty: true, seen_w: 0.0, seen_h: 0.0)
+}
+
+pub fn stage_font_chunk(mut app: WebWriter, chunk: Bytes) -> u64 {
+    ui_host_web.protocol.stage_font_chunk(mut app.host, chunk)
+}
+
+pub fn commit_font(mut app: WebWriter, slot: u32) -> u32 {
+    let raw = ui_host_web.protocol.take_staged_font(mut app.host)
+    let id = match ui_text.text.register_ttf(mut app.sess.root.fonts, take raw) {
+        Ok(v) => v,
+        Error(_) => 0,
+    }
+    let _ = slot
+    app.dirty = true
+    id
+}
+
+fn nanos(now_ms: f64) -> u64 {
+    let out: Result[u64, FloatError] = float.to_int(float.round(now_ms * 1000000.0))
+    match out {
+        Ok(v) => v,
+        Error(_) => 0,
+    }
+}
+
+fn route(mut app: WebWriter, now: f64) -> bool {
+    let mut changed = false
+    let sigs = ui_core.root.drain_signals(mut app.sess.root)
+    for take sig in take sigs {
+        match writer.on_signal(mut app.st, mut app.sess.root, take sig, now) {
+            Some(take left) => ui_host_web.protocol.handle_host_signal(mut app.host, take left),
+            None => { changed = true },
+        }
+    }
+    changed
+}
+
+fn resized(mut app: WebWriter, w: f32, h: f32) -> bool noalloc {
+    if !float.eq(w, app.seen_w) || !float.eq(h, app.seen_h) {
+        app.seen_w = w
+        app.seen_h = h
+        true
+    } else {
+        false
+    }
+}
+
+fn bg() -> ui_core.geom.Color noalloc {
+    ui_core.geom.hex(0x171A21)
+}
+
+fn finish(host: ui_host_web.protocol.WebHostState, mut frame: ui_host_web.protocol.WebFrame, wants: bool) {
+    frame.wants_frames = wants
+    frame.cursor = host.cursor
+    frame.title = clone(host.title)
+    frame.ime_active = host.ime_active
+    frame.ime_x = host.ime_x
+    frame.ime_y = host.ime_y
+    frame.ime_w = host.ime_w
+    frame.ime_h = host.ime_h
+}
+
+pub fn step(
+    mut app: WebWriter,
+    take events: List[ui_host_web.protocol.WebEvent],
+    now_ms: f64,
+) -> ui_host_web.protocol.WebFrame {
+    let now = now_ms / 1000.0
+    ui_core.root.tick(mut app.sess.root, now)
+    for take ev in take events {
+        let _ = ui_host_web.protocol.dispatch_event(mut app.host, mut app.sess.root, take ev)
+    }
+    let mut changed = app.dirty || app.sess.root.view_due
+    app.dirty = false
+    if route(mut app, now) {
+        changed = true
+    }
+    if writer.sync(mut app.st, mut app.sess.root, now) {
+        changed = true
+    }
+    let w = app.sess.root.viewport.w
+    let h = app.sess.root.viewport.h
+    if resized(mut app, w, h) {
+        changed = true
+    }
+    if changed {
+        ui_core.root.set_text_entry(mut app.sess.root, writer.text_entry_wanted(app.st))
+        ui_core.app.set_view(mut app.sess, 0, writer.render(app.st, w, h))
+    }
+    let mut frame = ui_host_web.protocol.build_frame(mut app.host, mut app.sess.root, bg(), false)
+    if frame.rendered {
+        let _ = ui_core.app.record_presented_frame(mut app.sess, nanos(now_ms))
+    }
+    app.dirty = changed
+    finish(app.host, mut frame, app.dirty || ui_core.root.in_motion(app.sess.root))
+    frame
+}
+
+@test
+fn shared_writer_web_opens_and_draws_two_editors() -> Result[(), ()] {
+    let mut app = open(1180.0, 760.0, 1.0)
+    let frame = step(mut app, list.new(), 16.0)
+    assert(frame.rendered && frame.instance_count > 20 && frame.title == "Shared Writer")
+    Ok(())
+}
