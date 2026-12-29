@@ -89,12 +89,23 @@ def record(lines, name, members):
         lines.append("}\n")
 
 
+def wrap(start, parts, end, indent=""):
+    line = f"{indent}{start}{', '.join(parts)}{end}"
+    if len(line) <= 100:  # as hirsel fmt breaks lines
+        return line
+    return "\n".join([indent + start, *(f"{indent}    {part}," for part in parts), indent + end])
+
+
+def refuse(lines, test, answer):
+    lines.extend([f"    if {test} {{", f"        return {answer}", "    }"])
+
+
 def hirsel_send(lines, method):
     name, args = method["name"], method["args"]
     type_name = camel(name) + "Args"
     record(lines, type_name, args)
-    param = f", input: {type_name}" if args else ""
-    lines.append(f"pub fn send_{name}(win: mac.host.DarwinWindow, channel: u32, id: u32{param}) -> bool waits {{")
+    params = ["win: mac.host.DarwinWindow", "channel: u32", "id: u32"] + ([f"input: {type_name}"] if args else [])
+    lines.append(wrap(f"pub fn send_{name}(", params, ") -> bool waits {"))
     if args:
         length = sum(8 if t in ("i64", "u64", "f64") else 4 for _, t in args)
         terms = [f"{length}u64"]
@@ -103,7 +114,7 @@ def hirsel_send(lines, method):
                 size = "string.byte_len" if kind == "String" else "list.len"
                 terms.append(f"{size}(input.{field})")
         lines.append(f"    let size = {' + '.join(terms)}")
-        lines.append(f"    if size > {method['limit']} {{ return false }}")
+        refuse(lines, f"size > {method['limit']}", "false")
         lines.append("    let mut data: Bytes = list.with_capacity(size)")
         for field, kind in args:
             arg = f"input.{field}"
@@ -124,8 +135,8 @@ def hirsel_read(lines, item, event):
     args = "topic: u32, data: Bytes" if event else "data: Bytes"
     lines.append(f"pub fn decode_{name}({args}) -> Option[{result}] {{")
     if event:
-        lines.append(f"    if topic != {item['id']} {{ return None }}")
-    lines.append(f"    if list.len(data) > {item['limit']} {{ return None }}")
+        refuse(lines, f"topic != {item['id']}", "None")
+    refuse(lines, f"list.len(data) > {item['limit']}", "None")
     if members:
         lines.append("    let mut at = 0u64")
         for field, kind in members:
@@ -134,13 +145,11 @@ def hirsel_read(lines, item, event):
             if kind in DECODE:
                 expr = f"{DECODE[kind]}({expr})"
             lines.append(f"    let part_{field}: {kind} = {expr}")
-        lines.extend(["    if at != list.len(data) { return None }", f"    Some({result}("])
-        for field, kind in members:
-            move = "take " if kind in CODEC else ""
-            lines.append(f"        {field}: {move}part_{field},")
-        lines.append("    ))")
+        refuse(lines, "at != list.len(data)", "None")
+        parts = [f"{field}: {'take ' if kind in CODEC else ''}part_{field}" for field, kind in members]
+        lines.append(wrap(f"Some({result}(", parts, "))", "    "))
     else:
-        lines.append("    if list.len(data) == 0 { Some(()) } else { None }")
+        lines.extend(["    if list.len(data) == 0 {", "        Some(())", "    } else {", "        None", "    }"])
     lines.append("}\n")
 
 

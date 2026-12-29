@@ -104,7 +104,9 @@ static void postTargets(void *gpu) {
             scene[n].f[2] = W;
             scene[n].f[3] = H / 2;
             scene[n].u[17] = Blur;
-            scene[n++].f[18] = 2;
+            scene[n].f[18] = 2;
+            scene[n].f[26] = W;
+            scene[n++].f[27] = H;
         }
         for (unsigned i = 0; i < depth; ++i) scene[n++].u[17] = End;
         if (step == 3) {
