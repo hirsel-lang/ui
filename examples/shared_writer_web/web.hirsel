@@ -1,7 +1,7 @@
 pub type WebWriter {
     host: ui_host_web.protocol.WebHostState,
-    sess: ui_core.app.AppSession[writer.Msg],
-    st: writer.State,
+    sess: ui_core.app.AppSession[writer.writer.Msg],
+    st: writer.writer.State,
     dirty: bool,
     seen_w: f32,
     seen_h: f32,
@@ -9,8 +9,17 @@ pub type WebWriter {
 
 pub fn open(width: f32, height: f32, scale: f32) -> WebWriter {
     let host = ui_host_web.protocol.host_new(width, height, scale, "Shared Writer")
-    let sess: ui_core.app.AppSession[writer.Msg] = ui_core.app.session_new(width, height, scale)
-    WebWriter(host: take host, sess: take sess, st: writer.init(), dirty: true, seen_w: 0.0, seen_h: 0.0)
+    let sess: ui_core.app.AppSession[
+        writer.writer.Msg,
+    ] = ui_core.app.session_new(width, height, scale)
+    WebWriter(
+        host: take host,
+        sess: take sess,
+        st: writer.writer.init(1),
+        dirty: true,
+        seen_w: 0.0,
+        seen_h: 0.0,
+    )
 }
 
 pub fn stage_font_chunk(mut app: WebWriter, chunk: Bytes) -> u64 {
@@ -23,7 +32,9 @@ pub fn commit_font(mut app: WebWriter, slot: u32) -> u32 {
         Ok(v) => v,
         Error(_) => 0,
     }
-    let _ = slot
+    if slot < 4 {
+        app.st.faces[slot] = id
+    }
     app.dirty = true
     id
 }
@@ -40,9 +51,11 @@ fn route(mut app: WebWriter, now: f64) -> bool {
     let mut changed = false
     let sigs = ui_core.root.drain_signals(mut app.sess.root)
     for take sig in take sigs {
-        match writer.on_signal(mut app.st, mut app.sess.root, take sig, now) {
+        match writer.writer.on_signal(mut app.st, mut app.sess.root, take sig, now) {
             Some(take left) => ui_host_web.protocol.handle_host_signal(mut app.host, take left),
-            None => { changed = true },
+            None => {
+                changed = true
+            },
         }
     }
     changed
@@ -62,7 +75,11 @@ fn bg() -> ui_core.geom.Color noalloc {
     ui_core.geom.hex(0x171A21)
 }
 
-fn finish(host: ui_host_web.protocol.WebHostState, mut frame: ui_host_web.protocol.WebFrame, wants: bool) {
+fn finish(
+    host: ui_host_web.protocol.WebHostState,
+    mut frame: ui_host_web.protocol.WebFrame,
+    wants: bool,
+) {
     frame.wants_frames = wants
     frame.cursor = host.cursor
     frame.title = clone(host.title)
@@ -88,7 +105,7 @@ pub fn step(
     if route(mut app, now) {
         changed = true
     }
-    if writer.sync(mut app.st, mut app.sess.root, now) {
+    if writer.writer.sync(mut app.st, mut app.sess.root, now) {
         changed = true
     }
     let w = app.sess.root.viewport.w
@@ -97,22 +114,93 @@ pub fn step(
         changed = true
     }
     if changed {
-        ui_core.root.set_text_entry(mut app.sess.root, writer.text_entry_wanted(app.st))
-        ui_core.app.set_view(mut app.sess, 0, writer.render(app.st, w, h))
+        ui_core.root.set_text_entry(mut app.sess.root, writer.writer.text_entry_wanted(app.st))
+        ui_core.app.set_view(mut app.sess, 0, writer.writer.render(app.st, w, h))
     }
     let mut frame = ui_host_web.protocol.build_frame(mut app.host, mut app.sess.root, bg(), false)
     if frame.rendered {
         let _ = ui_core.app.record_presented_frame(mut app.sess, nanos(now_ms))
     }
-    app.dirty = changed
-    finish(app.host, mut frame, app.dirty || ui_core.root.in_motion(app.sess.root))
+    app.dirty = false
+    finish(
+        app.host,
+        mut frame,
+        option.is_some(app.st.want) || ui_core.root.in_motion(app.sess.root),
+    )
     frame
 }
 
 @test
-fn shared_writer_web_opens_and_draws_two_editors() -> Result[(), ()] {
+fn shared_writer_web_opens_and_draws_a_draft() -> Result[(), ()] {
     let mut app = open(1180.0, 760.0, 1.0)
     let frame = step(mut app, list.new(), 16.0)
     assert(frame.rendered && frame.instance_count > 20 && frame.title == "Shared Writer")
     Ok(())
+}
+
+pub type Outgoing: codec {
+    key: u64,
+    paused: bool,
+    serial: u64,
+    pending: Option[Bytes],
+    point: Option[Bytes],
+    draft: Option[Bytes],
+}
+
+pub fn start(mut app: WebWriter, site: u32, data: Bytes) -> bool {
+    if site != 1 && site != 2 {
+        return false
+    }
+    if list.is_empty(data) {
+        app.st = writer.writer.init(site)
+    } else {
+        let Some(take restored) = writer.writer.reopen(site, data) else {
+            return false
+        }
+        app.st = take restored
+    }
+    app.dirty = true
+    true
+}
+
+pub fn outgoing(mut app: WebWriter) -> Outgoing {
+    let draft = if app.st.saved {
+        None
+    } else {
+        Some(writer.writer.draft(app.st))
+    }
+    let empty = list.is_empty(app.st.desk.pending)
+    let serial = if empty {
+        0u64
+    } else {
+        app.st.desk.pending[0].serial
+    }
+    let point = if empty && app.st.online {
+        Some(writer.writer.point(app.st))
+    } else {
+        None
+    }
+    Outgoing(
+        key: writer.writer.key(app.st),
+        paused: app.st.paused,
+        serial,
+        pending: writer.writer.next(app.st),
+        point: take point,
+        draft: take draft,
+    )
+}
+
+pub fn saved(mut app: WebWriter) {
+    app.st.saved = true
+}
+
+pub fn disconnected(mut app: WebWriter, reason: String) {
+    writer.writer.disconnect(mut app.st)
+    app.st.status = clone(reason)
+    app.dirty = true
+}
+
+pub fn incoming(mut app: WebWriter, packet: Bytes) -> bool {
+    app.dirty = true
+    writer.writer.receive(mut app.st, packet)
 }

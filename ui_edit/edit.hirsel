@@ -652,8 +652,21 @@ fn splice_lines(mut ed: TextEdit, a: u64, b: u64, ins: String, blocks: bool) -> 
 }
 
 fn apply(mut ed: TextEdit, a: u64, b: u64, ins: String, take ins_marks: List[model.Mark]) -> bool {
-    let n_ins = string.byte_len(ins)
+    let removed = model.sub(ed.text, a, b)
+    let blocks_changed = splice_document(mut ed, a, b, ins, take ins_marks)
+    let idx = undo_index(ed, list.len(ed.undo) - 1)
+    record_change(mut ed.undo[idx].changes, a, take removed, string.from(ins))
+    blocks_changed
+}
 
+fn splice_document(
+    mut ed: TextEdit,
+    a: u64,
+    b: u64,
+    ins: String,
+    take ins_marks: List[model.Mark],
+) -> bool {
+    let n_ins = string.byte_len(ins)
     let blocks_changed = splice_lines(mut ed, a, b, ins, true)
 
     // Marks: those before stay, those after shift, those the change cuts into are split
@@ -695,13 +708,80 @@ fn apply(mut ed: TextEdit, a: u64, b: u64, ins: String, take ins_marks: List[mod
     }
 
     carry_composition(mut ed, a, b, n_ins)
-    let removed = model.sub(ed.text, a, b)
     let next_text = model.splice(ed.text, a, b, ins)
     ed.text = take next_text
     bump(mut ed, a, b - a, n_ins)
-    let idx = undo_index(ed, list.len(ed.undo) - 1)
-    record_change(mut ed.undo[idx].changes, a, take removed, string.from(ins))
     blocks_changed
+}
+
+pub fn forget_history(mut ed: TextEdit) {
+    ed.undo = list.new()
+    ed.redo = list.new()
+    ed.undo_head = 0
+    ed.group_step = false
+    close_run(mut ed)
+}
+
+pub fn external_splice(mut ed: TextEdit, a: u64, b: u64, text: String) -> bool {
+    if a > b
+        || b > string.byte_len(ed.text)
+        || !string.is_boundary(ed.text, a)
+        || !string.is_boundary(ed.text, b)
+        || (ed.single_line && string.contains(text, "\n")) {
+        return false
+    }
+    let size = string.byte_len(text)
+    let anchor = moved_by(ed.anchor, a, b, size)
+    let focus = moved_by(ed.focus, a, b, size)
+    let _ = splice_document(mut ed, a, b, text, list.new())
+    forget_history(mut ed)
+    put(mut ed, anchor, focus, Downstream)
+    true
+}
+
+pub fn external_marks(mut ed: TextEdit, a: u64, b: u64, take marks: List[model.MarkRange]) -> bool {
+    if a > b
+        || b > string.byte_len(ed.text)
+        || !string.is_boundary(ed.text, a)
+        || !string.is_boundary(ed.text, b) {
+        return false
+    }
+    for m in marks {
+        if m.start < a
+            || m.end > b
+            || m.start >= m.end
+            || !string.is_boundary(ed.text, m.start)
+            || !string.is_boundary(ed.text, m.end) {
+            return false
+        }
+    }
+    let mut next = take marks
+    for m in ed.marks {
+        if m.start < a {
+            list.push(
+                mut next,
+                model.MarkRange(
+                    mark: model.mark_copy(m.mark),
+                    start: m.start,
+                    end: std.order.min(m.end, a),
+                ),
+            )
+        }
+        if m.end > b {
+            list.push(
+                mut next,
+                model.MarkRange(
+                    mark: model.mark_copy(m.mark),
+                    start: std.order.max(m.start, b),
+                    end: m.end,
+                ),
+            )
+        }
+    }
+    ed.marks = model.normalise(take next)
+    ed.visual += 1
+    forget_history(mut ed)
+    true
 }
 
 // The marks text typed at `a` takes, or text that replaces `a..b`: the armed typing
@@ -891,7 +971,7 @@ pub fn replace_range(mut ed: TextEdit, a: u64, b: u64, text: String, kind: EditK
 
 // How many bytes at the start and at the end two texts share, whole characters only and
 // none counted twice.
-fn shared_ends(a: String, b: String) -> (u64, u64) noalloc {
+pub fn shared_ends(a: String, b: String) -> (u64, u64) noalloc {
     let n = string.byte_len(a)
     let m = string.byte_len(b)
     let shorter = std.order.min(n, m)

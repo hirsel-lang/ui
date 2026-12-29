@@ -26,7 +26,134 @@
     import * as sdk from './sdk/index.js';
     import { mountHirselApp } from './web/host.js';
     const hud = document.getElementById('hud');
+    import { openPlace } from './live/main/place.js';
+    import { MemoryStorage } from './live/client/memory.js';
+
+    const site = new URLSearchParams(location.search).get('writer') === '2' ? 2 : 1;
+    const draftKey = 'writer.draft.' + site;
+    const limits = { bytes: 64000000n, steps: 2000000000n };
+    let app, active, subscription, opening = false;
+    let key, sent, lastCursor, busy = false;
+
+    function returned(result) {
+      if (result.tag !== 'Returned') throw Error(result.value?.tag ?? result.tag);
+      return result.value;
+    }
+
+    function failure(error) {
+      hud.textContent = error.message;
+      hud.hidden = false;
+    }
+
+    function closed() {
+      const old = active;
+      active = undefined;
+      subscription?.unsubscribe();
+      subscription = undefined;
+      key = sent = lastCursor = undefined;
+      if (old) void old.close().catch(failure);
+    }
+
+    function offline(reason) {
+      if (!app) return;
+      returned(app.web.disconnected(reason, limits));
+      sent = lastCursor = undefined;
+      app.schedule();
+    }
+
+    async function connect() {
+      if (active || opening) return;
+      opening = true;
+      try {
+        const client = await openPlace(new URL('http://localhost:8794/hirsel'), {
+          profile: 'dev', crossOrigin: true, credential: 'anonymous',
+          storage: new MemoryStorage(), crashDurable: false,
+        });
+        active = client;
+        client.observeState(state => {
+          if (client !== active) return;
+          if (state !== 'Ready') offline('Waiting for the Place');
+          else app.schedule();
+        });
+        app.schedule();
+      } catch (error) {
+        failure(error);
+        setTimeout(() => app.schedule(), 1500);
+      } finally {
+        opening = false;
+      }
+    }
+
+    function watch(client, nextKey) {
+      subscription?.unsubscribe();
+      key = nextKey;
+      const handle = client.subscribeDecoded.modules.place.entries.page(key, () => {
+        if (handle !== subscription || client !== active) return;
+        const image = handle.value();
+        if (image.tag === 'Ready') {
+          if (!returned(app.web.incoming(image.value, limits))) offline('Draft conflict');
+          app.schedule();
+        } else if (image.tag === 'Ended') {
+          closed();
+          offline('Subscription ended');
+        }
+      });
+      subscription = handle;
+    }
+
+    async function dispatch(client, method, data) {
+      busy = true;
+      try {
+        const answer = returned(await client.call.modules.place.entries[method](data));
+        if (answer.tag !== 'Ok') throw Error(answer.value);
+      } catch (error) {
+        if (client === active) {
+          closed();
+          offline(error.message);
+        }
+      } finally {
+        busy = false;
+        app.schedule();
+      }
+    }
+
+    function flush(web) {
+      const out = returned(web.outgoing(limits));
+      if (out.draft.tag === 'Some') {
+        try {
+          localStorage.setItem(draftKey, out.draft.value.toBase64());
+          returned(web.saved(limits));
+        } catch (error) {
+          failure(Error('Local draft could not be saved: ' + error.message));
+          return;
+        }
+      }
+      if (!app) return;
+      if (out.paused) { closed(); return; }
+      if (!active) { void connect(); return; }
+      if (active.state !== 'Ready') return;
+      if (out.key !== key) watch(active, out.key);
+      if (busy) return;
+      if (out.pending.tag === 'Some' && out.serial !== sent) {
+        sent = out.serial;
+        void dispatch(active, 'publish', out.pending.value);
+      } else if (out.point.tag === 'Some') {
+        const cursor = out.point.value.toBase64();
+        if (cursor === lastCursor) return;
+        lastCursor = cursor;
+        void dispatch(active, 'point', out.point.value);
+      }
+    }
+
     mountHirselApp({
+      setup(web, limits) {
+        const stored = localStorage.getItem(draftKey);
+        const data = stored === null ? new Uint8Array() : Uint8Array.fromBase64(stored);
+        const outcome = web.start(site, data, limits);
+        if (!returned(outcome)) throw Error('Cannot open saved draft. Original retained.');
+        return outcome;
+      },
+      afterStep: flush,
       canvas: document.getElementById('canvas'),
       a11yRoot: document.getElementById('a11y-root'),
       imeInput: document.getElementById('ime-input'),
@@ -35,6 +162,10 @@
       shaderBaseUrl: './web/shaders',
       fonts: ['./fonts/regular.ttf', './fonts/bold.ttf', './fonts/mono.ttf', './fonts/italic.ttf'],
       onStatus(msg) { hud.textContent = msg; },
+    }).then(host => {
+      app = host;
+      hud.hidden = true;
+      app.schedule();
     }).catch((err) => {
       console.error(err);
       hud.textContent = `Boot failed: ${err && err.message ? err.message : String(err)}`;

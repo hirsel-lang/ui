@@ -1,6 +1,10 @@
-fn load_font(mut rr: ui_core.root.RenderRoot[writer.Msg], fonts: Dir) -> u32 waits {
+fn load_font(
+    mut rr: ui_core.root.RenderRoot[writer.writer.Msg],
+    fonts: Dir,
+    name: String,
+) -> u32 waits {
     let mut raw: Bytes = list.new()
-    match std.file.read(fonts, mut raw, "LiberationSans-Regular.ttf") {
+    match std.file.read(fonts, mut raw, name) {
         Ok(()) => match ui_text.text.register_ttf(mut rr.fonts, take raw) {
             Ok(id) => id,
             Error(_) => 0,
@@ -11,10 +15,12 @@ fn load_font(mut rr: ui_core.root.RenderRoot[writer.Msg], fonts: Dir) -> u32 wai
 
 fn render_headless(out_dir: Dir, fonts: Dir) -> Result[(), ui_host_linux.host.HostError] waits {
     let scale = 2.0f32
-    let mut rr: ui_core.root.RenderRoot[writer.Msg] = ui_core.root.root_new(1180.0, 760.0, scale)
-    let _ = load_font(mut rr, fonts)
-    let st = writer.init()
-    ui_core.root.set_view(mut rr, writer.render(st, 1180.0, 760.0))
+    let mut rr: ui_core.root.RenderRoot[
+        writer.writer.Msg,
+    ] = ui_core.root.root_new(1180.0, 760.0, scale)
+    let mut st = writer.writer.init(1)
+    st.faces = load_fonts(mut rr, fonts)
+    ui_core.root.set_view(mut rr, writer.writer.render(st, 1180.0, 760.0))
     ui_core.root.redraw(mut rr)
     let fb = ui_test.raster.render_scene(
         rr.scene,
@@ -34,6 +40,10 @@ pub fn main(
     win_cap: Foreign[ui_host_linux.host.LinuxWin],
     gpu_cap: Foreign[ui_host_linux.host.LinuxGpu],
     clock: Clock,
+    tasks: Tasks,
+    random: Random,
+    argv: Args,
+    net: Net,
     out_dir: Dir,
     fonts: Dir,
     shaders: Dir,
@@ -61,11 +71,30 @@ pub fn main(
         },
     }
     let mut sess: ui_core.app.AppSession[
-        writer.Msg,
+        writer.writer.Msg,
     ] = ui_core.app.session_new(1180.0, 760.0, ui_host_linux.host.scale_factor(win))
-    let _ = load_font(mut sess.root, fonts)
-    let mut st = writer.init()
-    ui_core.root.set_view(mut sess.root, writer.render(st, 1180.0, 760.0))
+    let faces = load_fonts(mut sess.root, fonts)
+    let site = if args.get(argv, 0) == Some("2") {
+        2u32
+    } else {
+        1u32
+    }
+    let file = "writer-\(site).draft"
+    let mut raw: Bytes = list.new()
+    let mut st = match std.file.read(out_dir, mut raw, file) {
+        Ok(()) => match writer.writer.reopen(site, raw) {
+            Some(take restored) => take restored,
+            None => fail("Unreadable local draft. Original retained."),
+        },
+        Error(Io(NotFound)) => writer.writer.init(site),
+        Error(
+            Io(Denied | Exists | Closed | Other(..) | NoSpace) | NotUtf8,
+        ) => fail("Cannot open local draft"),
+    }
+    st.faces = faces
+    let mut link: Option[Link] = None
+    let mut retry = 0u64
+    ui_core.root.set_view(mut sess.root, writer.writer.render(st, 1180.0, 760.0))
     ui_core.root.redraw(mut sess.root)
     let _ = ui_host_linux.host.present_root(mut win, mut sess.root, ui_core.geom.hex(0x171A21))?
     while !ui_host_linux.host.should_close(win) {
@@ -74,22 +103,155 @@ pub fn main(
         ui_core.root.tick(mut sess.root, now)
         let sigs = ui_core.root.drain_signals(mut sess.root)
         for take sig in take sigs {
-            match writer.on_signal(mut st, mut sess.root, take sig, now) {
+            match writer.writer.on_signal(mut st, mut sess.root, take sig, now) {
                 Some(
                     take left,
                 ) => ui_host_linux.host.handle_host_signal(mut win, mut sess.root, left),
                 None => {},
             }
         }
-        let _ = writer.sync(mut st, mut sess.root, now)
-        ui_core.root.set_text_entry(mut sess.root, writer.text_entry_wanted(st))
+        let _ = writer.writer.sync(mut st, mut sess.root, now)
+        let tick = host.mono_ns(clock)
+        if !st.saved {
+            match std.file.replace(out_dir, file, writer.writer.draft(st)) {
+                Ok(()) => {
+                    st.saved = true
+                },
+                Error(_) => {
+                    st.status = "Could not save this draft"
+                },
+            }
+        }
+        if option.is_none(link) && !st.paused && tick >= retry {
+            if let Ok(
+                take client,
+            ) = server.place.connect(
+                tasks,
+                net,
+                clock,
+                random,
+                std.net.localhost(server.place.PORT),
+            ) {
+                link = Some(Link(
+                    client: take client,
+                    sub: None,
+                    key: 0,
+                    version: 0,
+                    sent: 0,
+                    last: list.new(),
+                ))
+            }
+            retry = tick + 2000000000
+        }
+        let mut close = st.paused
+        if let Some(mut active) = link {
+            if !close && !drive(mut active, mut st) {
+                close = true
+            }
+        }
+        if close {
+            if let Some(take old) = replace(mut link, None) {
+                shut(take old)
+                writer.writer.disconnect(mut st)
+            }
+        }
         let w = sess.root.viewport.w
         let h = sess.root.viewport.h
-        ui_core.root.set_view(mut sess.root, writer.render(st, w, h))
+        ui_core.root.set_view(mut sess.root, writer.writer.render(st, w, h))
         ui_core.root.redraw(mut sess.root)
         let _ = ui_host_linux.host.present_root(mut win, mut sess.root, ui_core.geom.hex(0x171A21))?
     }
-    let _ = out_dir
+    if let Some(take old) = link {
+        shut(take old)
+    }
+    if !st.saved {
+        result.unwrap(std.file.replace(out_dir, file, writer.writer.draft(st)))
+    }
     ui_host_linux.host.close_window(take win)
     Ok(())
+}
+
+fn load_fonts(mut root: ui_core.root.RenderRoot[writer.writer.Msg], fonts: Dir) -> List[u32] waits {
+    let mut faces: List[u32] = [0u32, 0u32, 0u32, 0u32]
+    let mut slot = 0u64
+    for name in [
+        "LiberationSans-Regular.ttf",
+        "LiberationSans-Bold.ttf",
+        "LiberationMono-Regular.ttf",
+        "LiberationSans-Italic.ttf",
+    ] {
+        faces[slot] = load_font(mut root, fonts, name)
+        slot += 1
+    }
+    faces
+}
+
+type Link {
+    client: runner.client.Client,
+    sub: Option[runner.client.Subscription[Bytes]],
+    key: u64,
+    version: u64,
+    sent: u64,
+    last: Bytes,
+}
+
+fn shut(take link: Link) waits {
+    let Link(client: take client, ..) = take link
+    runner.client.close(take client)
+}
+
+fn drive(mut link: Link, mut st: writer.writer.State) -> bool waits {
+    let key = writer.writer.key(st)
+    if link.key != key || option.is_none(link.sub) {
+        if let Some(take old) = replace(mut link.sub, None) {
+            runner.client.unsubscribe(mut link.client, old)
+        }
+        let Ok(take sub) = server.place.watch(mut link.client, key) else {
+            return false
+        }
+        link.sub = Some(take sub)
+        link.version = 0
+        link.key = key
+    }
+    let _ = runner.client.finished(mut link.client)
+    if !runner.client.client_connected(link.client) {
+        return false
+    }
+    if let Some(sub) = link.sub {
+        let Ok(Some(take current)) = runner.client.current(link.client, sub, 0) else {
+            return false
+        }
+        if current.version > link.version {
+            link.version = current.version
+            if !writer.writer.receive(mut st, current.value) {
+                return false
+            }
+        }
+    }
+    if !st.online || !st.saved {
+        return true
+    }
+    if let Some(take packet) = writer.writer.next(st) {
+        let serial = st.desk.pending[0].serial
+        if link.sent != serial {
+            match server.place.send(mut link.client, false, take packet) {
+                Ok(_) => {
+                    link.sent = serial
+                },
+                Error(take why) => {
+                    st.status = take why
+                    return false
+                },
+            }
+        }
+    } else {
+        let cursor = writer.writer.point(st)
+        if link.last != cursor {
+            if let Error(_) = server.place.send(mut link.client, true, clone(cursor)) {
+                return false
+            }
+            link.last = take cursor
+        }
+    }
+    true
 }

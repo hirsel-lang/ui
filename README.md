@@ -58,7 +58,7 @@ Serve `dist/` with [`serve`](https://github.com/hirsel-lang/testing/tree/main/to
 | [`atlas_darwin`](examples/atlas_darwin), [`native_darwin`](examples/native_darwin) | Maps, PDFs, web views and video beside Hirsel controls |
 | [`card_field_app`](examples/card_field_app) | A zoomable canvas of cards drawn in one shader, with [shared state](examples/card_field_store) between viewers |
 | [`bench`](examples/bench) | Layout, scrolling, text and animation benchmarks ([how they are measured](docs/ui-benchmark.md)) |
-| [`shared_writer_app`](examples/shared_writer_app) | Two editable Fugue replicas with delayed delivery, Unicode-safe selections and rich formatting ([guide](docs/shared-writer.md)) |
+| [`shared_writer_app`](examples/shared_writer_app) | Two writers, one durable Place, offline drafts and anchored reviews ([guide](docs/shared-writer.md)) |
 
 ## Create a macOS app
 

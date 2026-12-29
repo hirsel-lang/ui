@@ -1,0 +1,684 @@
+pub const BODY: u64 = 701
+
+pub const FIELD: u64 = 702
+
+pub type History: codec {
+    origin: crdt.Anchor,
+    inserted: List[crdt.IdSpan],
+    removed: String,
+    styles: List[crdt.Span],
+}
+
+pub type Desk: codec {
+    site: u32,
+    counter: u32,
+    serial: u64,
+    revision: u64,
+    pending: List[doc.doc.Request],
+    notes: List[doc.doc.Note],
+    past: List[History],
+    future: List[History],
+    revisions: List[String],
+}
+
+type Draft: codec {
+    desk: Desk,
+    base: Bytes,
+    detached: Option[String],
+    anchor: u64,
+    focus: u64,
+    field: String,
+}
+
+type Press {
+    key: u64,
+    x: f32,
+    y: f32,
+    extend: bool
+}
+
+pub type State {
+    desk: Desk,
+    replica: crdt.Replica,
+    area: ui_widgets.textarea.TextAreaState,
+    field: ui_widgets.textarea.TextAreaState,
+    faces: List[u32],
+    focus_key: u64,
+    want: Option[u64],
+    presses: List[Press],
+    dragging: u64,
+    clip_out: Option[String],
+    paste_wanted: bool,
+    peer: Option[doc.doc.Cursor],
+    note: u64,
+    online: bool,
+    paused: bool,
+    saved: bool,
+    status: String,
+    log: bool,
+    detached: Option[String],
+}
+
+pub fn init(site: u32) -> State {
+    let desk = Desk(
+        site,
+        counter: 0,
+        serial: 0,
+        revision: 0,
+        pending: list.new(),
+        notes: list.new(),
+        past: list.new(),
+        future: list.new(),
+        revisions: list.new(),
+    )
+    let ed = ui_edit.edit.new_rich(string.from(doc.doc.SEED))
+    let mut replica = crdt.new_replica(site, 0)
+    result.unwrap(crdt.replace_confirmed(mut replica, doc.doc.seed()))
+    State(
+        desk: take desk,
+        replica: take replica,
+        area: ui_widgets.textarea.textarea_of(take ed),
+        field: ui_widgets.textarea.textarea_of(ui_edit.edit.new_single_line("")),
+        faces: [0u32, 0u32, 0u32, 0u32],
+        focus_key: BODY,
+        want: Some(BODY),
+        presses: list.new(),
+        dragging: 0,
+        clip_out: None,
+        paste_wanted: false,
+        peer: None,
+        note: 0,
+        online: false,
+        paused: false,
+        saved: false,
+        status: "",
+        log: false,
+        detached: None,
+    )
+}
+
+pub fn draft(s: State) -> Bytes {
+    doc
+        .doc
+        .encode(Draft(
+        desk: clone(s.desk),
+        base: doc.doc.save(s.replica.confirmed),
+        detached: clone(s.detached),
+        anchor: s.area.edit.anchor,
+        focus: s.area.edit.focus,
+        field: clone(s.field.edit.text),
+    ))
+}
+
+pub fn reopen(site: u32, data: Bytes) -> Option[State] {
+    let d: Draft = doc.doc.decode(data)?
+    if d.desk.site != site {
+        return None
+    }
+    let mut s = init(site)
+    let confirmed = result.ok(crdt.load(d.base, doc.doc.LIMIT))?
+    for request in d.desk.pending {
+        if let Write(ops) = request.intent {
+            list.push(mut s.replica.pending, crdt.Batch(id: request.serial, ops: clone(ops)))
+        }
+    }
+    result.ok(crdt.replace_confirmed(mut s.replica, take confirmed))?
+    s.detached = clone(d.detached)
+    s.desk = clone(d.desk)
+    ui_edit.edit.set_text(
+        mut s.area.edit,
+        doc.doc.read(s.replica.optimistic, 0, crdt.len(s.replica.optimistic)),
+    )
+    ui_edit.edit.set_selection(mut s.area.edit, d.anchor, d.focus)
+    ui_edit.edit.set_text(mut s.field.edit, d.field)
+    paint(mut s, 0, crdt.len(s.replica.optimistic))
+    s.saved = true
+    Some(take s)
+}
+
+fn byte_at(s: String, n: u64) -> u64 {
+    ui_widgets.textarea.textarea_byte_of_col(s, n)
+}
+
+fn scalar_at(s: String, at: u64) -> u64 {
+    ui_edit.model.char_count(s, 0, at)
+}
+
+pub fn cursor(s: State) -> doc.doc.Cursor {
+    let a = scalar_at(s.area.edit.text, s.area.edit.anchor)
+    let b = scalar_at(s.area.edit.text, s.area.edit.focus)
+    doc.doc.Cursor(
+        site: s.desk.site,
+        anchor: option.unwrap(crdt.anchor(s.replica.optimistic, a, Both)),
+        focus: option.unwrap(crdt.anchor(s.replica.optimistic, b, Both)),
+    )
+}
+
+pub fn point(s: State) -> Bytes {
+    doc.doc.encode(cursor(s))
+}
+
+pub fn key(s: State) -> u64 {
+    s.desk.revision * 2 + int.widen(s.desk.site - 1)
+}
+
+pub fn next(s: State) -> Option[Bytes] {
+    if !s.online || s.paused || list.is_empty(s.desk.pending) {
+        return None
+    }
+    Some(doc.doc.encode(s.desk.pending[0]))
+}
+
+fn queue(mut s: State, take intent: doc.doc.Intent) {
+    s.desk.serial += 1
+    let r = doc.doc.Request(site: s.desk.site, serial: s.desk.serial, intent: take intent)
+    if let Write(ops) = r.intent {
+        list.push(mut s.replica.pending, crdt.Batch(id: r.serial, ops: clone(ops)))
+    }
+    list.push(mut s.desk.pending, take r)
+    s.saved = false
+}
+
+fn style(key: String) -> Option[ui_edit.model.Mark] {
+    if key == "bold" {
+        return Some(MkBold)
+    }
+    if key == "italic" {
+        return Some(MkItalic)
+    }
+    if key == "underline" {
+        return Some(MkUnderline)
+    }
+    None
+}
+
+fn paint(mut s: State, lo: u64, hi: u64) {
+    let projection = result.unwrap(crdt.project(s.replica.optimistic, lo, hi, doc.doc.LIMIT))
+    let mut marks: List[ui_edit.model.MarkRange] = list.new()
+    for span in projection.ranges {
+        let a = std.order.max(lo, span.from)
+        let b = std.order.min(hi, span.to)
+        if a >= b {
+            continue
+        }
+        if let Some(take mark) = style(span.key) {
+            list.push(
+                mut marks,
+                ui_edit.model.MarkRange(
+                    mark: take mark,
+                    start: byte_at(s.area.edit.text, a),
+                    end: byte_at(s.area.edit.text, b),
+                ),
+            )
+        }
+    }
+    let start = byte_at(s.area.edit.text, lo)
+    let end = byte_at(s.area.edit.text, hi)
+    if !ui_edit.edit.external_marks(mut s.area.edit, start, end, take marks) {
+        fail("Invalid projected style")
+    }
+}
+
+fn author(s: State) -> crdt.Author {
+    crdt.Author(site: s.desk.site, counter: s.desk.counter)
+}
+
+fn selected(s: State) -> (u64, u64) {
+    let (a, b) = ui_edit.edit.selection(s.area.edit)
+    (scalar_at(s.area.edit.text, a), scalar_at(s.area.edit.text, b))
+}
+
+fn format(mut s: State, name: String) {
+    let (a, b) = selected(s)
+    if a == b {
+        s.status = "Select text to format"
+        return
+    }
+    let mut by = author(s)
+    let mut ops: List[crdt.Op] = list.new()
+    let val: Option[Bytes] = if ui_edit.rich.mark_active(s.area.edit, option.unwrap(style(name))) {
+        None
+    } else {
+        Some(list.new())
+    }
+    result.unwrap(crdt.mark(mut s.replica.optimistic, mut by, mut ops, a, b, name, val, Both))
+    s.desk.counter = by.counter
+    paint(mut s, a, b)
+    queue(mut s, Write(take ops))
+}
+
+fn capture(t: crdt.Text, a: u64, b: u64) -> History {
+    let mut spans: List[crdt.Span] = list.new()
+    let mut styles: List[crdt.Span] = list.new()
+    if a < b {
+        crdt.spans(t, mut spans)
+        for span in spans {
+            let from = std.order.max(a, span.from)
+            let to = std.order.min(b, span.to)
+            if from < to {
+                list.push(
+                    mut styles,
+                    crdt.Span(
+                        from: from - a,
+                        to: to - a,
+                        key: clone(span.key),
+                        value: clone(span.value),
+                    ),
+                )
+            }
+        }
+    }
+    History(
+        origin: option.unwrap(crdt.anchor(t, a, Before)),
+        inserted: list.new(),
+        removed: doc.doc.read(t, a, b),
+        styles: take styles,
+    )
+}
+
+fn remember(mut history: List[History], take step: History) {
+    if list.len(history) >= 100 {
+        let _ = list.remove(mut history, 0)
+    }
+    list.push(mut history, take step)
+}
+
+fn changed(mut s: State, old: String) {
+    if old == s.area.edit.text {
+        return
+    }
+    let note = s.area.edit.note
+    let (
+        start,
+        tail,
+    ) = if note.at + note.removed <= string.byte_len(old)
+        && string.byte_len(old) - note.removed + note.inserted
+            == string.byte_len(s.area.edit.text) {
+        (note.at, string.byte_len(old) - note.at - note.removed)
+    } else {
+        ui_edit.edit.shared_ends(old, s.area.edit.text)
+    }
+    let a = scalar_at(old, start)
+    let b = scalar_at(old, string.byte_len(old) - tail)
+    let text = string.slice(s.area.edit.text, start, string.byte_len(s.area.edit.text) - tail)
+    let mut step = capture(s.replica.optimistic, a, b)
+    let mut ops: List[crdt.Op] = list.new()
+    let mut by = author(s)
+    if b > a {
+        result.unwrap(crdt.delete(mut s.replica.optimistic, mut ops, a, b - a))
+    }
+    if !string.is_empty(text) {
+        result.unwrap(crdt.insert(mut s.replica.optimistic, mut by, mut ops, a, text))
+    }
+    let end = a + int.widen(by.counter - s.desk.counter)
+    if !crdt.ids(s.replica.optimistic, mut step.inserted, a, end) {
+        fail("Missing new text")
+    }
+    s.desk.counter = by.counter
+    remember(mut s.desk.past, take step)
+    s.desk.future = list.new()
+    queue(mut s, Write(take ops))
+    ui_edit.edit.forget_history(mut s.area.edit)
+    paint(mut s, a, end)
+    s.status = ""
+}
+
+fn show_edits(mut s: State, edits: List[crdt.Edit]) {
+    for edit in edits {
+        match edit {
+            Inserted(at, text, ..) => {
+                let a = byte_at(s.area.edit.text, at)
+                if !ui_edit.edit.external_splice(mut s.area.edit, a, a, text) {
+                    fail("Invalid external insert")
+                }
+            },
+            Deleted(at, count, ..) => {
+                let a = byte_at(s.area.edit.text, at)
+                let b = byte_at(s.area.edit.text, at + count)
+                if !ui_edit.edit.external_splice(mut s.area.edit, a, b, "") {
+                    fail("Invalid external deletion")
+                }
+            },
+            Marked(..) => {},
+        }
+    }
+}
+
+fn receive_ops(mut s: State, ops: List[crdt.Op]) -> bool {
+    let pos = cursor(s)
+    let mut changes: List[crdt.Edit] = list.new()
+    for op in ops {
+        if let Error(_) = crdt.apply(mut s.replica.optimistic, mut changes, op) {
+            return false
+        }
+    }
+    if list.is_empty(changes) {
+        return true
+    }
+    let composing = ui_edit.edit.is_composing(s.area.edit)
+    let mut held = string.new()
+    if let Some(c) = s.area.edit.composition {
+        held = clone(c.text)
+    }
+    show_edits(mut s, changes)
+    if composing && !ui_edit.edit.is_composing(s.area.edit) {
+        s.detached = Some(take held)
+        s.status = "Composition interrupted. Recover it at the caret."
+    }
+    let a = option.unwrap(crdt.resolve(s.replica.optimistic, pos.anchor))
+    let b = option.unwrap(crdt.resolve(s.replica.optimistic, pos.focus))
+    let anchor = byte_at(s.area.edit.text, a)
+    let focus = byte_at(s.area.edit.text, b)
+    ui_edit.edit.set_selection(mut s.area.edit, anchor, focus)
+    s.area.pending = None
+    paint(mut s, 0, crdt.len(s.replica.optimistic))
+    true
+}
+
+fn history(mut s: State, redo: bool) {
+    let opt = if redo {
+        list.pop(mut s.desk.future)
+    } else {
+        list.pop(mut s.desk.past)
+    }
+    let Some(take step) = opt else {
+        return
+    }
+    let Some(at) = crdt.resolve(s.replica.optimistic, step.origin) else {
+        s.status = "Undo target detached"
+        if redo {
+            remember(mut s.desk.future, take step)
+        } else {
+            remember(mut s.desk.past, take step)
+        }
+        return
+    }
+    let mut t = clone(s.replica.optimistic)
+    let mut ops: List[crdt.Op] = list.new()
+    let mut by = author(s)
+    let mut inverse = capture(t, at, at)
+    let mut offset = 0u64
+    for span in step.inserted {
+        for j in 0u32 .. span.count {
+            let id = crdt.Id(site: span.id.site, counter: span.id.counter + j)
+            if let Live(pos) = crdt.locate(t, id) {
+                let old = capture(t, pos, pos + 1)
+                string.push(mut inverse.removed, old.removed)
+                for mark in old.styles {
+                    list.push(
+                        mut inverse.styles,
+                        crdt.Span(
+                            from: offset,
+                            to: offset + 1,
+                            key: clone(mark.key),
+                            value: clone(mark.value),
+                        ),
+                    )
+                }
+                offset += 1
+                result.unwrap(crdt.delete(mut t, mut ops, pos, 1))
+            }
+        }
+    }
+    if !string.is_empty(step.removed) {
+        let start = option.unwrap(crdt.resolve(t, step.origin))
+        result.unwrap(crdt.insert(mut t, mut by, mut ops, start, step.removed))
+        let end = start + int.widen(by.counter - s.desk.counter)
+        if !crdt.ids(t, mut inverse.inserted, start, end) {
+            fail("Missing restored text")
+        }
+        for span in step.styles {
+            result
+                .unwrap(crdt.mark(
+                mut t,
+                mut by,
+                mut ops,
+                start + span.from,
+                start + span.to,
+                span.key,
+                Some(clone(span.value)),
+                Both,
+            ))
+        }
+    }
+    if list.is_empty(ops) {
+        s.status = "The text was already removed"
+        return
+    }
+    if !receive_ops(mut s, ops) {
+        fail("Invalid local history")
+    }
+    s.desk.counter = by.counter
+    if redo {
+        remember(mut s.desk.past, take inverse)
+    } else {
+        remember(mut s.desk.future, take inverse)
+    }
+    queue(mut s, Write(take ops))
+}
+
+fn post(mut s: State, suggestion: bool) {
+    let (a, b) = selected(s)
+    if a == b || string.is_empty(s.field.edit.text) {
+        s.status = "Select a passage and enter a note or replacement"
+        return
+    }
+    let item = doc.doc.Review(
+        target: doc.doc.quote(s.replica.optimistic, a, b, s.desk.revision),
+        body: clone(s.field.edit.text),
+        suggestion,
+    )
+    queue(mut s, Post(take item))
+    ui_edit.edit.set_text(mut s.field.edit, "")
+    s.status = "Queued for review"
+}
+
+fn find(mut s: State) {
+    let term = clone(s.field.edit.text)
+    if string.is_empty(term) {
+        return
+    }
+    let start = s.area.edit.focus
+    let hit = match string.find(s.area.edit.text, start, term) {
+        Some(i) => Some(i),
+        None => string.find(s.area.edit.text, 0, term),
+    }
+    if let Some(i) = hit {
+        ui_edit.edit.set_selection(mut s.area.edit, i, i + string.byte_len(term))
+        s.area.reveal = true
+        s.want = Some(BODY)
+        s.status = ""
+    } else {
+        s.status = "No match"
+    }
+}
+
+fn compact(mut s: State, epoch: u64) -> bool {
+    doc.doc.carry_notes(mut s.desk.notes, s.replica.confirmed)
+    for i in 0 .. list.len(s.desk.past) {
+        s.desk.past[i].origin = crdt.reanchor(s.replica.optimistic, s.desk.past[i].origin)
+    }
+    for i in 0 .. list.len(s.desk.future) {
+        s.desk.future[i].origin = crdt.reanchor(s.replica.optimistic, s.desk.future[i].origin)
+    }
+    if let Error(_) = crdt.replica_compact(mut s.replica, epoch) {
+        return false
+    }
+    if !list.is_empty(s.replica.gaps) {
+        return false
+    }
+    for i in 0 .. list.len(s.desk.pending) {
+        for batch in s.replica.pending {
+            if s.desk.pending[i].serial == batch.id {
+                s.desk.pending[i].intent = Write(clone(batch.ops))
+            }
+        }
+    }
+    if doc.doc.read(s.replica.optimistic, 0, crdt.len(s.replica.optimistic)) != s.area.edit.text {
+        return false
+    }
+    paint(mut s, 0, crdt.len(s.replica.optimistic))
+    true
+}
+
+fn apply_change(mut s: State, change: doc.doc.Revision) -> bool {
+    if change.number <= s.desk.revision {
+        return true
+    }
+    if change.number != s.desk.revision + 1 {
+        return false
+    }
+    let own = change.site == s.desk.site
+    let echo = own && !list.is_empty(s.desk.pending) && s.desk.pending[0].serial == change.serial
+    if own && !echo && !list.is_empty(s.desk.pending) {
+        return false
+    }
+    if echo && doc.doc.proof(s.desk.pending[0]) != change.proof {
+        return false
+    }
+    let mut label = string.new()
+    let mut ops: List[crdt.Op] = list.new()
+    let mut inverse: Option[History] = None
+    match change.effect {
+        Written(edits) => {
+            ops = clone(edits)
+            label = "Edited text or style"
+        },
+        Posted(r) => {
+            label = if r.suggestion {
+                "Proposed a change"
+            } else {
+                "Left a comment"
+            }
+            s.note = list.len(s.desk.notes)
+        },
+        Decided(n, status, edits) => {
+            label = "\(status) · review \(n)"
+            if own {
+                s.status = clone(label)
+            }
+            if echo && status == "Accepted" {
+                for note in s.desk.notes {
+                    if note.number != n {
+                        continue
+                    }
+                    if let Some((a, b)) = doc.doc.exact(s.replica.confirmed, note.review.target) {
+                        let mut step = capture(s.replica.confirmed, a, b)
+                        for op in edits {
+                            if let Insert(x) = op {
+                                let count = ui_widgets.textarea.textarea_char_len(x.text)
+                                list.push(
+                                    mut step.inserted,
+                                    crdt.IdSpan(id: x.id, count: int.narrow(count)),
+                                )
+                            }
+                        }
+                        inverse = Some(take step)
+                    }
+                }
+            }
+            ops = clone(edits)
+        },
+        Compacted(epoch) => {
+            if !compact(mut s, epoch) {
+                return false
+            }
+            label = "Compacted draft"
+        },
+    }
+    let mut acknowledged = false
+    if echo {
+        if let Written(_) = change.effect {
+            let mut sent: List[crdt.Op] = list.new()
+            if let Error(_) = crdt.submit(mut s.replica, mut sent, change.serial) {
+                return false
+            }
+            if let Error(_) = crdt.settle(mut s.replica, change.serial, ops) {
+                return false
+            }
+            acknowledged = true
+        }
+    }
+    let mut changes: List[crdt.Edit] = list.new()
+    for op in ops {
+        if !acknowledged {
+            if let Error(_) = crdt.apply(mut s.replica.confirmed, mut changes, op) {
+                return false
+            }
+        }
+        if own {
+            match op {
+                Insert(x) => if x.id.site == s.desk.site {
+                    let end = x.id.counter
+                        + int.narrow(ui_widgets.textarea.textarea_char_len(x.text))
+                    s.desk.counter = std.order.max(s.desk.counter, end)
+                },
+                Mark(m) => if m.id.site == s.desk.site {
+                    s.desk.counter = std.order.max(s.desk.counter, m.id.counter + 1)
+                },
+                Delete(_) => {},
+            }
+        }
+    }
+    if !acknowledged && !list.is_empty(ops) && !receive_ops(mut s, ops) {
+        return false
+    }
+    if let Some(take step) = inverse {
+        remember(mut s.desk.past, take step)
+        s.desk.future = list.new()
+    }
+    if echo {
+        let _ = list.remove(mut s.desk.pending, 0)
+    }
+    if own {
+        s.desk.serial = std.order.max(s.desk.serial, change.serial)
+    }
+    doc.doc.review_update(mut s.desk.notes, change)
+    s.desk.revision = change.number
+    if list.len(s.desk.revisions) >= 60 {
+        let _ = list.remove(mut s.desk.revisions, 0)
+    }
+    list.push(mut s.desk.revisions, "#\(change.number)   Writer \(change.site)   \(label)")
+    s.saved = false
+    true
+}
+
+pub fn receive(mut s: State, raw: Bytes) -> bool {
+    let packet: Option[doc.doc.Page] = doc.doc.decode(raw)
+    let Some(page) = packet else {
+        return false
+    }
+    if page.head < s.desk.revision {
+        return true
+    }
+    for change in page.changes {
+        if change.number <= s.desk.revision {
+            continue
+        }
+        let mut candidate = clone(s)
+        if !apply_change(mut candidate, change) {
+            s.status = "Revision conflict. Local draft retained."
+            s.online = false
+            s.paused = true
+            return false
+        }
+        s = take candidate
+    }
+    s.online = page.head == s.desk.revision
+    s.peer = clone(page.peer)
+    true
+}
+
+pub fn disconnect(mut s: State) {
+    s.online = false
+    s.peer = None
+}
+
+pub fn select(mut s: State, a: u64, b: u64) {
+    s.focus_key = BODY
+    ui_edit.edit.set_selection(mut s.area.edit, a, b)
+}
+
+pub fn input(mut s: State, text: String) {
+    ui_edit.edit.set_text(mut s.field.edit, text)
+}

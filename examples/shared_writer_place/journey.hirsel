@@ -1,0 +1,230 @@
+type Running {
+    address: Addr,
+    task: Task[Result[runner.Ended, runner.StartError]],
+    halt: Sender[()],
+}
+
+fn run(
+    take config: place.Config,
+    take stop: Receiver[()],
+    take status: Latest[runner.Status],
+    take changes: Sender[Receiver[runner.Phase]],
+) -> Result[runner.Ended, runner.StartError] waits {
+    runner.operate(take config, take stop, status, Some(take changes))
+}
+
+fn start(
+    dir: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    trace: Telemetry,
+) -> Running waits {
+    let config = result.unwrap(place.setup(dir, clock, random, tasks, net, trace, 0, Reopen))
+    let (halt, stop): (Sender[()], Receiver[()]) = channel.new(1)
+    let (
+        tx,
+        rx,
+    ): (Sender[Receiver[runner.Phase]], Receiver[Receiver[runner.Phase]]) = channel.new(1)
+    let status = result.unwrap(runner.status_root())
+    let plan = result.unwrap(store.planned(Directory, 18446744073709551615u64, config.sizes))
+    let budget = result.unwrap(runner.operate_bytes(config))
+        + result.unwrap(runner.front_bytes(config))
+        + runner.PLACE_KEEP
+        + config.n_place
+        + store.planned_bytes(plan)
+    let running = task.spawn(
+        tasks,
+        bytes budget,
+        take config,
+        take stop,
+        latest.handle(status),
+        take tx,
+        run,
+    )
+    let phases = result.unwrap(channel.receive(rx))
+    loop {
+        match channel.receive(phases) {
+            Ok(Ready) => break,
+            Ok(Starting(_)) => {},
+            Ok(Draining | Paused) | Error(_) => {
+                if let Ok(Error(reason)) = task.join(take running) {
+                    fail(runner.start_text(reason))
+                }
+                fail("Place failed to start")
+            },
+        }
+    }
+    Running(address: option.unwrap(latest.read(status).addr), task: take running, halt: take halt)
+}
+
+fn stop(take service: Running) waits {
+    let Running(task: take server, halt: take halt, ..) = take service
+    result.unwrap(channel.send(halt, ()))
+    if let Ok(Ok(Stopped(_))) = task.join(take server) {} else {
+        fail("Place did not drain")
+    }
+}
+
+fn pull(mut client: runner.client.Client, mut s: writer.writer.State) waits {
+    let sub = result.unwrap(place.watch(mut client, writer.writer.key(s)))
+    let initial = option.unwrap(result.unwrap(runner.client.current(client, sub, 0)))
+    assert(writer.writer.receive(mut s, initial.value))
+    assert(writer.writer.receive(mut s, initial.value))
+    runner.client.unsubscribe(mut client, sub)
+}
+
+fn flush(mut client: runner.client.Client, mut s: writer.writer.State) waits {
+    pull(mut client, mut s)
+    while let Some(take packet) = writer.writer.next(s) {
+        let n = result.unwrap(place.send(mut client, false, clone(packet)))
+        assert(result.unwrap(place.send(mut client, false, take packet)) == n)
+        pull(mut client, mut s)
+        assert(s.desk.revision == n)
+    }
+}
+
+@test
+fn two_writers_reopen_across_compaction(
+    parent: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    trace: Telemetry,
+) -> Result[(), String] waits {
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let dir = result.unwrap(host.mkdtemp(parent, mut name))
+    let server = start(dir, clock, random, tasks, net, trace)
+    let mut a = result.unwrap(place.connect(tasks, net, clock, random, server.address))
+    let mut b = result.unwrap(place.connect(tasks, net, clock, random, server.address))
+    let mut first = writer.writer.init(1)
+    let mut second = writer.writer.init(2)
+    pull(mut a, mut first)
+    pull(mut b, mut second)
+    writer.writer.select(mut first, 4, 8)
+    writer.writer.input(mut first, "late")
+    writer.writer.update(mut first, Suggest)
+    writer.writer.select(mut first, 4, 14)
+    writer.writer.input(mut first, "Check departure time")
+    writer.writer.update(mut first, Comment)
+    flush(mut a, mut first)
+    pull(mut b, mut second)
+    assert(list.len(second.desk.notes) == 2)
+    runner.client.close(take b)
+    writer.writer.disconnect(mut second)
+    let end = string.byte_len(second.area.edit.text)
+    writer.writer.select(mut second, end, end)
+    writer.writer.ime(
+        mut second,
+        writer.writer.BODY,
+        second.area.edit.revision,
+        end,
+        end,
+        ImePreedit(text: "海", cursor_start: 0, cursor_end: 0),
+    )
+    assert(list.is_empty(second.desk.pending))
+    writer.writer.ime(
+        mut second,
+        writer.writer.BODY,
+        second.area.edit.revision,
+        end,
+        end,
+        ImeCommit(text: "海🙂"),
+    )
+    writer.writer.select(mut second, end, end + 7)
+    writer.writer.update(mut second, Bold)
+    result.unwrap(std.file.replace(parent, "writer.draft", writer.writer.draft(second)))
+    writer.writer.select(mut first, 4, 8)
+    assert(writer.writer.on_paste(mut first, "next"))
+    writer.writer.select(mut first, 4, 8)
+    assert(writer.writer.on_paste(mut first, "last"))
+    writer.writer.update(mut first, Trim)
+    flush(mut a, mut first)
+    runner.client.close(take a)
+    stop(take server)
+    let restarted = start(dir, clock, random, tasks, net, trace)
+    let mut reconnect = result.unwrap(place.connect(tasks, net, clock, random, restarted.address))
+    let mut data: Bytes = list.new()
+    result.unwrap(std.file.read(parent, mut data, "writer.draft"))
+    let mut restored = option.unwrap(writer.writer.reopen(2, data))
+    flush(mut reconnect, mut restored)
+    restored.note = 0
+    writer.writer.update(mut restored, Accept)
+    flush(mut reconnect, mut restored)
+    assert(string.contains(restored.status, "Conflict"))
+    let mut other = result.unwrap(place.connect(tasks, net, clock, random, restarted.address))
+    let mut fresh = writer.writer.init(1)
+    pull(mut other, mut fresh)
+    let expected = "\(doc.doc.SEED)海🙂"
+    assert(fresh.area.edit.text == expected && restored.area.edit.text == expected)
+    assert(list.len(fresh.area.edit.marks) == 1 && list.len(restored.area.edit.marks) == 1)
+    assert(crdt.verify(fresh.replica.optimistic) && crdt.verify(restored.replica.optimistic))
+    writer.writer.select(mut fresh, end + 3, end + 3)
+    assert(writer.writer.on_paste(mut fresh, "!"))
+    flush(mut other, mut fresh)
+    pull(mut reconnect, mut restored)
+    writer.writer.update(mut restored, Undo)
+    flush(mut reconnect, mut restored)
+    pull(mut other, mut fresh)
+    assert(fresh.area.edit.text == "\(doc.doc.SEED)!")
+    writer.writer.update(mut restored, Redo)
+    flush(mut reconnect, mut restored)
+    pull(mut other, mut fresh)
+    assert(
+        fresh.area.edit.text == restored.area.edit.text
+            && string.contains(fresh.area.edit.text, "!"),
+    )
+    assert(string.contains(fresh.area.edit.text, "海") && string.contains(fresh.area.edit.text, "🙂"))
+    writer.writer.input(mut fresh, "pier")
+    writer.writer.update(mut fresh, Find)
+    assert(fresh.area.edit.focus > fresh.area.edit.anchor)
+    writer.writer.input(mut fresh, "jetty")
+    writer.writer.update(mut fresh, Suggest)
+    flush(mut other, mut fresh)
+    pull(mut reconnect, mut restored)
+    writer.writer.update(mut restored, Accept)
+    let accepted = option.unwrap(writer.writer.next(restored))
+    let final_revision = result.unwrap(place.send(mut reconnect, false, clone(accepted)))
+    let lost = writer.writer.draft(restored)
+    let mut again = option.unwrap(writer.writer.reopen(2, lost))
+    assert(result.unwrap(place.send(mut reconnect, false, take accepted)) == final_revision)
+    pull(mut reconnect, mut again)
+    pull(mut other, mut fresh)
+    assert(list.is_empty(again.desk.pending) && string.contains(again.area.edit.text, "old jetty."))
+    assert(again.area.edit.text == fresh.area.edit.text)
+    writer.writer.update(mut again, Undo)
+    flush(mut reconnect, mut again)
+    pull(mut other, mut fresh)
+    assert(
+        string.contains(fresh.area.edit.text, "old pier.")
+            && fresh.area.edit.text == again.area.edit.text,
+    )
+    writer.writer.update(mut again, Redo)
+    flush(mut reconnect, mut again)
+    pull(mut other, mut fresh)
+    assert(
+        string.contains(fresh.area.edit.text, "old jetty.")
+            && fresh.area.edit.text == again.area.edit.text,
+    )
+    writer.writer.select(mut fresh, 8, 4)
+    let _ = result.unwrap(place.send(mut other, true, writer.writer.point(fresh)))
+    pull(mut reconnect, mut again)
+    let peer = option.unwrap(again.peer)
+    assert(
+        crdt.resolve(again.replica.optimistic, peer.anchor) == Some(8)
+            && crdt.resolve(again.replica.optimistic, peer.focus) == Some(4),
+    )
+    writer.writer.select(mut again, 0, 0)
+    assert(writer.writer.on_paste(mut again, "☀"))
+    flush(mut reconnect, mut again)
+    pull(mut other, mut fresh)
+    assert(fresh.area.edit.anchor == 11 && fresh.area.edit.focus == 7)
+    assert(list.is_empty(fresh.area.edit.undo))
+    runner.client.close(take reconnect)
+    runner.client.close(take other)
+    stop(take restarted)
+    result.unwrap(std.dir.remove_all(parent, name))
+    Ok(())
+}

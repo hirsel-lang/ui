@@ -1,52 +1,104 @@
 # Shared Writer
 
-`examples/shared_writer_app` is a small end-to-end collaborative writing consumer. The native
-example and the web compute example use the same `writer.hirsel` view and event code. The window
-shows two independent `ui_edit` rich text areas. Each area owns a real `hirsel.ai/crdt@1` Fugue
-replica. Local inserts, deletes and bold, italic or underline marks become CRDT operations. The
-wire is deliberately visible so edits can be made in both panes before clicking `Deliver one` or
-`Deliver all`.
+Two people can edit the same draft from separate Linux windows, browser tabs or one of each.
+Each runs [the same editor](../examples/shared_writer_app) with its own Fugue replica.
+A [Place](../examples/shared_writer_place) orders accepted revisions in a disk-backed Store.
+Only the hosts open connections. The native host uses Runner's typed client and the web host
+uses the generated Place bindings. The web page passes the same encoded application values
+to and from the Hirsel WebAssembly module.
 
-The package uses stable CRDT anchors when a remote operation arrives. The selection is resolved
-after the operation, so a delayed peer edit does not move the caret by byte count. Ctrl/Cmd-Z and
-redo are consumed by the example instead of running `ui_edit`'s local history. A local undo cannot
-erase an operation that arrived from a peer.
+## Start the Place and two windows
 
-## Native
-
-From the repository root, run the Linux window directly.
+From the repository root, with the current Hirsel toolchain, build both executables and
+start the Place.
 
 ```bash
 export HIRSEL=/home/sam/.cache/hirsel/self-host/hirsel
 export HIRSEL_CACHE_DIR=/home/sam/.cache/hirsel
-mkdir -p target
-"$HIRSEL" build examples/shared_writer --local -o target/shared_writer
-./target/shared_writer
+mkdir -p target out/writer-store
+"$HIRSEL" build examples/shared_writer_place -o target/writer-place
+"$HIRSEL" build examples/shared_writer -o target/writer
+./target/writer-place
 ```
 
-The program needs the same Wayland/Vulkan host capabilities as the other Linux examples. The
-same binary falls back to `out/shared_writer.png` when no compositor is available. The
-current example has no Store or Place adapter. Its CRDT state is portable with `crdt.save` and
-`crdt.load`, but the reopen path is left for the pending Store/Place SDK surface. No network is
-opened by the renderer.
+In separate terminals in the same directory run `./target/writer 1` and
+`./target/writer 2`. Each writer number is a durable editing identity. Use each number
+in only one active client. Linux needs Wayland, Vulkan and the Liberation TrueType fonts.
+Without a compositor, the executable draws the initial screen in `out/shared_writer.png`
+and exits.
 
-## Web
+## Open a browser instead
 
-The web package exports `open`, font staging and `step` through the standard WebAssembly host.
-Build its SDK with `hirsel sdk ts examples/shared_writer_web --target wasm32-unknown-unknown -o
-DIST/sdk`, then stage `ui_host_web/web`, its two WGSL shaders and the four font files beside that
-SDK in the same layout as `examples/chat_web`. Serve the resulting directory and open its
-`index.html`.
-
-## Focused proof
-
-The exact consumer law exercises a shared Unicode snapshot, concurrent Unicode inserts, delayed
-delivery and duplicate delivery. It asserts both replicas verify, converge independently and keep
-all text.
+With the Place still running, stage the browser assets and serve them locally.
+Each build uses a new directory so generated modules from different builds cannot mix.
 
 ```bash
-export HIRSEL=/home/sam/.cache/hirsel/self-host/hirsel
-export HIRSEL_CACHE_DIR=/home/sam/.cache/hirsel
-"$HIRSEL" test examples/shared_writer_app --local \
-  --exact local/shared_writer_app@0/writer_tests/two_writers_converge_after_unicode_delayed_and_duplicate_delivery
+dist=$(mktemp -d target/writer-web.XXXXXX)
+"$HIRSEL" sdk ts target/writer-place --browser-only -o "$dist/live/main"
+"$HIRSEL" sdk ts examples/shared_writer_web --target wasm32-unknown-unknown -o "$dist/sdk"
+cp examples/shared_writer_web/index.html "$dist/"
+cp -R ui_host_web/web "$dist/web"
+mkdir "$dist/fonts"
+fonts=/usr/share/fonts/truetype/liberation
+cp "$fonts/LiberationSans-Regular.ttf" "$dist/fonts/regular.ttf"
+cp "$fonts/LiberationSans-Bold.ttf" "$dist/fonts/bold.ttf"
+cp "$fonts/LiberationMono-Regular.ttf" "$dist/fonts/mono.ttf"
+cp "$fonts/LiberationSans-Italic.ttf" "$dist/fonts/italic.ttf"
+python3 -m http.server 8795 --bind localhost --directory "$dist"
+```
+
+Open `http://localhost:8795/?writer=1` or `http://localhost:8795/?writer=2` on
+the machine running the Place. Both listeners are local to the machine. Use a current browser
+with WebAssembly, WebGL2 or WebGPU, local storage and typed-array base64 support.
+
+## Try a concurrent edit
+
+* Select some words and choose Bold, Italic or Underline. The other writer's last published
+  selection appears in teal. The footer gives both endpoints, including their direction.
+* Choose **Work offline** and make more edits. The other writer can keep working, remove a
+  passage or choose **Compact**. Restart the Place with the same command. Reopen the offline
+  writer or choose **Reconnect**. Each client reads the ordered changes it missed and
+  carries its unconfirmed edits through the logged compaction.
+* Select a passage, enter a note in Review and choose **Comment**. Comments may overlap.
+  Previous and Next visit them. A detached note keeps its original quote. **Find next**
+  searches the draft for the text in Review and wraps around.
+* Enter a replacement and choose **Suggest**. Before accepting, have the other writer
+  replace the passage and type the original words back. Acceptance checks the original
+  character IDs and expected text inside the Store transaction. It reports a conflict
+  even if a visually identical passage now occupies the same offset.
+* Accept a fresh suggestion. Undo and redo act on this writer's text changes, including
+  an accepted replacement as one action. They do not restore a saved copy of the document.
+  Formatting changes are explicit operations outside the text undo stack.
+* **Revisions** lists recent changes. **Close** resolves a note or declines a suggestion.
+
+## Persistence and bounds
+
+The Place keeps a document snapshot, the accepted changes in order, and a receipt per
+writer and request number. A retry must match the original payload. A subscription returns
+up to 16 changes at a time and the other writer's last cursor. Cursor updates skip the
+document history. They remain visible as last known positions after a disconnect.
+
+A native draft lives in `out/writer-1.draft` or `out/writer-2.draft`. The browser stores
+each draft under its own writer number in local storage. A draft holds the confirmed Fugue
+snapshot, pending requests, counters, text history, selection and review text. Reopening
+uses the library's checked replay. A conflicted replay keeps the local draft. Uncommitted
+input-method text stays local. If an edit interrupts it, **Recover composition** inserts
+the held text at the new selection.
+
+This is a small-document example. A request is limited to 32 KiB and a saved Fugue image
+to 8 MiB. The browser's storage and compute limits can be smaller. The Store rewrites the
+snapshot on each accepted change. Compact removes text tombstones and keeps revision history.
+The example uses two fixed writer numbers and one document per Store.
+
+## Focused check
+
+The test starts a disposable disk Place, opens two independent Runner clients, delivers
+duplicate operations and query images, saves a draft offline and restarts the Place. It checks
+Unicode input, styling, selections, concurrent changes through compaction, stale and accepted
+suggestions, a lost reply and author-scoped undo and redo.
+
+```bash
+"$HIRSEL" test examples/shared_writer_place --local \
+  --exact local/shared_writer_place@0/journey/two_writers_reopen_across_compaction \
+  --grant Fs --grant Net --grant Random --grant Clock --grant Tasks --grant Telemetry
 ```

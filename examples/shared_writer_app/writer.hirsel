@@ -1,602 +1,244 @@
-pub const LEFT_KEY: u64 = 0x4A2A9B01
-
-pub const RIGHT_KEY: u64 = 0x4A2A9B02
-
-const BOLD_LEFT: u64 = 0x4A2A9B11
-
-const ITALIC_LEFT: u64 = 0x4A2A9B12
-
-const UNDERLINE_LEFT: u64 = 0x4A2A9B13
-
-const BOLD_RIGHT: u64 = 0x4A2A9B21
-
-const ITALIC_RIGHT: u64 = 0x4A2A9B22
-
-const UNDERLINE_RIGHT: u64 = 0x4A2A9B23
-
-const DELIVER_ONE: u64 = 0x4A2A9B31
-
-const DELIVER_ALL: u64 = 0x4A2A9B32
-
 pub type Msg: key =
-    PressLeft
-    | PressRight
-    | BoldLeft
-    | ItalicLeft
-    | UnderlineLeft
-    | BoldRight
-    | ItalicRight
-    | UnderlineRight
-    | DeliverOne
-    | DeliverAll
+    Body
+    | Field
+    | Bold
+    | Italic
+    | Underline
+    | Undo
+    | Redo
+    | Comment
+    | Suggest
+    | Find
+    | Accept
+    | Close
+    | Previous
+    | Following
+    | Pause
+    | Trim
+    | Log
+    | Recover
 
-type Press {
-    key: u64,
-    x: f32,
-    y: f32,
-    extend: bool,
+fn theme(s: State) -> ui_widgets.theme.Theme {
+    let mut th = ui_widgets.theme.theme_dark()
+    th.font_ui = s.faces[0]
+    th.font_mono = s.faces[2]
+    th
 }
 
-pub type Wire {
-    from: u32,
-    op: crdt.Op,
+fn look(s: State) -> ui_widgets.textarea.AreaLook {
+    let mut l = ui_widgets.textarea.area_look(theme(s), s.faces[1], s.faces[3])
+    l.max_h = 440.0
+    l.font_size = 17.0
+    l.line_h = 28.0
+    l.pad = 18.0
+    l
 }
 
-pub type Replica {
-    site: u32,
-    next: u32,
-    text: crdt.Text,
-    area: ui_widgets.textarea.TextAreaState,
-    last: String,
-    outbound: List[crdt.Op],
+fn input_look(s: State) -> ui_widgets.textarea.AreaLook {
+    ui_widgets.textarea.area_look(theme(s), 0, 0)
 }
 
-pub type State {
-    left: Replica,
-    right: Replica,
-    wire: List[Wire],
-    focus_key: u64,
-    focus_want: Option[u64],
-    focus_tries: u32,
-    presses: List[Press],
-    dragging: u64,
-    clip_out: Option[String],
-    paste_wanted: bool,
-    status: String,
-}
-
-fn sample() -> String {
-    "A shared draft starts here. Two writers can work while delivery is delayed."
-}
-
-fn read_text(t: crdt.Text) -> String {
-    let mut out = string.new()
-    if !crdt.read(t, mut out, 0, crdt.len(t)) {
-        return string.new()
-    }
-    out
-}
-
-fn replica(site: u32) -> Replica {
-    let initial = sample()
-    let mut t = crdt.new(0)
-    let mut author = crdt.Author(site: site, counter: 0)
-    let mut ignored: List[crdt.Op] = list.new()
-    match crdt.insert(mut t, mut author, mut ignored, 0, initial) {
-        Ok(()) => {},
-        Error(_) => fail("shared writer seed refused"),
-    }
-    let mut ed = ui_edit.edit.new_rich(string.from(initial))
-    ui_edit.edit.move_doc_end(mut ed, false)
-    Replica(
-        site: site,
-        next: author.counter,
-        text: take t,
-        area: ui_widgets.textarea.textarea_of(take ed),
-        last: string.from(initial),
-        outbound: list.new(),
-    )
-}
-
-pub fn init() -> State {
-    State(
-        left: replica(1),
-        right: replica(2),
-        wire: list.new(),
-        focus_key: 0,
-        focus_want: Some(LEFT_KEY),
-        focus_tries: 0,
-        presses: list.new(),
-        dragging: 0,
-        clip_out: None,
-        paste_wanted: false,
-        status: "Both replicas start from the same saved snapshot.",
-    )
-}
-
-fn mark_for(which: u32) -> ui_edit.model.Mark noalloc {
-    if which == 0 {
-        return MkBold
-    }
-    if which == 1 {
-        return MkItalic
-    }
-    MkUnderline
-}
-
-fn mark_name(which: u32) -> String noalloc {
-    if which == 0 {
-        return "bold"
-    }
-    if which == 1 {
-        return "italic"
-    }
-    "underline"
-}
-
-fn key_for(site: u32, which: u32) -> u64 noalloc {
-    if site == 1 {
-        if which == 0 {
-            return BOLD_LEFT
-        }
-        if which == 1 {
-            return ITALIC_LEFT
-        }
-        return UNDERLINE_LEFT
-    }
-    if which == 0 {
-        return BOLD_RIGHT
-    }
-    if which == 1 {
-        return ITALIC_RIGHT
-    }
-    UNDERLINE_RIGHT
-}
-
-fn area_look(th: ui_widgets.theme.Theme) -> ui_widgets.textarea.AreaLook {
-    let mut look = ui_widgets.textarea.area_look(th, 0, 0)
-    look.max_h = 330.0
-    look
-}
-
-fn byte_at(t: crdt.Text, at: u64) -> u64 {
-    let mut prefix = string.new()
-    if !crdt.read(t, mut prefix, 0, at) {
-        return 0
-    }
-    string.byte_len(prefix)
-}
-
-fn scalar_at(text: String, at: u64) -> u64 {
-    ui_edit.model.char_count(text, 0, at)
-}
-
-fn diff(old: String, next: String) -> (u64, u64, u64, u64) {
-    let a = string.as_bytes(old)
-    let b = string.as_bytes(next)
-    let an = list.len(a)
-    let bn = list.len(b)
-    let mut head: u64 = 0
-    let common = if an < bn {
-        an
-    } else {
-        bn
-    }
-    while head < common && a[head] == b[head] {
-        head += 1
-    }
-    head = ui_edit.model.floor_char(old, head)
-    let h2 = ui_edit.model.floor_char(next, head)
-    if h2 < head {
-        head = h2
-    }
-    let mut tail: u64 = 0
-    while tail < an - head && tail < bn - head && a[an - tail - 1] == b[bn - tail - 1] {
-        tail += 1
-    }
-    let old_end = an - tail
-    let new_end = bn - tail
-    (head, old_end, new_end, tail)
-}
-
-fn queue(mut st: State, mut r: Replica) {
-    let pending = replace(mut r.outbound, list.new())
-    for take op in take pending {
-        list.push(mut st.wire, Wire(from: r.site, op: take op))
-    }
-}
-
-fn append_ops(mut dst: List[crdt.Op], take src: List[crdt.Op]) {
-    for take op in take src {
-        list.push(mut dst, take op)
-    }
-}
-
-fn local_text(mut r: Replica) {
-    let old = string.from(r.last)
-    let next = string.from(r.area.edit.text)
-    if old == next {
-        return
-    }
-    let (head, old_end, new_end, _) = diff(old, next)
-    let from = scalar_at(old, head)
-    let to = scalar_at(old, old_end)
-    let mut ops: List[crdt.Op] = list.new()
-    if to > from {
-        match crdt.delete(mut r.text, mut ops, from, to - from) {
-            Ok(()) => {},
-            Error(_) => fail("local delete refused"),
-        }
-    }
-    if new_end > head {
-        let ins = ui_edit.model.sub(next, head, new_end)
-        let mut author = crdt.Author(site: r.site, counter: r.next)
-        match crdt.insert(mut r.text, mut author, mut ops, from, ins) {
-            Ok(()) => {
-                r.next = author.counter
-            },
-            Error(_) => fail("local insert refused"),
-        }
-    }
-    append_ops(mut r.outbound, take ops)
-    r.last = take next
-}
-
-fn local_mark(mut r: Replica, which: u32) {
-    let mark = mark_for(which)
-    let (a, b) = ui_edit.edit.selection(r.area.edit)
-    if a == b {
-        return
-    }
-    let lo = scalar_at(
-        r.last,
-        if a < b {
-            a
-        } else {
-            b
-        },
-    )
-    let hi = scalar_at(
-        r.last,
-        if a < b {
-            b
-        } else {
-            a
-        },
-    )
-    let mut author = crdt.Author(site: r.site, counter: r.next)
-    let mut ops: List[crdt.Op] = list.new()
-    let key = mark_name(which)
-    let value = if ui_edit.rich.mark_active(r.area.edit, mark) {
-        None
-    } else {
-        let empty: Bytes = list.new()
-        Some(take empty)
-    }
-    let _ = ui_edit.rich.toggle_mark(mut r.area.edit, mark)
-    match crdt.mark(mut r.text, mut author, mut ops, lo, hi, key, value, Both) {
-        Ok(()) => {
-            r.next = author.counter
-            append_ops(mut r.outbound, take ops)
-        },
-        Error(_) => {},
-    }
-}
-
-fn reapply_marks(mut r: Replica) {
-    let mut spans: List[crdt.Span] = list.new()
-    crdt.spans(r.text, mut spans)
-    for span in spans {
-        let mark: Option[ui_edit.model.Mark] = if span.key == "bold" {
-            Some(MkBold)
-        } else if span.key == "italic" {
-            Some(MkItalic)
-        } else if span.key == "underline" {
-            Some(MkUnderline)
-        } else {
-            None
-        }
-        match mark {
-            Some(m) => {
-                let _ = ui_edit.rich.set_mark(
-                    mut r.area.edit,
-                    byte_at(r.text, span.from),
-                    byte_at(r.text, span.to),
-                    m,
-                )
-            },
-            None => {},
-        }
-    }
-}
-
-fn receive(mut r: Replica, op: crdt.Op) {
-    let (anchor, focus) = ui_edit.edit.selection(r.area.edit)
-    let aa = match crdt.anchor(r.text, scalar_at(r.last, anchor), Both) {
-        Some(v) => v,
-        None => crdt.head(r.text),
-    }
-    let ff = match crdt.anchor(r.text, scalar_at(r.last, focus), Both) {
-        Some(v) => v,
-        None => crdt.tail(r.text),
-    }
-    let mut edits: List[crdt.Edit] = list.new()
-    match crdt.apply(mut r.text, mut edits, op) {
-        Ok(()) => {},
-        Error(_) => return,
-    }
-    let next = read_text(r.text)
-    ui_edit.edit.set_text(mut r.area.edit, string.from(next))
-    let a = match crdt.resolve(r.text, aa) {
-        Some(v) => v,
-        None => 0,
-    }
-    let f = match crdt.resolve(r.text, ff) {
-        Some(v) => v,
-        None => crdt.len(r.text),
-    }
-    ui_edit.edit.set_selection(mut r.area.edit, byte_at(r.text, a), byte_at(r.text, f))
-    r.last = take next
-    reapply_marks(mut r)
-}
-
-fn deliver_one(mut st: State) -> bool {
-    if list.is_empty(st.wire) {
-        return false
-    }
-    let wire = list.remove(mut st.wire, 0)
-    if wire.from == st.left.site {
-        receive(mut st.right, wire.op)
-    } else {
-        receive(mut st.left, wire.op)
-    }
-    true
-}
-
-fn deliver_all(mut st: State) {
-    while deliver_one(mut st) {}
-}
-
-pub fn update(mut st: State, msg: Msg, now: f64) {
-    let _ = now
+pub fn update(mut s: State, msg: Msg) {
     match msg {
-        PressLeft | PressRight => {},
-        BoldLeft => {
-            local_mark(mut st.left, 0)
-            queue(mut st, mut st.left)
+        Body => {
+            s.want = Some(BODY)
         },
-        ItalicLeft => {
-            local_mark(mut st.left, 1)
-            queue(mut st, mut st.left)
+        Field => {
+            s.want = Some(FIELD)
         },
-        UnderlineLeft => {
-            local_mark(mut st.left, 2)
-            queue(mut st, mut st.left)
+        Bold => format(mut s, "bold"),
+        Italic => format(mut s, "italic"),
+        Underline => format(mut s, "underline"),
+        Undo => history(mut s, false),
+        Redo => history(mut s, true),
+        Comment => post(mut s, false),
+        Suggest => post(mut s, true),
+        Find => find(mut s),
+        Accept | Close => {
+            if s.note < list.len(s.desk.notes) {
+                let n = s.desk.notes[s.note].number
+                queue(mut s, Decide(n, msg == Accept))
+            }
         },
-        BoldRight => {
-            local_mark(mut st.right, 0)
-            queue(mut st, mut st.right)
+        Previous | Following => {
+            let count = list.len(s.desk.notes)
+            if count > 0 {
+                s.note = if msg == Previous {
+                    (s.note + count - 1) % count
+                } else {
+                    (s.note + 1) % count
+                }
+                if let Some(
+                    (lo, hi),
+                ) = doc.doc.bounds(s.replica.optimistic, s.desk.notes[s.note].review.target) {
+                    let a = byte_at(s.area.edit.text, lo)
+                    let b = byte_at(s.area.edit.text, hi)
+                    ui_edit.edit.set_selection(mut s.area.edit, a, b)
+                    s.area.reveal = true
+                }
+            }
         },
-        ItalicRight => {
-            local_mark(mut st.right, 1)
-            queue(mut st, mut st.right)
+        Pause => {
+            s.paused = !s.paused
+            disconnect(mut s)
         },
-        UnderlineRight => {
-            local_mark(mut st.right, 2)
-            queue(mut st, mut st.right)
+        Trim => queue(mut s, Compact),
+        Log => {
+            s.log = !s.log
         },
-        DeliverOne => {
-            let _ = deliver_one(mut st)
+        Recover => if let Some(take text) = replace(mut s.detached, None) {
+            s.focus_key = BODY
+            let _ = on_paste(mut s, text)
+            s.want = Some(BODY)
         },
-        DeliverAll => {
-            deliver_all(mut st)
-        },
+    }
+    if msg == Bold || msg == Italic || msg == Underline || msg == Undo || msg == Redo {
+        s.want = Some(BODY)
     }
 }
 
-pub fn text_entry_wanted(st: State) -> bool {
-    st.focus_key == LEFT_KEY || st.focus_key == RIGHT_KEY
+pub fn text_entry_wanted(s: State) -> bool {
+    s.focus_key == BODY || s.focus_key == FIELD
 }
 
-pub fn on_key(
-    mut st: State,
-    focus_key: u64,
-    codepoint: u32,
-    key_code: u32,
-    mods: u32,
-    now: f64,
-) -> bool {
-    let _ = now
-    // Undo and redo are intentionally not local history commands. A replica's local undo
-    // cannot erase a peer operation that arrived while delivery was delayed.
-    if (mods & (ui_core.root.MOD_CTRL | ui_core.root.MOD_META)) != 0
-        && (key_code == 90 || key_code == 89) {
-        return true
-    }
-    let left = focus_key == LEFT_KEY
-    if !left && focus_key != RIGHT_KEY {
+pub fn on_key(mut s: State, cp: u32, k: u32, mods: u32) -> bool {
+    if !text_entry_wanted(s) {
         return false
     }
-    let out = if left {
-        ui_widgets.textarea.textarea_key(mut st.left.area, codepoint, key_code, mods)
-    } else {
-        ui_widgets.textarea.textarea_key(mut st.right.area, codepoint, key_code, mods)
+    let body = s.focus_key == BODY
+    if (mods & (ui_core.root.MOD_CTRL | ui_core.root.MOD_META)) != 0 {
+        if k == 70 {
+            s.want = Some(FIELD)
+            return true
+        }
+        if body {
+            if k == 90 || k == 89 {
+                history(mut s, k == 89 || (mods & ui_core.root.MOD_SHIFT) != 0)
+                return true
+            }
+            if k == 66 || k == 73 || k == 85 {
+                update(
+                    mut s,
+                    if k == 66 {
+                        Bold
+                    } else if k == 73 {
+                        Italic
+                    } else {
+                        Underline
+                    },
+                )
+                return true
+            }
+        }
     }
-    let ui_edit.keys.KeyOutcome(
-        handled: handled,
-        edited: edited,
-        clipboard: take copied,
-        wants_paste: wants_paste,
-        ..,
-    ) = take out
-    if let Some(take copied) = take copied {
-        st.clip_out = Some(take copied)
+    let old = clone(s.area.edit.text)
+    let out = if body {
+        ui_widgets.textarea.textarea_key(mut s.area, cp, k, mods)
+    } else {
+        ui_widgets.textarea.textarea_key(mut s.field, cp, k, mods)
+    }
+    let ui_edit.keys.KeyOutcome(handled, edited, clipboard: take copied, wants_paste, ..) = take out
+    if let Some(take clip) = copied {
+        s.clip_out = Some(take clip)
     }
     if wants_paste {
-        st.paste_wanted = true
+        s.paste_wanted = true
     }
     if edited {
-        if left {
-            local_text(mut st.left)
-            queue(mut st, mut st.left)
-        } else {
-            local_text(mut st.right)
-            queue(mut st, mut st.right)
+        s.saved = false
+        if body {
+            changed(mut s, old)
         }
     }
     handled
 }
 
-pub fn on_paste(mut st: State, text: String) -> bool {
-    if st.focus_key == LEFT_KEY {
-        ui_widgets.textarea.textarea_paste(mut st.left.area, text)
-        local_text(mut st.left)
-        queue(mut st, mut st.left)
-        return true
-    }
-    if st.focus_key == RIGHT_KEY {
-        ui_widgets.textarea.textarea_paste(mut st.right.area, text)
-        local_text(mut st.right)
-        queue(mut st, mut st.right)
-        return true
-    }
-    false
-}
-
-pub fn on_drag(mut st: State, drag: ui_core.root.PointerDrag, now: f64) -> bool {
-    let _ = now
-    if drag.key != LEFT_KEY && drag.key != RIGHT_KEY {
+pub fn on_paste(mut s: State, text: String) -> bool {
+    if !text_entry_wanted(s) {
         return false
     }
-    let extend = st.dragging == drag.key || (drag.mods & ui_core.root.MOD_SHIFT) != 0
-    list.push(mut st.presses, Press(key: drag.key, x: drag.x, y: drag.y, extend: extend))
-    st.dragging = drag.key
+    if s.focus_key == BODY {
+        let old = clone(s.area.edit.text)
+        ui_widgets.textarea.textarea_paste(mut s.area, text)
+        changed(mut s, old)
+    } else {
+        ui_widgets.textarea.textarea_paste(mut s.field, text)
+        s.saved = false
+    }
     true
 }
 
-pub fn on_drag_end(mut st: State, key: u64, cancelled: bool) -> bool {
-    let _ = cancelled
-    if key != st.dragging {
-        return false
-    }
-    st.dragging = 0
-    true
-}
-
-pub fn sync[Msg](mut st: State, mut rr: ui_core.root.RenderRoot[Msg], now: f64) -> bool {
-    let _ = now
-    let th = ui_widgets.theme.theme_dark()
-    let look = area_look(th)
-    let mut changed = false
-    if let Some(key) = st.focus_want {
-        if ui_core.root.focus_key(mut rr, key) || st.focus_tries >= 2 {
-            st.focus_want = None
-        } else {
-            st.focus_tries += 1
+pub fn ime(
+    mut s: State,
+    owner: u64,
+    revision: u64,
+    start: u64,
+    end: u64,
+    take event: ui_text.text.ImeEvent,
+) {
+    if owner == FIELD && revision == s.field.edit.revision {
+        if !ui_edit.edit.is_composing(s.field.edit) {
+            ui_edit.edit.set_selection(mut s.field.edit, start, end)
         }
-        changed = true
+        let _ = ui_edit.edit.ime_step(mut s.field.edit, take event)
+        s.saved = false
+        return
     }
-    let focused = ui_core.root.focused_key(rr)
-    if focused != st.focus_key {
-        st.focus_key = focused
-        changed = true
-    }
-    let presses = replace(mut st.presses, list.new())
-    for p in take presses {
-        if p.key == LEFT_KEY {
-            ui_widgets.textarea.area_press(
-                mut rr,
-                mut st.left.area,
-                LEFT_KEY,
-                look,
-                p.x,
-                p.y,
-                p.extend,
-            )
-        } else {
-            ui_widgets.textarea.area_press(
-                mut rr,
-                mut st.right.area,
-                RIGHT_KEY,
-                look,
-                p.x,
-                p.y,
-                p.extend,
-            )
+    if owner != BODY || revision != s.area.edit.revision {
+        if let ImeCommit(text: take text) = take event {
+            s.detached = Some(take text)
+            s.status = "The target changed. Recover the composition at your caret."
+            s.saved = false
         }
-        changed = true
+        return
     }
-    if st.focus_key == LEFT_KEY {
-        if ui_widgets.textarea.area_sync(mut st.left.area, mut rr, LEFT_KEY, look) {
-            changed = true
-        }
-        if let Some(
-            rect,
-        ) = ui_widgets.textarea.area_caret_rect(mut rr, st.left.area, LEFT_KEY, look) {
-            ui_core.root.set_ime_rect(mut rr, rect)
-        }
-    } else if st.focus_key == RIGHT_KEY {
-        if ui_widgets.textarea.area_sync(mut st.right.area, mut rr, RIGHT_KEY, look) {
-            changed = true
-        }
-        if let Some(
-            rect,
-        ) = ui_widgets.textarea.area_caret_rect(mut rr, st.right.area, RIGHT_KEY, look) {
-            ui_core.root.set_ime_rect(mut rr, rect)
-        }
+    if !ui_edit.edit.is_composing(s.area.edit) {
+        ui_edit.edit.set_selection(mut s.area.edit, start, end)
     }
-    if let Some(take text) = replace(mut st.clip_out, None) {
-        ui_core.root.clipboard_store(mut rr, take text)
-    }
-    if st.paste_wanted {
-        st.paste_wanted = false
-        ui_core.root.clipboard_request(mut rr)
-    }
-    changed
+    let old = clone(s.area.edit.text)
+    let _ = ui_edit.edit.ime_step(mut s.area.edit, take event)
+    changed(mut s, old)
 }
 
 pub fn on_signal(
-    mut st: State,
+    mut s: State,
     mut rr: ui_core.root.RenderRoot[Msg],
     take sig: ui_core.root.RenderRootSignal[Msg],
     now: f64,
 ) -> Option[ui_core.root.RenderRootSignal[Msg]] {
+    let _ = now
     match sig {
         SigAction(m) => {
-            update(mut st, m, now)
+            update(mut s, m)
             None
         },
-        SigKey(codepoint: cp, key_code: kc, mods: m) => {
-            st.focus_key = ui_core.root.focused_key(rr)
-            if on_key(mut st, st.focus_key, cp, kc, m, now) {
+        SigKey(codepoint: cp, key_code: k, mods: m) => {
+            s.focus_key = ui_core.root.focused_key(rr)
+            if on_key(mut s, cp, k, m) {
                 None
             } else {
-                Some(SigKey(codepoint: cp, key_code: kc, mods: m))
+                Some(take sig)
             }
         },
-        SigPointerDrag(d) => {
-            if on_drag(mut st, d, now) {
-                None
-            } else {
-                Some(SigPointerDrag(d))
-            }
+        SigImeInput(owner, revision, start, end, event: take ev) => {
+            ime(mut s, owner, revision, start, end, take ev)
+            None
         },
-        SigPointerDragEnd(key: key, cancelled: c) => {
-            if on_drag_end(mut st, key, c) {
-                None
-            } else {
-                Some(SigPointerDragEnd(key: key, cancelled: c))
-            }
+        SigPointerDrag(d) if d.key == BODY || d.key == FIELD => {
+            let extend = s.dragging == d.key || (d.mods & ui_core.root.MOD_SHIFT) != 0
+            list.push(mut s.presses, Press(key: d.key, x: d.x, y: d.y, extend))
+            s.dragging = d.key
+            None
         },
-        SigPaste(take text) => {
-            let handled = on_paste(mut st, text)
-            if handled {
-                None
-            } else {
-                Some(SigPaste(take text))
-            }
+        SigPointerDragEnd(key, ..) if key == s.dragging => {
+            s.dragging = 0
+            None
         },
-        SigEscape => None,
+        SigPaste(take text) => if on_paste(mut s, text) {
+            None
+        } else {
+            Some(SigPaste(take text))
+        },
         ui_core.root.SigKeyAction(..)
             | ui_core.root.SigRightClick(..)
             | ui_core.root.SigTextChanged(..)
@@ -606,7 +248,9 @@ pub fn on_signal(
             | ui_core.root.SigStartIme
             | ui_core.root.SigEndIme
             | ui_core.root.SigImeMoved(..)
-            | ui_core.root.SigImeInput(..)
+            | ui_core.root.SigEscape
+            | ui_core.root.SigPointerDrag(..)
+            | ui_core.root.SigPointerDragEnd(..)
             | ui_core.root.SigClipboardStore(..)
             | ui_core.root.SigClipboardRequest
             | ui_core.root.SigSyncCompositorLayer(..)
@@ -621,6 +265,61 @@ pub fn on_signal(
             | ui_core.root.SigNotifyPermissionIs(..)
             | ui_core.root.SigDesktop(..) => Some(take sig),
     }
+}
+
+pub fn sync[Message](mut s: State, mut rr: ui_core.root.RenderRoot[Message], now: f64) -> bool {
+    let _ = now
+    let mut dirty = false
+    if let Some(key) = s.want {
+        if ui_core.root.focus_key(mut rr, key) {
+            s.want = None
+        }
+        dirty = true
+    }
+    let focus = ui_core.root.focused_key(rr)
+    if focus != s.focus_key {
+        s.focus_key = focus
+        dirty = true
+    }
+    let prose = look(s)
+    let input = input_look(s)
+    let presses = replace(mut s.presses, list.new())
+    for p in take presses {
+        if p.key == BODY {
+            ui_widgets.textarea.area_press(mut rr, mut s.area, BODY, prose, p.x, p.y, p.extend)
+        } else {
+            ui_widgets.textarea.area_press(mut rr, mut s.field, FIELD, input, p.x, p.y, p.extend)
+        }
+        dirty = true
+    }
+    ui_core.root.set_text_entry(mut rr, text_entry_wanted(s))
+    if focus == BODY {
+        if ui_widgets.textarea.area_sync(mut s.area, mut rr, BODY, prose) {
+            dirty = true
+        }
+        if let Some(r) = ui_widgets.textarea.area_caret_rect(mut rr, s.area, BODY, prose) {
+            ui_core.root.set_ime_rect(mut rr, r)
+        }
+        ui_core.root.set_custom_ime(mut rr, BODY, s.area.edit)
+    } else if focus == FIELD {
+        if ui_widgets.textarea.area_sync(mut s.field, mut rr, FIELD, input) {
+            dirty = true
+        }
+        if let Some(r) = ui_widgets.textarea.area_caret_rect(mut rr, s.field, FIELD, input) {
+            ui_core.root.set_ime_rect(mut rr, r)
+        }
+        ui_core.root.set_custom_ime(mut rr, FIELD, s.field.edit)
+    } else {
+        ui_core.root.clear_custom_ime(mut rr)
+    }
+    if let Some(take text) = replace(mut s.clip_out, None) {
+        ui_core.root.clipboard_store(mut rr, take text)
+    }
+    if s.paste_wanted {
+        s.paste_wanted = false
+        ui_core.root.clipboard_request(mut rr)
+    }
+    dirty
 }
 
 fn button(
@@ -674,139 +373,213 @@ fn caption(
     )
 }
 
-fn editor_card(
-    th: ui_widgets.theme.Theme,
-    r: Replica,
-    key: u64,
-    focused: bool,
-    title: String,
-    bold_key: u64,
-    italic_key: u64,
-    underline_key: u64,
-    take bold: Msg,
-    take italic: Msg,
-    take underline: Msg,
-) -> ui_core.vnode.Element[Msg] {
-    let mut extra = ui_widgets.textarea.no_extras()
-    extra.placeholder = "Write while the other replica is offline…"
-    let area = ui_widgets.textarea.area_view(
-        key,
-        string.from(title),
-        r.area,
-        focused,
-        area_look(th),
-        [WGrow(1.0), MinH(220.0)],
-        extra,
-        if r.site == 1 {
-            PressLeft
-        } else {
-            PressRight
-        },
-    )
-    ui_core.vnode.keyed_box(
-        key + 100,
-        [
-            Col,
-            WGrow(1.0),
-            MinW(0.0),
-            Gap(8.0),
-            Pad(14.0),
-            Radius(th.radius_md),
-            Bg(th.surface),
-            Border(width: 1.0, color: th.border),
-        ],
-        [
-            caption(th, string.from(title), true),
-            caption(
-                th,
-                if r.site == 1 {
-                    "Site 1 · local edits wait in the wire"
-                } else {
-                    "Site 2 · concurrent edits wait in the wire"
-                },
-                false,
-            ),
-            ui_core.vnode.row(
-                [Row, Gap(4.0)],
-                [
-                    button(th, bold_key, "Bold", take bold),
-                    button(th, italic_key, "Italic", take italic),
-                    button(th, underline_key, "Underline", take underline),
-                ],
-            ),
-            take area,
-            caption(
-                th, "\(crdt.len(r.text)) scalars · Fugue text · undo disabled across replicas",
-                false,
-            ),
-        ],
+fn decorate(mut extra: ui_widgets.textarea.AreaExtras, s: State, a: u64, b: u64, color: u32) {
+    let start = byte_at(s.area.edit.text, a)
+    let end = byte_at(s.area.edit.text, b)
+    list.push(
+        mut extra.decorations,
+        ui_widgets.textarea.Decoration(
+            start,
+            end,
+            color: ui_core.geom.transparent(),
+            bg: ui_core.geom.hex(color),
+            underline: a == b,
+        ),
     )
 }
 
-pub fn render(st: State, w: f32, h: f32) -> ui_core.vnode.Element[Msg] {
-    let th = ui_widgets.theme.theme_dark()
-    let agree = read_text(st.left.text) == read_text(st.right.text)
-    let status = if agree {
-        "Converged"
+fn side(th: ui_widgets.theme.Theme, s: State) -> ui_core.vnode.Element[Msg] {
+    let mut items: List[ui_core.vnode.Element[Msg]] = list.new()
+    let mut extra = ui_widgets.textarea.no_extras()
+    extra.placeholder = "Find, comment or propose a replacement"
+    list.push(mut items, caption(th, "Review", true))
+    list.push(
+        mut items,
+        ui_widgets.textarea.area_view(
+            FIELD,
+            "Review text",
+            s.field,
+            s.focus_key == FIELD,
+            input_look(s),
+            [MinH(44.0)],
+            extra,
+            Field,
+        ),
+    )
+    list.push(
+        mut items,
+        ui_core.vnode.row(
+            [Gap(6.0), Wrap],
+            [
+                button(th, 730, "Find next", Find),
+                button(th, 731, "Comment", Comment),
+                button(th, 732, "Suggest", Suggest),
+            ],
+        ),
+    )
+    if s.log {
+        list.push(mut items, caption(th, "Recent revisions", true))
+        let count = list.len(s.desk.revisions)
+        for i in 0 .. std.order.min(count, 12u64) {
+            list.push(mut items, caption(th, clone(s.desk.revisions[count - i - 1]), false))
+        }
+    } else if s.note < list.len(s.desk.notes) {
+        let n = s.desk.notes[s.note]
+        let q = n.review.target
+        let kind = if n.review.suggestion {
+            "Suggestion"
+        } else {
+            "Comment"
+        }
+        let status = if !string.is_empty(n.resolution) {
+            clone(n.resolution)
+        } else if option.is_none(doc.doc.bounds(s.replica.optimistic, q)) {
+            "Detached"
+        } else if option.is_none(doc.doc.exact(s.replica.optimistic, q)) {
+            "Changed"
+        } else {
+            "Open"
+        }
+        list.push(
+            mut items,
+            ui_core.vnode.row(
+                [Gap(6.0), Wrap],
+                [
+                    button(th, 733, "Previous", Previous),
+                    caption(th, "\(s.note+1) of \(list.len(s.desk.notes))", false),
+                    button(th, 734, "Next", Following),
+                ],
+            ),
+        )
+        list.push(mut items, caption(th, "\(kind) · \(status)", true))
+        list.push(
+            mut items,
+            caption(th, "Writer \(n.site) · based on revision \(q.revision)", false),
+        )
+        list.push(mut items, caption(th, "“\(q.expected)”", false))
+        list.push(mut items, caption(th, clone(n.review.body), true))
+        if string.is_empty(n.resolution) {
+            let mut buttons: List[ui_core.vnode.Element[Msg]] = list.new()
+            if n.review.suggestion {
+                list.push(mut buttons, button(th, 735, "Accept", Accept))
+            }
+            list.push(mut buttons, button(th, 736, "Close", Close))
+            list.push(mut items, ui_core.vnode.row([Gap(6.0)], take buttons))
+        }
     } else {
-        "Delivery pending"
+        list.push(mut items, caption(th, "Select words in the draft and enter a note here.", false))
     }
-    let mut wire_status = "\(status) · \(list.len(st.wire)) queued operation(s)"
-    if !agree {
-        string.push(mut wire_status, " · click Deliver one to inspect delayed edits")
+    if option.is_some(s.detached) {
+        list.push(mut items, button(th, 737, "Recover composition", Recover))
+    }
+    list.push(mut items, caption(th, clone(s.status), false))
+    ui_core.vnode.col(
+        [W(330.0), Pad(14.0), Gap(12.0), Bg(th.surface_alt), Radius(th.radius_md), Clip],
+        take items,
+    )
+}
+
+pub fn render(s: State, w: f32, h: f32) -> ui_core.vnode.Element[Msg] {
+    let th = theme(s)
+    let state = if s.online {
+        "Live"
+    } else {
+        "Offline"
+    }
+    let mut extra = ui_widgets.textarea.no_extras()
+    extra.placeholder = "Start a new paragraph…"
+    for note in s.desk.notes {
+        if string.is_empty(note.resolution) {
+            if let Some((a, b)) = doc.doc.bounds(s.replica.optimistic, note.review.target) {
+                decorate(mut extra, s, a, b, 0x58432C)
+            }
+        }
+    }
+    let mut presence = "No peer selection"
+    if let Some(peer) = s.peer {
+        if let Some(a) = crdt.resolve(s.replica.optimistic, peer.anchor) {
+            if let Some(b) = crdt.resolve(s.replica.optimistic, peer.focus) {
+                presence = "Writer \(peer.site) · \(a) → \(b)"
+                let lo = std.order.min(a, b)
+                let hi = std.order.max(a, b)
+                if lo != hi {
+                    decorate(mut extra, s, lo, hi, 0x205451)
+                }
+                if b < crdt.len(s.replica.optimistic) {
+                    decorate(mut extra, s, b, b + 1, 0x16786E)
+                } else if b > 0 {
+                    decorate(mut extra, s, b - 1, b, 0x16786E)
+                }
+            }
+        }
+    }
+    let area = ui_widgets.textarea.area_view(
+        BODY,
+        "Shared draft",
+        s.area,
+        s.focus_key == BODY,
+        look(s),
+        [MinH(260.0), WGrow(1.0)],
+        extra,
+        Body,
+    )
+    let toolbar = ui_core.vnode.row(
+        [Gap(6.0), Wrap],
+        [
+            button(th, 710, "Bold", Bold),
+            button(th, 711, "Italic", Italic),
+            button(th, 712, "Underline", Underline),
+            button(th, 713, "Undo", Undo),
+            button(th, 714, "Redo", Redo),
+            button(
+                th,
+                715,
+                if s.log {
+                    "Show reviews"
+                } else {
+                    "Revisions"
+                },
+                Log,
+            ),
+            button(
+                th,
+                716,
+                if s.paused {
+                    "Reconnect"
+                } else {
+                    "Work offline"
+                },
+                Pause,
+            ),
+            button(th, 717, "Compact", Trim),
+        ],
+    )
+    let body = ui_core.vnode.col(
+        [WGrow(1.0), MinW(0.0), Gap(12.0)],
+        [take area, caption(th, take presence, false)],
+    )
+    let layout: ui_core.style.StyleOp = if float.lt(w, 770.0) {
+        Col
+    } else {
+        Row
     }
     ui_core.vnode.col(
-        [W(w), H(h), Pad(20.0), Gap(12.0), Bg(th.bg), Clip],
+        [W(w), H(h), Pad(20.0), Gap(14.0), Bg(th.bg), Clip],
         [
-            caption(th, "Shared Writer", true),
-            caption(
-                th,
-                "Two editable replicas share one Fugue document. Type in both panes, then deliver operations in any order.",
-                false,
-            ),
             ui_core.vnode.row(
-                [Row, Gap(8.0), Wrap],
+                [Gap(18.0), Wrap],
                 [
-                    button(th, DELIVER_ONE, "Deliver one", DeliverOne),
-                    button(th, DELIVER_ALL, "Deliver all", DeliverAll),
-                    caption(th, take wire_status, false),
-                ],
-            ),
-            ui_core.vnode.row(
-                [Row, WGrow(1.0), HGrow(1.0), Gap(12.0), AlignItems(AlignStart)],
-                [
-                    editor_card(
-                        th,
-                        st.left,
-                        LEFT_KEY,
-                        st.focus_key == LEFT_KEY,
-                        "Writer A",
-                        BOLD_LEFT,
-                        ITALIC_LEFT,
-                        UNDERLINE_LEFT,
-                        BoldLeft,
-                        ItalicLeft,
-                        UnderlineLeft,
-                    ),
-                    editor_card(
-                        th,
-                        st.right,
-                        RIGHT_KEY,
-                        st.focus_key == RIGHT_KEY,
-                        "Writer B",
-                        BOLD_RIGHT,
-                        ITALIC_RIGHT,
-                        UNDERLINE_RIGHT,
-                        BoldRight,
-                        ItalicRight,
-                        UnderlineRight,
+                    caption(th, "The last ferry", true),
+                    caption(
+                        th, "Writer \(s.desk.site)    ·    \(state)    ·    Revision \(s.desk.revision)    ·    \(list.len(s.desk.pending)) pending",
+                        false,
                     ),
                 ],
             ),
-            caption(
-                th,
-                "Formatting is encoded as CRDT marks. A pending Store/Place adapter is documented with this example; the package snapshot remains portable via crdt.save/load.",
-                false,
+            take toolbar,
+            ui_core.vnode.box_v(
+                [layout, Gap(18.0), AlignItems(AlignStart), HGrow(1.0)],
+                [take body, side(th, s)],
             ),
         ],
     )
