@@ -27,16 +27,32 @@ in only one active client. Linux needs Wayland, Vulkan and the Liberation TrueTy
 Without a compositor, the executable draws the initial screen in `out/shared_writer.png`
 and exits.
 
-## Inspect native presentation
+## Capture two edits on one host clock
 
-Start the second client with `./target/writer 2 --trace`. Make a text edit and let the
-other writer respond. After half a second without edits the client saves the host's recent
-frame trace in `out/writer-2.frames.json`. The accompanying `out/writer-2.events.tsv`
-holds up to 128 edit observations. Each row gives the monotonic time in microseconds, then
-`local` and the outgoing request number or `peer` and the last incoming edit revision in
-that update. These times record when the editor applied changes. Subtract the trace origin
-to compare them with frame times. Only a presentation callback provides evidence that a
-submitted frame reached the display. Some compositors omit this feedback.
+Start the second client with `./target/writer 2 --trace`. Wait for both writers to show
+**Live**. Type one character in writer 2 and wait for writer 1 to see it. Have writer 1
+type a reply within four seconds.
+
+After half a second without edits the native client writes the five-second host trace in
+`out/writer-2.frames.json`. Its companion `out/writer-2.events.tsv` keeps up to 128
+observations. Each row gives the monotonic time in microseconds, then `local` and the
+outgoing request number or `peer` and the last incoming edit revision in the update.
+Local time starts at input dispatch to the editor. Peer time starts just before applying
+a live subscription update. Startup replay and cursor changes do not count as peer edits.
+
+When two distinct frames show those edits, the client writes `out/writer-2.receipt.json`.
+Each recorded draw uses the paint timestamp and sequence of the actual host frame.
+A frame containing both edits is skipped. The example runs the incremental profile.
+To validate the receipt, build the benchmark importer and pass the name relative to `out/`.
+
+```bash
+"$HIRSEL" build examples/bench -o out/bench
+out/bench receipt incremental writer-2.receipt.json
+```
+
+The native receipt includes presentation only when both frames have timed Wayland
+presentation feedback on the same monotonic clock. A callback without a hardware
+timestamp leaves both presentation fields null.
 
 ## Open a browser instead
 
@@ -61,6 +77,12 @@ python3 -m http.server 8795 --bind localhost --directory "$dist"
 Open `http://localhost:8795/?writer=1` or `http://localhost:8795/?writer=2` on
 the machine running the Place. Both listeners are local to the machine. Use a current browser
 with WebAssembly, WebGL2 or WebGPU, local storage and typed-array base64 support.
+
+To capture a browser receipt, add `&trace=1` to the writer URL. Use the same two edits
+and press **Ctrl+Alt+Shift+T** within five seconds. Save the downloaded JSON under
+`out/` for the same importer. The browser recorder needs a single timestamped input on
+the local edit frame. It uses the event and paint timestamps on the page clock, with
+presentation left null. A receipt without presentation cannot measure display latency.
 
 ## Try a concurrent edit
 

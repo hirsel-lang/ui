@@ -1,0 +1,180 @@
+type Capture: codec {
+    format: String,
+    window: u64,
+    origin: u64,
+    frames: List[List[u64]],
+}
+
+type Receipt: codec {
+    source: String,
+    host: String,
+    profile: String,
+    local_frame: u64,
+    local_input_ns: u64,
+    local_draw_ns: u64,
+    local_present_ns: std.presence.Presence[u64],
+    peer_frame: u64,
+    peer_edit_ns: u64,
+    peer_draw_ns: u64,
+    peer_present_ns: std.presence.Presence[u64],
+    presentation_callback: std.presence.Presence[String],
+}
+
+pub type Draw = WebFrame(u64) | NativeDraw(begin_ns: u64, end_ns: u64)
+
+pub type Observation {
+    draw: Draw,
+    local: bool,
+    at_ns: u64,
+}
+
+type Sample {
+    frame: u64,
+    input: u64,
+    drawn: u64,
+    presented: Option[u64],
+}
+
+pub fn wrote(s: State, first: u64) -> bool {
+    if s.replica.next_batch == first {
+        return false
+    }
+    for request in s.desk.pending {
+        if request.serial >= first {
+            if let Write(_) = request.intent {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn observe(
+    mut observations: List[Observation],
+    draw: Draw,
+    local: bool,
+    input_ns: u64,
+    peer_ns: u64,
+) {
+    if local == (peer_ns != 0) {
+        return
+    }
+    if list.len(observations) == 128 {
+        let _ = list.remove(mut observations, 0)
+    }
+    let at_ns = if local {
+        input_ns
+    } else {
+        peer_ns
+    }
+    list.push(mut observations, Observation(draw, local, at_ns))
+}
+
+fn sample(o: Observation, row: List[u64], base: u64, web: bool) -> Option[Sample] {
+    if row[8] == 0 || row[10] < row[8] || row[13] == 0 {
+        return None
+    }
+    let drawn = (base + row[8]) * 1000
+    let mut at = o.at_ns
+    match o.draw {
+        WebFrame(seq) => {
+            if !web || row[0] != seq {
+                return None
+            }
+            if o.local {
+                if row[1] != 1 || row[3] == 0 {
+                    return None
+                }
+                at = (base + row[3]) * 1000
+            }
+        },
+        NativeDraw(begin_ns, end_ns) => {
+            if web || drawn / 1000 < begin_ns / 1000 || drawn > end_ns {
+                return None
+            }
+        },
+    }
+    if at == 0 || at >= drawn {
+        return None
+    }
+    let presented = if !web && row[35] == 2 && row[34] != 0 && row[11] > row[8] {
+        Some((base + row[11]) * 1000)
+    } else {
+        None
+    }
+    Some(Sample(frame: row[0], input: at, drawn, presented))
+}
+
+pub fn receipt(
+    observations: List[Observation],
+    trace: String,
+    web_origin_us: Option[u64],
+) -> Option[String] {
+    let how: std.json.Format[Capture] = result.unwrap(std.json.interop(RejectUnknown))
+    let parsed = result.ok(std.json.from_string(how, trace, 2097152u64))?
+    let origin = option.unwrap_or(web_origin_us, 0u64)
+    if parsed.format != "hirsel.frame-trace.v5"
+        || parsed.origin < origin
+        || list.len(parsed.frames) > 640 {
+        return None
+    }
+    let base = parsed.origin - origin
+    let web = option.is_some(web_origin_us)
+    let mut local: Option[Sample] = None
+    let mut peer: Option[Sample] = None
+    for row in parsed.frames {
+        if list.len(row) != 42 || row[0] == 0 {
+            return None
+        }
+        for o in observations {
+            if let Some(found) = sample(o, row, base, web) {
+                if o.local {
+                    local = Some(found)
+                } else {
+                    peer = Some(found)
+                }
+                break
+            }
+        }
+    }
+    let a = local?
+    let b = peer?
+    if a.frame == b.frame {
+        return None
+    }
+    let timed = option.is_some(a.presented) && option.is_some(b.presented)
+    let report = Receipt(
+        source: "shared_writer",
+        host: if web {
+            "web"
+        } else {
+            "native"
+        },
+        profile: "incremental",
+        local_frame: a.frame,
+        local_input_ns: a.input,
+        local_draw_ns: a.drawn,
+        local_present_ns: if timed {
+            Value(option.unwrap(a.presented))
+        } else {
+            Null
+        },
+        peer_frame: b.frame,
+        peer_edit_ns: b.input,
+        peer_draw_ns: b.drawn,
+        peer_present_ns: if timed {
+            Value(option.unwrap(b.presented))
+        } else {
+            Null
+        },
+        presentation_callback: if timed {
+            Value("wp_presentation.presented")
+        } else {
+            Null
+        },
+    )
+    let mut out = string.new()
+    let fmt: std.json.Format[Receipt] = result.unwrap(std.json.interop(RejectUnknown))
+    result.ok(std.json.push_typed(mut out, fmt, report))?
+    Some(take out)
+}

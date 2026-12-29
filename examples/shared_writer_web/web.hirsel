@@ -5,6 +5,10 @@ pub type WebWriter {
     dirty: bool,
     seen_w: f32,
     seen_h: f32,
+    tracing: bool,
+    draws: u64,
+    peer_at: u64,
+    observations: List[writer.writer.Observation],
 }
 
 pub fn open(width: f32, height: f32, scale: f32) -> WebWriter {
@@ -19,6 +23,10 @@ pub fn open(width: f32, height: f32, scale: f32) -> WebWriter {
         dirty: true,
         seen_w: 0.0,
         seen_h: 0.0,
+        tracing: false,
+        draws: 0,
+        peer_at: 0,
+        observations: list.new(),
     )
 }
 
@@ -87,6 +95,7 @@ pub fn step(
     take events: List[ui_host_web.protocol.WebEvent],
     now_ms: f64,
 ) -> ui_host_web.protocol.WebFrame {
+    let first = app.st.replica.next_batch
     let now = now_ms / 1000.0
     ui_core.root.tick(mut app.sess.root, now)
     for take ev in take events {
@@ -110,6 +119,14 @@ pub fn step(
         ui_core.app.set_view(mut app.sess, 0, writer.writer.render(app.st, w, h))
     }
     let mut frame = ui_host_web.protocol.build_frame(mut app.host, mut app.sess.root, bg(), false)
+    if app.tracing {
+        if frame.rendered {
+            app.draws += 1
+            let local = writer.writer.wrote(app.st, first)
+            writer.writer.observe(mut app.observations, WebFrame(app.draws), local, 0, app.peer_at)
+        }
+        app.peer_at = 0
+    }
     app.dirty = writer.writer.after_layout(mut app.st, app.sess.root)
     finish(
         app.host,
@@ -192,4 +209,25 @@ pub fn disconnected(mut app: WebWriter, reason: String) {
 pub fn incoming(mut app: WebWriter, packet: Bytes) -> bool {
     app.dirty = true
     writer.writer.receive(mut app.st, packet)
+}
+
+pub fn begin_trace(mut app: WebWriter) {
+    app.tracing = true
+    app.observations = list.new()
+    app.draws = 0
+    app.peer_at = 0
+}
+
+pub fn observed_incoming(mut app: WebWriter, packet: Bytes, at_ns: u64) -> bool {
+    let live = app.st.online
+    let prior = app.st.peer_edit
+    let ok = incoming(mut app, packet)
+    if ok && live && app.st.peer_edit != prior && app.peer_at == 0 {
+        app.peer_at = at_ns
+    }
+    ok
+}
+
+pub fn receipt(mut app: WebWriter, trace: String, origin_us: u64) -> Option[String] {
+    writer.writer.receipt(app.observations, trace, Some(origin_us))
 }

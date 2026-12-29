@@ -30,6 +30,7 @@
     import { MemoryStorage } from './live/client/memory.js';
 
     const site = new URLSearchParams(location.search).get('writer') === '2' ? 2 : 1;
+    const trace = new URLSearchParams(location.search).get('trace') === '1';
     const draftKey = 'writer.draft.' + site;
     const limits = { bytes: 64000000n, steps: 2000000000n };
     let app, active, subscription, opening = false;
@@ -91,7 +92,10 @@
         if (handle !== subscription || client !== active) return;
         const image = handle.value();
         if (image.tag === 'Ready') {
-          if (!returned(app.web.incoming(image.value, limits))) offline('Draft conflict');
+          const accepted = trace
+            ? app.web.observed_incoming(image.value, BigInt(Math.round(performance.now() * 1e6)), limits)
+            : app.web.incoming(image.value, limits);
+          if (!returned(accepted)) offline('Draft conflict');
           app.schedule();
         } else if (image.tag === 'Ended') {
           closed();
@@ -145,12 +149,28 @@
       }
     }
 
+    function saveReceipt(web, capture) {
+      const report = returned(web.receipt(capture, BigInt(Math.round(performance.timeOrigin * 1000)), limits));
+      if (report.tag !== 'Some') {
+        failure(Error('Type one character, have the other writer edit on a separate frame, then capture within five seconds.'));
+        return;
+      }
+      const link = document.createElement('a');
+      link.href = URL.createObjectURL(new Blob([report.value], {type: 'application/json'}));
+      link.download = 'writer-' + site + '.receipt.json';
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+      hud.hidden = true;
+    }
+
     mountHirselApp({
+      onCapture: trace ? saveReceipt : null,
       setup(web, limits) {
         const stored = localStorage.getItem(draftKey);
         const data = stored === null ? new Uint8Array() : Uint8Array.fromBase64(stored);
         const outcome = web.start(site, data, limits);
         if (!returned(outcome)) throw Error('Cannot open saved draft. Original retained.');
+        if (trace) returned(web.begin_trace(limits));
         return outcome;
       },
       afterStep: flush,

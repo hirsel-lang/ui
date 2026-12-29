@@ -82,6 +82,11 @@ pub fn main(
     let trace = args.get(argv, 1) == Some("--trace")
     let mut events: List[String] = list.new()
     let mut capture = 0u64
+    let mut observations: List[writer.writer.Observation] = list.new()
+    let receipt_file = "writer-\(site).receipt.json"
+    if trace {
+        let _ = std.file.remove(out_dir, receipt_file)
+    }
     let file = "writer-\(site).draft"
     let mut raw: Bytes = list.new()
     let mut st = match std.file.read(out_dir, mut raw, file) {
@@ -117,13 +122,24 @@ pub fn main(
         let now = sess.root.now
         let first = st.replica.next_batch
         let peer = st.peer_edit
+        let mut local_at = 0u64
+        let mut peer_at = 0u64
         let sigs = ui_core.root.drain_signals(mut sess.root)
         for take sig in take sigs {
+            let at = if trace {
+                host.mono_ns(clock)
+            } else {
+                0u64
+            }
+            let serial = st.replica.next_batch
             match writer.writer.on_signal(mut st, mut sess.root, take sig, now) {
                 Some(
                     take left,
                 ) => ui_host_linux.host.handle_host_signal(mut win, mut sess.root, left),
                 None => {},
+            }
+            if trace && local_at == 0 && writer.writer.wrote(st, serial) {
+                local_at = at
             }
         }
         let _ = writer.writer.sync(mut st, mut sess.root, now)
@@ -132,7 +148,7 @@ pub fn main(
             for request in st.desk.pending {
                 if request.serial >= first {
                     if let Write(_) = request.intent {
-                        record(mut events, tick, "local", request.serial)
+                        record(mut events, local_at, "local", request.serial)
                         capture = tick + 500000000
                     }
                 }
@@ -171,7 +187,7 @@ pub fn main(
         }
         let mut close = st.paused
         if let Some(mut active) = link {
-            if !close && !drive(mut active, mut st) {
+            if !close && !drive(mut active, mut st, clock, mut peer_at) {
                 close = true
             }
         }
@@ -182,10 +198,11 @@ pub fn main(
             }
         }
         if trace {
-            if peer != st.peer_edit {
-                let received = host.mono_ns(clock)
-                record(mut events, received, "peer", st.peer_edit)
-                capture = received + 500000000
+            if peer != st.peer_edit && peer_at != 0 {
+                record(mut events, peer_at, "peer", st.peer_edit)
+                capture = peer_at + 500000000
+            } else {
+                peer_at = 0
             }
             ui_host_linux.host.trace_update(win)
         }
@@ -195,7 +212,20 @@ pub fn main(
         if trace {
             ui_host_linux.host.trace_layout(win)
         }
-        let _ = ui_host_linux.host.present_root(mut win, mut sess.root, ui_core.geom.hex(0x171A21))?
+        let before = if trace {
+            host.mono_ns(clock)
+        } else {
+            0u64
+        }
+        let drawn = ui_host_linux.host.present_root(
+            mut win,
+            mut sess.root,
+            ui_core.geom.hex(0x171A21),
+        )?
+        if trace && drawn && ui_host_linux.host.frame_shown(win) {
+            let frame = writer.writer.NativeDraw(begin_ns: before, end_ns: host.mono_ns(clock))
+            writer.writer.observe(mut observations, frame, local_at != 0, local_at, peer_at)
+        }
         let _ = writer.writer.after_layout(mut st, sess.root)
         if trace && capture != 0 && tick >= capture {
             let frames = ui_host_linux.host.trace_snapshot(win)
@@ -212,6 +242,15 @@ pub fn main(
                     out_dir, "writer-\(site).frames.json",
                     string.as_bytes(frames),
                 )
+                if let Some(report) = writer.writer.receipt(observations, frames, None) {
+                    if let Error(
+                        _,
+                    ) = std.file.replace(out_dir, receipt_file, string.as_bytes(report)) {
+                        st.status = "Could not write the edit receipt"
+                    }
+                } else {
+                    let _ = std.file.remove(out_dir, receipt_file)
+                }
                 if let (Ok(()), Ok(())) = (log, snapshot) {} else {
                     st.status = "Could not write the frame trace"
                 }
@@ -265,7 +304,12 @@ fn shut(take link: Link) waits {
     runner.client.close(take client)
 }
 
-fn drive(mut link: Link, mut st: writer.writer.State) -> bool waits {
+fn drive(
+    mut link: Link,
+    mut st: writer.writer.State,
+    clock: Clock,
+    mut peer_at: u64,
+) -> bool waits {
     let key = writer.writer.key(st)
     if link.key != key || option.is_none(link.sub) {
         if let Some(take old) = replace(mut link.sub, None) {
@@ -288,6 +332,9 @@ fn drive(mut link: Link, mut st: writer.writer.State) -> bool waits {
         }
         if current.version > link.version {
             link.version = current.version
+            if st.online {
+                peer_at = host.mono_ns(clock)
+            }
             if !writer.writer.receive(mut st, current.value) {
                 return false
             }
