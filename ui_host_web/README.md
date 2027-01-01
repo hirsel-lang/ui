@@ -7,8 +7,9 @@ backdrop blur. From `ui_host_web`, regenerate the browser asset with
 HIRSEL_GPU=/path/to/hirsel-gpu node build-post.mjs
 ```
 
-The build links the graphics entries and checks the renderer's named fields
-against the generated host bindings. It combines the two storage-profile
+The build requests `web graphics vs_main fs_main` once. The compiler links
+both stages and returns their WGSL and ordered fields as JSON. The build
+checks field names, types and positions against the renderer. It combines the two storage-profile
 stages in [post.wgsl](web/shaders/post.wgsl). The vertex stage has no
 resource or push declarations. The asset path stays the same for
 `hirsel assets export` and the example hosts.
