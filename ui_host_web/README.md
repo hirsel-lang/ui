@@ -4,14 +4,20 @@ Edit [post.hirsel](web/shaders/post.hirsel) to change group opacity or
 backdrop blur. From `ui_host_web`, regenerate the browser asset with
 
 ```sh
-HIRSEL_GPU=/path/to/hirsel-gpu node build-post.mjs
+node build-post.mjs
 ```
 
-The build requests `web graphics vs_main fs_main` once. The compiler links
-both stages and returns their WGSL and ordered fields as JSON. The build
-checks field names, types and positions against the renderer. It combines the two storage-profile
-stages in [post.wgsl](web/shaders/post.wgsl). The vertex stage has no
-resource or push declarations. The asset path stays the same for
+The script runs `hirsel build . --gpu post.gpu.json -o PATH` from this
+package. Set `HIRSEL` to select a compiler executable. The script forwards
+`--release` and `--remote` to the build. The [GPU plan](post.gpu.json)
+selects the `web` product and the `vs_main` and `fs_main` entries. Source
+paths are relative to the package directory.
+
+The compiler links the stages and writes their WGSL and ordered fields
+as JSON in a temporary directory under `target/`. The script cleans up
+that directory, checks field names, types and positions against the renderer
+and combines the two storage-profile stages in [post.wgsl](web/shaders/post.wgsl).
+The vertex stage has no resource or push declarations. The asset path stays the same for
 `hirsel assets export` and the example hosts.
 
 Group 0 binds the source view and sampler. Each draw uses a separate
@@ -34,12 +40,14 @@ Set `STUDIO_CHROME` to an executable path or an installed Playwright channel.
 
 ```sh
 npm ci --prefix ../tools/studio
-HIRSEL_GPU=/path/to/hirsel-gpu node build-post.mjs --check
+node build-post.mjs --check
 STUDIO_CHROME=/path/to/chrome node check-post.mjs
 ```
 
-The check draws scenes through the actual WebGPU renderer in an isolated
-page. It compares all pixels with an independent CPU calculation using
+The build check compares the generated WGSL byte for byte with the
+checked-in asset and leaves it untouched. The browser check draws scenes
+through the actual WebGPU renderer in an isolated page. It compares all
+pixels with an independent CPU calculation using
 a two-dimensional box sum and device-space corner distances. It allows
 two channel levels for intermediate 8-bit storage and final blending.
 The fixtures include the maximum blur radius, fractional edges, asymmetric
