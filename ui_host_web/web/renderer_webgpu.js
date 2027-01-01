@@ -8,7 +8,14 @@ const KIND_LAYER = 8;
 const KIND_LAYER_END = 9;
 const KIND_BACKDROP_BLUR = 11;
 const INSTANCE_WORDS = 32;
-const POST_SLOT_STRIDE = 256;
+export const POST_FIELDS = Object.freeze([
+  'src', 'taps', 'src_w', 'src_h',
+  'x', 'y', 'width', 'height', 'tl', 'tr', 'br', 'bl',
+  'clip_l', 'clip_t', 'clip_r', 'clip_b',
+  'origin_x', 'origin_y', 'scale', 'opacity', 'mode', 'radius', 'clip_flags',
+]);
+const POST = Object.fromEntries(POST_FIELDS.map((name, word) => [name, word]));
+const POST_BYTES = POST_FIELDS.length * 4;
 
 function align16(n) {
   return Math.max(16, (n + 15) & ~15);
@@ -47,19 +54,7 @@ async function configure(canvas, shaderBaseUrl, device, signal) {
     }),
   ]);
 
-  // Last of what can fail: a canvas that has given out a WebGPU context gives out no WebGL2 one.
   signal?.throwIfAborted();
-  const context = canvas.getContext('webgpu');
-  if (!context) {
-    throw new Error('Failed to create webgpu canvas context');
-  }
-  context.configure({
-    device,
-    format,
-    alphaMode: 'opaque',
-    usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_DST,
-  });
-
   const uberMod = device.createShaderModule({ label: 'hirsel-uber', code: uberCode });
   const postMod = device.createShaderModule({ label: 'hirsel-post', code: postCode });
 
@@ -98,30 +93,46 @@ async function configure(canvas, shaderBaseUrl, device, signal) {
 
   const postBgl = device.createBindGroupLayout({
     entries: [
-      { binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
-      { binding: 1, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
-      { binding: 2, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform', hasDynamicOffset: true } },
+      { binding: POST.src, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+      { binding: POST.taps, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
     ],
   });
-  const postLayout = device.createPipelineLayout({ bindGroupLayouts: [postBgl] });
+  const postParamsBgl = device.createBindGroupLayout({
+    entries: [{
+      binding: 0, visibility: GPUShaderStage.FRAGMENT,
+      buffer: { type: 'read-only-storage', hasDynamicOffset: true, minBindingSize: POST_BYTES },
+    }],
+  });
+  const postLayout = device.createPipelineLayout({ bindGroupLayouts: [postBgl, postParamsBgl] });
 
-  const pipePostReplace = device.createRenderPipeline({
-    label: 'post-replace',
+  const postPipeline = (label, blend) => device.createRenderPipelineAsync({
+    label,
     layout: postLayout,
     vertex: { module: postMod, entryPoint: 'vs_main' },
-    fragment: { module: postMod, entryPoint: 'fs_main', targets: [{ format }] },
+    fragment: { module: postMod, entryPoint: 'fs_main', targets: [{ format, blend }] },
     primitive: { topology: 'triangle-list' },
   });
+  const [pipePostReplace, pipePostBlend] = await Promise.all([
+    postPipeline('post-replace'), postPipeline('post-blend', premulBlend),
+  ]);
 
-  const pipePostBlend = device.createRenderPipeline({
-    label: 'post-blend',
-    layout: postLayout,
-    vertex: { module: postMod, entryPoint: 'vs_main' },
-    fragment: { module: postMod, entryPoint: 'fs_main', targets: [{ format, blend: premulBlend }] },
-    primitive: { topology: 'triangle-list' },
+  // A canvas that has given out a WebGPU context gives out no WebGL2 one.
+  signal?.throwIfAborted();
+  const context = canvas.getContext('webgpu');
+  if (!context) {
+    throw new Error('Failed to create webgpu canvas context');
+  }
+  context.configure({
+    device,
+    format,
+    alphaMode: 'opaque',
+    usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_DST,
   });
 
-  const sampler = device.createSampler({ magFilter: 'linear', minFilter: 'linear' });
+  const layerSampler = device.createSampler({ magFilter: 'linear', minFilter: 'linear' });
+  const blurSampler = device.createSampler({
+    magFilter: 'nearest', minFilter: 'nearest', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge',
+  });
 
   const globalsOpaqueBuf = device.createBuffer({
     size: 32,
@@ -132,6 +143,9 @@ async function configure(canvas, shaderBaseUrl, device, signal) {
     usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
   });
   let postParamsBuf;
+  let postParamsGroup;
+  const alignment = device.limits.minStorageBufferOffsetAlignment;
+  const postStride = Math.ceil(POST_BYTES / alignment) * alignment;
   const colorUsage = GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING |
     GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST;
   const colorTexture = (w, h) => device.createTexture({ size: [w, h], format, usage: colorUsage });
@@ -218,7 +232,7 @@ async function configure(canvas, shaderBaseUrl, device, signal) {
   const globalsScratch = new ArrayBuffer(32);
   const globalsF32 = new Float32Array(globalsScratch);
   const globalsU32 = new Uint32Array(globalsScratch);
-  const postScratch = new ArrayBuffer(80);
+  const postScratch = new ArrayBuffer(POST_BYTES);
   const postF32 = new Float32Array(postScratch);
   const postU32 = new Uint32Array(postScratch);
 
@@ -255,10 +269,14 @@ async function configure(canvas, shaderBaseUrl, device, signal) {
         if (words[i] === KIND_BACKDROP_BLUR) slots += 2;
         if (words[i] === KIND_LAYER_END) slots++;
       }
-      const bytes = slots * POST_SLOT_STRIDE;
+      const bytes = slots * postStride;
       if (bytes > (postParamsBuf?.size ?? 0)) {
         postParamsBuf?.destroy();
-        postParamsBuf = device.createBuffer({ size: bytes, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+        postParamsBuf = createStorage(bytes);
+        postParamsGroup = device.createBindGroup({
+          layout: postParamsBgl,
+          entries: [{ binding: 0, resource: { buffer: postParamsBuf, size: POST_BYTES } }],
+        });
       }
 
       const encoder = device.createCommandEncoder();
@@ -266,26 +284,27 @@ async function configure(canvas, shaderBaseUrl, device, signal) {
       let mainCleared = false;
       let postSlot = 0;
 
-      function post(src, dst, mode, sigma, panel) {
-        const offset = postSlot++ * POST_SLOT_STRIDE;
+      function post(src, dst, mode, opacity, panel) {
+        const offset = postSlot++ * postStride;
+        postF32[POST.src_w] = src.width;
+        postF32[POST.src_h] = src.height;
         if (panel) {
-          postU32.set(words.subarray(panel.at, panel.at + 8));
-          postU32.set(words.subarray(panel.at + 24, panel.at + 28), 16);
-          postU32[8] = panel.x;
-          postU32[9] = panel.sy;
-          postU32[13] = panel.radius;
-          postU32[14] = words[panel.at + 30] & ~15;
+          postU32.set(words.subarray(panel.at, panel.at + 8), POST.x);
+          postU32.set(words.subarray(panel.at + 24, panel.at + 28), POST.clip_l);
+          postF32[POST.origin_x] = panel.x;
+          postF32[POST.origin_y] = panel.sy;
+          postU32[POST.radius] = panel.radius;
+          postU32[POST.clip_flags] = words[panel.at + 30] & ~15;
         }
-        postF32[10] = frame.scale;
-        postF32[11] = sigma;
-        postU32[12] = mode;
+        postF32[POST.scale] = frame.scale;
+        postF32[POST.opacity] = opacity;
+        postU32[POST.mode] = mode;
         device.queue.writeBuffer(postParamsBuf, offset, postScratch);
         const group = device.createBindGroup({
           layout: postBgl,
           entries: [
-            { binding: 0, resource: src.createView() },
-            { binding: 1, resource: sampler },
-            { binding: 2, resource: { buffer: postParamsBuf, size: postScratch.byteLength } },
+            { binding: POST.src, resource: src.createView() },
+            { binding: POST.taps, resource: mode === 2 ? layerSampler : blurSampler },
           ],
         });
         const pass = encoder.beginRenderPass({
@@ -294,7 +313,8 @@ async function configure(canvas, shaderBaseUrl, device, signal) {
         if (mode === 0) pass.setScissorRect(0, 0, panel.w, panel.ey - panel.sy);
         if (mode === 1) pass.setScissorRect(panel.x, panel.y, panel.w, panel.h);
         pass.setPipeline(mode === 0 ? pipePostReplace : pipePostBlend);
-        pass.setBindGroup(0, group, [offset]);
+        pass.setBindGroup(0, group);
+        pass.setBindGroup(1, postParamsGroup, [offset]);
         pass.draw(3);
         pass.end();
       }

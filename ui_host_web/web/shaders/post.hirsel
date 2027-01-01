@@ -1,0 +1,165 @@
+pub fn vs_main(vertex_id: u32) -> gpu.F4 {
+    let x = if vertex_id == 1u32 {
+        2.0f32
+    } else {
+        0.0f32
+    }
+    let y = if vertex_id == 2u32 {
+        2.0f32
+    } else {
+        0.0f32
+    }
+    gpu.uv_out(gpu.vec2(x, y))
+    gpu.vec4(x * 2.0f32 - 1.0f32, 1.0f32 - y * 2.0f32, 0.0f32, 1.0f32)
+}
+
+fn rounded_box(x: f32, y: f32, half_w: f32, half_h: f32, radii: gpu.F4) -> f32 {
+    let top = float.lt(y, 0.0f32)
+    let raw = if float.lt(x, 0.0f32) {
+        if top {
+            radii.x
+        } else {
+            radii.w
+        }
+    } else {
+        if top {
+            radii.y
+        } else {
+            radii.z
+        }
+    }
+    let r = gpu.min(gpu.abs(raw), gpu.min(half_w, half_h))
+    let qx = gpu.abs(x) - half_w + r
+    let qy = gpu.abs(y) - half_h + r
+    let dx = gpu.max(qx, 0.0f32)
+    let dy = gpu.max(qy, 0.0f32)
+    let outside = if float.lt(raw, 0.0f32) && float.gt(r, 0.0f32) {
+        gpu.pow(dx * dx * dx + dy * dy * dy, 1.0f32 / 3.0f32)
+    } else {
+        gpu.length(gpu.vec2(dx, dy))
+    }
+    outside + gpu.min(gpu.max(qx, qy), 0.0f32) - r
+}
+
+fn panel_coverage(
+    pos: gpu.F4,
+    scale: f32,
+    rect: gpu.F4,
+    radii: gpu.F4,
+    clip_flags: u32,
+    clip: gpu.F4,
+) -> f32 {
+    let x = pos.x / scale
+    let y = pos.y / scale
+    let hw = rect.z * 0.5f32
+    let hh = rect.w * 0.5f32
+    let distance = rounded_box(x - (rect.x + hw), y - (rect.y + hh), hw, hh, radii)
+    let mut coverage = gpu.saturate(0.5f32 - distance * gpu.max(scale, 0.25f32))
+    if clip_flags != 0u32 {
+        let corners = gpu.vec4(
+            gpu.to_float(gpu.field(clip_flags, 4u32, 7u32)) * 0.5f32,
+            gpu.to_float(gpu.field(clip_flags, 11u32, 7u32)) * 0.5f32,
+            gpu.to_float(gpu.field(clip_flags, 18u32, 7u32)) * 0.5f32,
+            gpu.to_float(gpu.field(clip_flags, 25u32, 7u32)) * 0.5f32,
+        )
+        let cw = (clip.z - clip.x) * 0.5f32
+        let ch = (clip.w - clip.y) * 0.5f32
+        let d = rounded_box(x - clip.x - cw, y - clip.y - ch, cw, ch, corners)
+        coverage = coverage * gpu.saturate(0.5f32 - d * scale)
+    }
+    coverage
+}
+
+fn blur(
+    src: gpu.Texture,
+    taps: gpu.Sampler,
+    size: gpu.F2,
+    center: gpu.F2,
+    horizontal: bool,
+    radius: u32,
+    coverage: f32,
+) -> gpu.F4 {
+    let last = int.wrapping_add(radius, radius)
+    let mut red = 0.0f32
+    let mut green = 0.0f32
+    let mut blue = 0.0f32
+    let mut k = 0u32
+    while k < 33u32 {
+        if k > last {
+            break
+        }
+        let offset = gpu.to_float(k) - gpu.to_float(radius)
+        let x = if horizontal {
+            center.x + offset
+        } else {
+            center.x
+        }
+        let y = if horizontal {
+            center.y
+        } else {
+            center.y + offset
+        }
+        let uv = gpu.vec2(x / size.x, y / size.y)
+        let tap = gpu.sample_lod(src, taps, uv, 0.0f32)
+        red = red + tap.x
+        green = green + tap.y
+        blue = blue + tap.z
+        k = int.wrapping_add(k, 1u32)
+    }
+    let count = gpu.to_float(k)
+    gpu.vec4(red / count * coverage, green / count * coverage, blue / count * coverage, coverage)
+}
+
+pub fn fs_main(
+    uv: gpu.F2,
+    src: gpu.Texture,
+    taps: gpu.Sampler,
+    src_w: f32,
+    src_h: f32,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    tl: f32,
+    tr: f32,
+    br: f32,
+    bl: f32,
+    clip_l: f32,
+    clip_t: f32,
+    clip_r: f32,
+    clip_b: f32,
+    origin_x: f32,
+    origin_y: f32,
+    scale: f32,
+    opacity: f32,
+    mode: u32,
+    radius: u32,
+    clip_flags: u32,
+) -> gpu.F4 {
+    let pos = gpu.position()
+    let mut color = gpu.vec4(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    if mode == 2u32 {
+        let layer = gpu.sample_lod(src, taps, uv, 0.0f32)
+        let alpha = gpu.saturate(opacity)
+        color = gpu.vec4(layer.x * alpha, layer.y * alpha, layer.z * alpha, layer.w * alpha)
+    } else {
+        let horizontal = mode == 0u32
+        let mut coverage = 1.0f32
+        let mut center = gpu.vec2(pos.x + origin_x, pos.y + origin_y)
+        if !horizontal {
+            center = gpu.vec2(pos.x - origin_x, pos.y - origin_y)
+            coverage = panel_coverage(
+                pos,
+                scale,
+                gpu.vec4(x, y, width, height),
+                gpu.vec4(tl, tr, br, bl),
+                clip_flags,
+                gpu.vec4(clip_l, clip_t, clip_r, clip_b),
+            )
+        }
+        if float.gt(coverage, 0.0001f32) {
+            color = blur(src, taps, gpu.vec2(src_w, src_h), center, horizontal, radius, coverage)
+        }
+    }
+    color
+}
