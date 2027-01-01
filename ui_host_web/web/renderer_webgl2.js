@@ -590,7 +590,7 @@ void main() {
 }
 `;
 
-// Full-screen post passes, matching ui_host_web/web/shaders/post.wgsl: mode 0 blurs across,
+// Full-screen post passes, matching ui_host_web/web/shaders/post.hirsel: mode 0 blurs across,
 // mode 1 blurs down inside the rounded rect, mode 2 composites a layer at its opacity.
 const POST_VS_SRC = `#version 300 es
 precision highp float;

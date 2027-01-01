@@ -93,7 +93,10 @@ dist=$(mktemp -d target/writer-web.XXXXXX)
 "$HIRSEL" sdk ts target/writer-place --browser-only -o "$dist/live/main"
 "$HIRSEL" sdk ts examples/shared_writer_web --target wasm32-unknown-unknown -o "$dist/sdk"
 cp examples/shared_writer_web/index.html "$dist/"
-cp -R ui_host_web/web "$dist/web"
+mkdir -p "$dist/web/shaders"
+cp ui_host_web/web/*.js "$dist/web/"
+cp ui_host_web/web/shaders/uber.wgsl "$dist/web/shaders/"
+"$HIRSEL" build ui_host_web --gpu post.gpu.json -o "$dist/web/shaders/post.json"
 mkdir "$dist/fonts"
 fonts=/usr/share/fonts/truetype/liberation
 cp "$fonts/LiberationSans-Regular.ttf" "$dist/fonts/regular.ttf"

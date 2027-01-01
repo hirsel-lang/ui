@@ -1,21 +1,14 @@
-// WebGPU renderer for Hirsel UI (uber.wgsl + post.wgsl).
+// WebGPU renderer for Hirsel UI (uber.wgsl + post.json).
 // Implements early-Z opaque pre-pass, translucent painter's pass, Windfoil GPU glyph curves,
 // bilinear images, multi-pass BackdropBlur frosted glass, and offscreen KIND_LAYER group opacity.
 
 import { Backdrops } from './presenter.js';
+import { createPost } from './post.js';
 
 const KIND_LAYER = 8;
 const KIND_LAYER_END = 9;
 const KIND_BACKDROP_BLUR = 11;
 const INSTANCE_WORDS = 32;
-export const POST_FIELDS = Object.freeze([
-  'src', 'taps', 'src_w', 'src_h',
-  'x', 'y', 'width', 'height', 'tl', 'tr', 'br', 'bl',
-  'clip_l', 'clip_t', 'clip_r', 'clip_b',
-  'origin_x', 'origin_y', 'scale', 'opacity', 'mode', 'radius', 'clip_flags',
-]);
-const POST = Object.fromEntries(POST_FIELDS.map((name, word) => [name, word]));
-const POST_BYTES = POST_FIELDS.length * 4;
 
 function align16(n) {
   return Math.max(16, (n + 15) & ~15);
@@ -43,20 +36,22 @@ async function configure(canvas, shaderBaseUrl, device, signal) {
   signal?.throwIfAborted();
   const format = navigator.gpu.getPreferredCanvasFormat();
 
-  const [uberCode, postCode] = await Promise.all([
+  const premulBlend = {
+    color: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+    alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+  };
+
+  const [uberCode, postPass] = await Promise.all([
     fetch(`${shaderBaseUrl}/uber.wgsl`, { signal }).then((r) => {
       if (!r.ok) throw new Error(`Failed to fetch uber.wgsl: ${r.status}`);
       return r.text();
     }),
-    fetch(`${shaderBaseUrl}/post.wgsl`, { signal }).then((r) => {
-      if (!r.ok) throw new Error(`Failed to fetch post.wgsl: ${r.status}`);
-      return r.text();
-    }),
+    createPost(device, format, premulBlend, `${shaderBaseUrl}/post.json`, signal),
   ]);
+  const { word: POST, bytes: POST_BYTES } = postPass;
 
   signal?.throwIfAborted();
   const uberMod = device.createShaderModule({ label: 'hirsel-uber', code: uberCode });
-  const postMod = device.createShaderModule({ label: 'hirsel-post', code: postCode });
 
   const uberBgl = device.createBindGroupLayout({
     entries: [
@@ -67,11 +62,6 @@ async function configure(canvas, shaderBaseUrl, device, signal) {
     ],
   });
   const uberLayout = device.createPipelineLayout({ bindGroupLayouts: [uberBgl] });
-
-  const premulBlend = {
-    color: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
-    alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
-  };
 
   const pipeOpaque = device.createRenderPipeline({
     label: 'uber-opaque',
@@ -90,31 +80,6 @@ async function configure(canvas, shaderBaseUrl, device, signal) {
     primitive: { topology: 'triangle-strip', stripIndexFormat: undefined },
     depthStencil: { format: 'depth32float', depthWriteEnabled: false, depthCompare: 'less-equal' },
   });
-
-  const postBgl = device.createBindGroupLayout({
-    entries: [
-      { binding: POST.src, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
-      { binding: POST.taps, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
-    ],
-  });
-  const postParamsBgl = device.createBindGroupLayout({
-    entries: [{
-      binding: 0, visibility: GPUShaderStage.FRAGMENT,
-      buffer: { type: 'read-only-storage', hasDynamicOffset: true, minBindingSize: POST_BYTES },
-    }],
-  });
-  const postLayout = device.createPipelineLayout({ bindGroupLayouts: [postBgl, postParamsBgl] });
-
-  const postPipeline = (label, blend) => device.createRenderPipelineAsync({
-    label,
-    layout: postLayout,
-    vertex: { module: postMod, entryPoint: 'vs_main' },
-    fragment: { module: postMod, entryPoint: 'fs_main', targets: [{ format, blend }] },
-    primitive: { topology: 'triangle-list' },
-  });
-  const [pipePostReplace, pipePostBlend] = await Promise.all([
-    postPipeline('post-replace'), postPipeline('post-blend', premulBlend),
-  ]);
 
   // A canvas that has given out a WebGPU context gives out no WebGL2 one.
   signal?.throwIfAborted();
@@ -239,13 +204,17 @@ async function configure(canvas, shaderBaseUrl, device, signal) {
   return {
     backend: 'WebGPU',
     lost: device.lost,
+    reloadPost: postPass.reload,
+    get postReady() { return postPass.ready; },
     dispose() {
+      postPass.close();
       panels.trim();
       context.unconfigure();
       device.destroy();
     },
 
     render(scene, physW, physH) {
+      const generation = postPass.beginFrame(panels);
       ensureTargets(physW, physH);
       syncScene(scene);
       const frame = scene.view;
@@ -274,7 +243,7 @@ async function configure(canvas, shaderBaseUrl, device, signal) {
         postParamsBuf?.destroy();
         postParamsBuf = createStorage(bytes);
         postParamsGroup = device.createBindGroup({
-          layout: postParamsBgl,
+          layout: postPass.params,
           entries: [{ binding: 0, resource: { buffer: postParamsBuf, size: POST_BYTES } }],
         });
       }
@@ -289,8 +258,18 @@ async function configure(canvas, shaderBaseUrl, device, signal) {
         postF32[POST.src_w] = src.width;
         postF32[POST.src_h] = src.height;
         if (panel) {
-          postU32.set(words.subarray(panel.at, panel.at + 8), POST.x);
-          postU32.set(words.subarray(panel.at + 24, panel.at + 28), POST.clip_l);
+          postU32[POST.x] = words[panel.at + 0];
+          postU32[POST.y] = words[panel.at + 1];
+          postU32[POST.width] = words[panel.at + 2];
+          postU32[POST.height] = words[panel.at + 3];
+          postU32[POST.tl] = words[panel.at + 4];
+          postU32[POST.tr] = words[panel.at + 5];
+          postU32[POST.br] = words[panel.at + 6];
+          postU32[POST.bl] = words[panel.at + 7];
+          postU32[POST.clip_l] = words[panel.at + 24];
+          postU32[POST.clip_t] = words[panel.at + 25];
+          postU32[POST.clip_r] = words[panel.at + 26];
+          postU32[POST.clip_b] = words[panel.at + 27];
           postF32[POST.origin_x] = panel.x;
           postF32[POST.origin_y] = panel.sy;
           postU32[POST.radius] = panel.radius;
@@ -301,7 +280,7 @@ async function configure(canvas, shaderBaseUrl, device, signal) {
         postU32[POST.mode] = mode;
         device.queue.writeBuffer(postParamsBuf, offset, postScratch);
         const group = device.createBindGroup({
-          layout: postBgl,
+          layout: postPass.source,
           entries: [
             { binding: POST.src, resource: src.createView() },
             { binding: POST.taps, resource: mode === 2 ? layerSampler : blurSampler },
@@ -312,7 +291,7 @@ async function configure(canvas, shaderBaseUrl, device, signal) {
         });
         if (mode === 0) pass.setScissorRect(0, 0, panel.w, panel.ey - panel.sy);
         if (mode === 1) pass.setScissorRect(panel.x, panel.y, panel.w, panel.h);
-        pass.setPipeline(mode === 0 ? pipePostReplace : pipePostBlend);
+        pass.setPipeline(mode === 0 ? generation.replace : generation.blend);
         pass.setBindGroup(0, group);
         pass.setBindGroup(1, postParamsGroup, [offset]);
         pass.draw(3);
@@ -410,6 +389,11 @@ async function configure(canvas, shaderBaseUrl, device, signal) {
         [Math.min(texW, swapTex.width), Math.min(texH, swapTex.height), 1],
       );
       device.queue.submit([encoder.finish()]);
+      if (postSlot && generation.first) {
+        const first = generation.first;
+        generation.first = null;
+        return first;
+      }
     },
   };
 }

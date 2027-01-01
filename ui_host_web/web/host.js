@@ -177,7 +177,10 @@ async function start({
     unwrapOutcome('commit_font', web.commit_font(slot, LIMITS));
   }
 
-  const trace = onCapture ? createFrameTrace() : null;
+  const devPost = params.get('post') === 'dev';
+  const trace = onCapture || devPost ? createFrameTrace({
+    onPost: devPost ? event => console.info('WebGPU post submitted', event) : null,
+  }) : null;
   const queue = [{ tag: 'EvWireLimit', value: { bytes: limit } }];
   let ticking = false;
   let consecutive = false;
@@ -189,6 +192,12 @@ async function start({
       consecutive = ticking;
       rafId = requestAnimationFrame(tick);
     }
+  }
+
+  async function reloadPost() {
+    const edit = await presenter.reloadPost();
+    schedule();
+    return edit;
   }
 
   // `when` is the time of the DOM event that `ev` came from.
@@ -264,8 +273,7 @@ async function start({
         Number(machine.held),
       );
     }
-    const drawn = presenter.present(frame);
-    if (frame.rendered) trace?.submitted(drawn);
+    presenter.present(frame, trace);
     afterStep(web);
     if (signal.aborted) return;
     if (frame.a11y_dirty) {
@@ -429,11 +437,18 @@ async function start({
     // Key code 229 is a key the input method took: Safari sends the one that ends a
     // composition after compositionend, with isComposing already false.
     if (composing || e.isComposing || e.keyCode === 229) return;
-    if (trace && e.ctrlKey && e.altKey && e.shiftKey && !e.metaKey && (e.code === 'KeyT' || e.code === 'KeyH')) {
+    if (devPost && e.ctrlKey && e.altKey && e.shiftKey && !e.metaKey && e.code === 'KeyP') {
+      e.preventDefault();
+      if (!e.repeat) reloadPost().catch(error => {
+        if (error.name !== 'AbortError') console.error(error);
+      });
+      return;
+    }
+    if (onCapture && e.ctrlKey && e.altKey && e.shiftKey && !e.metaKey && (e.code === 'KeyT' || e.code === 'KeyH')) {
       e.preventDefault();
       if (e.repeat) return;
       const hitch = e.code === 'KeyH';
-      onCapture(web, hitch ? trace.hitch() : trace.capture(), hitch);
+      onCapture(web, hitch ? trace.hitch() : trace.capture(), hitch, trace.posts);
       schedule();
       return;
     }
@@ -493,5 +508,5 @@ async function start({
   window.addEventListener('beforeunload', dispose, { signal });
 
   schedule();
-  return { presenter, machine, web, schedule, dispose };
+  return { presenter, machine, web, schedule, reloadPost, dispose };
 }

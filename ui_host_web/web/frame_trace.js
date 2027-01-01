@@ -29,11 +29,12 @@ let windows = 0;
 
 // `now` gives milliseconds on the clock of `Event.timeStamp` and of animation frames, which starts
 // at `timeOrigin` of the system's.
-export function createFrameTrace({ now = () => performance.now(), timeOrigin = performance.timeOrigin } = {}) {
+export function createFrameTrace({ now = () => performance.now(), timeOrigin = performance.timeOrigin, onPost } = {}) {
   const us = (ms) => Math.round(ms * 1000);
   const window = ++windows;
   let rows = [];
   let frozen = [];
+  let posts = [];
   let frames = 0;
   let inputs = 0;
   let wakeups = 0;
@@ -45,8 +46,9 @@ export function createFrameTrace({ now = () => performance.now(), timeOrigin = p
 
   function write(from, end) {
     const start = Math.max(0, end - WINDOW_US);
-    const shown = from.filter((r) => r[POLL] > start || r[TRIGGER])
-      .map((r) => r.map((v, j) => (STAMPS.has(j) ? (v > start && v <= end ? v - start : 0) : v)));
+    const visible = from.filter((r) => r[POLL] > start || r[TRIGGER]);
+    posts = visible.filter(r => r.post).map(r => r.post);
+    const shown = visible.map(r => r.map((v, j) => (STAMPS.has(j) ? (v > start && v <= end ? v - start : 0) : v)));
     if (!shown.length) return '';
     return JSON.stringify({ format: 'hirsel.frame-trace.v5', window, origin: us(timeOrigin) + start, frames: shown });
   }
@@ -92,7 +94,7 @@ export function createFrameTrace({ now = () => performance.now(), timeOrigin = p
     },
 
     // The browser has the frame's commands, unless `drawn` is false: then it went nowhere.
-    submitted(drawn) {
+    submitted(drawn, post) {
       const at = us(now());
       row[SEQ] = ++frames;
       row[LAST_INPUT] = inputs;
@@ -101,6 +103,16 @@ export function createFrameTrace({ now = () => performance.now(), timeOrigin = p
       if (drawn) {
         row[DRAWN] = at;
         row[RESULT] = UNSEEN;
+        if (post) {
+          row.post = Object.freeze({
+            window, frame: frames, edition: post.edition, interface: post.interface,
+            requestedUs: us(timeOrigin) + us(post.requested),
+            compilingUs: us(timeOrigin) + us(post.compiling),
+            readyUs: us(timeOrigin) + us(post.ready),
+            submittedUs: us(timeOrigin) + at,
+          });
+          onPost?.(row.post);
+        }
       }
       rows.push(row);
       if (rows.length > SLOTS) rows.shift();
@@ -108,10 +120,13 @@ export function createFrameTrace({ now = () => performance.now(), timeOrigin = p
       if (!capturing && at > (row[INPUT] || row[POLL]) + HITCH_US) {
         const last = row.slice();
         last[TRIGGER] = 1;
+        if (row.post) last.post = row.post;
         frozen = [...rows.slice(0, -1), last];
       }
       capturing = false;
     },
+
+    get posts() { return posts; },
 
     // The last five seconds, or an empty string without a frame in them.
     capture() {
@@ -123,7 +138,7 @@ export function createFrameTrace({ now = () => performance.now(), timeOrigin = p
     hitch() {
       capturing = true;
       const last = frozen.at(-1);
-      return last ? write(frozen, Math.max(...[...STAMPS].map((j) => last[j]))) : '';
+      return write(frozen, last ? Math.max(...[...STAMPS].map(j => last[j])) : 0);
     },
   };
 }

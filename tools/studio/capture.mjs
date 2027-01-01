@@ -3,7 +3,7 @@
 import { readFile } from 'node:fs/promises';
 
 const WEB = new URL('../../ui_host_web/web/', import.meta.url);
-const TYPES = { js: 'text/javascript', wgsl: 'text/plain' };
+const TYPES = { js: 'text/javascript', wgsl: 'text/plain', json: 'application/json' };
 
 // A Playwright channel, or the path of a Chromium.
 const chrome = process.env.STUDIO_CHROME || 'chrome';
@@ -29,7 +29,7 @@ export async function createCapture({ backend = 'webgl2' } = {}) {
     await page.route('**/*', async route => {
       const path = new URL(route.request().url()).pathname.slice(1);
       if (!path) return route.fulfill({ contentType: 'text/html', body: '<!doctype html>' });
-      if (!/^(shaders\/)?\w+\.(js|wgsl)$/.test(path)) return route.abort();
+      if (!/^(shaders\/)?\w+\.(js|wgsl|json)$/.test(path)) return route.abort();
       return route.fulfill({
         contentType: TYPES[path.split('.')[1]],
         body: await readFile(new URL(path, WEB), 'utf8')

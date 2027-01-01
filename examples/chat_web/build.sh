@@ -20,10 +20,10 @@ mkdir -p "$DIST/web/shaders" "$DIST/fonts"
 echo "== Building the chat examples WASM + TypeScript SDK =="
 "$HIRSEL" sdk ts "$ROOT/examples/chat_web" --target wasm32-unknown-unknown -o "$DIST/sdk"
 
-echo "== Staging browser host runtime and WGSL shaders =="
+echo "== Staging browser host runtime and shaders =="
 cp "$ROOT"/ui_host_web/web/*.js "$DIST/web/"
 cp "$ROOT/ui_host_web/web/shaders/uber.wgsl" "$DIST/web/shaders/"
-cp "$ROOT/ui_host_web/web/shaders/post.wgsl" "$DIST/web/shaders/"
+(cd "$ROOT" && "$HIRSEL" build ui_host_web --gpu post.gpu.json -o "$DIST/web/shaders/post.json")
 cp "$ROOT/examples/chat_web/index.html" "$DIST/"
 
 echo "== Copying system TTF fonts for pure-Hirsel Windfoil rendering =="

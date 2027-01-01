@@ -227,6 +227,16 @@ the user presses a shortcut and hands it to the app, as
 `examples/workbench_web` does. Time 0 is given as microseconds since 1970, so
 captures of two tabs line up in Perfetto as well as their clocks agree.
 
+The fourth argument to `onCapture(web, capture, hitch, posts)` lists first
+submissions of WebGPU post shaders in that capture. Each entry has the same
+`window` and `frame` as its row and the compiler's `edition` and `interface`
+digests when available. `requestedUs`, `compilingUs`, `readyUs` and `submittedUs`
+are microseconds since 1970 on the page clock. They mark fetch start, pipeline
+creation start, readiness of both pipelines and the first submission using the
+pair. The last equals the capture's origin plus column 10. A shader reload can
+redraw the retained scene without a machine paint. See
+[editing a running page](../ui_host_web/README.md#edit-a-running-page).
+
 Input times are `Event.timeStamp`, and moves that the browser merged into one
 event all count. The poll ends when the animation frame's callback starts. The
 machine has no clock, so columns 5 to 7 are 0 and the viewer shows one **Step**
