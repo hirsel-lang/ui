@@ -12,7 +12,7 @@ fn paper() -> ui_core.geom.Color noalloc {
     ui_core.geom.hex(0)
 }
 
-fn send(mut p: Page) -> Result[(), ui_host_linux.host.HostError] waits {
+fn send(mut p: Page) -> Result[(), ui_host_linux.host.HostError] {
     if p.table.rr.frames != p.sent {
         ui_host_linux.host.submit(mut p.gpu, p.table.rr, paper())?
         p.sent = p.table.rr.frames
@@ -33,7 +33,7 @@ fn timed(
     clk: Clock,
     s: bench.stage.Spec,
     take p: Page,
-) -> Result[Run, ui_host_linux.host.HostError] waits {
+) -> Result[Run, ui_host_linux.host.HostError] {
     let mut p = take p
     let mut ns: List[u64] = list.with_capacity(s.samples)
     let mut held_back: u64 = 0
@@ -79,7 +79,7 @@ fn timed(
 }
 
 // What the last frame the GPU was given shows, against the same drawn by the CPU.
-fn unlike_cpu(mut p: Page) -> Result[List[String], ui_host_linux.host.HostError] waits {
+fn unlike_cpu(mut p: Page) -> Result[List[String], ui_host_linux.host.HostError] {
     let theirs = ui_host_linux.host.read_back(mut p.gpu)?
     let cpu = ui_test.raster.render_scene_with_images(
         p.table.rr.scene,
@@ -96,13 +96,37 @@ fn unlike_cpu(mut p: Page) -> Result[List[String], ui_host_linux.host.HostError]
         pixels: take theirs,
         owners: list.new(),
     )
+    Ok(frame_faults(cpu, drawn))
+}
+
+fn frame_faults(
+    cpu: ui_test.raster.FrameBuffer,
+    drawn: ui_test.raster.FrameBuffer,
+) -> List[String] {
     let diff = ui_test.raster.diff_framebuffers(cpu, drawn, 14)
     if diff.mismatched_pixels > 0 {
-        return Ok([
+        return [
             "\(diff.mismatched_pixels) pixels are not as the CPU draws them, by \(diff.max_channel_delta) at most",
-        ])
+        ]
     }
-    Ok(list.new())
+    list.new()
+}
+
+@test
+fn frame_comparison_counts_pixels_beyond_the_channel_tolerance() {
+    let cpu = ui_test.raster.FrameBuffer(
+        width: 3,
+        height: 1,
+        pixels: [0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255],
+        owners: [0, 0, 0],
+    )
+    let mut drawn = clone(cpu)
+    drawn.pixels[0] = 14
+    assert(list.is_empty(frame_faults(cpu, drawn)))
+    drawn.pixels[4] = 15
+    drawn.pixels[5] = 18
+    drawn.pixels[11] = 240
+    assert(frame_faults(cpu, drawn) == ["2 pixels are not as the CPU draws them, by 18 at most"])
 }
 
 const WIDTH: u32 = 2560
@@ -114,7 +138,7 @@ fn measured(
     gpu_cap: Foreign[ui_host_linux.host.LinuxVulkan],
     s: bench.stage.Spec,
     ask: bench.cli.Ask,
-) -> Result[bench.record.Record, ui_host_linux.host.HostError] waits {
+) -> Result[bench.record.Record, ui_host_linux.host.HostError] {
     let (act, rows) = if let Table(act, rows) = s.kind {
         (act, rows)
     } else {
@@ -156,7 +180,7 @@ pub fn main(
     proc: Dir,
     gpu_cap: Foreign[ui_host_linux.host.LinuxVulkan],
     argv: Args,
-) -> Result[(), bench.cli.Failed] waits {
+) -> Result[(), bench.cli.Failed] {
     let mut start = Some(host.boot_ns(clk))
     match args.get(argv, 0) {
         Some("list") => {
@@ -203,7 +227,7 @@ pub fn main(
 fn room(
     mut gpu: ui_host_linux.host.Offscreen,
     mut frames: List[bench.probe.Retirement],
-) -> Result[bool, ui_host_linux.host.HostError] waits {
+) -> Result[bool, ui_host_linux.host.HostError] {
     let waited = ui_host_linux.host.make_room(mut gpu)?
     let drawn = ui_host_linux.host.drawn_ns(mut gpu)
     if let Some(s) = ui_host_linux.host.frame_stats(mut gpu) {
@@ -236,7 +260,7 @@ fn experiment(
     s: bench.stage.Spec,
     c: bench.bamboo.Case,
     ask: bench.cli.Ask,
-) -> Result[bench.record.Record, ui_host_linux.host.HostError] waits {
+) -> Result[bench.record.Record, ui_host_linux.host.HostError] {
     let w: u32 = int.narrow(s.width)
     let h: u32 = int.narrow(s.height)
     let mut gpu = ui_host_linux.host.open_offscreen(cap, w, h, [], [])?

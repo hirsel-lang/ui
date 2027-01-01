@@ -1157,6 +1157,71 @@ fn clusters_and_line_breaks_follow_the_unicode_test_files() -> Result[(), ()] {
     Ok(())
 }
 
+fn check_visual_pairs(levels: List[u32]) {
+    let n = list.len(levels)
+    let order = bidi.visual_order(levels)
+    assert(list.len(order) == n)
+    let mut at = list.filled(n, n)
+    for i in 0 .. n {
+        assert(order[i] < n && at[order[i]] == n)
+        at[order[i]] = i
+    }
+    for i in 0 .. n {
+        let mut least = levels[i]
+        for j in i + 1 .. n {
+            least = std.order.min(least, levels[j])
+            assert((at[i] > at[j]) == (least % 2 == 1))
+        }
+    }
+}
+
+@test
+fn visual_order_reverses_pairs_once_per_shared_level() -> Result[(), ()] {
+    let choices: List[u32] = [0, 1, 2, 125]
+    let mut count = 1u64
+    for n in 0u64 .. 7 {
+        for word in 0 .. count {
+            let mut k = word
+            let mut levels: List[u32] = []
+            for _ in 0 .. n {
+                list.push(mut levels, choices[k % 4])
+                k /= 4
+            }
+            check_visual_pairs(levels)
+        }
+        count *= 4
+    }
+    let mut nested: List[u32] = []
+    for i in 0u32 .. 127 {
+        list.push(mut nested, i)
+    }
+    for i in 0u32 .. 127 {
+        list.push(mut nested, 126 - i)
+    }
+    check_visual_pairs(nested)
+    Ok(())
+}
+
+@test
+fn an_unmatched_pdf_preserves_unformatted_paragraphs() -> Result[(), ()] {
+    let bases: List[Option[u32]] = [None, Some(0), Some(1)]
+    let scalars: List[u32] = [0x61, 0xAD, 0x20, 0x31, 0x300, 0x5D0, 0x661, 0x627, 0x28, 0x29, 0x09]
+    for a in scalars {
+        for b in scalars {
+            for c in scalars {
+                for base in bases {
+                    let plain = bidi.resolve([a, b, c], base)
+                    let explicit = bidi.resolve([a, b, c, 0x202C], base)
+                    assert(plain.base == explicit.base)
+                    assert(plain.classes == list.slice(explicit.classes, 0, 3))
+                    assert(plain.levels == list.slice(explicit.levels, 0, 3))
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 @test
 fn directions_follow_the_unicode_test_file() -> Result[(), ()] {
     for row in unicode_cases.bidi_cases() {
@@ -1939,6 +2004,16 @@ fn a_character_property_is_the_one_its_range_table_gives() -> Result[(), ()] {
     assert(follows(inline.as_list(ucd.GRAPHEME), 8, ucd.grapheme))
     assert(follows(inline.as_list(ucd.LINE), 8, ucd.line))
     assert(follows(inline.as_list(ucd.BIDI), 8, ucd.bidi))
+    let ranges = inline.as_list(ucd.BIDI)
+    for i in 0 .. list.len(ranges) - 1 {
+        let first = ranges[i] >> 8
+        if first >= 0x800 {
+            break
+        }
+        for cp in first .. (ranges[i + 1] >> 8) {
+            assert(ucd.bidi(cp) == (ranges[i] & 0xFF))
+        }
+    }
     assert(follows(inline.as_list(ucd.JOINING), 8, ucd.joining))
     assert(follows(inline.as_list(shapedata.SCRIPT), 8, shapedata.script))
     assert(follows(inline.as_list(shapedata.MARK), 10, shapedata.mark))

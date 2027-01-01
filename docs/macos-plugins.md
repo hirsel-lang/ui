@@ -71,7 +71,7 @@ Use the following lower-level API for an existing plugin that provides an NSView
 ```hirsel
 fn attach_search(
     cap: Foreign[mac.controls.DarwinControls], mut win: mac.host.DarwinWindow, key: u64,
-) -> bool waits {
+) -> bool {
     if !mac.controls.install(cap, win, 7, SearchField(placeholder: "Filter", text: "")) {
         return false
     }
@@ -285,16 +285,16 @@ uint32_t echo_register(void) {
 }
 ```
 
-Pair `symbols: "echo_"` with a foreign declaration `pub fn register(cap: Foreign[echo.DarwinEcho]) -> u32` in `echo_native`. Define the opaque type in `echo`. The wrapper can install and call the service as follows.
+Pair `symbols: "echo_"` with a foreign declaration `pub fn register(cap: Foreign[echo.DarwinEcho]) -> u32 nowait` in `echo_native`. Define the opaque type in `echo`. The wrapper can install and call the service as follows.
 
 ```hirsel
 pub opaque type DarwinEcho {}
 
-pub fn install(cap: Foreign[DarwinEcho], win: mac.host.DarwinWindow, channel: u32) -> bool waits {
+pub fn install(cap: Foreign[DarwinEcho], win: mac.host.DarwinWindow, channel: u32) -> bool {
     mac.host.install_plugin(win, echo_native.register(cap), channel, b"")
 }
 
-pub fn send(win: mac.host.DarwinWindow, channel: u32, id: u32, data: Bytes) -> bool waits {
+pub fn send(win: mac.host.DarwinWindow, channel: u32, id: u32, data: Bytes) -> bool {
     mac.host.call_plugin(win, channel, id, 1, data)
 }
 ```

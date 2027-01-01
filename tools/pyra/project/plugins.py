@@ -116,7 +116,7 @@ def bindings(slug: str, title: str, plugins: list) -> dict:
     main = HEADER + f'''pub fn main(
 {os.linesep.join(params)}
     argv: Args,
-) -> Result[(), mac.app.Error] waits {{
+) -> Result[(), mac.app.Error] {{
     let services = plugins.Services(
 {os.linesep.join(init)}
     )
@@ -130,7 +130,7 @@ def bindings(slug: str, title: str, plugins: list) -> dict:
     code.extend(f"    {k}: {types[k]}," for k in fields)
     code.extend(["}", "", "pub fn open[Msg](",
                  "    services: Services, options: mac.host.WindowOptions,",
-                 ") -> Result[mac.app.Window[Msg], mac.app.Error] waits {"])
+                 ") -> Result[mac.app.Window[Msg], mac.app.Error] {"])
     calls = []
     for key in plugins:
         alias, module, _ = caps[key]

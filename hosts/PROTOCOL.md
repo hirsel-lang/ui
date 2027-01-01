@@ -5,7 +5,7 @@ The native hosts (`ui_host_darwin`, `ui_host_linux`) separate window and GPU ope
 1. **`window` module (`thread: Some(Initial)`)**
    - Owns the OS main-thread event loop, window handles, IME mirror, clipboard, cursors, and native compositor layers (`CALayer` on macOS and `wl_subsurface` on Linux).
    - All native OS callbacks stay strictly inside the static `.a` archive and push POD records into an internal ring buffer. Zero callbacks ever enter Hirsel (`FFI-1` / `R5`).
-   - Exposes a bounded-timeout `waits` `poll_events(cap, win, timeout_ms, mut ring_out) -> u32` call that waits for OS events, display ticks or a wake, then returns the number of fixed 8-word records copied. macOS reads IME strings with `event_payload`. Linux uses `ime_take_text`.
+   - Exposes a bounded-timeout `poll_events(cap, win, timeout_ms, mut ring_out) -> u32` call that waits for OS events, display ticks or a wake, then returns the number of fixed 8-word records copied. macOS reads IME strings with `event_payload`. Linux uses `ime_take_text`.
    - Takes window operations through `window_command(cap, win, command)` and `set_min_size(cap, win, width, height)` (Linux and macOS).
 
 2. **`gpu` module (`thread: Some(Any)`)**

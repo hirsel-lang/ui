@@ -44,7 +44,7 @@ cat >"$stage/client/main.hirsel" <<'HIRSEL'
 pub fn main(
     windows: Foreign[mac.host.DarwinWin], gpu: Foreign[mac.host.DarwinGpu],
     web_auth: Foreign[web.login.DarwinWebAuthentication], r: Random,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let mut options = mac.host.window_options(400, 200)
     options.visible = false
     let Ok(take w) = mac.host.open_window_with_options(windows, gpu, "Login", options, []) else { return Error(()) }

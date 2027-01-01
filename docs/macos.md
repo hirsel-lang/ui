@@ -168,7 +168,7 @@ The result contains paths. If the app has the optional `DarwinDocuments` grant, 
 ```hirsel
 fn read_first(
     docs: Foreign[mac.document.DarwinDocuments], win: mac.host.DarwinWindow, id: u32,
-) -> Result[Bytes, mac.document.DocumentError] waits {
+) -> Result[Bytes, mac.document.DocumentError] {
     let doc = mac.document.selected(docs, win, id, 0)?
     mac.document.read(doc, 1048576)
 }

@@ -142,10 +142,9 @@ fn first_strong(classes: List[u32], pairs: List[u64], from: u64, end: u64) -> u3
 // paragraph for those with no match.
 fn match_isolates(classes: List[u32]) -> List[u64] {
     let n = list.len(classes)
-    let mut pairs: List[u64] = list.with_capacity(n)
+    let mut pairs = list.filled(n, n)
     let mut open: List[u64] = list.new()
     for i in 0 .. n {
-        list.push(mut pairs, n)
         if starts_isolate(classes[i]) {
             list.push(mut open, i)
         } else if classes[i] == ucd.BC_PDI {
@@ -335,9 +334,9 @@ fn brackets(
     let n = list.len(seq)
     let mut open: List[(u32, u64)] = list.new()
     // The place of each opening bracket's partner, or `n`.
-    let mut partner: List[u64] = list.new()
+    let mut partner = list.filled(n, n)
+    let mut matched = false
     for k in 0 .. n {
-        list.push(mut partner, n)
         if now[seq[k]] != ucd.BC_ON {
             continue
         }
@@ -354,6 +353,7 @@ fn brackets(
             d -= 1
             let (close, at) = open[d]
             if close == cp {
+                matched = true
                 partner[at] = k
                 while list.len(open) > d {
                     let _ = list.pop(mut open)
@@ -361,6 +361,9 @@ fn brackets(
                 break
             }
         }
+    }
+    if !matched {
+        return
     }
     let mut before = sos
     for k in 0 .. n {
@@ -432,38 +435,54 @@ fn neutrals(mut now: List[u32], seq: List[u64], sos: u32, eos: u32, embedding: u
     }
 }
 
-// Resolves one paragraph. `base` is 0 or 1 to fix its direction, and `None` takes it from
-// the first strong character.
-pub fn resolve(cps: List[u32], base: Option[u32]) -> Paragraph {
-    let n = list.len(cps)
-    let mut classes: List[u32] = list.with_capacity(n)
-    let mut now: List[u32] = list.with_capacity(n)
-    let mut levels: List[u32] = list.with_capacity(n)
-    // The characters the algorithm keeps, in order.
-    let mut kept: List[u64] = list.with_capacity(n)
-    for i in 0 .. n {
-        let c = ucd.bidi(cps[i])
-        list.push(mut classes, c)
-        list.push(mut now, c)
-        list.push(mut levels, 0)
-        if !is_removed(c) {
-            list.push(mut kept, i)
+fn resolve_sequence(
+    cps: List[u32],
+    classes: List[u32],
+    seq: List[u64],
+    level: u32,
+    sos: u32,
+    eos: u32,
+    mut now: List[u32],
+    mut levels: List[u32],
+) {
+    weak(mut now, seq, sos)
+    brackets(cps, classes, mut now, seq, sos, direction(level))
+    neutrals(mut now, seq, sos, eos, direction(level))
+    for i in seq {
+        let c = now[i]
+        levels[i] = if level % 2 == 0 {
+            if c == ucd.BC_R {
+                level + 1
+            } else if c == ucd.BC_L {
+                level
+            } else {
+                level + 2
+            }
+        } else if c == ucd.BC_R {
+            level
+        } else {
+            level + 1
         }
     }
-    let pairs = match_isolates(classes)
-    let base_level = match base {
-        Some(b) => b,
-        None => first_strong(classes, pairs, 0, n),
-    }
+}
+
+// Explicit formatting can split a paragraph into multiple isolating run sequences.
+fn resolve_runs(
+    cps: List[u32],
+    classes: List[u32],
+    kept: List[u64],
+    pairs: List[u64],
+    base_level: u32,
+    mut now: List[u32],
+    mut levels: List[u32],
+) {
+    let n = list.len(cps)
     explicit(classes, pairs, base_level, mut now, mut levels)
 
     // Level runs, as ranges of `kept`, and the run each character is in.
     let m = list.len(kept)
     let mut runs: List[(u64, u64)] = list.new()
-    let mut run_of: List[u64] = list.with_capacity(n)
-    for _ in 0 .. n {
-        list.push(mut run_of, 0)
-    }
+    let mut run_of = list.filled(n, 0u64)
     // The levels the explicit rules gave, which run boundaries compare.
     let embedded = clone(levels)
     let mut from: u64 = 0
@@ -507,25 +526,53 @@ pub fn resolve(cps: List[u32], base: Option[u32]) -> Paragraph {
         }
         let sos = direction(std.order.max(level, ahead))
         let eos = direction(std.order.max(level, after))
-        weak(mut now, seq, sos)
-        brackets(cps, classes, mut now, seq, sos, direction(level))
-        neutrals(mut now, seq, sos, eos, direction(level))
-        for i in seq {
-            let c = now[i]
-            levels[i] = if level % 2 == 0 {
-                if c == ucd.BC_R {
-                    level + 1
-                } else if c == ucd.BC_L {
-                    level
-                } else {
-                    level + 2
-                }
-            } else if c == ucd.BC_R {
-                level
-            } else {
-                level + 1
-            }
+        resolve_sequence(cps, classes, seq, level, sos, eos, mut now, mut levels)
+    }
+}
+
+// Resolves one paragraph. `base` is 0 or 1 to fix its direction, and `None` takes it from
+// the first strong character.
+pub fn resolve(cps: List[u32], base: Option[u32]) -> Paragraph {
+    let n = list.len(cps)
+    let mut classes: List[u32] = list.with_capacity(n)
+    let mut plain = option.unwrap_or(base, 0) == 0
+    let mut formatted = false
+    for cp in cps {
+        let c = ucd.bidi(cp)
+        list.push(mut classes, c)
+        if c >= ucd.BC_LRE {
+            formatted = true
+        } else if c == ucd.BC_R || c == ucd.BC_AL || c == ucd.BC_AN {
+            plain = false
         }
+    }
+    let mut levels: List[u32] = list.filled(n, 0)
+    // With only left strong types and no controls or Arabic numbers, W7
+    // resolves European numbers to L and the neutrals follow them.
+    if plain && !formatted {
+        return Paragraph(base: 0, classes: take classes, levels: take levels)
+    }
+    let mut now = clone(classes)
+    let mut kept: List[u64] = list.with_capacity(n)
+    for i in 0 .. n {
+        if !is_removed(classes[i]) {
+            list.push(mut kept, i)
+        }
+    }
+    let pairs = if formatted {
+        match_isolates(classes)
+    } else {
+        []
+    }
+    let base_level = match base {
+        Some(b) => b,
+        None => first_strong(classes, pairs, 0, n),
+    }
+    if formatted {
+        resolve_runs(cps, classes, kept, pairs, base_level, mut now, mut levels)
+    } else {
+        let edge = direction(base_level)
+        resolve_sequence(cps, classes, kept, base_level, edge, edge, mut now, mut levels)
     }
     let mut held = base_level
     for i in 0 .. n {
@@ -559,38 +606,86 @@ pub fn level_blanks(
     }
 }
 
-// Rule L2: the places `0 .. n` of a line's characters from left to right, given the level of
-// each.
+// Each pair of scalars reverses once for every level through the minimum
+// between them. Join adjacent groups at that minimum, right first if odd.
+type VisualGroup {
+    level: u32,
+    first: u64,
+    last: u64,
+}
+
+fn join(mut next: List[u64], a: VisualGroup, b: VisualGroup) -> VisualGroup noalloc {
+    let level = std.order.min(a.level, b.level)
+    if level % 2 == 0 {
+        next[a.last] = b.first
+        VisualGroup(level: level, first: a.first, last: b.last)
+    } else {
+        next[b.last] = a.first
+        VisualGroup(level: level, first: b.first, last: a.last)
+    }
+}
+
+fn append_run(mut order: List[u64], start: u64, stop: u64, level: u32) {
+    let mut end = stop
+    if level % 2 == 0 {
+        for i in start .. end {
+            list.push(mut order, i)
+        }
+    } else {
+        while end > start {
+            end -= 1
+            list.push(mut order, end)
+        }
+    }
+}
+
+// Rule L2. Each link refers to the first scalar of an equal-level run.
+// The stack holds the unfinished groups at strictly increasing levels.
 pub fn visual_order(levels: List[u32]) -> List[u64] {
     let n = list.len(levels)
-    let mut order: List[u64] = list.with_capacity(n)
-    let mut highest: u32 = 0
-    for i in 0 .. n {
-        list.push(mut order, i)
-        highest = std.order.max(highest, levels[i])
+    if n == 0 {
+        return []
     }
-    let mut level = highest
-    while level > 0 {
-        let mut i: u64 = 0
-        while i < n {
-            if levels[order[i]] < level {
-                i += 1
-                continue
-            }
-            let mut lo = i
-            while i < n && levels[order[i]] >= level {
-                i += 1
-            }
-            let mut hi = i
-            while lo + 1 < hi {
-                hi -= 1
-                let held = order[lo]
-                order[lo] = order[hi]
-                order[hi] = held
-                lo += 1
-            }
+    let mut order: List[u64] = list.with_capacity(n)
+    let mut second = 1u64
+    while second < n && levels[second] == levels[0] {
+        second += 1
+    }
+    if second == n {
+        append_run(mut order, 0, n, levels[0])
+        return take order
+    }
+    let mut next = list.filled(n, n)
+    let mut stack: List[VisualGroup] = []
+    let mut group = VisualGroup(level: levels[0], first: 0, last: 0)
+    for i in second .. n {
+        let level = levels[i]
+        if level == group.level {
+            continue
         }
-        level -= 1
+        let run = VisualGroup(level: level, first: i, last: i)
+        if level > group.level {
+            list.push(mut stack, group)
+            group = run
+        } else {
+            while !list.is_empty(stack) && stack[list.len(stack) - 1].level >= level {
+                group = join(mut next, option.unwrap(list.pop(mut stack)), group)
+            }
+            group = join(mut next, group, run)
+        }
+    }
+    while let Some(previous) = list.pop(mut stack) {
+        group = join(mut next, previous, group)
+    }
+    let mut start = group.first
+    while start < n {
+        let level = levels[start]
+        let mut end = start + 1
+        while end < n && levels[end] == level {
+            end += 1
+        }
+        append_run(mut order, start, end, level)
+        start = next[start]
     }
     order
 }
