@@ -188,6 +188,8 @@ pub type Composed {
 
 pub type RetainedTree[Msg] {
     root: u32,
+    ui_font: u32,
+    registered_faces: u64,
     // Sparse so pure UI trees pay no per-node storage cost. Retained
     // alongside the nodes so a kept region cannot unmount an OS view.
     surfaces: List[(u32, vnode.Surface)],
@@ -356,6 +358,8 @@ pub fn tree_new[Msg]() -> RetainedTree[Msg] {
     let free_list: List[u32] = list.new()
     RetainedTree(
         root: NONE_NODE,
+        ui_font: 0,
+        registered_faces: 0,
         surfaces: list.new(),
         links: take links,
         styles: take styles,
@@ -1838,6 +1842,33 @@ pub fn reconcile_root[Msg](mut t: RetainedTree[Msg], take v: vnode.Element[Msg])
     session.settle(mut t)
 }
 
+// Raw trees can declare a face before its bytes arrive. A themed window
+// resolves its faces before layout, including the fast path for labels.
+fn require_face(registered: u64, id: u32) {
+    if registered != 0 && int.widen(id) >= registered {
+        fail(
+            "FontId(\(id)) is not registered in this window. Register a font or omit FontId to use the UI font.",
+        )
+    }
+}
+
+fn text_style(
+    take source: Box[style.ResolvedStyle],
+    font: u32,
+    registered: u64,
+) -> Box[style.ResolvedStyle] {
+    let mut rs = take source
+    if (rs.visual.touched & style.VIS_FACE) == 0 {
+        if font != 0 {
+            rs.visual.font_id = font
+            rs.visual.touched |= style.VIS_TEXT
+        }
+    } else {
+        require_face(registered, rs.visual.font_id)
+    }
+    take rs
+}
+
 fn reconcile_node[Msg](
     mut t: RetainedTree[Msg],
     existing: u32,
@@ -2043,7 +2074,7 @@ fn reconcile_node[Msg](
             width,
             min_w,
             shrink,
-            font_id,
+            font_id: specified,
             font_size,
             text_color,
             flags,
@@ -2096,6 +2127,12 @@ fn reconcile_node[Msg](
                     }
                 }
             }
+            let font_id = if (flags & vnode.ST_FACE) != 0 {
+                require_face(t.registered_faces, specified)
+                specified
+            } else {
+                t.ui_font
+            }
             let want_no_wrap = (flags & vnode.ST_NO_WRAP) != 0
             let want_ellipsis = (flags & vnode.ST_ELLIPSIS) != 0
             let font_changed = t.visuals[idx].font_id != font_id
@@ -2128,7 +2165,7 @@ fn reconcile_node[Msg](
                 t.text_layouts[idx] = None
                 change_label(mut t, id, lay_dirty || font_changed)
             }
-            let vis_touched = if (flags & vnode.ST_T_TEXT) != 0 {
+            let vis_touched = if (flags & vnode.ST_T_TEXT) != 0 || font_id != 0 {
                 style.VIS_TEXT
             } else {
                 0u32
@@ -2203,7 +2240,8 @@ fn reconcile_node[Msg](
                 reconcile_children(mut t, id, take kids)
             }
         },
-        TextNode(key: _, content: take content, style: rs) => {
+        TextNode(key: _, content: take content, style: take source) => {
+            let rs = text_style(take source, t.ui_font, t.registered_faces)
             set_sem_rs_empty(mut t, id, rs)
             let text_changed = t.texts[idx] != content
             if text_changed {
@@ -2236,7 +2274,13 @@ fn reconcile_node[Msg](
             // BrushIndex indirection: color-only changes repaint without re-shaping text!
             set_looks_rs(mut t, id, rs, None, None, None)
         },
-        RichTextNode(key: _, text: take rich, style: rs) => {
+        RichTextNode(key: _, text: take rich, style: take source) => {
+            let rs = text_style(take source, t.ui_font, t.registered_faces)
+            if t.registered_faces != 0 {
+                for look in rich.looks {
+                    require_face(t.registered_faces, look.font_id)
+                }
+            }
             set_sem_rs_empty(mut t, id, rs)
             let lay_changed = !rich_laid_out_eq(t.riches[idx], rich)
                 || float.to_bits32(t.visuals[idx].line_height)
@@ -2270,12 +2314,26 @@ fn reconcile_node[Msg](
             key: _,
             value: take value,
             placeholder: take placeholder,
-            style: rs,
-            focus_look: take focus_look,
+            style: take source_style,
+            focus_look: take focus,
             on_submit: take os,
             label: take lb,
             source,
         ) => {
+            let rs = text_style(take source_style, t.ui_font, t.registered_faces)
+            let mut focus_look = take focus
+            if let Some(take f) = replace(mut focus_look, None) {
+                let mut look = take f
+                if (look.touched & style.VIS_FACE) == 0 {
+                    look.font_id = t.ui_font
+                    if t.ui_font != 0 {
+                        look.touched |= style.VIS_TEXT
+                    }
+                } else {
+                    require_face(t.registered_faces, look.font_id)
+                }
+                focus_look = Some(take look)
+            }
             set_sem_rs(mut t, id, rs, take lb, string.new())
             let value_changed = session.offer(mut t, id, source, take value)
             let lines_changed = t.styles[idx].multiline != rs.layout.multiline

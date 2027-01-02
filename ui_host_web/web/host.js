@@ -163,18 +163,21 @@ async function start({
   const web = machine.step.modules.web.entries;
   if (setup) unwrapOutcome('setup', setup(web, LIMITS));
 
+  if (!fonts.length && typeof web.commit_font === 'function') {
+    throw new Error('No UI font supplied. Provide the regular TTF URL in fonts[0].');
+  }
   for (let slot = 0; slot < fonts.length; slot++) {
     onStatus(`Loading font ${slot + 1}/${fonts.length}...`);
     const resp = await fetch(fonts[slot]);
     if (!resp.ok) {
-      console.warn(`Font fetch failed (${fonts[slot]}): ${resp.status}`);
-      continue;
+      throw new Error(`Could not load font ${fonts[slot]} (HTTP ${resp.status})`);
     }
     const buf = new Uint8Array(await resp.arrayBuffer());
     for (let off = 0; off < buf.length; off += FONT_CHUNK_BYTES) {
       unwrapOutcome('stage_font_chunk', web.stage_font_chunk(buf.subarray(off, off + FONT_CHUNK_BYTES), LIMITS));
     }
-    unwrapOutcome('commit_font', web.commit_font(slot, LIMITS));
+    const id = unwrapOutcome('commit_font', web.commit_font(slot, LIMITS));
+    if (id === 0) throw new Error(`Could not register font ${fonts[slot]}. Supply a supported TTF file.`);
   }
 
   const devShaders = params.get('shaders') === 'dev';

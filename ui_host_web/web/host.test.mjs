@@ -216,6 +216,24 @@ function page() {
   return { win, imeInput, a11yRoot, media, pending, flush, mount };
 }
 
+test('a missing or invalid UI font stops the mount with a diagnostic', async () => {
+  const { mount } = page();
+  const setup = web => {
+    web.stage_font_chunk = () => returned(1);
+    web.commit_font = () => returned(0);
+    return returned(0);
+  };
+  await assert.rejects(mount({ setup }), /No UI font supplied/);
+  await assert.rejects(mount({ setup, fonts: ['broken.ttf'] }), /Could not register font broken.ttf/);
+  const original = globalThis.fetch;
+  globalThis.fetch = async url => url === 'absent.ttf' ? new Response('', { status: 404 }) : original(url);
+  try {
+    await assert.rejects(mount({ setup, fonts: ['absent.ttf'] }), /absent.ttf .*404/);
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
 test('dispose, replace the canvas and reuse the window, IME and accessibility root', async () => {
   const { win, imeInput, a11yRoot, media, pending, flush, mount } = page();
   const paste = () => win.emit('paste', { clipboardData: { getData: () => 'pasted' } });

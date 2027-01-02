@@ -4593,6 +4593,68 @@ fn ellipsis_keeps_the_whole_label_and_refits_it_after_a_resize() -> Result[(), (
             return Error(())
         }
     }
+    // A normal UI face must not take the geometric face's ellipsis path.
+    // FontId(0) is still explicit, even on a control with other text styles.
+    let mut glyphs: Map[u32, ui_text.text.VectorGlyph] = map.new()
+    for cp in [65u32, 8230u32] {
+        map.insert(mut glyphs, cp, ui_text.text.VectorGlyph(advance: 0.9, curves: []))
+    }
+    let face = ui_text.text.register_vectors(mut rr.fonts, 0.8, -0.2, 0.2, take glyphs, map.new())
+    root.set_ui_font(mut rr, face)
+    for explicit in [false, true, false] {
+        let ops: List[style.StyleOp] = if explicit {
+            [Ellipsis, FontId(0)]
+        } else {
+            [Ellipsis]
+        }
+        root.set_view(mut rr, label_probe("AAAAAA", 54.0, ops))
+        root.redraw(mut rr)
+        let expected = if explicit {
+            0u32
+        } else {
+            face
+        }
+        assert(rr.tree.visuals[idx].font_id == expected)
+        let Some(line) = rr.tree.text_layouts[idx] else {
+            return Error(())
+        }
+        assert(list.len(line.glyphs) > 0 && line.glyphs[0].font_id == expected)
+    }
+    let button = vnode.key_str("button")
+    let field = vnode.key_str("field")
+    let rich = vnode.key_str("styled")
+    root.set_view(
+        mut rr,
+        vnode.col(
+            [],
+            [
+                vnode.button(button, "A", [FontSize(16.0)], [], Clicked(0)),
+                vnode.text_input(
+                    field,
+                    "A",
+                    "",
+                    [W(90.0), H(32.0)],
+                    [Bg(geom.hex(0xFFFFFF))],
+                    None,
+                ),
+                vnode.keyed_box(rich, [], [vnode.text_v("A", [Opacity(0.75)])]),
+            ],
+        ),
+    )
+    root.redraw(mut rr)
+    for key in [button, rich] {
+        let parent = root.node_of_key(rr, key)
+        let child = rr.tree.links[int.widen(parent)].first_child
+        assert(rr.tree.visuals[int.widen(child)].font_id == face)
+    }
+    assert(root.focus_key(mut rr, field))
+    let i: u64 = int.widen(root.node_of_key(rr, field))
+    assert(rr.tree.visuals[i].font_id == face)
+    if let Some(focused) = rr.tree.focus_visuals[i] {
+        assert(focused.font_id == face)
+    } else {
+        return Error(())
+    }
     Ok(())
 }
 
