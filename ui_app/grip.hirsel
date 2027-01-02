@@ -1,0 +1,99 @@
+type State: codec {
+    distance: Option[f32]
+}
+
+fn update(mut s: State, pitch: f32, take event: ui_app.Event) -> Option[i64] {
+    match event {
+        Drag(d) => {
+            s.distance = Some((s.distance ?? 0.0f32) + d.dy);
+            None
+        },
+        Release => {
+            let distance = replace(mut s.distance, None)?
+            let n: i64 = result.unwrap(float.to_int(float.round(distance / pitch)))
+            if n == 0 {
+                None
+            } else {
+                Some(n)
+            }
+        },
+        Cancel => {
+            s.distance = None;
+            None
+        },
+        Key(code, ..) => {
+            if code == ui_core.root.KEY_UP {
+                Some(-1)
+            } else if code == ui_core.root.KEY_DOWN {
+                Some(1)
+            } else {
+                None
+            }
+        },
+        Step(up) => Some(
+            if up {
+                -1
+            } else {
+                1
+            },
+        ),
+        Activate => Some(1),
+        Set(..) | Choice(..) | Edit(..) => None,
+    }
+}
+
+fn kind() -> ui_app.Kind[State, f32, i64] {
+    ui_app.Kind(
+        name: "reorder",
+        initial: fn(_: f32) -> State {
+            State(distance: None)
+        },
+        update,
+    )
+}
+
+pub fn bind[M: codec + shareable](send: fn(String, take i64) -> M nowait) -> ui_app.Definition[M] {
+    ui_app.bind(kind(), send)
+}
+
+pub fn show[M: codec + shareable](
+    mut cx: ui_app.Cx,
+    name: String,
+    owner: String,
+    pitch: f32,
+) -> ui_app.Element[M] {
+    let (id, state) = ui_app.mount(mut cx, name, owner, kind(), pitch)
+    let th = cx.theme
+    let dy = state.distance ?? 0.0f32
+    ui_core.vnode.named(
+        ui_core.vnode.pressable(
+            id,
+            [
+                W(36.0),
+                H(36.0),
+                AlignItems(AlignCenter),
+                JustifyContent(JustifyCenter),
+                Offset(x: 0.0, y: dy),
+                Draggable,
+                Cursor(CursorGrab),
+                Radius(th.radius_sm),
+            ],
+            [Bg(th.hover)],
+            [Bg(th.pressed)],
+            Some(Invoke(id)),
+            [ui_core.vnode.text_v("=", [FontId(th.font_ui), FontSize(18.0), TextColor(th.text)])],
+        ),
+        "Move row",
+    )
+}
+
+pub fn move_by[T](mut rows: List[T], from: u64, distance: i64) {
+    if from >= list.len(rows) {
+        return
+    }
+    let at: i64 = int.narrow(from)
+    let last: i64 = int.narrow(list.len(rows) - 1)
+    let to: u64 = int.narrow(at + std.order.max(-at, std.order.min(last - at, distance)))
+    let row = list.remove(mut rows, from)
+    list.insert(mut rows, to, take row)
+}

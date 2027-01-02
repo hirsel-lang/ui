@@ -75,6 +75,7 @@ enum {
     EV_PLATFORM_FRAME = 33, // channel, pixel width and height
     EV_ACCESSIBILITY_ACTION = 34, // node, incarnation, revision low/high, action
     EV_ACCESSIBILITY_EDIT = 35, // node, text action, tree version low/high
+    EV_ACCESSIBILITY_VALUE = 37,
     EV_NATIVE_TAB = 36, // channel, reverse, layout key low/high
 };
 
@@ -2160,7 +2161,7 @@ static uint32_t a11y_action(SEL selector) {
     return 0;
 }
 
-static BOOL a11y_activate(id self, uint32_t action, BOOL perform) {
+static BOOL a11y_send(id self, uint32_t action, BOOL perform, const float *value) {
     for (DarwinWinState *st = g_windows; st; st = st->next) {
         if (st->closed || st->sheet) continue;
         for (uint32_t k = 0; k < st->a11y_count; k++) {
@@ -2176,12 +2177,18 @@ static BOOL a11y_activate(id self, uint32_t action, BOOL perform) {
             // Press and Show Menu are the same command.
             uint32_t command = action == A11Y_INCREMENT ? 1u : action == A11Y_DECREMENT ? 2u : 0u;
             const uint32_t *target = st->a11y_targets[k];
-            if (!push_event(st, EV_ACCESSIBILITY_ACTION, st->a11y_ids[k], target[0], target[1], target[2])) return 0;
+            uint32_t kind = value ? EV_ACCESSIBILITY_VALUE : EV_ACCESSIBILITY_ACTION;
+            if (value) command = f32_bits(*value);
+            if (!push_event(st, kind, st->a11y_ids[k], target[0], target[1], target[2])) return 0;
             st->ring[ring_slot(st, st->ring_count - 1) * EV_WORDS + 5] = command;
             return 1;
         }
     }
     return 0;
+}
+
+static BOOL a11y_activate(id self, uint32_t action, BOOL perform) {
+    return a11y_send(self, action, perform, NULL);
 }
 
 static BOOL a11y_perform(id self, SEL cmd) {
@@ -2196,6 +2203,8 @@ static IMP a11y_base_allows;
 static BOOL a11y_allows(id self, SEL cmd, SEL selector) {
     uint32_t action = a11y_action(selector);
     if (action) return a11y_activate(self, action, 0);
+    if (selector == sel_registerName("setAccessibilityValue:") &&
+        a11y_activate(self, A11Y_INCREMENT | A11Y_DECREMENT, 0)) return 1;
     uint32_t text = ax_text_action(selector);
     if (text) return ax_text_target(self, text) != NULL;
     return ((BOOL (*)(id, SEL, SEL))a11y_base_allows)(self, cmd, selector);

@@ -860,9 +860,9 @@ fn gives_str(v: String) -> Answer {
     Gives("s", take b)
 }
 
-fn answer_props(
+fn answer_props[Msg](
     mut s: Session,
-    tree: ui_core.a11y.A11yTree,
+    mut rr: ui_core.root.RenderRoot[Msg],
     at: Object,
     m: dbus.Message,
 ) -> Answer {
@@ -874,7 +874,7 @@ fn answer_props(
         if !r.ok {
             return Refuses(ERROR_ARGS)
         }
-        if put_property(mut out, s, tree, at, iface, name) {
+        if put_property(mut out, s, rr.a11y, at, iface, name) {
             return Gives("v", take out)
         }
         return Refuses(ERROR_PROPERTY)
@@ -886,12 +886,28 @@ fn answer_props(
             let before = list.len(out)
             dbus.align(mut out, 8)
             dbus.put_str(mut out, name)
-            if !put_property(mut out, s, tree, at, iface, name) {
+            if !put_property(mut out, s, rr.a11y, at, iface, name) {
                 list.truncate(mut out, before)
             }
         }
         dbus.end_array(mut out, all)
         return Gives("a{sv}", take out)
+    }
+    if m.member == "Set" && iface == IFACE_VALUE {
+        let Listed(i) = at else {
+            return Refuses(ERROR_OBJECT)
+        }
+        let name = dbus.get_str(m.body, mut r)
+        let sig = dbus.get_sig(m.body, mut r)
+        let value = dbus.get_f64(m.body, mut r)
+        if !r.ok || name != "CurrentValue" || sig != "d" {
+            return Refuses(ERROR_ARGS)
+        }
+        let target = ui_core.a11y.target(rr.a11y.nodes[i])
+        if !did(ui_core.root.set_accessible_value(mut rr, target, float.narrow(value))) {
+            return Refuses(ERROR_PROPERTY)
+        }
+        return Gives("", take out)
     }
     if m.member == "Set" && at == App && iface == IFACE_APPLICATION {
         let name = dbus.get_str(m.body, mut r)
@@ -1015,7 +1031,7 @@ fn did(r: ui_core.root.ActionResult) -> bool noalloc {
     r == ActionSent || r == ActionFocused
 }
 
-fn answer_component[Msg: plain](
+fn answer_component[Msg: shareable](
     s: Session,
     mut rr: ui_core.root.RenderRoot[Msg],
     i: u64,
@@ -1076,7 +1092,7 @@ fn answer_component[Msg: plain](
     Refuses(ERROR_METHOD)
 }
 
-fn answer_action[Msg: plain](
+fn answer_action[Msg: shareable](
     mut rr: ui_core.root.RenderRoot[Msg],
     i: u64,
     m: dbus.Message,
@@ -1122,7 +1138,7 @@ fn put_piece(mut out: Bytes, text: String, from: u64, to: u64) {
     dbus.put_u32(mut out, chars_before(text, to))
 }
 
-fn answer_text[Msg: plain](
+fn answer_text[Msg: shareable](
     mut rr: ui_core.root.RenderRoot[Msg],
     i: u64,
     m: dbus.Message,
@@ -1200,7 +1216,7 @@ fn answer_text[Msg: plain](
     Refuses(ERROR_METHOD)
 }
 
-fn answer_editable[Msg: plain](
+fn answer_editable[Msg: shareable](
     mut rr: ui_core.root.RenderRoot[Msg],
     i: u64,
     m: dbus.Message,
@@ -1232,14 +1248,18 @@ fn answer_editable[Msg: plain](
 }
 
 // Answers one question about the tree of the last sync, doing what it asks.
-pub fn serve[Msg: plain](mut s: Session, mut rr: ui_core.root.RenderRoot[Msg], m: dbus.Message) {
+pub fn serve[Msg: shareable](
+    mut s: Session,
+    mut rr: ui_core.root.RenderRoot[Msg],
+    m: dbus.Message,
+) {
     let at = object_at(rr.a11y, m.path)
     let given = if m.iface == "org.freedesktop.DBus.Peer" && m.member == "Ping" {
         Gives("", list.new())
     } else if at == Unknown {
         Refuses(ERROR_OBJECT)
     } else if m.iface == PROPS_IFACE {
-        answer_props(mut s, rr.a11y, at, m)
+        answer_props(mut s, mut rr, at, m)
     } else if m.iface == IFACE_ACCESSIBLE {
         answer_accessible(s, rr.a11y, at, m)
     } else if let Listed(i) = at {

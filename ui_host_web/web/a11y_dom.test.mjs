@@ -161,3 +161,21 @@ test('the mirror nests, keeps elements across updates and follows focus', () => 
   syncA11yDom(root, { a11y_dirty: false }, () => {}, [canvas], doc);
   assert.equal(root.children[0], win);
 });
+
+test('a range sends direct set and step actions with its current identity', () => {
+  const root = new FakeElement();
+  const calls = [];
+  const draw = (revision, flags) => syncA11yDom(root, wire([
+    { id: 4, role: ROLE.SLIDER, flags: flags | FLAG.RANGE, min: 2, max: 42, now: 22, revision },
+  ]), (n, action, value) => calls.push([n.id, n.revision[0], action, value]), [], doc);
+  draw(11, FLAG.INCREMENT | FLAG.DECREMENT);
+  const el = root.children[0];
+  assert.deepEqual([el.type, el.min, el.value, el.max], ['range', '2', '22', '42']);
+  el.valueAsNumber = 28;
+  el.listeners.input();
+  draw(12, FLAG.INCREMENT);
+  for (const key of ['ArrowRight', 'ArrowDown']) el.listeners.keydown({ key, preventDefault() {}, stopPropagation() {} });
+  draw(13, FLAG.DISABLED);
+  el.listeners.input();
+  assert.deepEqual(calls, [[4, 11, 0, 28], [4, 12, 1, undefined]]);
+});

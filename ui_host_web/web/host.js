@@ -279,15 +279,15 @@ async function start({
     afterStep(web);
     if (signal.aborted) return;
     if (frame.a11y_dirty) {
-      syncA11yDom(a11yRoot, frame, (node) => {
+      syncA11yDom(a11yRoot, frame, (node, action = 0, value) => {
         pushEvent({
-          tag: 'EvAccessible',
+          tag: value === undefined ? 'EvAccessible' : 'EvSetValue',
           value: {
             node: node.id,
             incarnation: node.incarnation,
             revision_low: node.revision[0],
             revision_high: node.revision[1],
-            action: 0,
+            ...(value === undefined ? { action } : { value }),
           },
         });
       }, [canvas, imeInput]);
@@ -341,15 +341,27 @@ async function start({
     pushEvent({ tag: 'EvPointerLeave' }, e.timeStamp);
   }
 
+  function contact(e, phase) {
+    if (e.pointerType !== 'touch' && e.pointerType !== 'pen') return false;
+    const [x, y] = canvasCoords(e);
+    pushEvent({ tag: 'EvContact', value: {
+      id: BigInt(e.pointerId), kind: { tag: e.pointerType === 'touch' ? 'Touch' : 'Pen' },
+      x, y, pressure: e.pressure, phase: { tag: phase }, mods: mapMods(e),
+    } }, e.timeStamp);
+    return true;
+  }
+
   function cancel(e) {
     if (e.pointerId !== captured) return;
     release(e.pointerId);
+    if (contact(e, 'Cancelled')) { inside = false; return; }
     leave(e);
   }
 
   canvas.addEventListener('pointermove', (e) => {
     if (e.isPrimary === false || (captured !== null && e.pointerId !== captured)) return;
     inside = true;
+    if (contact(e, 'Moved')) return;
     const [x, y] = canvasCoords(e);
     // The browser merges the moves of a frame into one event, which has the time of the last.
     for (const merged of trace ? (e.getCoalescedEvents?.() ?? []).slice(0, -1) : []) {
@@ -363,6 +375,7 @@ async function start({
     canvas.setPointerCapture(e.pointerId);
     captured = e.pointerId;
     inside = true;
+    if (contact(e, 'Began')) return;
     const [x, y] = canvasCoords(e);
     pushEvent({
       tag: 'EvPointerDown',
@@ -373,6 +386,7 @@ async function start({
   canvas.addEventListener('pointerup', (e) => {
     if (e.pointerId !== captured) return;
     release(e.pointerId);
+    if (contact(e, 'Ended')) { inside = false; return; }
     const [x, y] = canvasCoords(e);
     pushEvent({
       tag: 'EvPointerUp',
@@ -384,8 +398,8 @@ async function start({
   canvas.addEventListener('lostpointercapture', cancel, { signal });
   canvas.addEventListener('pointerleave', (e) => {
     if (e.isPrimary === false || (captured !== null && e.pointerId !== captured)) return;
-    if (captured !== null) release(e.pointerId);
-    leave(e);
+    if (captured !== null) cancel(e);
+    else leave(e);
   }, { signal });
 
   canvas.addEventListener('contextmenu', (e) => {

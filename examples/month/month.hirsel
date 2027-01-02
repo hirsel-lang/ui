@@ -1,0 +1,156 @@
+type State: codec {
+    open: bool
+}
+
+fn update(mut s: State, month: u32, take event: ui.Event) -> Option[u32] {
+    match event {
+        Activate => {
+            s.open = !s.open
+        },
+        Choice(n) => if s.open && n >= 1 && n <= 12 {
+            s.open = false
+            return Some(n)
+        },
+        Key(code, ..) => {
+            if code == ui_core.root.KEY_RIGHT || code == ui_core.root.KEY_UP {
+                return Some(month % 12 + 1)
+            }
+            if code == ui_core.root.KEY_LEFT || code == ui_core.root.KEY_DOWN {
+                return Some((month + 10) % 12 + 1)
+            }
+        },
+        Cancel => {
+            s.open = false
+        },
+        Edit(..) | Drag(..) | Release | Step(..) | Set(..) => {},
+    }
+    None
+}
+
+fn kind() -> ui.Kind[State, u32, u32] {
+    ui.Kind(
+        name: "month",
+        initial: fn(_: u32) -> State {
+            State(open: false)
+        },
+        update,
+    )
+}
+
+pub fn bind[M: codec + shareable](send: fn(String, take u32) -> M nowait) -> ui.Definition[M] {
+    ui.bind(kind(), send)
+}
+
+fn title(n: u32) -> String {
+    let labels = [
+        "Jan",
+        "Feb",
+        "Mar",
+        "Apr",
+        "May",
+        "Jun",
+        "Jul",
+        "Aug",
+        "Sep",
+        "Oct",
+        "Nov",
+        "Dec",
+    ]
+    string.from(labels[int.widen(n - 1)])
+}
+
+pub fn show[M: codec + shareable](
+    mut cx: ui.Cx,
+    name: String,
+    owner: String,
+    value: u32,
+) -> ui.Element[M] {
+    let (id, s) = ui.mount(mut cx, name, owner, kind(), value)
+    let th = cx.theme
+    let mut children: List[
+        ui.Element[M],
+    ] = [
+        ui_core.vnode.button(
+            id,
+            title(value),
+            [
+                W(62.0),
+                H(36.0),
+                Radius(th.radius_sm),
+                AlignItems(AlignCenter),
+                JustifyContent(JustifyCenter),
+                FontId(th.font_ui),
+                FontSize(14.0),
+                TextColor(th.text),
+                Bg(th.surface_raised),
+                SemPopup,
+            ],
+            [Bg(th.hover)],
+            Invoke(id),
+        ),
+    ]
+    if s.open {
+        let mut rows: List[ui.Element[M]] = list.new()
+        for r in 0u32 .. 4u32 {
+            let mut cells: List[ui.Element[M]] = list.new()
+            for c in 1u32 ..= 3u32 {
+                let n = 3 * r + c
+                list.push(
+                    mut cells,
+                    ui_core.vnode.button(
+                        0,
+                        title(n),
+                        [
+                            W(60.0),
+                            H(32.0),
+                            Radius(th.radius_sm),
+                            AlignItems(AlignCenter),
+                            JustifyContent(JustifyCenter),
+                            FontId(th.font_ui),
+                            FontSize(14.0),
+                            TextColor(th.text),
+                            Bg(
+                                if n == value {
+                                    th.selected
+                                } else {
+                                    th.surface
+                                },
+                            ),
+                        ],
+                        [Bg(th.hover)],
+                        Select(id, n),
+                    ),
+                )
+            }
+            list.push(mut rows, ui_core.vnode.row([Gap(4.0)], take cells))
+        }
+        list.push(
+            mut children,
+            ui_core.vnode.popup(
+                0,
+                ui_core.vnode.spec_popup(
+                    AnchorBottomRight,
+                    AnchorTopRight,
+                    0.0,
+                    4.0,
+                    1,
+                    DismissLight,
+                ),
+                [],
+                Dismiss(id),
+                ui_core.vnode.col(
+                    [
+                        W(204.0),
+                        Pad(8.0),
+                        Gap(4.0),
+                        Radius(th.radius_md),
+                        Border(width: 1.0, color: th.border),
+                        Bg(th.surface),
+                    ],
+                    take rows,
+                ),
+            ),
+        )
+    }
+    ui_core.vnode.box_v([W(62.0), H(36.0)], take children)
+}

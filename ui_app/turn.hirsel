@@ -1,0 +1,327 @@
+pub type Program[S: codec, M: codec + shareable] {
+    init: fn() -> S nowait,
+    update: fn(mut S, take M) nowait,
+    view: fn(mut Cx, S) -> Element[M] nowait,
+    widgets: List[Definition[M]],
+}
+
+pub type Session[S, M] {
+    state: S,
+    root: Root[M],
+    cx: Cx,
+    changed: bool,
+    window: String,
+}
+
+pub type Input[
+    M,
+] =
+    Message(M)
+    | Pointer(ui_core.root.PointerEvent)
+    | Keyboard(ui_core.root.KeyEvent)
+    | Viewport(Limits)
+    | Accessible(ui_core.root.ActionTarget, u32)
+    | SetValue(ui_core.root.ActionTarget, f32)
+    | ReplaceText(ui_core.root.ActionTarget, String)
+    | Scroll(key: u64, x: f32, y: f32)
+
+pub type Output[M] {
+    windows: List[String],
+    commands: List[ui_core.root.RenderRootSignal[Action[M]]],
+    deadline: Option[f64],
+}
+
+pub fn open[S: codec, M: codec + shareable](
+    p: Program[S, M],
+    width: f32,
+    height: f32,
+    scale: f32,
+) -> Session[S, M] {
+    let init = p.init
+    let mut names: Map[String, ()] = map.new()
+    for w in p.widgets {
+        if map.contains(names, w.name) {
+            fail("Duplicate widget definition: \(w.name)")
+        }
+        map.insert(mut names, string.from(w.name), ())
+    }
+    Session(
+        state: init(),
+        root: ui_core.root.root_new(width, height, scale),
+        cx: context(width, height, scale),
+        changed: true,
+        window: string.from("main"),
+    )
+}
+
+fn run[M](defs: List[Definition[M]], mut slot: Slot, take event: Event) -> Option[M] {
+    for d in defs {
+        if d.name == slot.kind {
+            return d.deliver(mut slot.state, slot.input, slot.owner, take event)
+        }
+    }
+    fail("Widget not registered: \(slot.kind)")
+}
+
+fn apply[S: codec, M: codec + shareable](mut s: Session[S, M], p: Program[S, M], take m: M) {
+    let update = p.update
+    update(mut s.state, take m)
+    s.changed = true
+}
+
+fn deliver[S: codec, M: codec + shareable](
+    mut s: Session[S, M],
+    p: Program[S, M],
+    key: u64,
+    take ev: Event,
+) {
+    let Some(take node) = map.remove(mut s.cx.tree.nodes, key) else {
+        return
+    }
+    let mut entry = take node
+    let Some(take part) = replace(mut entry.slot, None) else {
+        map.insert(mut s.cx.tree.nodes, key, take entry)
+        return
+    }
+    let mut slot = take part
+    let old = clone(slot.state)
+    let out = run(p.widgets, mut slot, take ev)
+    if old != slot.state {
+        let mut up = entry.parent
+        while up != 0 {
+            up = option.unwrap(map.update(
+                mut s.cx.tree.nodes,
+                up,
+                fn(mut e: Entry) -> u64 {
+                    e.dirty = true
+                    e.parent
+                },
+            ))
+        }
+        s.changed = true
+    }
+    entry.slot = Some(take slot)
+    map.insert(mut s.cx.tree.nodes, key, take entry)
+    if let Some(take msg) = take out {
+        apply(mut s, p, take msg)
+    }
+}
+
+fn draw[S: codec, M: codec + shareable](mut s: Session[S, M], p: Program[S, M]) {
+    let build = p.view
+    s.changed = false
+    s.cx.limits.width = s.root.viewport.w
+    s.cx.limits.height = s.root.viewport.h
+    s.cx.limits.scale = s.root.scale_factor
+    s.cx.tree.pass += 1
+    s.cx.regions = replace(mut s.root.tree.regions, ui_core.reuse.regions_new())
+    let tree = build(mut s.cx, s.state)
+    let old = replace(mut s.cx.tree.roots, replace(mut s.cx.children, list.new()))
+    sweep(mut s.cx, old)
+    s.root.tree.regions = replace(mut s.cx.regions, ui_core.reuse.regions_new())
+    let gone = replace(mut s.cx.removed, list.new())
+    for take removed in take gone {
+        let (key, take saved) = take removed
+        if key == s.root.drag_key {
+            ui_core.root.handle_pointer_event(mut s.root, PointerLeave)
+        }
+        let mut slot = take saved
+        if let Some(take msg) = run(p.widgets, mut slot, Cancel) {
+            apply(mut s, p, take msg)
+        }
+    }
+    ui_core.root.set_view(mut s.root, take tree)
+}
+
+fn drain[S: codec, M: codec + shareable](
+    mut s: Session[S, M],
+    p: Program[S, M],
+    mut out: Output[M],
+) {
+    let adjustments = replace(mut s.root.adjustments, list.new())
+    let signals = ui_core.root.drain_signals(mut s.root)
+    let mut at = 0u64
+    let mut index = 0u64
+    for take sig in take signals {
+        while at < list.len(adjustments) && adjustments[at].before <= index {
+            adjust(mut s, p, adjustments[at])
+            at += 1
+        }
+        index += 1
+        if let SigAction(action) = sig {
+            match action {
+                Send(m) => apply(mut s, p, clone(m)),
+                Select(key, n) => deliver(mut s, p, key, Choice(n)),
+                Dismiss(key) => deliver(mut s, p, key, Cancel),
+                Invoke(key) => deliver(mut s, p, key, Activate),
+            }
+        } else if let SigTextChanged(key, value, ..) = sig {
+            deliver(mut s, p, key, Edit(string.from(value)))
+        } else if let SigPointerDrag(d) = sig {
+            deliver(mut s, p, d.key, Drag(d))
+        } else if let SigPointerDragEnd(key, cancelled) = sig {
+            deliver(
+                mut s,
+                p,
+                key,
+                if cancelled {
+                    Cancel
+                } else {
+                    Release
+                },
+            )
+        } else if let SigKey(key_code: code, mods, ..) = sig {
+            let key = ui_core.root.focused_key(s.root)
+            deliver(mut s, p, key, Key(code, mods))
+        } else if let SigEscape = sig {
+            let key = ui_core.root.focused_key(s.root)
+            deliver(mut s, p, key, Cancel)
+        } else {
+            list.push(mut out.commands, take sig)
+        }
+    }
+    while at < list.len(adjustments) {
+        adjust(mut s, p, adjustments[at])
+        at += 1
+    }
+}
+
+fn adjust[S: codec, M: codec + shareable](
+    mut s: Session[S, M],
+    p: Program[S, M],
+    a: ui_core.root.Adjustment,
+) {
+    let event: Event = match a.value {
+        Some(x) => Set(x),
+        None => Step(a.increase)
+    }
+    deliver(mut s, p, a.key, take event)
+}
+
+fn settle[S: codec, M: codec + shareable](
+    mut s: Session[S, M],
+    p: Program[S, M],
+    mut out: Output[M],
+) {
+    loop {
+        if !list.is_empty(s.root.signals) || !list.is_empty(s.root.adjustments) {
+            drain(mut s, p, mut out)
+        }
+        if !s.changed && !s.root.view_due {
+            break
+        }
+        draw(mut s, p)
+    }
+}
+
+pub fn turn[S: codec, M: codec + shareable](
+    mut s: Session[S, M],
+    p: Program[S, M],
+    take events: List[Input[M]],
+    now: f64,
+) -> Output[M] {
+    let mut out: Output[M] = Output(windows: list.new(), commands: list.new(), deadline: None)
+    ui_core.root.tick(mut s.root, now)
+    settle(mut s, p, mut out)
+    for take event in take events {
+        match take event {
+            Message(take m) => apply(mut s, p, take m),
+            Pointer(e) => ui_core.root.handle_pointer_event(mut s.root, e),
+            Keyboard(e) => ui_core.root.handle_key_event(mut s.root, e),
+            Accessible(target, action) => {
+                let _ = ui_core.root.handle_accessible_action(mut s.root, target, action)
+            },
+            SetValue(target, x) => {
+                let _ = ui_core.root.set_accessible_value(mut s.root, target, x)
+            },
+            ReplaceText(target, take text) => {
+                if ui_core.root.focus_accessible(mut s.root, target) == ActionFocused {
+                    let _ = ui_core.root.sync_a11y(mut s.root);
+                    let _ = ui_core.root.edit_accessible(
+                        mut s.root,
+                        target.node,
+                        ReplaceValue(take text),
+                    )
+                }
+            },
+            Viewport(l) => {
+                s.cx.limits = l
+                ui_core.root.set_viewport(mut s.root, l.width, l.height, l.scale)
+                s.changed = true
+            },
+            Scroll(key, x, y) => {
+                let n = ui_core.root.node_of_key(s.root, key)
+                ui_core.root.set_scroll(mut s.root, n, x, y)
+            },
+        }
+        settle(mut s, p, mut out)
+    }
+    if ui_core.root.wants_frame(s.root) {
+        list.push(mut out.windows, string.from(s.window))
+    }
+    if ui_core.root.in_motion(s.root) {
+        out.deadline = Some(now)
+    }
+    take out
+}
+
+type Saved[S]: codec {
+    state: S,
+    tree: Tree,
+    limits: Limits,
+    focus: u64,
+    drag: u64,
+    x: f32,
+    y: f32,
+    mods: u32,
+    contest: Option[ui_core.root.Contest],
+}
+
+pub fn save[S: codec + shareable, M](s: Session[S, M]) -> Bytes {
+    pack(Saved(
+        state: clone(s.state),
+        tree: clone(s.cx.tree),
+        limits: s.cx.limits,
+        focus: ui_core.root.focused_key(s.root),
+        drag: s.root.drag_key,
+        x: s.root.last_drag_pos.x,
+        y: s.root.last_drag_pos.y,
+        mods: s.root.drag_mods,
+        contest: s.root.contest,
+    ))
+}
+
+pub fn restore[S: codec, M: codec + shareable](p: Program[S, M], raw: Bytes) -> Session[S, M] {
+    let saved: Saved[S] = unpack(raw)
+    let Saved(
+        state: take state,
+        tree: take tree,
+        limits: l,
+        focus,
+        drag,
+        x,
+        y,
+        mods,
+        contest,
+    ) = take saved
+    let mut s = open(p, l.width, l.height, l.scale)
+    s.state = take state
+    s.cx.tree = take tree
+    s.cx.limits = l
+    draw(mut s, p)
+    if focus != 0 {
+        let _ = ui_core.root.focus_key(mut s.root, focus)
+    }
+    if drag != 0 {
+        let node = ui_core.root.node_of_key(s.root, drag)
+        if node != ui_core.arena.NONE_NODE {
+            s.root.drag_node = node
+            s.root.drag_key = drag
+            s.root.captured_node = node
+            s.root.last_drag_pos = ui_core.geom.pt(x, y)
+            s.root.drag_mods = mods
+        }
+    }
+    s.root.contest = contest
+    take s
+}

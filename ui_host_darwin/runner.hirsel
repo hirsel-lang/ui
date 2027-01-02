@@ -1,0 +1,64 @@
+fn settle[S: codec, M: codec + shareable](
+    mut w: host.DarwinWindow,
+    mut s: ui.Session[S, M],
+    p: ui.Program[S, M],
+    now: f64,
+) -> bool {
+    loop {
+        let out = ui.turn(mut s, p, [], now)
+        for command in out.commands {
+            host.handle_host_signal(mut w, mut s.root, command)
+        }
+        if list.is_empty(s.root.signals) {
+            return option.is_some(out.deadline)
+        }
+    }
+}
+
+pub fn run[S: codec, M: codec + shareable](
+    win: Foreign[host.DarwinWin],
+    gpu: Foreign[host.DarwinGpu],
+    time: scoped fn() -> u64 nowait,
+    text: Foreign[host.DarwinText],
+    title: String,
+    p: ui.Program[S, M],
+) -> Result[(), host.HostError] {
+    let mut w = host.open_window(win, gpu, title, 720, 420, [])?
+    let mut s = ui.open(p, 720.0, 420.0, host.scale_factor(w))
+    let fonts = host.register_ui_fonts(text, mut s.root.fonts)
+    s.cx.theme.font_ui = fonts.regular
+    s.cx.theme.font_mono = fonts.mono
+    ui_text.text.enable_emoji(mut s.root.fonts)
+    ui_core.root.set_mac_keys(mut s.root, true)
+    ui_core.root.set_reduce_motion(mut s.root, host.system_settings(w).reduce_motion)
+    let mut moving = settle(mut w, mut s, p, 0.0)
+    let mut present = true
+    while !host.should_close(w) {
+        if present || ui_core.root.wants_frame(s.root) || !host.frame_shown(w) {
+            host.present_root_with_emoji(mut w, text, mut s.root, s.cx.theme.bg)?
+        }
+        host.set_frame_ticks(w, moving)
+        let n = host.poll(
+            mut w,
+            if moving {
+                16
+            } else {
+                0xffffffff
+            },
+        )
+        let ns: f64 = float.from_int(time())
+        let now = ns / 1000000000.0
+        ui_core.root.reset_stats(mut s.root)
+        ui_core.root.tick(mut s.root, now)
+        present = false
+        for i in 0 .. n {
+            if host.dispatch(mut w, mut s.root, i) {
+                present = true
+            }
+            let _ = settle(mut w, mut s, p, now)
+        }
+        moving = settle(mut w, mut s, p, now)
+    }
+    host.close_window(take w)
+    Ok(())
+}

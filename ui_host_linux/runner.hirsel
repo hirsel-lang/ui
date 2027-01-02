@@ -1,0 +1,54 @@
+fn settle[S: codec, M: codec + shareable](
+    mut w: host.LinuxWindow,
+    mut s: ui.Session[S, M],
+    p: ui.Program[S, M],
+    now: f64,
+) -> u32 {
+    loop {
+        let out = ui.turn(mut s, p, [], now)
+        for command in out.commands {
+            host.handle_host_signal(mut w, mut s.root, command)
+        }
+        if list.is_empty(s.root.signals) {
+            return if option.is_some(out.deadline) {
+                16
+            } else {
+                0xffffffff
+            }
+        }
+    }
+}
+
+pub fn run[S: codec, M: codec + shareable](
+    win: Foreign[host.LinuxWin],
+    gpu: Foreign[host.LinuxGpu],
+    clock: Clock,
+    take data: Bytes,
+    title: String,
+    p: ui.Program[S, M],
+) -> Result[(), host.HostError] {
+    let mut w = host.open_window(win, gpu, title, 720, 420, [], [])?
+    let mut s = ui.open(p, 720.0, 420.0, host.scale_factor(w))
+    if !list.is_empty(data) {
+        if let Ok(id) = ui_text.text.register_ttf(mut s.root.fonts, take data) {
+            s.cx.theme.font_ui = id
+        }
+    }
+    let mut wait = settle(mut w, mut s, p, 0.0)
+    while !host.should_close(w) {
+        let _ = host.present_root(mut w, mut s.root, s.cx.theme.bg)?
+        let n = host.poll(mut w, wait)
+        let ns: f64 = float.from_int(core.host.mono_ns(clock))
+        let now = ns / 1000000000.0
+        ui_core.root.reset_stats(mut s.root)
+        ui_core.root.tick(mut s.root, now)
+        for i in 0 .. n {
+            host.dispatch(mut w, mut s.root, i)
+            let _ = settle(mut w, mut s, p, now)
+        }
+        host.deliver(mut w, mut s.root)
+        wait = settle(mut w, mut s, p, now)
+    }
+    host.close_window(take w)
+    Ok(())
+}

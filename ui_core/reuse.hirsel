@@ -28,6 +28,7 @@ pub type Regions {
     moving: List[Moving],
     // Inputs that are done with, for their buffers.
     spare: List[Input],
+    next: Option[Input],
     kept: u64,
     built: u64,
 }
@@ -39,6 +40,7 @@ pub fn regions_new() -> Regions {
         inside: 0,
         moving: list.new(),
         spare: list.new(),
+        next: None,
         kept: 0,
         built: 0,
     )
@@ -56,6 +58,9 @@ pub type Input {
 
 // An empty input for a region of `held`.
 pub fn input(mut held: Regions) -> Input {
+    if let Some(take i) = replace(mut held.next, None) {
+        return take i
+    }
     match list.pop(mut held.spare) {
         Some(i) => take i,
         // Room for a small input whole.
@@ -63,12 +68,16 @@ pub fn input(mut held: Regions) -> Input {
     }
 }
 
-fn done_with(mut held: Regions, take i: Input) {
+pub fn done_with(mut held: Regions, take i: Input) {
     let mut left = take i
     list.clear(mut left.encoded)
     list.clear(mut left.runs)
     left.exact = true
-    list.push(mut held.spare, take left)
+    if option.is_none(held.next) {
+        held.next = Some(take left)
+    } else {
+        list.push(mut held.spare, take left)
+    }
 }
 
 // Whether both were made from the same.
@@ -130,7 +139,7 @@ pub fn keep[Msg](
 
 // The node of the region when it is mounted with this input and no other part of the view
 // being built has taken it, or a region around it or inside it. NONE_NODE otherwise.
-fn claim(mut held: Regions, key: u64, input: Input) -> u32 {
+pub fn claim(mut held: Regions, key: u64, input: Input) -> u32 {
     let pass = held.pass
     let found = map.update(
         mut held.live,
@@ -179,6 +188,9 @@ fn open_around(mut held: Regions, key: u64) -> bool {
         }
         if r.mounts != 1 || r.node == arena.NONE_NODE || r.kept == pass {
             return false
+        }
+        if r.opened == pass {
+            break
         }
         list.push(mut around, outer)
         outer = r.outer

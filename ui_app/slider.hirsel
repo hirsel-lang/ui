@@ -1,0 +1,142 @@
+pub type Out: codec + shareable = Preview(f32) | Commit(f32) | Cancelled
+
+type Range: codec {
+    value: f32,
+    low: f32,
+    high: f32,
+    step: f32
+}
+
+type State: codec {
+    preview: Option[f32]
+}
+
+fn snap(i: Range, x: f32) -> f32 {
+    std.float.clamp(i.low + float.round((x - i.low) / i.step) * i.step, i.low, i.high)
+}
+
+fn update(mut s: State, i: Range, take event: ui_app.Event) -> Option[Out] {
+    let value = s.preview ?? i.value
+    let mut x = value
+    match event {
+        Drag(d) => {
+            let at = snap(i, i.low + (i.high - i.low) * d.rel_x)
+            s.preview = Some(at)
+            return Some(Preview(at))
+        },
+        Release => return match replace(mut s.preview, None) {
+            Some(at) => Some(Commit(snap(i, at))),
+            None => None,
+        },
+        Cancel => return if option.is_some(replace(mut s.preview, None)) {
+            Some(Cancelled)
+        } else {
+            None
+        },
+        Set(at) => {
+            x = at
+        },
+        Step(up) => {
+            x = if up {
+                value + i.step
+            } else {
+                value - i.step
+            }
+        },
+        Key(code, ..) => {
+            if code == ui_core.root.KEY_LEFT || code == ui_core.root.KEY_DOWN {
+                x -= i.step
+            } else if code == ui_core.root.KEY_UP || code == ui_core.root.KEY_RIGHT {
+                x += i.step
+            } else if code == ui_core.root.KEY_HOME {
+                x = i.low
+            } else if code == ui_core.root.KEY_END {
+                x = i.high
+            } else {
+                return None
+            }
+        },
+        Activate | Edit(..) | Choice(..) => return None,
+    }
+    s.preview = None
+    Some(Commit(snap(i, x)))
+}
+
+fn kind() -> ui_app.Kind[State, Range, Out] {
+    ui_app.Kind(
+        name: "slider",
+        initial: fn(_: Range) -> State {
+            State(preview: None)
+        },
+        update,
+    )
+}
+
+pub fn bind[M: codec + shareable](send: fn(String, take Out) -> M nowait) -> ui_app.Definition[M] {
+    ui_app.bind(kind(), send)
+}
+
+pub fn show[M: codec + shareable](
+    mut cx: ui_app.Cx,
+    name: String,
+    owner: String,
+    label: String,
+    value: f32,
+    low: f32,
+    high: f32,
+    step: f32,
+    width: f32,
+) -> ui_app.Element[M] {
+    assert(float.gt(high, low) && float.gt(step, 0.0f32))
+    let i = Range(value, low, high, step)
+    let (id, s) = ui_app.mount(mut cx, name, owner, kind(), i)
+    let now = std.float.clamp(s.preview ?? i.value, low, high)
+    let ratio = (now - low) / (high - low)
+    let th = cx.theme
+    let edge = std.float.clamp(width * ratio, 7.0f32, width - 7.0)
+    let kids: List[
+        ui_app.Element[M],
+    ] = [
+        ui_core.vnode.box_v([NoPointer, W(edge), H(6.0), Radius(3.0), Bg(th.accent)], []),
+        ui_core.vnode.overlay(
+            0,
+            ui_core.vnode.spec_inline(AnchorCenterLeft, AnchorCenter, edge, 0.0),
+            [SemHidden, NoPointer],
+            ui_core.vnode.box_v(
+                [
+                    W(12.0),
+                    H(12.0),
+                    Radius(6.0),
+                    Bg(th.on_accent),
+                    Border(width: 2.0, color: th.accent),
+                ],
+                [],
+            ),
+        ),
+    ]
+    ui_core.vnode.named(
+        ui_core.vnode.pressable(
+            id,
+            [
+                Row,
+                W(width),
+                H(14.0),
+                Radius(7.0),
+                Bg(th.surface_raised),
+                AlignItems(AlignCenter),
+                Cursor(CursorPointer),
+                Draggable,
+                Clip,
+                HitSlop(x: 3.0, y: 9.0),
+                SemRole(RoleSlider),
+                SemRange(now, min: low, max: high),
+                SemAdjustable,
+            ],
+            [Bg(th.hover)],
+            [],
+            Some(Invoke(id)),
+            take kids,
+        ),
+        string.from(label),
+    )
+}

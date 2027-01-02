@@ -65,6 +65,12 @@ static void ax_select(id self, SEL cmd, NSRange range) {
 }
 
 static void ax_replace(id self, SEL cmd, id text) {
+    if (cmd == sel_registerName("setAccessibilityValue:") && instance_of(text, "NSNumber")) {
+        float value = SEND0(float, text, "floatValue");
+        if (on_main_thread() && __builtin_isfinite(value))
+            a11y_send(self, A11Y_INCREMENT | A11Y_DECREMENT, 1, &value);
+        return;
+    }
     DarwinWinState *st = ax_text_target(self, AX_TEXT_EDIT);
     if (!st || !instance_of(text, "NSString") ||
         SEND1(uint64_t, text, "lengthOfBytesUsingEncoding:", uint64_t, 4) > IME_CONTEXT_LIMIT) return;

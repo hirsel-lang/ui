@@ -43,7 +43,7 @@ fn pre_order[Msg](t: ui_core.arena.RetainedTree[Msg], id: u32, mut out: List[u32
 // Puts `fresh`, which shows the same view as `kept`, in the state `kept` is in: the colours the
 // app gave the window, what the user scrolled, where the caret of each field is, the keyboard
 // focus and the text composed there, whether the window has it and where the pointer is.
-pub fn follow[Msg: plain](
+pub fn follow[Msg: shareable](
     kept: ui_core.root.RenderRoot[Msg],
     mut fresh: ui_core.root.RenderRoot[Msg],
 ) {
@@ -179,7 +179,26 @@ fn first_apart(a: raster.FrameBuffer, b: raster.FrameBuffer, tolerance: u8) -> (
 
 // The first way `kept` differs from `fresh`, or None. `same` says whether two messages are
 // one; `step` is how far apart the points it presses are.
-pub fn drift[Msg: plain](
+pub fn drift[Msg: shareable](
+    mut kept: ui_core.root.RenderRoot[Msg],
+    mut fresh: ui_core.root.RenderRoot[Msg],
+    step: f32,
+    same: fn(Msg, Msg) -> bool,
+) -> Option[Drift] {
+    if let Some(take why) = structure(mut kept, mut fresh, step, same) {
+        return Some(take why)
+    }
+    let shown = picture(kept)
+    let wanted = picture(fresh)
+    let d = raster.diff_framebuffers(shown, wanted, 2)
+    if d.mismatched_pixels > 0 {
+        let (x, y) = first_apart(shown, wanted, 2)
+        return Some(DriftPixels(count: d.mismatched_pixels, worst: d.max_channel_delta, x: x, y: y))
+    }
+    None
+}
+
+pub fn structure[Msg: shareable](
     mut kept: ui_core.root.RenderRoot[Msg],
     mut fresh: ui_core.root.RenderRoot[Msg],
     step: f32,
@@ -244,13 +263,6 @@ pub fn drift[Msg: plain](
         if let Some(what) = a11y_apart(kept.a11y.nodes[i], fresh.a11y.nodes[i], pa, pb) {
             return Some(DriftA11y(at: i, what: what))
         }
-    }
-    let shown = picture(kept)
-    let wanted = picture(fresh)
-    let d = raster.diff_framebuffers(shown, wanted, 2)
-    if d.mismatched_pixels > 0 {
-        let (x, y) = first_apart(shown, wanted, 2)
-        return Some(DriftPixels(count: d.mismatched_pixels, worst: d.max_channel_delta, x: x, y: y))
     }
     None
 }

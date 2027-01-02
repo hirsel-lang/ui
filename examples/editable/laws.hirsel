@@ -1,0 +1,278 @@
+type Session = ui.Session[editable.State, editable.Msg]
+
+type Input = ui.Input[editable.Msg]
+
+fn key(s: Session, row: String, name: String) -> u64 {
+    option.unwrap(ui.lookup(s.cx, ["tasks", string.from(row), string.from(name)]))
+}
+
+fn target(s: Session, row: String, name: String) -> ui_core.root.ActionTarget {
+    ui_core.root.target_of(s.root, ui_core.root.node_of_key(s.root, key(s, row, name)))
+}
+
+fn rect(s: Session, row: String, name: String) -> ui_core.geom.Rect {
+    option.unwrap(ui_core.root.rect_of_key(s.root, key(s, row, name)))
+}
+
+fn down(r: ui_core.geom.Rect, at: f32) -> Input {
+    Pointer(PointerDown(x: r.x + at * r.w, y: r.y + r.h / 2.0, button: 0, mods: 0, clicks: 1))
+}
+
+fn up(r: ui_core.geom.Rect, at: f32) -> Input {
+    Pointer(PointerUp(x: r.x + at * r.w, y: r.y + r.h / 2.0, button: 0, mods: 0))
+}
+
+fn press(code: u32) -> Input {
+    Keyboard(KeyDown(codepoint: 0, key_code: code, mods: 0))
+}
+
+fn value(s: Session) -> f32 {
+    let a = target(s, "garden", "level")
+    s.root.tree.sems[int.widen(a.node)].val_now
+}
+
+fn same(a: ui.Action[editable.Msg], b: ui.Action[editable.Msg]) -> bool {
+    ui.pack(a) == ui.pack(b)
+}
+
+fn script(s: Session, word: u64) -> Input {
+    let row = s.state[word % list.len(s.state)].id
+    let at: f32 = float.from_int(word % 101)
+    let r = rect(s, row, "level")
+    match word % 10 {
+        0 => Message(Rename(string.from(row), "edit \(word)")),
+        1 => Message(Move(string.from(row), 1)),
+        2 => Message(Move(string.from(row), -1)),
+        3 => Accessible(target(s, row, "month"), ui_core.root.ACCESSIBLE_PRESS),
+        4 => press(ui_core.root.KEY_ESCAPE),
+        5 => if list.len(s.state) > 1 {
+            Message(Delete(string.from(row)))
+        } else {
+            press(ui_core.root.KEY_TAB)
+        },
+        6 => down(r, at / 100.0),
+        7 => up(r, at / 100.0),
+        8 => SetValue(target(s, row, "level"), at),
+        _ => Pointer(PointerMove(x: r.x + at * r.w / 100.0, y: r.y + r.h / 2.0)),
+    }
+}
+
+fn same_output(a: ui.Output[editable.Msg], b: ui.Output[editable.Msg]) -> bool {
+    if a.windows != b.windows
+        || ui.pack(a.deadline) != ui.pack(b.deadline)
+        || list.len(a.commands) != list.len(b.commands) {
+        return false
+    }
+    for i in 0 .. list.len(a.commands) {
+        let x = a.commands[i]
+        let y = b.commands[i]
+        if let (SigSetCursor(l), SigSetCursor(r)) = (x, y) {
+            if l != r {
+                return false
+            }
+        } else if let (SigImeMoved(l), SigImeMoved(r)) = (x, y) {
+            if ui.pack((l.x, l.y, l.w, l.h)) != ui.pack((r.x, r.y, r.w, r.h)) {
+                return false
+            }
+        } else if let (
+            SigStartIme,
+            SigStartIme,
+        ) = (x, y) {} else if let (SigEndIme, SigEndIme) = (x, y) {} else {
+            return false
+        }
+    }
+    true
+}
+
+fn compare(words: List[u64]) -> Result[(), String] {
+    let p = editable.program()
+    let mut a = ui.open(p, 680.0, 248.0, 1.0)
+    let mut b = ui.open(p, 680.0, 248.0, 1.0)
+    b.cx.rebuild = true
+    let _ = ui.turn(mut a, p, [], 0.0)
+    let _ = ui.turn(mut b, p, [], 0.0)
+    for word in words {
+        let ea = script(a, word)
+        let eb = script(b, word)
+        let x = ui.turn(mut a, p, [take ea], 0.1)
+        let y = ui.turn(mut b, p, [take eb], 0.1)
+        if ui.pack(a.state) != ui.pack(b.state) || !same_output(x, y) {
+            return Error("Output drift at \(word)")
+        }
+        if let Some(diff) = ui_test.fresh.structure(mut a.root, mut b.root, 32.0, same) {
+            let why = ui_test.fresh.describe(diff)
+            return Error("After \(word): \(why)")
+        }
+    }
+    Ok(())
+}
+
+fn model(words: List[u64]) -> Result[(), String] {
+    let p = editable.program()
+    let mut s = ui.open(p, 680.0, 248.0, 1.0)
+    let _ = ui.turn(mut s, p, [], 0.0)
+    let r = rect(s, "garden", "level")
+    let mut accepted = 40i64
+    for word in words {
+        let n: i64 = int.narrow(word % 101)
+        let v: f32 = float.from_int(n)
+        let mut events: List[Input] = list.new()
+        match word % 6 {
+            0 => {
+                list.push(mut events, down(r, v / 100.0))
+                list.push(mut events, up(r, v / 100.0))
+                accepted = n
+            },
+            1 => {
+                list.push(mut events, SetValue(target(s, "garden", "level"), v + 5.0))
+                accepted = std.order.min(100i64, n + 5)
+            },
+            2 => {
+                list.push(
+                    mut events,
+                    Accessible(target(s, "garden", "level"), ui_core.root.ACCESSIBLE_INCREMENT),
+                )
+                accepted = std.order.min(100i64, accepted + 1)
+            },
+            3 => {
+                let _ = ui_core.root.focus_key(mut s.root, key(s, "garden", "level"))
+                list.push(mut events, press(ui_core.root.KEY_LEFT))
+                accepted = std.order.max(0i64, accepted - 1)
+            },
+            4 => {
+                list.push(mut events, down(r, 0.86))
+                list.push(mut events, Message(Level("garden", Commit(v))))
+                list.push(mut events, press(ui_core.root.KEY_ESCAPE))
+                accepted = n
+            },
+            _ => {
+                list.push(mut events, down(r, 0.62))
+                list.push(mut events, Pointer(PointerLeave))
+            },
+        }
+        let _ = ui.turn(mut s, p, take events, 0.1)
+        let want: f32 = float.from_int(accepted)
+        if !float.eq(value(s), want) || !float.eq(s.state[0].level, want) {
+            let got = value(s)
+            return Error("Step \(word): expected \(want), got \(got)")
+        }
+    }
+    Ok(())
+}
+
+@test
+fn kept_matches_full_and_adjustments_follow_the_model() -> Result[(), ()] {
+    let mut c = std.prop.config()
+    c.cases = 24
+    c.case_bytes = 112000000
+    c.case_steps = 3000000000
+    std.prop.check(c, std.prop.list_of(std.prop.u64_in(0, 1023), 16, 24), compare)?
+    std.prop.check(c, std.prop.list_of(std.prop.u64_in(0, 1023), 20, 32), model)
+}
+
+@test
+fn editable_recording() {
+    let p = editable.program()
+    let mut s = ui.open(p, 680.0, 248.0, 1.0)
+    let _ = ui.turn(mut s, p, [], 0.0)
+    let r = rect(s, "garden", "level")
+    assert(float.gt(r.w, 40.0f32))
+    let _ = ui.turn(mut s, p, [down(r, 0.75)], 0.1)
+    assert(float.eq(value(s), 75.0f32) && float.eq(s.state[0].level, 40.0f32))
+    s = ui.restore(p, ui.save(s))
+    let _ = ui.turn(
+        mut s,
+        p,
+        [Message(Level("garden", Commit(25.0))), press(ui_core.root.KEY_ESCAPE)],
+        0.2,
+    )
+    assert(float.eq(value(s), 25.0f32) && float.eq(s.state[0].level, 25.0f32))
+    let _ = ui.turn(mut s, p, [down(r, 0.8), up(r, 0.8)], 0.3)
+    assert(float.eq(s.state[0].level, 80.0f32))
+    let title = target(s, "garden", "title")
+    let _ = ui.turn(mut s, p, [ReplaceText(title, "Roses")], 0.4)
+    assert(s.state[0].title == "Roses")
+    let m = target(s, "garden", "month")
+    let _ = ui.turn(mut s, p, [Accessible(m, 0)], 0.5)
+    assert(!list.is_empty(s.root.top_layers))
+    let _ = ui.turn(mut s, p, [press(ui_core.root.KEY_ESCAPE)], 0.6)
+    assert(list.is_empty(s.root.top_layers))
+    let grip = rect(s, "garden", "handle")
+    let _ = ui.turn(
+        mut s,
+        p,
+        [
+            down(grip, 0.5),
+            Pointer(PointerUp(
+                x: grip.x + grip.w / 2.0,
+                y: grip.y + grip.h / 2.0 + 68.0,
+                button: 0,
+                mods: 0,
+            )),
+        ],
+        0.7,
+    )
+    assert(s.state[1].id == "garden" && s.state[1].title == "Roses")
+    let before = s.cx.builds
+    let _ = ui.turn(mut s, p, [Pointer(PointerMove(x: 4.0, y: 1.0))], 0.8)
+    assert(s.cx.builds == before)
+    let rail = rect(s, "garden", "level")
+    let del = target(s, "garden", "delete")
+    let mut observed = editable.program()
+    observed.update = fn(mut rows: editable.State, take msg: editable.Msg) {
+        if let Level("garden", Cancelled) = msg {
+            rows[0].month += 1
+        } else {
+            editable.update(mut rows, take msg)
+        }
+    }
+    let count = s.state[0].month
+    let _ = ui.turn(
+        mut s,
+        observed,
+        [down(rail, 0.6), Accessible(del, 0), up(rail, 0.6), Pointer(PointerLeave)],
+        0.9,
+    )
+    assert(s.state[0].month == count + 1)
+    assert(list.len(s.state) == 2 && s.root.drag_key == 0)
+    assert(option.is_none(ui.lookup(s.cx, ["tasks", "garden", "level"])))
+}
+
+fn touch(r: ui_core.geom.Rect, id: u64, phase: ui_core.root.Phase, x: f32, dy: f32) -> Input {
+    Pointer(PointerContact(ui_core.root.Contact(
+        id,
+        kind: Touch,
+        pressure: 0.6,
+        phase,
+        x: r.x + r.w * x,
+        y: r.y + r.h / 2.0 + dy,
+        mods: 0,
+    )))
+}
+
+@test
+fn contacts_arbitrate_before_scroll_and_ignore_late_release() {
+    let p = editable.program()
+    let mut s = ui.open(p, 680.0, 140.0, 1.0)
+    let _ = ui.turn(mut s, p, [], 0.0)
+    let r = rect(s, "garden", "level")
+    let _ = ui.turn(mut s, p, [touch(r, 7, Began, 0.6, 0.0), touch(r, 77, Ended, 0.7, 0.0)], 0.1)
+    assert(float.eq(value(s), 60.0f32))
+    let _ = ui.turn(mut s, p, [touch(r, 7, Moved, 0.6, -21.0), touch(r, 7, Ended, 0.6, -21.0)], 0.2)
+    assert(float.eq(value(s), 40.0f32) && s.root.drag_key == 0)
+    let scroll = ui_core.root.node_of_key(s.root, option.unwrap(ui.lookup(s.cx, ["tasks", "list"])))
+    assert(float.gt(s.root.tree.scrolls[int.widen(scroll)].offset_y, 0.0f32))
+    let rail = rect(s, "shelves", "level")
+    let _ = ui.turn(
+        mut s,
+        p,
+        [
+            touch(rail, 7, Began, 0.5, 0.0),
+            touch(rail, 7, Moved, 0.7, 0.0),
+            touch(rail, 7, Cancelled, 0.8, 0.0),
+            touch(rail, 7, Ended, 0.8, 0.0),
+        ],
+        0.3,
+    )
+    assert(float.eq(s.state[1].level, 25.0f32) && s.root.drag_key == 0)
+}

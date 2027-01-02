@@ -1,0 +1,80 @@
+pub type Browser[S, M] {
+    host: protocol.WebHostState,
+    session: ui.Session[S, M],
+}
+
+pub fn open[S: codec, M: codec + shareable](
+    p: ui.Program[S, M],
+    title: String,
+    width: f32,
+    height: f32,
+    scale: f32,
+) -> Browser[S, M] {
+    let host = protocol.host_new(width, height, scale, string.from(title))
+    let session = ui.open(p, host.width, host.height, host.scale)
+    Browser(host: take host, session: take session)
+}
+
+pub fn commit_font[S, M](mut b: Browser[S, M], slot: u32) -> u32 {
+    let raw = protocol.take_staged_font(mut b.host)
+    let Ok(id) = ui_text.text.register_ttf(mut b.session.root.fonts, take raw) else {
+        return 0
+    }
+    if slot == 0 {
+        b.session.cx.theme.font_ui = id
+    } else if slot == 2 {
+        b.session.cx.theme.font_mono = id
+    } else {
+        ui_text.text.register_fallback(mut b.session.root.fonts, id)
+    }
+    b.session.changed = true
+    id
+}
+
+fn update[S: codec, M: codec + shareable](
+    mut b: Browser[S, M],
+    p: ui.Program[S, M],
+    now: f64,
+) -> bool {
+    let ui.Output(commands: take cmds, deadline, ..) = ui.turn(mut b.session, p, [], now)
+    for take cmd in take cmds {
+        protocol.handle_host_signal(mut b.host, take cmd)
+    }
+    option.is_some(deadline)
+}
+
+pub fn step[S: codec, M: codec + shareable](
+    mut b: Browser[S, M],
+    p: ui.Program[S, M],
+    take events: List[protocol.WebEvent],
+    now_ms: f64,
+) -> protocol.WebFrame {
+    let now = now_ms / 1000.0
+    ui_core.root.reset_stats(mut b.session.root)
+    let mut moving = update(mut b, p, now)
+    for take event in take events {
+        let _ = protocol.dispatch_event(mut b.host, mut b.session.root, take event)
+        moving = update(mut b, p, now)
+    }
+    protocol.build_frame(mut b.host, mut b.session.root, b.session.cx.theme.bg, moving)
+}
+
+pub fn save[S: codec + shareable, M](b: Browser[S, M]) -> Bytes {
+    ui.save(b.session)
+}
+
+pub fn restore[S: codec, M: codec + shareable](
+    mut b: Browser[S, M],
+    p: ui.Program[S, M],
+    raw: Bytes,
+) {
+    let mut next = ui.restore(p, raw)
+    next.root.fonts = replace(mut b.session.root.fonts, ui_text.text.registry_new())
+    next.cx.theme = b.session.cx.theme
+    ui_core.root.set_viewport(mut next.root, b.host.width, b.host.height, b.host.scale)
+    next.changed = true
+    b.session = take next
+    let limit = b.host.wire_limit
+    b.host = protocol.host_new(b.host.width, b.host.height, b.host.scale, string.from(b.host.title))
+    b.host.wire_limit = limit
+}

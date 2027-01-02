@@ -88,6 +88,38 @@ pub type WheelTurn {
     mods: u32,
 }
 
+fn message_at[Msg: shareable](items: List[Option[Msg]], i: u64) -> Option[Msg] {
+    clone(items[i])
+}
+
+pub type PointerKind: key + codec = Mouse | Pen | Touch
+
+pub type Phase: key + codec = Began | Moved | Ended | Cancelled
+
+pub type Contact: codec {
+    id: u64,
+    kind: PointerKind,
+    pressure: f32,
+    phase: Phase,
+    x: f32,
+    y: f32,
+    mods: u32,
+}
+
+pub type Contest: codec {
+    first: Contact,
+    last: Contact,
+    decided: bool,
+    scrolling: bool,
+}
+
+pub type Adjustment {
+    before: u64,
+    key: u64,
+    increase: bool,
+    value: Option[f32],
+}
+
 pub type PointerEvent =
     PointerMove(x: f32, y: f32)
     // `button`: BUTTON_PRIMARY / BUTTON_SECONDARY / BUTTON_MIDDLE. `mods`: MOD_* bits held.
@@ -100,6 +132,7 @@ pub type PointerEvent =
     // the root then keeps scrolling what is under them until friction stops it.
     | PointerFling(x: f32, y: f32, vx: f32, vy: f32)
     | PointerLeave
+    | PointerContact(Contact)
 
 pub type KeyEvent =
     KeyDown(codepoint: u32, key_code: u32, mods: u32)
@@ -304,6 +337,8 @@ pub type RenderRoot[Msg] {
     hovered_hit: u64,
     top_layers: List[TopLayer],
     dismiss_stack: List[DismissLayer],
+    contest: Option[Contest],
+    adjustments: List[Adjustment],
     signals: List[RenderRootSignal[Msg]],
     keymap: keymap.Keymap,
     last_ime_rect: Option[geom.Rect],
@@ -448,6 +483,8 @@ pub fn root_new[Msg](width: f32, height: f32, scale_factor: f32) -> RenderRoot[M
         hovered_hit: 0,
         top_layers: list.new(),
         dismiss_stack: list.new(),
+        contest: None,
+        adjustments: list.new(),
         signals: take signals,
         keymap: keymap.keymap_new(),
         last_ime_rect: None,
@@ -1506,11 +1543,11 @@ fn top_layer_takes_escape[Msg](rr: RenderRoot[Msg]) -> bool {
     }
 }
 
-fn dismiss_top_layer[Msg: plain](mut rr: RenderRoot[Msg]) -> bool {
+fn dismiss_top_layer[Msg: shareable](mut rr: RenderRoot[Msg]) -> bool {
     match top_dismiss_layer(rr) {
         Some(layer) => {
-            if let Some(msg) = rr.tree.dismisses[int.widen(layer.node_id)] {
-                list.push(mut rr.signals, SigAction(msg))
+            if let Some(take msg) = message_at(rr.tree.dismisses, int.widen(layer.node_id)) {
+                list.push(mut rr.signals, SigAction(take msg))
             }
             true
         },
@@ -2117,11 +2154,11 @@ fn in_scope[Msg](rr: RenderRoot[Msg], node: u32) -> bool noalloc {
         || rr.tree.links[int.widen(owner)].key == rr.lookup_scope
 }
 
-fn enter_scope[Msg: plain](mut rr: RenderRoot[Msg], node: u32) {
+fn enter_scope[Msg: shareable](mut rr: RenderRoot[Msg], node: u32) {
     let owner = scope_of(rr, node)
     if owner != arena.NONE_NODE {
-        if let Some(msg) = rr.tree.clicks[int.widen(owner)] {
-            list.push(mut rr.signals, SigAction(msg))
+        if let Some(take msg) = message_at(rr.tree.clicks, int.widen(owner)) {
+            list.push(mut rr.signals, SigAction(take msg))
         }
     }
 }
@@ -2213,8 +2250,39 @@ pub fn native_placement[Msg](rr: RenderRoot[Msg], key: u64) -> Option[(geom.Rect
     None
 }
 
-// An assistive range step is the command of the slider's own step button.
-pub fn adjust_accessible[Msg: plain](
+fn adjust[Msg](
+    mut rr: RenderRoot[Msg],
+    node: u32,
+    increase: bool,
+    value: Option[f32],
+) -> ActionResult {
+    let key = rr.tree.links[int.widen(node)].key
+    if key == 0 {
+        return ActionNone
+    }
+    list.push(mut rr.adjustments, Adjustment(before: list.len(rr.signals), key, increase, value))
+    ActionSent
+}
+
+pub fn set_accessible_value[Msg](
+    mut rr: RenderRoot[Msg],
+    target: ActionTarget,
+    value: f32,
+) -> ActionResult {
+    if let Some(why) = refusal(rr, target) {
+        return why
+    }
+    let sem = rr.tree.sems[int.widen(target.node)]
+    if sem.read_only || sem.hidden {
+        return ActionDisabled
+    }
+    if !sem.has_range || !sem.adjustable || !float.eq(value, value) {
+        return ActionNone
+    }
+    adjust(mut rr, target.node, false, Some(std.float.clamp(value, sem.val_min, sem.val_max)))
+}
+
+pub fn adjust_accessible[Msg: shareable](
     mut rr: RenderRoot[Msg],
     target: ActionTarget,
     increase: bool,
@@ -2230,6 +2298,9 @@ pub fn adjust_accessible[Msg: plain](
         || (increase && !float.lt(sem.val_now, sem.val_max))
         || (!increase && !float.gt(sem.val_now, sem.val_min)) {
         return ActionNone
+    }
+    if sem.adjustable {
+        return adjust(mut rr, target.node, increase, None)
     }
     let key = if increase {
         sem.increment_key
@@ -2255,7 +2326,7 @@ pub const ACCESSIBLE_INCREMENT: u32 = 1
 
 pub const ACCESSIBLE_DECREMENT: u32 = 2
 
-pub fn handle_accessible_action[Msg: plain](
+pub fn handle_accessible_action[Msg: shareable](
     mut rr: RenderRoot[Msg],
     target: ActionTarget,
     action: u32,
@@ -3529,7 +3600,10 @@ fn refusal[Msg](rr: RenderRoot[Msg], target: ActionTarget) -> Option[ActionResul
 }
 
 // Moves keyboard focus to `target` for assistive technology, doing nothing else to it.
-pub fn focus_accessible[Msg: plain](mut rr: RenderRoot[Msg], target: ActionTarget) -> ActionResult {
+pub fn focus_accessible[Msg: shareable](
+    mut rr: RenderRoot[Msg],
+    target: ActionTarget,
+) -> ActionResult {
     if let Some(why) = refusal(rr, target) {
         return why
     }
@@ -3544,7 +3618,7 @@ pub fn focus_accessible[Msg: plain](mut rr: RenderRoot[Msg], target: ActionTarge
 // Does what `target` does, without a pointer and without moving the keyboard focus. A text
 // field takes the focus instead. Assistive technology, the keyboard and tests all come here;
 // a press comes here through the control it lands on.
-pub fn activate[Msg: plain](mut rr: RenderRoot[Msg], target: ActionTarget) -> ActionResult {
+pub fn activate[Msg: shareable](mut rr: RenderRoot[Msg], target: ActionTarget) -> ActionResult {
     if let Some(why) = refusal(rr, target) {
         return why
     }
@@ -3561,22 +3635,22 @@ pub fn activate[Msg: plain](mut rr: RenderRoot[Msg], target: ActionTarget) -> Ac
     if is_disabled(rr, owner) {
         return ActionDisabled
     }
-    let Some(message) = rr.tree.clicks[int.widen(owner)] else {
+    let Some(take message) = message_at(rr.tree.clicks, int.widen(owner)) else {
         return ActionNone
     }
     enter_scope(mut rr, owner)
-    list.push(mut rr.signals, SigAction(message))
+    list.push(mut rr.signals, SigAction(take message))
     ActionSent
 }
 
 // The keyboard is already in the control's scope, so it is not entered again.
-fn activate_focused[Msg: plain](mut rr: RenderRoot[Msg]) -> bool {
+fn activate_focused[Msg: shareable](mut rr: RenderRoot[Msg]) -> bool {
     let owner = command_owner(rr, rr.focused_node)
     if owner == arena.NONE_NODE || option.is_some(refusal(rr, target_of(rr, owner))) {
         return false
     }
-    if let Some(message) = rr.tree.clicks[int.widen(owner)] {
-        list.push(mut rr.signals, SigAction(message))
+    if let Some(take message) = message_at(rr.tree.clicks, int.widen(owner)) {
+        list.push(mut rr.signals, SigAction(take message))
         return true
     }
     false
@@ -3613,7 +3687,7 @@ fn release_inside[Msg](rr: RenderRoot[Msg], target: u32) -> bool noalloc {
     false
 }
 
-pub fn handle_pointer_event[Msg: plain](mut rr: RenderRoot[Msg], ev: PointerEvent) {
+pub fn handle_pointer_event[Msg: shareable](mut rr: RenderRoot[Msg], ev: PointerEvent) {
     if (rr.last_input_was_keyboard || rr.focused_via_keyboard)
         && rr.focused_node != arena.NONE_NODE {
         arena.mark_dirty_paint_only(mut rr.tree, rr.focused_node)
@@ -3748,13 +3822,17 @@ pub fn handle_pointer_event[Msg: plain](mut rr: RenderRoot[Msg], ev: PointerEven
                         } else if rr.tree.styles[idx].release_inside {
                             // Capture the button itself, never a transient label.
                             rr.captured_node = arena.NONE_NODE
-                            if let Some(msg) = rr.tree.clicks[idx] {
+                            if let Some(take msg) = message_at(rr.tree.clicks, idx) {
                                 rr.captured_node = cur
-                                rr.armed = Some(Intent(target: target_of(rr, cur), message: msg))
+                                rr
+                                    .armed = Some(Intent(
+                                    target: target_of(rr, cur),
+                                    message: take msg,
+                                ))
                             }
                             break
-                        } else if let Some(msg) = rr.tree.clicks[idx] {
-                            list.push(mut rr.signals, SigAction(msg))
+                        } else if let Some(take msg) = message_at(rr.tree.clicks, idx) {
+                            list.push(mut rr.signals, SigAction(take msg))
                             fired_click = true
                         }
                     }
@@ -3860,10 +3938,9 @@ pub fn handle_pointer_event[Msg: plain](mut rr: RenderRoot[Msg], ev: PointerEven
                 rr.captured_node = arena.NONE_NODE
             }
             run_hit_test(mut rr)
-            if let Some(intent) = released {
-                if release_inside(rr, intent.target.node)
-                    && option.is_none(refusal(rr, intent.target)) {
-                    list.push(mut rr.signals, SigAction(intent.message))
+            if let Some(Intent(target, message: take msg)) = take released {
+                if release_inside(rr, target.node) && option.is_none(refusal(rr, target)) {
+                    list.push(mut rr.signals, SigAction(take msg))
                 }
             }
             run_rewrite_passes(mut rr)
@@ -3885,7 +3962,73 @@ pub fn handle_pointer_event[Msg: plain](mut rr: RenderRoot[Msg], ev: PointerEven
             wheel_scroll(mut rr, x, y, dx, dy)
         },
         PointerFling(x, y, vx, vy) => start_fling(mut rr, x, y, vx, vy),
-        PointerLeave => leave_pointer(mut rr),
+        PointerLeave => {
+            rr.contest = None;
+            leave_pointer(mut rr)
+        },
+        PointerContact(c) => contact(mut rr, c),
+    }
+}
+
+fn contact[Msg: shareable](mut rr: RenderRoot[Msg], c: Contact) {
+    if c.phase == Began {
+        if option.is_some(rr.contest) {
+            return
+        }
+        rr.contest = Some(Contest(first: c, last: c, decided: c.kind != Touch, scrolling: false))
+        handle_pointer_event(
+            mut rr,
+            PointerDown(x: c.x, y: c.y, button: BUTTON_PRIMARY, mods: c.mods, clicks: 1),
+        )
+        return
+    }
+    let Some(active) = rr.contest else {
+        if c.kind != Touch && c.phase == Moved {
+            handle_pointer_event(mut rr, PointerMove(x: c.x, y: c.y))
+        }
+        return
+    }
+    if active.first.id != c.id || active.first.kind != c.kind {
+        return
+    }
+    if c.phase == Cancelled {
+        rr.contest = None
+        leave_pointer(mut rr)
+        return
+    }
+    let mut next = active
+    if !next.decided {
+        let dx = float.abs(c.x - active.first.x)
+        let dy = float.abs(c.y - active.first.y)
+        if float.lt(dx + dy, 6.0f32) && c.phase == Moved {
+            return
+        }
+        next.decided = true
+        let hit = hit_test_scroll_target(rr, geom.pt(active.first.x, active.first.y))
+        let slider = rr.drag_node != arena.NONE_NODE
+            && rr.tree.sems[int.widen(rr.drag_node)].has_range
+        if hit != arena.NONE_NODE
+            && float.ge(dy, 6.0f32)
+            && (rr.drag_node == arena.NONE_NODE || (slider && float.gt(dy, dx))) {
+            leave_pointer(mut rr)
+            next.scrolling = true
+        }
+    }
+    next.last = c
+    rr.contest = if c.phase == Ended {
+        None
+    } else {
+        Some(next)
+    }
+    if next.scrolling {
+        wheel_scroll(mut rr, next.first.x, next.first.y, c.x - active.last.x, c.y - active.last.y)
+    } else if c.phase == Ended {
+        handle_pointer_event(
+            mut rr,
+            PointerUp(x: c.x, y: c.y, button: BUTTON_PRIMARY, mods: c.mods),
+        )
+    } else {
+        handle_pointer_event(mut rr, PointerMove(x: c.x, y: c.y))
     }
 }
 
@@ -3923,7 +4066,7 @@ pub fn native_tab_stop[Msg](rr: RenderRoot[Msg], key: u64) -> bool {
 
 // Resume from the native slot even when a mouse click went directly to
 // its field editor. Do not send a synthetic keystroke to a rendered editor.
-pub fn tab_from_native[Msg: plain](mut rr: RenderRoot[Msg], key: u64, reverse: bool) -> bool {
+pub fn tab_from_native[Msg: shareable](mut rr: RenderRoot[Msg], key: u64, reverse: bool) -> bool {
     if !native_tab_stop(rr, key) {
         return false
     }
@@ -3936,7 +4079,7 @@ pub fn tab_from_native[Msg: plain](mut rr: RenderRoot[Msg], key: u64, reverse: b
     true
 }
 
-fn move_tab_focus[Msg: plain](mut rr: RenderRoot[Msg], source: u32, reverse: bool) {
+fn move_tab_focus[Msg: shareable](mut rr: RenderRoot[Msg], source: u32, reverse: bool) {
     // Tab stays inside an open modal overlay.
     let mut scope = rr.tree.root
     for tl in rr.top_layers {
@@ -4025,7 +4168,7 @@ fn dispatch_binding[Msg](mut rr: RenderRoot[Msg], key_code: u32, mods: u32) -> b
     false
 }
 
-fn handle_text_input_key[Msg: plain](
+fn handle_text_input_key[Msg: shareable](
     mut rr: RenderRoot[Msg],
     fid: u32,
     codepoint: u32,
@@ -4097,8 +4240,8 @@ fn handle_text_input_key[Msg: plain](
             if key_code == KEY_ENTER && mods != 0 && dispatch_binding(mut rr, key_code, mods) {
                 return true
             }
-            if let Some(msg) = rr.tree.submits[fidx] {
-                list.push(mut rr.signals, SigAction(msg))
+            if let Some(take msg) = message_at(rr.tree.submits, fidx) {
+                list.push(mut rr.signals, SigAction(take msg))
                 return true
             }
             return false
@@ -4131,7 +4274,7 @@ fn handle_text_input_key[Msg: plain](
     consumed
 }
 
-pub fn handle_key_event[Msg: plain](mut rr: RenderRoot[Msg], ev: KeyEvent) {
+pub fn handle_key_event[Msg: shareable](mut rr: RenderRoot[Msg], ev: KeyEvent) {
     if !rr.last_input_was_keyboard && rr.focused_node != arena.NONE_NODE {
         arena.mark_dirty_paint_only(mut rr.tree, rr.focused_node)
     }

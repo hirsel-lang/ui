@@ -25,6 +25,8 @@ export const FLAG = {
   RANGE: 32768,
   VERTICAL: 65536,
   CLICKABLE: 131072,
+  INCREMENT: 262144,
+  DECREMENT: 524288,
 };
 
 // ui_core.a11y.role_to_u32 numbers.
@@ -230,7 +232,27 @@ export function syncA11yDom(rootEl, frame, onActivateNode, focusOwners = [], doc
     const who = identity(n);
     let el = st.elements.get(who);
     if (!el || seen.has(who)) {
-      el = doc.createElement('div');
+      el = doc.createElement(n.role === ROLE.SLIDER ? 'input' : 'div');
+      if (n.role === ROLE.SLIDER) {
+        el.type = 'range';
+        el.tabIndex = -1;
+        el.step = 'any';
+        el.addEventListener('input', () => {
+          const cur = el.hirselNode;
+          if (!cur || cur.flags & (FLAG.DISABLED | FLAG.READ_ONLY)) return;
+          onActivateNode(cur, 0, el.valueAsNumber);
+        }, { signal: st.listeners.signal });
+        el.addEventListener('keydown', (ev) => {
+          const cur = el.hirselNode;
+          if (!cur || cur.flags & (FLAG.DISABLED | FLAG.READ_ONLY)) return;
+          const up = ev.key === 'ArrowUp' || ev.key === 'ArrowRight';
+          const down = ev.key === 'ArrowDown' || ev.key === 'ArrowLeft';
+          if (!up && !down) return;
+          ev.preventDefault();
+          ev.stopPropagation();
+          if (cur.flags & (up ? FLAG.INCREMENT : FLAG.DECREMENT)) onActivateNode(cur, up ? 1 : 2);
+        }, { signal: st.listeners.signal });
+      }
       el.id = st.prefix + who;
       el.style.position = 'absolute';
       el.addEventListener('click', (ev) => {
@@ -246,6 +268,12 @@ export function syncA11yDom(rootEl, frame, onActivateNode, focusOwners = [], doc
     seen.add(who);
     els[i] = el;
     el.hirselNode = n;
+    if (n.role === ROLE.SLIDER) {
+      el.min = String(n.min);
+      el.max = String(n.max);
+      el.value = String(n.now);
+      el.disabled = !!(n.flags & (FLAG.DISABLED | FLAG.READ_ONLY));
+    }
 
     const a = attrs[i];
     for (const name of MANAGED_ATTRS) {

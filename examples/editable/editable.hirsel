@@ -1,0 +1,132 @@
+pub type Row: codec + shareable {
+    id: String,
+    title: String,
+    level: f32,
+    month: u32
+}
+
+pub type State = List[Row]
+
+pub type Msg: codec + shareable =
+    Rename(String, String)
+    | Level(String, ui.slider.Out)
+    | Due(String, u32)
+    | Move(String, i64)
+    | Delete(String)
+
+pub fn init() -> State {
+    [
+        Row(id: "garden", title: "Plant herbs", level: 40.0, month: 3),
+        Row(id: "shelves", title: "Paint shelves", level: 25.0, month: 4),
+        Row(id: "bike", title: "Tune bike", level: 75.0, month: 5),
+    ]
+}
+
+fn find(rows: State, id: String) -> Option[u64] {
+    for i in 0 .. list.len(rows) {
+        if rows[i].id == id {
+            return Some(i)
+        }
+    }
+    None
+}
+
+pub fn update(mut rows: State, take msg: Msg) {
+    match take msg {
+        Rename(id, take title) => if let Some(i) = find(rows, id) {
+            rows[i].title = take title
+        },
+        Level(id, Commit(x)) => if let Some(i) = find(rows, id) {
+            rows[i].level = x
+        },
+        Level(_, Preview(..) | Cancelled) => {},
+        Due(id, m) => if let Some(i) = find(rows, id) {
+            rows[i].month = m
+        },
+        Move(id, by) => if let Some(i) = find(rows, id) {
+            ui.grip.move_by(mut rows, i, by)
+        },
+        Delete(id) => if let Some(i) = find(rows, id) {
+            let _ = list.remove(mut rows, i)
+        },
+    }
+}
+
+fn row(mut cx: ui.Cx, r: Row) -> ui.Element[Msg] {
+    let width = cx.limits.width - 24.0
+    let text = std.float.max_f32(92.0f32, (width - 264.0) * 0.52)
+    ui_core.vnode.row(
+        [
+            W(width),
+            H(60.0),
+            Pad(12.0),
+            Gap(12.0),
+            AlignItems(AlignCenter),
+            Radius(cx.theme.radius_md),
+            Bg(cx.theme.surface),
+        ],
+        [
+            ui.grip.show(mut cx, "handle", r.id, 68.0),
+            ui.field.show(mut cx, "title", r.id, "Task", r.title, text),
+            ui.slider.show(
+                mut cx,
+                "level",
+                r.id,
+                "Progress",
+                r.level,
+                0.0,
+                100.0,
+                1.0,
+                std.float.max_f32(64.0f32, width - text - 264.0),
+            ),
+            month.show(mut cx, "month", r.id, r.month),
+            ui.button(mut cx, "delete", "Delete", Delete(string.from(r.id))),
+        ],
+    )
+}
+
+fn tasks(mut cx: ui.Cx, rows: State) -> ui.Element[Msg] {
+    let items = ui.each(
+        mut cx,
+        rows,
+        fn(r: Row) -> String {
+            string.from(r.id)
+        },
+        row,
+    )
+    ui.list_view(mut cx, "list", take items)
+}
+
+pub fn show(mut cx: ui.Cx, rows: State) -> ui.Element[Msg] {
+    ui.scope(mut cx, "tasks", rows, tasks)
+}
+
+pub fn program() -> ui.Program[State, Msg] {
+    ui.Program(
+        init,
+        update,
+        view: show,
+        widgets: [
+            ui.field.bind(
+                fn(id, take text) {
+                    Rename(string.from(id), take text)
+                },
+            ),
+            ui.slider.bind(
+                fn(id, take value) {
+                    Level(string.from(id), take value)
+                },
+            ),
+            ui.grip.bind(
+                fn(id, take by) {
+                    Move(string.from(id), by)
+                },
+            ),
+            month.bind(
+                fn(id, take m) {
+                    Due(string.from(id), m)
+                },
+            ),
+        ],
+    )
+}

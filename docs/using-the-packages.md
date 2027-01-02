@@ -1,5 +1,29 @@
 # Using the packages
 
+## An editable list on three hosts
+
+[Task list](../examples/editable/editable.hirsel) uses `ui_app` under the name `ui`. Its
+`program()` supplies the initial rows, the function that changes them, the view and the
+typed messages each widget sends. A scope builder is a plain function. Pass its data
+as the input. Give each scope and control a name unique among its siblings. A row’s
+identifier stays with it as the list moves.
+
+[The month picker](../examples/month/month.hirsel) is a separate package. Its kind
+declares the state, input and reply. Mount it when building the row and bind it once
+in the program. Opening the picker changes only the widget. Choosing a month sends
+the row’s identifier and the new month. Removing a row retires its controls.
+
+From the workspace root, build the matching entry package with
+`hirsel build examples/editable_linux -o out/tasks` or
+`hirsel build examples/editable_darwin -o out/tasks`. The browser entry uses
+`hirsel sdk ts examples/editable_web --target wasm32-unknown-unknown -o out/tasks-web/sdk`.
+Place [index.html](../examples/editable_web/index.html), the [web host](../ui_host_web/web)
+as `web/`, and a TrueType font at `fonts/regular.ttf` beside `sdk/`.
+
+`node tools/studio/entries.mjs editable "Task list"` regenerates the entry sources
+and package declarations. Run `hirsel test examples/editable` for the recording,
+the contact and scroll check and the random comparison of kept and rebuilt views.
+
 ## Use it in your app
 
 Add the host you need from Git. It brings the rest of the UI with it:

@@ -17,7 +17,12 @@ function parseWebEventSchema() {
     if (!item) continue;
     const named = item.match(/^([A-Za-z0-9_]+)\s*\(([\s\S]*)\)$/);
     if (named) {
-      const fields = named[2].split(',').map((f) => f.trim()).filter(Boolean).map((f) => {
+      let body = named[2];
+      if (body === 'ui_core.root.Contact') {
+        const root = readFileSync(new URL('../../ui_core/root.hirsel', import.meta.url), 'utf8');
+        body = root.match(/pub type Contact: codec \{([^}]+)\}/)[1];
+      }
+      const fields = body.split(',').map((f) => f.trim()).filter(Boolean).map((f) => {
         const pair = f.match(/^([a-z0-9_]+)\s*:\s*(.+)$/);
         assert.ok(pair, `unrecognized WebEvent field: ${f}`);
         return [pair[1], pair[2].trim()];
@@ -39,6 +44,15 @@ function assertFieldType(val, type, ctx) {
     case 'f32':
       assert.equal(typeof val, 'number', `${ctx}: expected f32 number`);
       assert.ok(Number.isFinite(val), `${ctx}: expected finite f32`);
+      return;
+    case 'u64':
+      assert.equal(typeof val, 'bigint');
+      assert.ok(val >= 0n && val <= 0xffffffffffffffffn);
+      return;
+    case 'PointerKind':
+    case 'Phase':
+      assert.deepEqual(Object.keys(val), ['tag']);
+      assert.ok((type === 'PointerKind' ? ['Touch', 'Pen', 'Mouse'] : ['Began', 'Moved', 'Ended', 'Cancelled']).includes(val.tag));
       return;
     case 'u32':
       assert.ok(Number.isInteger(val) && val >= 0 && val <= 0xffffffff, `${ctx}: expected u32 integer, got ${val}`);
@@ -98,7 +112,11 @@ class Element extends EventTarget {
   getAttribute(k) { return this.attrs.get(k) ?? null; }
   setAttribute(k, v) { this.attrs.set(k, v); }
   removeAttribute(k) { this.attrs.delete(k); }
-  insertBefore(el) { this.children.push(el); el.parent = this; }
+  insertBefore(el, before) {
+    if (el.parent) el.remove();
+    this.children.splice(before ? this.children.indexOf(before) : this.children.length, 0, el);
+    el.parent = this;
+  }
   remove() { this.parent.children.splice(this.parent.children.indexOf(this), 1); }
   emit(type, data) {
     const event = Object.assign(new Event(type, { cancelable: true }), data);
@@ -257,7 +275,7 @@ test('the first terminal event wins for each captured gesture, including reused 
   const { canvas, batches, dispose } = await mount();
   flush();
   const events = ['pointerup', 'pointercancel', 'lostpointercapture', 'pointerleave'];
-  const touch = { pointerId: 5, pointerType: 'touch', button: 0, clientX: 20, clientY: 40 };
+  const touch = { pointerId: 5, pointerType: 'touch', pressure: 0.6, button: 0, clientX: 20, clientY: 40 };
   for (const first of events) {
     for (const second of events) {
       canvas.emit('pointerdown', touch);
@@ -269,12 +287,11 @@ test('the first terminal event wins for each captured gesture, including reused 
       canvas.emit(second, touch);
       canvas.emit('lostpointercapture', touch);
       flush();
-      const expected = [
-        { tag: 'EvPointerDown', value: { x: 10, y: 20, button: 0, mods: 0, clicks: 1 } },
-        { tag: 'EvPointerMove', value: { x: 16, y: 20 } },
-      ];
-      if (first === 'pointerup') expected.push({ tag: 'EvPointerUp', value: { x: 10, y: 20, button: 0, mods: 0 } });
-      if (first !== 'pointerup' || second === 'pointerleave') expected.push({ tag: 'EvPointerLeave' });
+      const contact = (phase, x) => ({ tag: 'EvContact', value: {
+        id: 5n, kind: { tag: 'Touch' }, phase: { tag: phase }, x, y: 20, pressure: 0.6, mods: 0,
+      } });
+      const expected = [contact('Began', 10), contact('Moved', 16),
+        contact(first === 'pointerup' ? 'Ended' : 'Cancelled', 10)];
       assert.deepEqual(batches.at(-1), expected, [first, second].join(' then '));
       assert.equal(canvas.capture, null);
     }
@@ -436,6 +453,23 @@ test('every WebEvent variant declared in protocol.hirsel is emitted with exact n
     { tag: 'EvImeCommit', value: { text: '🎉' } },
     { tag: 'EvNotifyClick', value: { id: 'note-1', action: '', info } },
     { tag: 'EvReduceMotion', value: { on: true } },
+  ]);
+
+  app.output.notify_permission = 0;
+  app.output.notify_posts = [];
+  const words = new Uint32Array(app.output.a11y_nodes_le.buffer);
+  words.set([9, ROLE.SLIDER, FLAG.RANGE | FLAG.INCREMENT]);
+  const pen = { pointerId: 7, pointerType: 'pen', pressure: 0.9, clientX: 41, clientY: 28, button: 0 };
+  app.canvas.emit('pointerdown', pen);
+  app.canvas.emit('pointercancel', pen);
+  flush();
+  assert.deepEqual(app.batches.at(-1).filter(e => e.tag === 'EvContact').map(e => e.value.phase.tag), ['Began', 'Cancelled']);
+  const range = a11yRoot.children.at(-1);
+  range.valueAsNumber = 28;
+  range.emit('input');
+  flush();
+  assert.deepEqual(app.batches.at(-1), [
+    { tag: 'EvSetValue', value: { node: 9, incarnation: 1, revision_low: 2, revision_high: 3, value: 28 } },
   ]);
 
   const seenTags = new Set(app.batches.flat().map((ev) => ev.tag));
