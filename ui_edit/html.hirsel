@@ -442,6 +442,35 @@ fn find_from(s: String, needle: String, from: u64) -> Option[u64] noalloc {
     None
 }
 
+fn find_ci_from(s: String, needle_lower: String, from: u64) -> Option[u64] noalloc {
+    let raw = string.as_bytes(s)
+    let pat = string.as_bytes(needle_lower)
+    let n = list.len(raw)
+    let k = list.len(pat)
+    if k == 0 || n < k {
+        return None
+    }
+    let mut i = from
+    while i + k <= n {
+        let mut same = true
+        for j in 0 .. k {
+            let mut b = raw[i + j]
+            if b >= 65 && b <= 90 {
+                b += 32
+            }
+            if b != pat[j] {
+                same = false
+                break
+            }
+        }
+        if same {
+            return Some(i)
+        }
+        i += 1
+    }
+    None
+}
+
 // The value of attribute `name` in a tag's inside, quoted either way or bare.
 fn attr(inside: String, name: String) -> Option[String] {
     let raw = string.as_bytes(inside)
@@ -651,9 +680,30 @@ fn decode(s: String) -> String {
     out
 }
 
+const MAX_OPEN_INLINE: u64 = 128
+
 fn open_inline(mut r: Reader, take name: String, take mark: Option[model.Mark]) {
     if !r.in_block {
         start_block(mut r, BlkParagraph)
+    }
+    // Keep only tags that carry a mark, or a plain tag whose name matches an active
+    // styled tag (e.g. a plain `<span>` inside `<span style="color:...">`) so its
+    // `</span>` closes itself instead of the outer styled span. Bound the stack so
+    // deeply nested or adversarial HTML stays linear time.
+    if option.is_none(mark) {
+        let mut shadows = false
+        for tag in r.open {
+            if tag.name == name {
+                shadows = true
+                break
+            }
+        }
+        if !shadows {
+            return
+        }
+    }
+    if list.len(r.open) >= MAX_OPEN_INLINE {
+        return
     }
     let at = string.byte_len(r.text)
     list.push(mut r.open, OpenTag(name: take name, mark: take mark, start: at))
@@ -884,7 +934,7 @@ pub fn load_html(mut ed: edit.TextEdit, html: String) {
             } else {
                 "</style"
             }
-            i = match find_from(lower(html), stop, i) {
+            i = match find_ci_from(html, stop, i) {
                 Some(at) => at,
                 None => n,
             }

@@ -526,6 +526,73 @@ fn html_import_is_tolerant_and_keeps_only_the_safe_subset() -> Result[(), ()] {
     html.load_html(mut pilled, "<p>to <span data-pill=\"u7\">@Zed</span>!</p>")
     let found = rich.pills(pilled)
     assert(list.len(found) == 1 && found[0].id == "u7" && found[0].start == 3 && found[0].end == 7)
+    // Nested plain <span> inside styled <span> must not close the outer style early.
+    assert(
+        round("<span style=\"color:red\"><span>hi</span>x</span>")
+            == "<p><span style=\"color:red\">hix</span></p>",
+    )
+    Ok(())
+}
+
+@test
+fn html_import_handles_broken_deeply_nested_and_large_inputs() -> Result[(), ()] {
+    let broken: List[
+        (String, String),
+    ] = [
+        ("<!-- unclosed comment", ""),
+        ("<script>alert(1)", ""),
+        ("<SCRIPT>alert(1)</SCRIPT>ok", "ok"),
+        ("<STYLE>body{}</STYLE>ok", "ok"),
+        ("<a href=\"unclosed>ok", "ok"),
+        ("<<<>>>a", ">>a"),
+        ("&#999999999;&#x110000;&;&#;&#x;a", "&#999999999;&;&#;&#x;a"),
+        ("<p>a\u{0}b</p>", "ab"),
+        ("<p>a\u{1}b</p>", "ab"),
+    ]
+    for (src, want) in broken {
+        let mut ed = edit.new("")
+        html.load_html(mut ed, src)
+        assert(ed.text == want)
+        assert(ed.anchor == 0 && ed.focus == 0)
+    }
+
+    // Deeply nested plain <span> wrapping formatting + thousands of mismatched closings.
+    let mut nested_span = string.new()
+    for _ in 0u64 .. 20000 {
+        string.push(mut nested_span, "<span>")
+    }
+    string.push(mut nested_span, "<b>ok</b>")
+    for _ in 0u64 .. 10000 {
+        string.push(mut nested_span, "</x>")
+    }
+    let mut ed1 = edit.new("")
+    html.load_html(mut ed1, nested_span)
+    assert(ed1.text == "ok" && range_of(ed1, MkBold) == Some((0u64, 2u64)))
+
+    // Deeply nested formatting tags + thousands of mismatched closings.
+    let mut nested_b = string.new()
+    for _ in 0u64 .. 20000 {
+        string.push(mut nested_b, "<b>")
+    }
+    string.push(mut nested_b, "ok")
+    for _ in 0u64 .. 10000 {
+        string.push(mut nested_b, "</x>")
+    }
+    let mut ed2 = edit.new("")
+    html.load_html(mut ed2, nested_b)
+    assert(ed2.text == "ok" && range_of(ed2, MkBold) == Some((0u64, 2u64)))
+
+    // Thousands of <script> tags ahead of a large text tail must stay linear.
+    let mut scripts = string.new()
+    for _ in 0u64 .. 6000 {
+        string.push(mut scripts, "<script>x</script>")
+    }
+    for _ in 0u64 .. 4000 {
+        string.push(mut scripts, "01234567890123456789012345678901234567890123456789")
+    }
+    let mut ed3 = edit.new("")
+    html.load_html(mut ed3, scripts)
+    assert(string.byte_len(ed3.text) == 200000)
     Ok(())
 }
 
