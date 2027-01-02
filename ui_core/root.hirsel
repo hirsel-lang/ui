@@ -1,10 +1,30 @@
-// Platform-agnostic RenderRoot state machine (Masonry RenderRoot + RenderRootSignal
-// + GPUI between-prepaint-and-paint 2-tier Hitbox + DispatchTree + 3-fragment paint cache
-// + compose-only scroll pass + built-in PassStats spy).
+// Retained layout, input, composition, paint and frame statistics for a single window.
 
 pub const REWRITE_PASSES_MAX: u32 = 4
 
-// Platform-independent signals drained by the hosts and TestHarness.
+// Commands are delivered to the host in issue order. Only replies enter the input stream.
+pub type Command =
+    CmdSetCursor(u32)
+    | CmdSetTitle(String)
+    | CmdStartIme
+    | CmdEndIme
+    | CmdImeMoved(geom.Rect)
+    | CmdClipboardStore(String)
+    | CmdClipboardRequest
+    | CmdSyncCompositorLayer(layer_id: u64, bounds: geom.Rect, opacity: f32)
+    // A primary press on a `WindowDrag` region (an app-drawn title bar): the host starts a
+    // window move, or on a double click applies the platform's title-bar action.
+    | CmdWindowDrag(double_click: bool)
+    // For the host: show this system notification (`notify_post`), take these back out of
+    // the system's list (`notify_remove`), report the permission and with `ask` put the
+    // question to the user first (`notify_permission`), bring the window forward with the
+    // token a click carried (`window_activate`).
+    | CmdNotifyPost(notify.Notification)
+    | CmdNotifyRemove(List[String])
+    | CmdNotifyPermission(ask: bool)
+    | CmdWindowActivate(token: String)
+
+// Platform-independent input for the tree and its owner.
 pub type RenderRootSignal[Msg] =
     SigAction(Msg)
     | SigKeyAction(u32)
@@ -18,31 +38,19 @@ pub type RenderRootSignal[Msg] =
     | SigTextChanged(key: u64, value: String, revision: u64)
     // A press on a `Draggable` node, and each move of the pointer while it is held.
     | SigPointerDrag(PointerDrag)
-    // The drag is over. `cancelled`: Escape or a lost pointer ended it, not a release; put
-    // back what it moved.
+    // A cancelled drag discards its preview and reveals the latest accepted value.
     | SigPointerDragEnd(key: u64, cancelled: bool)
     // The wheel turned, or two fingers moved or pinched, over the `TakesWheel` node with `key`.
     // `x`, `y` are window coordinates; `rel_x`, `rel_y` 0..1 across the node; `dx`, `dy` the
     // distance content would move (positive `dy` shows what is above); `mods` the MOD_* bits
     // held (`set_held_mods`). A pinch arrives as a wheel with MOD_CTRL, as browsers report it.
     | SigWheel(WheelTurn)
-    | SigSetCursor(u32)
-    | SigSetTitle(String)
-    | SigStartIme
-    | SigEndIme
-    | SigImeMoved(geom.Rect)
     // An opted-in custom editor owns this composition. Offsets into the
     // committed document and marks are UTF-8 bytes.
     | SigImeInput(owner: u64, revision: u64, start: u64, end: u64, event: ui_text.text.ImeEvent)
-    | SigClipboardStore(String)
-    | SigClipboardRequest
     // Clipboard text arrived while no text input has the focus: for a view that keeps its own
     // editing state.
     | SigPaste(String)
-    | SigSyncCompositorLayer(layer_id: u64, bounds: geom.Rect, opacity: f32)
-    // A primary press on a `WindowDrag` region (an app-drawn title bar): the host starts a
-    // window move, or on a double click applies the platform's title-bar action.
-    | SigWindowDrag(double_click: bool)
     // The second of two primary presses in quick succession on the node with `key`, or on
     // something inside it with no key of its own. It comes after whatever that press itself
     // sent (its click, the first step of its drag).
@@ -50,14 +58,6 @@ pub type RenderRootSignal[Msg] =
     // A press of the middle button on the node with `key`, or on something inside it with no
     // key of its own (0 when nothing keyed is under the pointer): a tab strip closes that tab.
     | SigMiddleClick(key: u64, x: f32, y: f32)
-    // For the host: show this system notification (`notify_post`), take these back out of
-    // the system's list (`notify_remove`), report the permission and with `ask` put the
-    // question to the user first (`notify_permission`), bring the window forward with the
-    // token a click carried (`window_activate`).
-    | SigNotifyPost(notify.Notification)
-    | SigNotifyRemove(List[String])
-    | SigNotifyPermission(ask: bool)
-    | SigWindowActivate(token: String)
     // From the host: a notification was clicked; the permission asked about.
     | SigNotifyClick(notify.Click)
     | SigNotifyPermissionIs(notify.Permission)
@@ -369,6 +369,7 @@ pub type RenderRoot[Msg] {
     controls: List[ControlInput],
     hold: Option[Hold],
     pinch: Option[Pinching],
+    commands: List[Command],
     signals: List[RenderRootSignal[Msg]],
     keymap: keymap.Keymap,
     last_ime_rect: Option[geom.Rect],
@@ -522,6 +523,7 @@ pub fn root_new[Msg](width: f32, height: f32, scale_factor: f32) -> RenderRoot[M
         controls: list.new(),
         hold: None,
         pinch: None,
+        commands: list.new(),
         signals: take signals,
         keymap: keymap.keymap_new(),
         last_ime_rect: None,
@@ -829,8 +831,8 @@ pub fn set_view[Msg](mut rr: RenderRoot[Msg], take v: vnode.Element[Msg]) {
             rr.tree.edit_sessions[int.widen(rr.focused_node)].serial != editing
                 || !focused_is_composing(rr)
         ) {
-        list.push(mut rr.signals, SigEndIme)
-        list.push(mut rr.signals, SigStartIme)
+        list.push(mut rr.commands, CmdEndIme)
+        list.push(mut rr.commands, CmdStartIme)
     }
     // Nodes are matched to the new view by their place among their siblings, so a keyed node
     // being dragged may now be another node: the drag follows its key.
@@ -973,21 +975,29 @@ fn reveal_tab_stop[Msg](mut rr: RenderRoot[Msg], target: u32) {
     }
 }
 
-// Puts `text` on the system clipboard (the host carries out `SigClipboardStore`), for a view
+// Puts `text` on the system clipboard (the host carries out `CmdClipboardStore`), for a view
 // that keeps its own editing state.
 pub fn clipboard_store[Msg](mut rr: RenderRoot[Msg], take text: String) {
-    list.push(mut rr.signals, SigClipboardStore(take text))
+    list.push(mut rr.commands, CmdClipboardStore(take text))
 }
 
 // Asks the host for the clipboard; it answers through `handle_paste`.
 pub fn clipboard_request[Msg](mut rr: RenderRoot[Msg]) {
-    list.push(mut rr.signals, SigClipboardRequest)
+    list.push(mut rr.commands, CmdClipboardRequest)
 }
 
 // A host can batch paint, but an app action can mount an overlay, move focus,
 // capture a drag or switch tabs. Let the app handle it before the next event.
 // Only inspect the signals emitted by this event so long text bursts stay linear.
 pub fn needs_input_sync[Msg](rr: RenderRoot[Msg], since: u64) -> bool noalloc {
+    if !list.is_empty(rr.controls) {
+        return true
+    }
+    for cmd in rr.commands {
+        if let CmdClipboardRequest = cmd {
+            return true
+        }
+    }
     for i in since .. list.len(rr.signals) {
         match rr.signals[i] {
             SigKey(..) => if option.is_some(rr.custom_ime) {
@@ -996,7 +1006,6 @@ pub fn needs_input_sync[Msg](rr: RenderRoot[Msg], since: u64) -> bool noalloc {
             SigAction(_)
                 | SigKeyAction(_)
                 | SigEscape
-                | SigClipboardRequest
                 | SigDesktop(_)
                 | SigImeInput(..)
                 | SigRightClick(..)
@@ -1006,19 +1015,7 @@ pub fn needs_input_sync[Msg](rr: RenderRoot[Msg], since: u64) -> bool noalloc {
             SigTextChanged(..)
                 | SigPointerDrag(..)
                 | SigWheel(..)
-                | SigSetCursor(..)
-                | SigSetTitle(..)
-                | SigStartIme
-                | SigEndIme
-                | SigImeMoved(..)
-                | SigClipboardStore(..)
                 | SigPaste(..)
-                | SigSyncCompositorLayer(..)
-                | SigWindowDrag(..)
-                | SigNotifyPost(..)
-                | SigNotifyRemove(..)
-                | SigNotifyPermission(..)
-                | SigWindowActivate(..)
                 | SigNotifyClick(..)
                 | SigNotifyPermissionIs(..) => {},
         }
@@ -1026,12 +1023,16 @@ pub fn needs_input_sync[Msg](rr: RenderRoot[Msg], since: u64) -> bool noalloc {
     false
 }
 
+pub fn drain_commands[Msg](mut rr: RenderRoot[Msg]) -> List[Command] {
+    replace(mut rr.commands, list.new())
+}
+
 pub fn drain_signals[Msg](mut rr: RenderRoot[Msg]) -> List[RenderRootSignal[Msg]] {
     replace(mut rr.signals, list.new())
 }
 
 pub fn set_ime_rect[Msg](mut rr: RenderRoot[Msg], r: geom.Rect) {
-    // Deduplicate ImeMoved (Masonry KDE/Wayland feedback-loop guard).
+    // Deduplicate caret moves to prevent a Wayland feedback loop.
     if let Some(prev) = rr.last_ime_rect {
         if float.to_bits32(prev.x) == float.to_bits32(r.x)
             && float.to_bits32(prev.y) == float.to_bits32(r.y)
@@ -1041,7 +1042,7 @@ pub fn set_ime_rect[Msg](mut rr: RenderRoot[Msg], r: geom.Rect) {
         }
     }
     rr.last_ime_rect = Some(r)
-    list.push(mut rr.signals, SigImeMoved(r))
+    list.push(mut rr.commands, CmdImeMoved(r))
 }
 
 // ============================================================================
@@ -1892,7 +1893,7 @@ fn run_hit_test[Msg](mut rr: RenderRoot[Msg]) {
     }
     if want_cursor != rr.last_cursor {
         rr.last_cursor = want_cursor
-        list.push(mut rr.signals, SigSetCursor(want_cursor))
+        list.push(mut rr.commands, CmdSetCursor(want_cursor))
     }
 }
 
@@ -2171,7 +2172,7 @@ pub fn set_focus[Msg](mut rr: RenderRoot[Msg], next_focus: u32) {
             if rr.tree.links[oidx].kind == KindTextInput {
                 abandon_composition(mut rr, old)
                 if rr.window_focused && !rr.text_entry {
-                    list.push(mut rr.signals, SigEndIme)
+                    list.push(mut rr.commands, CmdEndIme)
                 }
             }
         } else if let Some(_) = rr.last_ime_rect {
@@ -2179,7 +2180,7 @@ pub fn set_focus[Msg](mut rr: RenderRoot[Msg], next_focus: u32) {
             // former slot may now belong to a different editor.
             rr.last_ime_rect = None
             if rr.window_focused && !rr.text_entry {
-                list.push(mut rr.signals, SigEndIme)
+                list.push(mut rr.commands, CmdEndIme)
             }
         }
     }
@@ -2190,7 +2191,7 @@ pub fn set_focus[Msg](mut rr: RenderRoot[Msg], next_focus: u32) {
             rr.focused_gen = rr.tree.links[nidx].generation
             arena.set_focused(mut rr.tree, next_focus, rr.window_focused)
             if rr.window_focused && rr.tree.links[nidx].kind == KindTextInput {
-                list.push(mut rr.signals, SigStartIme)
+                list.push(mut rr.commands, CmdStartIme)
                 sync_text_input_ime(mut rr, next_focus)
             }
         }
@@ -2813,11 +2814,11 @@ pub fn handle_window_focus[Msg](mut rr: RenderRoot[Msg], focused: bool) {
     // A custom editor can take text without a focused tree node.
     if rr.text_entry || focused_is_text_input(rr) {
         list.push(
-            mut rr.signals,
+            mut rr.commands,
             if focused {
-                SigStartIme
+                CmdStartIme
             } else {
-                SigEndIme
+                CmdEndIme
             },
         )
     }
@@ -2883,11 +2884,11 @@ pub fn set_text_entry[Msg](mut rr: RenderRoot[Msg], on: bool) {
         return
     }
     list.push(
-        mut rr.signals,
+        mut rr.commands,
         if on {
-            SigStartIme
+            CmdStartIme
         } else {
-            SigEndIme
+            CmdEndIme
         },
     )
 }
@@ -2946,8 +2947,8 @@ pub fn set_custom_ime[Msg](mut rr: RenderRoot[Msg], owner: u64, ed: ui_edit.edit
             return
         }
         if previous.owner != owner && previous.composing {
-            list.push(mut rr.signals, SigEndIme)
-            list.push(mut rr.signals, SigStartIme)
+            list.push(mut rr.commands, CmdEndIme)
+            list.push(mut rr.commands, CmdStartIme)
         }
     }
     rr.custom_ime_generation += 1
@@ -3263,24 +3264,24 @@ fn input_ime_event[Msg](
 // Asks the host to show `n` as a system notification. A host with no notification service
 // drops it; `notify_permission` says beforehand whether there is one.
 pub fn notify_post[Msg](mut rr: RenderRoot[Msg], take n: notify.Notification) {
-    list.push(mut rr.signals, SigNotifyPost(take n))
+    list.push(mut rr.commands, CmdNotifyPost(take n))
 }
 
 // Takes the notifications with these ids back out of the system's list.
 pub fn notify_remove[Msg](mut rr: RenderRoot[Msg], take ids: List[String]) {
-    list.push(mut rr.signals, SigNotifyRemove(take ids))
+    list.push(mut rr.commands, CmdNotifyRemove(take ids))
 }
 
 // Asks the host for the permission to post, answered with `SigNotifyPermissionIs`. With
 // `ask`, a user who has not decided is asked first (macOS and the web; elsewhere the same).
 pub fn notify_permission[Msg](mut rr: RenderRoot[Msg], ask: bool) {
-    list.push(mut rr.signals, SigNotifyPermission(ask: ask))
+    list.push(mut rr.commands, CmdNotifyPermission(ask: ask))
 }
 
 // Asks the host to bring the window forward and focus it, as after a click on a
 // notification: `token` is the click's (`notify.Click.token`), empty when there is none.
 pub fn window_activate[Msg](mut rr: RenderRoot[Msg], token: String) {
-    list.push(mut rr.signals, SigWindowActivate(token: string.from(token)))
+    list.push(mut rr.commands, CmdWindowActivate(token: string.from(token)))
 }
 
 // The window has the keyboard focus: an app skips notifying about what is in front.
@@ -3979,7 +3980,7 @@ pub fn handle_pointer_event[Msg: shareable](mut rr: RenderRoot[Msg], ev: Pointer
                 // The host's move takes the pointer, so no release follows this press.
                 rr.captured_node = arena.NONE_NODE
                 sync_pressed(mut rr)
-                list.push(mut rr.signals, SigWindowDrag(double_click: clicks == 2))
+                list.push(mut rr.commands, CmdWindowDrag(double_click: clicks == 2))
             }
             if clicked_focus != arena.NONE_NODE {
                 set_focus(mut rr, clicked_focus)
@@ -4414,12 +4415,12 @@ fn handle_text_input_key[Msg: shareable](
         }
         match take copied {
             Some(take text) => {
-                list.push(mut rr.signals, SigClipboardStore(take text))
+                list.push(mut rr.commands, CmdClipboardStore(take text))
             },
             None => {},
         }
         if wants_paste {
-            list.push(mut rr.signals, SigClipboardRequest)
+            list.push(mut rr.commands, CmdClipboardRequest)
         }
         consumed = handled
     }
@@ -5973,8 +5974,8 @@ fn stitch_paint_tree[Msg](mut rr: RenderRoot[Msg], id: u32, x: f32, y: f32, arou
         rr.scene.bound += 1
         let layer_id: u64 = int.widen(id)
         list.push(
-            mut rr.signals,
-            SigSyncCompositorLayer(
+            mut rr.commands,
+            CmdSyncCompositorLayer(
                 layer_id: layer_id,
                 bounds: wr,
                 opacity: rr.tree.visuals[idx].opacity,

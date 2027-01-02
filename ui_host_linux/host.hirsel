@@ -720,29 +720,37 @@ pub fn system_settings(w: LinuxWindow) -> ui_core.desktop.Settings {
     )
 }
 
-// Applies platform signals (clipboard, IME, cursor, title, window drag) emitted by `RenderRoot`.
-pub fn handle_host_signal[Msg](
+// A paste reply must reach the field that requested it before the next OS event.
+pub fn flush_commands[Msg](mut w: LinuxWindow, mut rr: ui_core.root.RenderRoot[Msg]) {
+    while !list.is_empty(rr.commands) {
+        for cmd in ui_core.root.drain_commands(mut rr) {
+            perform_command(mut w, mut rr, cmd)
+        }
+    }
+}
+
+pub fn perform_command[Msg](
     mut w: LinuxWindow,
     mut rr: ui_core.root.RenderRoot[Msg],
-    sig: ui_core.root.RenderRootSignal[Msg],
+    sig: ui_core.root.Command,
 ) {
     match sig {
-        SigSetTitle(t) => {
+        CmdSetTitle(t) => {
             set_title(w, t)
         },
-        SigSetCursor(k) => {
+        CmdSetCursor(k) => {
             set_cursor(w, k)
         },
-        SigStartIme => {
+        CmdStartIme => {
             set_ime_active(w, true)
         },
-        SigEndIme => {
+        CmdEndIme => {
             set_ime_active(w, false)
         },
-        SigImeMoved(r) => {
+        CmdImeMoved(r) => {
             set_ime_rect(w, r)
         },
-        SigWindowDrag(double_click) => {
+        CmdWindowDrag(double_click) => {
             let cmd = if double_click {
                 ui_core.window.CMD_TITLEBAR_DOUBLE_CLICK
             } else {
@@ -750,50 +758,34 @@ pub fn handle_host_signal[Msg](
             }
             win_native.window_command(w.win_cap, w.win, cmd)
         },
-        SigNotifyPost(n) => {
+        CmdNotifyPost(n) => {
             notify_begin(mut w)
             notify.post(mut w.note, n)
             let _ = notify_deliver(mut w, mut rr)
         },
-        SigNotifyRemove(ids) => {
+        CmdNotifyRemove(ids) => {
             notify.remove(mut w.note, ids)
             let _ = notify_deliver(mut w, mut rr)
         },
         // Linux has no question to put to the user: a service that answers may post.
-        SigNotifyPermission(ask: _) => {
+        CmdNotifyPermission(ask: _) => {
             notify_begin(mut w)
             notify.ask_permission(mut w.note)
             let _ = notify_deliver(mut w, mut rr)
         },
-        SigWindowActivate(token: token) => {
+        CmdWindowActivate(token: token) => {
             win_native.activate(w.win_cap, w.win, string.as_bytes(token))
         },
-        SigClipboardStore(text) => {
+        CmdClipboardStore(text) => {
             clipboard_set(w, text)
         },
-        SigClipboardRequest => {
+        CmdClipboardRequest => {
             let clip = clipboard_get(mut w)
             if string.byte_len(clip) > 0 {
                 ui_core.root.handle_paste(mut rr, clip)
             }
         },
-        ui_core.root.SigAction(..)
-            | ui_core.root.SigKeyAction(..)
-            | ui_core.root.SigKey(..)
-            | ui_core.root.SigEscape
-            | ui_core.root.SigRightClick(..)
-            | ui_core.root.SigTextChanged(..)
-            | ui_core.root.SigPointerDrag(..)
-            | ui_core.root.SigPointerDragEnd(..)
-            | ui_core.root.SigWheel(..)
-            | ui_core.root.SigImeInput(..)
-            | ui_core.root.SigPaste(..)
-            | ui_core.root.SigSyncCompositorLayer(..)
-            | ui_core.root.SigDoubleClick(..)
-            | ui_core.root.SigMiddleClick(..)
-            | ui_core.root.SigNotifyClick(..)
-            | ui_core.root.SigNotifyPermissionIs(..)
-            | ui_core.root.SigDesktop(..) => {},
+        CmdSyncCompositorLayer(..) => {},
     }
 }
 
@@ -844,11 +836,20 @@ pub fn pump_into_root[Msg: shareable](
     clock: Clock,
     timeout_ms: u32,
 ) {
-    let n = poll(mut w, timeout_ms)
+    flush_commands(mut w, mut rr)
+    let n = poll(
+        mut w,
+        if list.is_empty(rr.signals) {
+            timeout_ms
+        } else {
+            0u32
+        },
+    )
     let ns: f64 = float.from_int(host.mono_ns(clock))
     ui_core.root.tick(mut rr, ns / 1000000000.0)
     for i in 0 .. n {
         dispatch(mut w, mut rr, i)
+        flush_commands(mut w, mut rr)
     }
     deliver(mut w, mut rr)
 }
@@ -1086,11 +1087,13 @@ pub fn present_root[Msg](
     mut rr: ui_core.root.RenderRoot[Msg],
     bg: ui_core.geom.Color,
 ) -> Result[bool, HostError] {
+    flush_commands(mut w, mut rr)
     access_publish(mut w.access, mut rr)
     if !w.unshown && !ui_core.root.wants_frame(rr) {
         return Ok(false)
     }
     ui_core.root.redraw(mut rr)
+    flush_commands(mut w, mut rr)
     gpu_native.trace_mark(
         w.gpu_cap,
         w.gpu,

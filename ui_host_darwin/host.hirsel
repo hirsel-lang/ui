@@ -1304,32 +1304,31 @@ pub fn clipboard_get(mut w: DarwinWindow) -> String {
     }
 }
 
-// Applies the platform signals `RenderRoot` emits: window title, cursor, text input (IME),
-// window drags and the clipboard (NSPasteboard). Mirrors ui_host_linux.host.handle_host_signal.
-pub fn handle_host_signal[Msg](
+// Performs an ordered command for the window that issued it.
+pub fn perform_command[Msg](
     mut w: DarwinWindow,
     mut rr: ui_core.root.RenderRoot[Msg],
-    sig: ui_core.root.RenderRootSignal[Msg],
+    sig: ui_core.root.Command,
 ) {
     match sig {
-        SigSetTitle(t) => {
+        CmdSetTitle(t) => {
             set_title(w, t)
         },
-        SigSetCursor(k) => {
+        CmdSetCursor(k) => {
             set_cursor(w, k)
         },
-        SigStartIme => {
+        CmdStartIme => {
             set_ime_active(w, true)
             sync_ime_context(mut w, rr)
         },
-        SigEndIme => {
+        CmdEndIme => {
             w.ime_context = None
             set_ime_active(w, false)
         },
-        SigImeMoved(r) => {
+        CmdImeMoved(r) => {
             set_ime_rect(w, r)
         },
-        SigWindowDrag(double_click) => {
+        CmdWindowDrag(double_click) => {
             let cmd = if double_click {
                 ui_core.window.CMD_TITLEBAR_DOUBLE_CLICK
             } else {
@@ -1337,10 +1336,10 @@ pub fn handle_host_signal[Msg](
             }
             win_native.window_command(w.win_cap, w.win, cmd)
         },
-        SigClipboardStore(text) => {
+        CmdClipboardStore(text) => {
             clipboard_set(w, text)
         },
-        SigClipboardRequest => {
+        CmdClipboardRequest => {
             let clip = clipboard_get(mut w)
             if string.byte_len(clip) > 0 {
                 ui_core.root.handle_paste(mut rr, clip)
@@ -1348,13 +1347,13 @@ pub fn handle_host_signal[Msg](
         },
         // System notifications (UNUserNotificationCenter): posted only from a .app bundle,
         // and after the user allowed them; the first post asks.
-        SigNotifyPost(n) => {
+        CmdNotifyPost(n) => {
             let _ = win_native.notify_post(w.win_cap, w.win, ui_core.notify.encode(n))
         },
-        SigNotifyRemove(ids) => {
+        CmdNotifyRemove(ids) => {
             win_native.notify_remove(w.win_cap, w.win, ui_core.notify.encode_ids(ids))
         },
-        SigNotifyPermission(ask: ask) => {
+        CmdNotifyPermission(ask: ask) => {
             win_native.notify_permission(
                 w.win_cap,
                 w.win,
@@ -1365,73 +1364,24 @@ pub fn handle_host_signal[Msg](
                 },
             )
         },
-        SigWindowActivate(..) => {
+        CmdWindowActivate(..) => {
             win_native.window_activate(w.win_cap, w.win)
         },
-        ui_core.root.SigAction(..)
-            | ui_core.root.SigKeyAction(..)
-            | ui_core.root.SigKey(..)
-            | ui_core.root.SigEscape
-            | ui_core.root.SigRightClick(..)
-            | ui_core.root.SigTextChanged(..)
-            | ui_core.root.SigPointerDrag(..)
-            | ui_core.root.SigPointerDragEnd(..)
-            | ui_core.root.SigWheel(..)
-            | ui_core.root.SigImeInput(..)
-            | ui_core.root.SigPaste(..)
-            | ui_core.root.SigSyncCompositorLayer(..)
-            | ui_core.root.SigDoubleClick(..)
-            | ui_core.root.SigMiddleClick(..)
-            | ui_core.root.SigNotifyClick(..)
-            | ui_core.root.SigNotifyPermissionIs(..)
-            | ui_core.root.SigDesktop(..) => {},
+        CmdSyncCompositorLayer(..) => {},
     }
 }
 
-// A small app need only handle the signals it owns. Drain replies generated
-// by the host (notably SigPaste or SigTextChanged) before the next OS wait.
-// The lower-level root.drain_signals + handle_host_signal pair is still useful
-// to apps that intercept platform operations.
+// Include synchronous replies before waiting or changing focus.
 pub fn drain_app_signals[Msg](
     mut w: DarwinWindow,
     mut rr: ui_core.root.RenderRoot[Msg],
 ) -> List[ui_core.root.RenderRootSignal[Msg]] {
-    let mut out: List[ui_core.root.RenderRootSignal[Msg]] = list.new()
-    collect_app_signals(mut w, mut rr, mut out)
-    out
-}
-
-fn collect_app_signals[Msg](
-    mut w: DarwinWindow,
-    mut rr: ui_core.root.RenderRoot[Msg],
-    mut out: List[ui_core.root.RenderRootSignal[Msg]],
-) {
-    while list.len(rr.signals) > 0 {
-        let pending = ui_core.root.drain_signals(mut rr)
-        for take sig in take pending {
-            let platform = if let SigSetTitle(_)
-                | SigSetCursor(_)
-                | SigStartIme
-                | SigEndIme
-                | SigImeMoved(_)
-                | SigWindowDrag(double_click: _)
-                | SigClipboardStore(_)
-                | SigClipboardRequest
-                | SigNotifyPost(_)
-                | SigNotifyRemove(_)
-                | SigNotifyPermission(..)
-                | SigWindowActivate(..) = sig {
-                true
-            } else {
-                false
-            }
-            if platform {
-                handle_host_signal(mut w, mut rr, sig)
-            } else {
-                list.push(mut out, take sig)
-            }
+    while !list.is_empty(rr.commands) {
+        for cmd in ui_core.root.drain_commands(mut rr) {
+            perform_command(mut w, mut rr, cmd)
         }
     }
+    ui_core.root.drain_signals(mut rr)
 }
 
 // Apply each platform request before another event can change focus. For
@@ -1459,7 +1409,9 @@ fn app_events[Msg: shareable](
         if dispatch(mut w, mut rr, i) {
             redraw = true
         }
-        collect_app_signals(mut w, mut rr, mut out)
+        for take sig in drain_app_signals(mut w, mut rr) {
+            list.push(mut out, take sig)
+        }
     }
     (redraw, take out)
 }

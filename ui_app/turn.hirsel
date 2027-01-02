@@ -25,9 +25,9 @@ pub type Input[
     | ReplaceText(ui_core.root.ActionTarget, String)
     | Scroll(key: u64, x: f32, y: f32)
 
-pub type Output[M] {
+pub type Output {
     windows: List[String],
-    commands: List[ui_core.root.RenderRootSignal[M]],
+    commands: List[ui_core.root.Command],
     deadline: Option[f64],
 }
 
@@ -248,39 +248,21 @@ pub fn dispatch[M](mut rr: ui_core.root.RenderRoot[M], defs: List[Definition[M]]
     }
 }
 
-fn drain[S: codec, M: codec + shareable](
-    mut s: Session[S, M],
-    p: Program[S, M],
-    mut out: Output[M],
-) {
+fn drain[S: codec, M: codec + shareable](mut s: Session[S, M], p: Program[S, M]) {
     dispatch(mut s.root, p.widgets)
     for take sig in ui_core.root.drain_signals(mut s.root) {
         if let SigAction(m) = sig {
             apply(mut s, p, clone(m))
         } else if let SigKeyAction(id) = sig {
-            if !ui_core.root.handle_builtin_key_action(mut s.root, id) {
-                list.push(mut out.commands, take sig)
-            }
-        } else if let SigPointerDrag(..)
-            | SigPointerDragEnd(..)
-            | SigTextChanged(..)
-            | SigKey(..)
-            | SigEscape = sig {
-            // A terminal input can outlive a removed control.
-        } else {
-            list.push(mut out.commands, take sig)
+            let _ = ui_core.root.handle_builtin_key_action(mut s.root, id)
         }
     }
 }
 
-fn settle[S: codec, M: codec + shareable](
-    mut s: Session[S, M],
-    p: Program[S, M],
-    mut out: Output[M],
-) {
+fn settle[S: codec, M: codec + shareable](mut s: Session[S, M], p: Program[S, M]) {
     loop {
         if !list.is_empty(s.root.signals) || !list.is_empty(s.root.controls) {
-            drain(mut s, p, mut out)
+            drain(mut s, p)
         }
         if !list.is_empty(s.root.signals) {
             continue
@@ -297,10 +279,10 @@ pub fn turn[S: codec, M: codec + shareable](
     p: Program[S, M],
     take events: List[Input[M]],
     now: f64,
-) -> Output[M] {
-    let mut out: Output[M] = Output(windows: list.new(), commands: list.new(), deadline: None)
+) -> Output {
+    let mut out: Output = Output(windows: list.new(), commands: list.new(), deadline: None)
     ui_core.root.tick(mut s.root, now)
-    settle(mut s, p, mut out)
+    settle(mut s, p)
     for take event in take events {
         match take event {
             Message(take m) => apply(mut s, p, take m),
@@ -332,7 +314,7 @@ pub fn turn[S: codec, M: codec + shareable](
                 ui_core.root.set_scroll(mut s.root, n, x, y)
             },
         }
-        settle(mut s, p, mut out)
+        settle(mut s, p)
     }
     if s.root.meter.visible {
         s.root.needs_redraw = true
@@ -345,6 +327,7 @@ pub fn turn[S: codec, M: codec + shareable](
     } else if let Some(h) = s.root.hold {
         out.deadline = Some(h.deadline)
     }
+    out.commands = ui_core.root.drain_commands(mut s.root)
     take out
 }
 

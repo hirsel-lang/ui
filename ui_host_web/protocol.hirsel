@@ -382,33 +382,30 @@ pub fn dispatch_event[Msg: shareable](
     }
 }
 
-pub fn handle_host_signal[Msg](
-    mut host: WebHostState,
-    take sig: ui_core.root.RenderRootSignal[Msg],
-) {
+pub fn perform_command(mut host: WebHostState, take sig: ui_core.root.Command) {
     match take sig {
-        SigSetCursor(c) => {
+        CmdSetCursor(c) => {
             host.cursor = c
         },
-        SigSetTitle(take t) => {
+        CmdSetTitle(take t) => {
             host.title = take t
         },
-        SigClipboardStore(take t) => {
+        CmdClipboardStore(take t) => {
             host.clipboard_write = Some(take t)
         },
-        SigStartIme => {
+        CmdStartIme => {
             host.ime_active = true
         },
-        SigEndIme => {
+        CmdEndIme => {
             host.ime_active = false
         },
-        SigImeMoved(r) => {
+        CmdImeMoved(r) => {
             host.ime_x = r.x
             host.ime_y = r.y
             host.ime_w = r.w
             host.ime_h = r.h
         },
-        SigNotifyPost(take n) => {
+        CmdNotifyPost(take n) => {
             let mut info: List[WebPair] = list.with_capacity(list.len(n.info))
             for p in n.info {
                 list.push(mut info, WebPair(key: string.from(p.key), value: string.from(p.value)))
@@ -424,12 +421,12 @@ pub fn handle_host_signal[Msg](
                 ),
             )
         },
-        SigNotifyRemove(take ids) => {
+        CmdNotifyRemove(take ids) => {
             for take id in take ids {
                 list.push(mut host.notify_removes, take id)
             }
         },
-        SigNotifyPermission(ask: ask) => {
+        CmdNotifyPermission(ask: ask) => {
             // A question that asks the user stays one until it is handed over.
             if ask {
                 host.notify_permission = PERMISSION_ASK
@@ -437,28 +434,10 @@ pub fn handle_host_signal[Msg](
                 host.notify_permission = PERMISSION_REPORT
             }
         },
-        SigWindowActivate(token: _) => {
+        CmdWindowActivate(token: _) => {
             host.window_activate = true
         },
-        ui_core.root.SigAction(..)
-            | ui_core.root.SigKeyAction(..)
-            | ui_core.root.SigKey(..)
-            | ui_core.root.SigEscape
-            | ui_core.root.SigRightClick(..)
-            | ui_core.root.SigTextChanged(..)
-            | ui_core.root.SigPointerDrag(..)
-            | ui_core.root.SigPointerDragEnd(..)
-            | ui_core.root.SigWheel(..)
-            | ui_core.root.SigImeInput(..)
-            | ui_core.root.SigClipboardRequest
-            | ui_core.root.SigPaste(..)
-            | ui_core.root.SigSyncCompositorLayer(..)
-            | ui_core.root.SigWindowDrag(..)
-            | ui_core.root.SigDoubleClick(..)
-            | ui_core.root.SigMiddleClick(..)
-            | ui_core.root.SigNotifyClick(..)
-            | ui_core.root.SigNotifyPermissionIs(..)
-            | ui_core.root.SigDesktop(..) => {},
+        CmdClipboardRequest | CmdWindowDrag(..) | CmdSyncCompositorLayer(..) => {},
     }
 }
 
@@ -612,6 +591,9 @@ pub fn build_frame[Msg](
         host.uploaded_a11y_update = rr.a11y.update_count
     }
 
+    for take cmd in ui_core.root.drain_commands(mut rr) {
+        perform_command(mut host, take cmd)
+    }
     let clip = replace(mut host.clipboard_write, None)
     let no_posts: List[WebNotification] = list.new()
     let posts = replace(mut host.notify_posts, take no_posts)

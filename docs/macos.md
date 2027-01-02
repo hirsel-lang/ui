@@ -73,7 +73,7 @@ for take signal in take signals {
 
 For multiple windows, call `pump_app` once on the first live window and `drain_app` once on each other window. Finish processing and presenting all windows before the next pump. This gives a live resize a chance to present inside AppKit's transaction.
 
-Applications that need to run their own logic between events can use the loop below. See `step` and `process` in Notes. If an app's signal handler requests another paste, call `drain_app_signals` again before sleeping. Apps that intercept platform requests can keep using `pump_into_root`, `drain_into_root`, `ui_core.root.drain_signals` and `mac.host.handle_host_signal`.
+Applications that need to run their own logic between events can use the loop below. See `step` and `process` in Notes. If an app's signal handler requests another paste, call `drain_app_signals` again before sleeping. Apps that intercept platform requests can keep using `pump_into_root`, `drain_into_root`, `ui_core.root.drain_commands` and `mac.host.perform_command`.
 
 ```hirsel
 let n = if first { mac.host.poll(mut win, timeout_ms) } else { mac.host.drain_events(mut win) }
