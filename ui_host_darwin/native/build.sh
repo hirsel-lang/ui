@@ -25,8 +25,15 @@ for part in "${parts[@]}"; do
     "$HIRSEL" inspect "$ROOT" --foreign-header "hirsel.ai/ui_host_darwin@0/${part}_native" > "$stage/hdar${prefix}_abi.h"
 done
 
-# The archive and offline library compile the same Hirsel shaders.
-python3 "$ROOT/native/embed-metal.py" "$ROOT/../shaders" "$stage" > "$stage/uber_metal_src.h"
+# The archive and offline library use the same bytes and source locations.
+embed_metal() {
+    python3 "$ROOT/native/embed-metal.py" "$ROOT/../shaders" "$stage" "$@" > "$stage/uber_metal_src.h"
+}
+if command -v xcrun >/dev/null 2>&1 && xcrun -sdk macosx metal --version >/dev/null 2>&1; then
+    embed_metal xcrun -sdk macosx metal -c "$stage/uber.metal" -o "$stage/uber.air"
+else
+    embed_metal
+fi
 
 cflags=(-std=c11 -O2 -fPIC -Wall -Wextra -Wno-unterminated-string-initialization -I"$stage")
 
@@ -38,9 +45,8 @@ done
 
 # Some Xcode installs include the driver but omit the optional Metal
 # toolchain. The embedded source is always built and works without it.
-if command -v xcrun >/dev/null 2>&1 && xcrun -sdk macosx metal --version >/dev/null 2>&1; then
-    echo "== Compiling scene and post shaders -> uber.metallib =="
-    xcrun -sdk macosx metal -c "$stage/uber.metal" -o "$stage/uber.air"
+if [ -f "$stage/uber.air" ]; then
+    echo "== Linking scene and post shaders -> uber.metallib =="
     xcrun -sdk macosx metallib "$stage/uber.air" -o "$OUT_DIR/uber.metallib"
 fi
 

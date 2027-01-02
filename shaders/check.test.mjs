@@ -1,9 +1,89 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { check } from './check.mjs';
 
 const read = file => JSON.parse(readFileSync(new URL(file, import.meta.url)));
+
+test('all packaged maps refer to actual UTF-8 input spans, declarations and caller coordinates', async () => {
+  for (const [product, names] of [['web', ['scene', 'post']], ['metal', ['opaque', 'frames', 'scene', 'post']]]) {
+    for (const name of names) {
+      const file = product === 'web' ? '../ui_host_web/web/shaders/' + name + '.json' : name + '.metal.json';
+      const pair = read(file);
+      await check(name, product, pair);
+      for (const stage of [pair.vertex, pair.fragment]) {
+        const bytes = Buffer.from(stage.source);
+        const decoder = new TextDecoder('utf-8', { fatal: true });
+        for (const [start, end] of stage.origins) decoder.decode(bytes.subarray(start, end));
+      }
+    }
+    for (const [change, reason] of [
+      [fs => { fs.sites[0][3] = 10000000; }, /source span/],
+      [fs => { fs.frames[1][3][3]++; }, /source span/],
+      [fs => { fs.sites.at(-1)[5]++; }, /source column/],
+      [fs => { fs.frames[1][2] = fs.frames[0][2]; }, /declaration/],
+      [fs => { fs.frames[1][0] = 'wrong -> ' + fs.frames[1][0]; }, /caller/],
+    ]) {
+      const pair = read(product === 'web' ? '../ui_host_web/web/shaders/post.json' : 'post.metal.json');
+      change(pair.fragment);
+      await assert.rejects(check('post', product, pair), reason);
+    }
+  }
+});
+
+test('an offline Metal error in the combined file points back to the helper and its callers', t => {
+  const root = mkdtempSync(join(tmpdir(), 'ui metal '));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const products = join(root, 'shaders');
+  mkdirSync(products);
+  const input = join(root, 'ui_host_web');
+  for (const name of ['opaque', 'scene', 'frames', 'post']) {
+    const file = name + '.metal.json';
+    cpSync(new URL(file, import.meta.url), join(products, file));
+    for (const [path] of read(file).inputs) {
+      cpSync(new URL('../ui_host_web/' + path, import.meta.url), join(input, path));
+    }
+  }
+  const script = fileURLToPath(new URL('../ui_host_darwin/native/embed-metal.py', import.meta.url));
+  const run = (...args) => spawnSync('python3', [script, products, root, ...args],
+    { encoding: 'utf8', maxBuffer: 8 << 20 });
+  const first = run();
+  assert.equal(first.status, 0, first.stderr);
+  const file = join(root, 'uber.metal');
+  const data = readFileSync(file);
+  const { fragment: fs } = read('post.metal.json');
+  const base = data.indexOf(fs.source);
+  assert.ok(base > 0);
+  const row = fs.origins.find(([, , i]) => {
+    const [frame, , , , , , generated] = fs.sites[i];
+    return !generated && fs.frames[frame][0].endsWith('panel_coverage -> geometry.rounded_box');
+  });
+  const [, , , , line, col] = fs.sites[row[2]];
+  const at = offset => {
+    const prefix = data.subarray(0, base + offset);
+    return `${file}:${prefix.toString().split('\n').length}:${prefix.length - prefix.lastIndexOf(10)}`;
+  };
+  const reject = (...where) => {
+    const log = where.map(p => p + ': error: rejected by test SDK').join('\n');
+    const result = run(process.execPath, '-e', 'console.error(process.argv[1]); process.exitCode = 17', log);
+    assert.equal(result.status, 17, result.stderr);
+    assert.ok(result.stderr.includes(log));
+    return result.stderr;
+  };
+  const error = reject(at(row[0]), at(0), at(row[1]), at(row[0]).replace('uber.metal', 'other.metal'));
+  assert.ok(error.includes(`geometry.hirsel:${line}:${col}: note: expression in`));
+  assert.equal(error.match(/note: called from/g).length, 3);
+  assert.equal(error.match(/note: expression in/g).length, 1);
+  assert.match(reject(at(fs.origins[0][0])), /note: generated operation/);
+  writeFileSync(join(input, 'web/shaders/geometry.hirsel'), '// edited during compilation');
+  const stale = reject(at(row[0]));
+  assert.match(stale, /has changed/);
+  assert.doesNotMatch(stale, /: note:/);
+});
 
 test('a scene helper edit invalidates every packaged scene including the opaque passes', async () => {
   for (const [product, names] of [['web', ['scene']], ['metal', ['opaque', 'frames', 'scene']],

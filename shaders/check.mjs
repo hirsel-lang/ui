@@ -7,6 +7,37 @@ import { validatePair, validateSourceMap } from '../ui_host_web/web/shader.js';
 
 const digest = data => createHash('sha256').update(data).digest('hex');
 const member = name => readFileSync(new URL('../ui_host_web/' + name, import.meta.url));
+
+// Check the source coordinates against the same bytes whose digests we verified.
+// The browser doesn't need to download the Hirsel sources to load a pipeline.
+function checkSpans(pair, files) {
+  const decoder = new TextDecoder('utf-8', { fatal: true });
+  const lines = files.map(file => {
+    const starts = [0];
+    for (let i = 0; i < file.length; i++) if (file[i] === 10) starts.push(i + 1);
+    return starts;
+  });
+  function slice([file, start, end, line, column]) {
+    const src = files[file], starts = lines[file];
+    assert.ok(start < end && end <= src.length && starts[line - 1] <= start &&
+      start < (starts[line] ?? src.length), 'Invalid shader source span');
+    const prefix = decoder.decode(src.subarray(starts[line - 1], start));
+    assert.equal([...prefix].length + 1, column, 'Invalid shader source column');
+    return decoder.decode(src.subarray(start, end));
+  }
+  for (const stage of [pair.vertex, pair.fragment]) {
+    assert.equal(stage.frames[0][0], stage.entry);
+    for (const [stack, parent, declaration, call] of stage.frames) {
+      assert.equal(slice(declaration), stack.split(' -> ').at(-1).split('.').at(-1), 'Wrong shader declaration');
+      if (parent !== null) {
+        assert.ok(stack.startsWith(stage.frames[parent][0] + ' -> '), 'Wrong shader caller');
+        assert.ok(slice(call).length);
+      }
+    }
+    for (const site of stage.sites) assert.ok(slice(site.slice(1)).length);
+  }
+}
+
 const floats = (...names) => names.map(name => [name, 'f32']);
 const words = (...names) => names.map(name => [name, 'u32']);
 function postPair(metal) {
@@ -44,7 +75,6 @@ function metalStage(stage, expected, inputs, kind) {
   const { source, frames, sites, origins, ...shape } = stage;
   assert.deepEqual(shape, expected);
   validateSourceMap(stage, inputs, 'Metal');
-  assert.equal(frames[0][0], shape.entry);
   assert.ok(origins.length && sites.length, 'Empty Metal source map');
   assert.ok(source.includes(`[[host_name("${shape.entry}")]] ${kind} `), 'Missing Metal entry');
   const bindings = shape.push_bytes ? ['buffer(0)'] : [];
@@ -105,17 +135,25 @@ export async function check(name, product, pair) {
   assert.equal(plan.entry, pair.vertex.entry);
   assert.equal(plan.fragment, pair.fragment.entry);
   assert.match(pair.edition, /^[a-f0-9]{64}$/);
+  const files = [];
   assert.deepEqual(pair.inputs, plan.sources.map(source => {
     const [path, module] = Array.isArray(source) ? source : [source, 'scene'];
-    return [path, module, digest(member(path))];
+    const data = member(path);
+    files.push(data);
+    return [path, module, digest(data)];
   }), 'Stale ' + name + ' shaders. Run shaders/build.sh');
-  if (product === 'web') return validatePair(pair);
+  if (product === 'web') {
+    const layout = await validatePair(pair);
+    checkSpans(pair, files);
+    return layout;
+  }
   const [vertex, fragment] = name === 'post' ? postPair(metal) : scenePair(name, metal);
   const wire = [product, JSON.stringify(vertex), JSON.stringify(fragment)].join('\n');
   assert.equal(pair.interface, digest(wire));
   const validate = metal ? metalStage : vulkanStage;
   const vs = validate(pair.vertex, vertex, pair.inputs, 'vertex');
   const fs = validate(pair.fragment, fragment, pair.inputs, 'fragment');
+  if (metal) checkSpans(pair, files);
   console.log(product, vertex.entry, digest(vs), fragment.entry, digest(fs));
   return digest(vs);
 }

@@ -331,41 +331,6 @@ test('refuse missing and stale interface metadata before touching the device', a
   assert(asset.fragment.frames.some(([stack]) => stack.endsWith('geometry.rounded_box')));
 });
 
-test('both packaged source maps lead back to the exact input bytes, lines and helper declarations', async () => {
-  for (const name of ['scene', 'post']) {
-    const pair = JSON.parse(readFileSync(new URL(`./shaders/${name}.json`, import.meta.url)));
-    await validatePair(pair);
-    const files = pair.inputs.map(([path, , digest]) => {
-      const file = readFileSync(new URL('../' + path, import.meta.url));
-      assert.equal(createHash('sha256').update(file).digest('hex'), digest);
-      return file;
-    });
-    function slice([file, start, end, line, column]) {
-      const src = files[file];
-      const prefix = src.subarray(0, start).toString();
-      assert.equal(prefix.split('\n').length, line);
-      assert.equal([...prefix.slice(prefix.lastIndexOf('\n') + 1)].length + 1, column);
-      assert(end <= src.length && end > start);
-      return new TextDecoder('utf-8', { fatal: true }).decode(src.subarray(start, end));
-    }
-    for (const stage of [pair.vertex, pair.fragment]) {
-      assert.equal(stage.frames[0][0], stage.entry);
-      for (const [stack, parent, declaration, call] of stage.frames) {
-        assert.equal(slice(declaration), stack.split(' -> ').at(-1).split('.').at(-1));
-        if (parent !== null) {
-          assert(stack.startsWith(stage.frames[parent][0] + ' -> '));
-          assert(slice(call).length);
-        }
-      }
-      for (const site of stage.sites) assert(slice(site.slice(1)).length);
-      const wgsl = Buffer.from(stage.source);
-      for (const [start, end] of stage.origins) {
-        new TextDecoder('utf-8', { fatal: true }).decode(wgsl.subarray(start, end));
-      }
-    }
-  }
-});
-
 test('accept the exact compiler event through the first submitted frame and reject superseded files', async t => {
   const { open, server, panels } = host(t);
   const post = await open();

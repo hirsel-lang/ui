@@ -86,6 +86,8 @@ The macOS host embeds the generated Metal source for opaque shapes, translucent 
 
 After changing Linux native code or SPIR-V, run `ui_host_linux/native/build.sh` to update both hosts and archive pins. After changing Darwin native code or Metal shaders, run `ui_host_darwin/native/build.sh`. Rebuild on a Mac with the Metal toolchain to update the offline library as well as the embedded source.
 
+If Metal rejects an expression in `uber.metal`, the build prints the SDK error followed by the Hirsel location and each call site. Generated operations are labeled. If you edited the source during compilation, run `shaders/build.sh` again before rebuilding the archive. The build omits locations for changed files and unmapped code.
+
 ## Documentation
 
 - [Using the packages](docs/using-the-packages.md): add them to your app, the web frame limit and which compiler to use
