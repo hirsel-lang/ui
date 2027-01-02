@@ -33,7 +33,7 @@ fn aligned(x: f32) -> bool {
     gpu.abs(x - float.round_even(x)) < EDGE_SLACK
 }
 
-fn solid(rect: gpu.F4, scale: f32, flags: u32) -> bool {
+pub fn solid(rect: gpu.F4, scale: f32, flags: u32) -> bool {
     flags & 1u32 != 0u32
         && aligned(rect.x * scale)
         && aligned(rect.y * scale)
@@ -49,7 +49,7 @@ fn extent(start: f32, size: f32, last: bool, scale: f32) -> f32 {
     }
 }
 
-fn placement(instances: gpu.Read, space: u32) -> gpu.F2 {
+pub fn placement(instances: gpu.Read, space: u32) -> gpu.F2 {
     if space == 0u32 {
         gpu.vec2(0.0f32, 0.0f32)
     } else {
@@ -61,11 +61,11 @@ fn placement(instances: gpu.Read, space: u32) -> gpu.F2 {
     }
 }
 
-fn placed(rect: gpu.F4, offset: gpu.F2) -> gpu.F4 {
+pub fn placed(rect: gpu.F4, offset: gpu.F2) -> gpu.F4 {
     gpu.vec4(rect.x + offset.x, rect.y + offset.y, rect.z, rect.w)
 }
 
-fn shifted(bounds: gpu.F4, offset: gpu.F2) -> gpu.F4 {
+pub fn shifted(bounds: gpu.F4, offset: gpu.F2) -> gpu.F4 {
     gpu.vec4(bounds.x + offset.x, bounds.y + offset.y, bounds.z + offset.x, bounds.w + offset.y)
 }
 
@@ -142,71 +142,125 @@ fn outside(clip: gpu.F4, p: gpu.F2) -> bool {
     p.x < clip.x || p.y < clip.y || p.x > clip.z || p.y > clip.w
 }
 
-fn shade(
+// The Vulkan host interpolates these coordinates from the clipped quad. The browser
+// evaluates them at the fragment, where it also tests the unclipped instance bounds.
+pub fn sample_at(kind: u32, p: gpu.F2, rect: gpu.F4, uv: gpu.F4) -> gpu.F2 {
+    if kind == GLYPH {
+        let tx = (p.x - rect.x) / gpu.max(rect.z, 0.00001f32)
+        let ty = (p.y - rect.y) / gpu.max(rect.w, 0.00001f32)
+        return gpu.vec2(gpu.mix_f(uv.x, uv.z, tx), gpu.mix_f(uv.w, uv.y, ty))
+    }
+    if kind == RECT {
+        return gpu.vec2(p.x - (rect.x + rect.z * 0.5f32), p.y - (rect.y + rect.w * 0.5f32))
+    }
+    if kind == SEGMENT {
+        return gpu.vec2(p.x - uv.x, p.y - uv.y)
+    }
+    p
+}
+
+// These two flat vectors carry the geometry a shape actually consumes. A glyph
+// needs its band limits and em size. Rectangles need half extents and corner radii.
+pub fn shape(base: u32, kind: u32, rect: gpu.F4, scale: f32, instances: gpu.Read) -> gpu.F4 {
+    if kind == GLYPH {
+        let limits = gpu.load4(instances, int.wrapping_add(base, 12u32))
+        let sigma = gpu.bits_float(gpu.load(instances, int.wrapping_add(base, 18u32)))
+        return gpu.vec4(limits.x, limits.y, sigma / gpu.max(scale, 0.25f32), 0.0f32)
+    }
+    if kind == RECT || kind == SEGMENT {
+        let stroke = gpu.bits_float(gpu.load(instances, int.wrapping_add(base, 16u32)))
+        return gpu.vec4(rect.z * 0.5f32, rect.w * 0.5f32, stroke, 0.0f32)
+    }
+    rect
+}
+
+pub fn detail(base: u32, kind: u32, uv: gpu.F4, instances: gpu.Read) -> gpu.F4 {
+    if kind == RECT {
+        gpu.load4(instances, int.wrapping_add(base, 4u32))
+    } else {
+        uv
+    }
+}
+
+pub fn foreground(
+    base: u32,
+    kind: u32,
+    p: gpu.F2,
+    geom: gpu.F4,
+    detail: gpu.F4,
+    a: u32,
+    b: u32,
+    fill: gpu.F4,
+    scale: f32,
+    instances: gpu.Read,
+    outlines: gpu.Read,
+) -> gpu.F4 {
+    if kind == GLYPH {
+        let coverage = glyph.coverage(outlines, a, b, geom.x, geom.y, p.x, p.y, geom.z)
+        return paint.scaled(fill, coverage)
+    }
+    let stroke = geom.z
+    if kind == SEGMENT {
+        let d = paint.segment(p, detail, stroke)
+        return paint.scaled(fill, gpu.saturate(0.5f32 - d * scale))
+    }
+    let d = geometry.rounded_box(p.x, p.y, geom.x, geom.y, detail)
+    let coverage = gpu.saturate(0.5f32 - d * scale)
+    if stroke <= 0.0f32 {
+        return paint.scaled(fill, coverage)
+    }
+    let border = gpu.load4(instances, int.wrapping_add(base, 12u32))
+    let inner = gpu.saturate(0.5f32 - (d + stroke) * scale)
+    let ring = gpu.max(0.0f32, coverage - inner)
+    if border.w > 0.0f32 {
+        return gpu.vec4(
+            fill.x * inner + border.x * ring,
+            fill.y * inner + border.y * ring,
+            fill.z * inner + border.z * ring,
+            fill.w * inner + border.w * ring,
+        )
+    }
+    return paint.scaled(fill, coverage)
+}
+
+pub fn shade(
     base: u32,
     kind: u32,
     p: gpu.F2,
     rect: gpu.F4,
     uv: gpu.F4,
+    a: u32,
+    b: u32,
     fill: gpu.F4,
     scale: f32,
     instances: gpu.Read,
     outlines: gpu.Read,
     images: gpu.Read,
 ) -> gpu.F4 {
+    if kind == GLYPH || kind == RECT || kind == SEGMENT {
+        return foreground(base, kind, p, rect, uv, a, b, fill, scale, instances, outlines)
+    }
     let border = gpu.load4(instances, int.wrapping_add(base, 12u32))
     let sigma = gpu.bits_float(gpu.load(instances, int.wrapping_add(base, 18u32)))
-    let a = gpu.load(instances, int.wrapping_add(base, 28u32))
-    let b = gpu.load(instances, int.wrapping_add(base, 29u32))
     let tx = (p.x - rect.x) / gpu.max(rect.z, 0.00001f32)
     let ty = (p.y - rect.y) / gpu.max(rect.w, 0.00001f32)
-    if kind == GLYPH {
-        let x = gpu.mix_f(uv.x, uv.z, tx)
-        let y = gpu.mix_f(uv.w, uv.y, ty)
-        let coverage = glyph.coverage(
-            outlines,
-            a,
-            b,
-            border.x,
-            border.y,
-            x,
-            y,
-            sigma / gpu.max(scale, 0.25f32),
-        )
-        return paint.scaled(fill, coverage)
-    }
     let hw = rect.z * 0.5f32
     let hh = rect.w * 0.5f32
     let radii = gpu.load4(instances, int.wrapping_add(base, 4u32))
     let x = p.x - (rect.x + hw)
     let y = p.y - (rect.y + hh)
     let stroke = gpu.bits_float(gpu.load(instances, int.wrapping_add(base, 16u32)))
-    if kind == SEGMENT {
-        let d = paint.segment(p.x, p.y, uv, stroke)
-        return paint.scaled(fill, gpu.saturate(0.5f32 - d * scale))
-    }
     if kind == ARC {
         let d = paint.arc(x, y, uv.x, uv.y, uv.z, stroke)
         return paint.scaled(fill, gpu.saturate(0.5f32 - d * scale))
     }
     let d = geometry.rounded_box(x, y, hw, hh, radii)
     let coverage = gpu.saturate(0.5f32 - d * scale)
-    if kind == RECT || kind == DASHED {
+    if kind == DASHED {
         let inner = gpu.saturate(0.5f32 - (d + stroke) * scale)
         let ring = gpu.max(0.0f32, coverage - inner)
-        if kind == DASHED {
-            let dash = paint.dashed(x, y, rect.z, rect.w, sigma, uv.x, scale)
-            return paint.scaled(fill, ring * dash)
-        }
-        if stroke > 0.0f32 && border.w > 0.0f32 {
-            return gpu.vec4(
-                fill.x * inner + border.x * ring,
-                fill.y * inner + border.y * ring,
-                fill.z * inner + border.z * ring,
-                fill.w * inner + border.w * ring,
-            )
-        }
-        return paint.scaled(fill, coverage)
+        let dash = paint.dashed(x, y, rect.z, rect.w, sigma, uv.x, scale)
+        return paint.scaled(fill, ring * dash)
     }
     if kind == GRADIENT {
         let t = gpu.saturate((p.y - rect.y) / gpu.max(rect.w, 0.0001f32))
@@ -279,7 +333,20 @@ pub fn fs_main(
             paint.scaled(card.evaluate(base, p, scale, instances, outlines, rect, uv, fill.w), k)
         } else {
             paint.scaled(
-                shade(base, kind, p, rect, uv, fill, scale, instances, outlines, images),
+                shade(
+                    base,
+                    kind,
+                    sample_at(kind, p, rect, uv),
+                    shape(base, kind, rect, scale, instances),
+                    detail(base, kind, uv, instances),
+                    gpu.load(instances, int.wrapping_add(base, 28u32)),
+                    gpu.load(instances, int.wrapping_add(base, 29u32)),
+                    fill,
+                    scale,
+                    instances,
+                    outlines,
+                    images,
+                ),
                 k,
             )
         }

@@ -5,7 +5,7 @@
 //
 //   cc -Wall -Wextra -Iui_host_linux/native/x86_64-unknown-linux-gnu -o out/gpu_test
 //      ui_host_linux/native/gpu_test.c -ldl
-//   out/gpu_test shaders
+//   out/gpu_test
 //
 // from the repository root, after ui_host_linux/native/build.sh has written the headers.
 
@@ -47,6 +47,9 @@ static PFN_vkVoidFunction (*real_device_proc)(VkDevice, const char *);
 static PFN_vkAcquireNextImageKHR real_acquire;
 static PFN_vkQueueSubmit real_submit;
 static PFN_vkQueuePresentKHR real_present;
+static PFN_vkCreateGraphicsPipelines real_create_pipes;
+static PFN_vkDestroyPipeline real_destroy_pipe;
+static struct { uint32_t batch, seen, missing, live; } pipes;
 static uint32_t presented;
 static uint64_t messenger_handle;
 
@@ -61,6 +64,34 @@ static VkResult test_present(VkQueue q, const VkPresentInfoKHR *pi) {
     if (faulted(AT_PRESENT)) return fault.result;
     if (r == VK_SUCCESS) presented++;
     return r;
+}
+
+// On error Vulkan can return a mixture of live pipelines and null handles, in any order.
+static VkResult test_create_pipes(VkDevice d, VkPipelineCache cache, uint32_t n,
+    const VkGraphicsPipelineCreateInfo *infos, const void *alloc, VkPipeline *out)
+{
+    VkResult r = real_create_pipes(d, cache, n, infos, alloc, out);
+    if (!pipes.batch) return r;
+    CHECK(r == VK_SUCCESS && n == 3u);
+    if (r != VK_SUCCESS || n != 3u) return r;
+    pipes.seen++;
+    pipes.live += n;
+    if (pipes.seen != pipes.batch) return r;
+    for (uint32_t i = 0; i < n; i++) {
+        if (!(pipes.missing & (1u << i))) continue;
+        real_destroy_pipe(d, out[i], alloc);
+        out[i] = 0;
+        pipes.live--;
+    }
+    return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+}
+
+static void test_destroy_pipe(VkDevice d, VkPipeline pipe, const void *alloc) {
+    if (pipes.batch && pipe) {
+        CHECK(pipes.live > 0u);
+        pipes.live--;
+    }
+    real_destroy_pipe(d, pipe, alloc);
 }
 
 typedef struct {
@@ -142,6 +173,14 @@ PFN_vkVoidFunction test_instance_proc(VkInstance inst, const char *name) {
 
 PFN_vkVoidFunction test_device_proc(VkDevice dev, const char *name) {
     PFN_vkVoidFunction fn = real_device_proc(dev, name);
+    if (strcmp(name, "vkCreateGraphicsPipelines") == 0) {
+        real_create_pipes = (PFN_vkCreateGraphicsPipelines)fn;
+        return (PFN_vkVoidFunction)test_create_pipes;
+    }
+    if (strcmp(name, "vkDestroyPipeline") == 0) {
+        real_destroy_pipe = (PFN_vkDestroyPipeline)fn;
+        return (PFN_vkVoidFunction)test_destroy_pipe;
+    }
     if (strcmp(name, "vkAcquireNextImageKHR") == 0) {
         real_acquire = (PFN_vkAcquireNextImageKHR)fn;
         return (PFN_vkVoidFunction)test_acquire;
@@ -195,31 +234,14 @@ static void random_rect(uint32_t *w) {
          (float)rnd(256) / 255.0f, (float)rnd(256) / 255.0f, (float)rnd(256) / 255.0f);
 }
 
-static uint8_t *read_file(const char *dir, const char *name, uint64_t *len) {
-    char path[1024];
-    snprintf(path, sizeof(path), "%s/%s", dir, name);
-    FILE *f = fopen(path, "rb");
-    if (!f) {
-        fprintf(stderr, "cannot read %s\n", path);
-        exit(2);
-    }
-    fseek(f, 0, SEEK_END);
-    *len = (uint64_t)ftell(f);
-    rewind(f);
-    uint8_t *data = (uint8_t *)malloc(*len);
-    if (fread(data, 1, *len, f) != *len) exit(2);
-    fclose(f);
-    return data;
-}
-
-static uint8_t *vert, *frag;
-static uint64_t vert_len, frag_len;
 static uint32_t scene[SCENE_MAX];
 static uint32_t earlier[SCENE_MAX];
 static uint32_t store[1u << 20];
 
 static LinuxGpuState *open_renderer(void) {
-    LinuxGpuState *st = (LinuxGpuState *)hling_create(1u, 1u, vert, vert_len, frag, frag_len);
+    LinuxGpuState *st = (LinuxGpuState *)hling_create(1u, 1u,
+        (const uint8_t *)k_uber_vert_spv, sizeof(k_uber_vert_spv),
+        (const uint8_t *)k_uber_frag_spv, sizeof(k_uber_frag_spv));
     if (!st) {
         fprintf(stderr, "no Vulkan 1.3 device with a headless surface\n");
         exit(2);
@@ -366,7 +388,7 @@ static void losses_end_in_a_whole_frame(void) {
 }
 
 static LinuxGpuState *open_without_window(uint32_t w, uint32_t h) {
-    LinuxGpuState *st = (LinuxGpuState *)hling_create(0u, 0u, vert, vert_len, frag, frag_len);
+    LinuxGpuState *st = (LinuxGpuState *)hling_create(0u, 0u, NULL, 0, NULL, 0);
     CHECK(st && hling_resize(st, w, h) == 0);
     return st;
 }
@@ -402,6 +424,40 @@ static void frames_without_a_window_can_be_read(void) {
         hling_destroy(st);
         CHECK(memcmp(want, got, (size_t)w * h * 4u) == 0);
     }
+}
+
+// A layer ends before this batch, so gl_InstanceIndex starts at 2. The blue
+// alpha pass must cover red but fail depth wherever the later green quad drew.
+static void clipped_batch_keeps_painter_order(void) {
+    LinuxGpuState *st = open_without_window(32, 24);
+    uint32_t rows[5][INSTANCE_WORDS];
+    rect(rows[0], 0, 0, 32, 24, 0, 0, 0);
+    rows[0][17] = KIND_LAYER;
+    rows[0][18] = bits(1.0f);
+    rect(rows[1], 0, 0, 32, 24, 0, 0, 0);
+    rows[1][17] = KIND_LAYER_END;
+    rect(rows[2], 0, 0, 32, 24, 1, 0, 0);
+    rows[2][30] = FLAG_OPAQUE;
+    rect(rows[3], 4, 3, 24, 18, 0, 0, 1);
+    rect(rows[4], 0, 0, 32, 24, 0, 1, 0);
+    rows[4][24] = bits(9.5f);
+    rows[4][25] = bits(8.5f);
+    rows[4][26] = bits(20.5f);
+    rows[4][27] = bits(15.5f);
+    rows[4][30] = FLAG_OPAQUE;
+    uint8_t rgba[24][32][4];
+    CHECK(hling_submit_frame(st, rows[0], 5 * INSTANCE_WORDS, 32, 24, 1, 0xff) == HLING_SHOWN);
+    CHECK(hling_read_frame(st, rgba[0][0], sizeof(rgba)) == 0);
+    for (unsigned y = 0; y < 24; ++y) {
+        for (unsigned x = 0; x < 32; ++x) {
+            unsigned channel = 0;
+            if (x >= 4 && x < 28 && y >= 3 && y < 21) channel = 2;
+            if (x >= 9 && x <= 20 && y >= 8 && y <= 15) channel = 1;
+            for (unsigned i = 0; i < 4; ++i)
+                CHECK(rgba[y][x][i] == (i == channel || i == 3 ? 255 : 0));
+        }
+    }
+    hling_destroy(st);
 }
 
 static void cropped_blur_and_layer_keep_pixel_coordinates(void) {
@@ -508,8 +564,21 @@ static void recorded_frames_keep_their_times(void) {
     hling_destroy(st);
 }
 
-int main(int argc, char **argv) {
-    const char *dir = argc > 1 ? argv[1] : "shaders";
+static void partial_pipeline_batches_are_released(void) {
+    for (pipes.batch = 1u; pipes.batch <= 2u; pipes.batch++) {
+        for (pipes.missing = 1u; pipes.missing < 8u; pipes.missing++) {
+            pipes.seen = pipes.live = 0;
+            void *gpu = hling_create(0u, 0u, NULL, 0, NULL, 0);
+            CHECK(!gpu);
+            hling_destroy(gpu);
+            CHECK(pipes.seen == pipes.batch);
+            CHECK(pipes.live == 0u);
+        }
+    }
+    pipes.batch = 0;
+}
+
+int main(void) {
     void *lib = dlopen("libvulkan.so.1", RTLD_NOW);
     if (!lib) {
         fprintf(stderr, "%s\n", dlerror());
@@ -518,14 +587,13 @@ int main(int argc, char **argv) {
     *(void **)&real_create_instance = dlsym(lib, "vkCreateInstance");
     *(void **)&real_instance_proc = dlsym(lib, "vkGetInstanceProcAddr");
     *(void **)&real_device_proc = dlsym(lib, "vkGetDeviceProcAddr");
-    vert = read_file(dir, "uber.vert.spv", &vert_len);
-    frag = read_file(dir, "uber.frag.spv", &frag_len);
-
+    partial_pipeline_batches_are_released();
     frames_in_flight_keep_their_scene();
     unchanged_instances_are_not_sent();
     stores_send_what_was_added();
     losses_end_in_a_whole_frame();
     frames_without_a_window_can_be_read();
+    clipped_batch_keeps_painter_order();
     cropped_blur_and_layer_keep_pixel_coordinates();
     effects_survive_resizing();
     recorded_frames_keep_their_times();

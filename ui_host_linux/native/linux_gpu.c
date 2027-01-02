@@ -763,26 +763,12 @@ typedef struct {
 } VkPresentInfoKHR;
 
 typedef struct {
-    uint32_t constantID;
-    uint32_t offset;
-    size_t size;
-} VkSpecializationMapEntry;
-
-typedef struct {
-    uint32_t mapEntryCount;
-    const VkSpecializationMapEntry *pMapEntries;
-    size_t dataSize;
-    const void *pData;
-} VkSpecializationInfo;
-
-typedef struct {
-    float viewport_w;
-    float viewport_h;
-    float scale_factor;
-    float depth_scale;
-    uint32_t opaque_pass;
+    uint32_t instances, outlines, images;
+    float viewport_w, viewport_h, scale_factor;
     uint32_t reverse_base;
 } PushGlobals;
+
+_Static_assert(sizeof(PushGlobals) == 28, "scene_vulkan push layout");
 
 // Imported directly from libvulkan.so.1 (vulkan.symbols)
 extern VkResult vkCreateInstance(const VkInstanceCreateInfo *, const void *, VkInstance *);
@@ -1483,17 +1469,19 @@ static VkResult create_swapchain_resources(LinuxGpuState *st) {
     return VK_SUCCESS;
 }
 
+static VkShaderModule load_shader(LinuxGpuState *st, Spirv spv);
+
 static int create_graphics_pipelines(LinuxGpuState *st, VkShaderModule vert, VkShaderModule frag) {
     VkPipelineShaderStageCreateInfo stages[2];
     memset(stages, 0, sizeof(stages));
     stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
     stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
     stages[0].module = vert;
-    stages[0].pName = "main";
+    stages[0].pName = "vs_ui";
     stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
     stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
     stages[1].module = frag;
-    stages[1].pName = "main";
+    stages[1].pName = "fs_vk";
 
     VkPipelineVertexInputStateCreateInfo vi = {0};
     vi.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
@@ -1586,38 +1574,33 @@ static int create_graphics_pipelines(LinuxGpuState *st, VkShaderModule vert, VkS
     gp_alpha.pDepthStencilState = &ds_alpha;
     gp_alpha.pColorBlendState = &cb_alpha;
 
-    static const VkSpecializationMapEntry spec_map = { 0u, 0u, sizeof(uint32_t) };
-    static const uint32_t pass_mode_opaque = 1u;
-    static const uint32_t pass_mode_alpha = 0u;
-    static const uint32_t pass_mode_alpha_ui = 2u;
-    VkSpecializationInfo spec_opaque = { 1u, &spec_map, sizeof(uint32_t), &pass_mode_opaque };
-    VkSpecializationInfo spec_alpha = { 1u, &spec_map, sizeof(uint32_t), &pass_mode_alpha };
-    VkSpecializationInfo spec_alpha_ui = { 1u, &spec_map, sizeof(uint32_t), &pass_mode_alpha_ui };
+    VkShaderModule opaque_vs = load_shader(st, (Spirv){k_opaque_vert_spv, sizeof(k_opaque_vert_spv)});
+    VkShaderModule opaque_fs = load_shader(st, (Spirv){k_opaque_frag_spv, sizeof(k_opaque_frag_spv)});
+    VkShaderModule ui_fs = load_shader(st, (Spirv){k_ui_frag_spv, sizeof(k_ui_frag_spv)});
+    VkPipelineShaderStageCreateInfo solid[2] = { stages[0], stages[1] };
+    solid[0].module = opaque_vs;
+    solid[0].pName = "vs_op";
+    solid[1].module = opaque_fs;
+    solid[1].pName = "fs_op";
+    gp_opaque.pStages = solid;
 
-    VkPipelineShaderStageCreateInfo stages_opaque[2] = { stages[0], stages[1] };
-    stages_opaque[0].pSpecializationInfo = &spec_opaque;
-    stages_opaque[1].pSpecializationInfo = &spec_opaque;
-
-    VkPipelineShaderStageCreateInfo stages_alpha[2] = { stages[0], stages[1] };
-    stages_alpha[0].pSpecializationInfo = &spec_alpha;
-    stages_alpha[1].pSpecializationInfo = &spec_alpha;
-
-    VkPipelineShaderStageCreateInfo stages_alpha_ui[2] = { stages[0], stages[1] };
-    stages_alpha_ui[0].pSpecializationInfo = &spec_alpha_ui;
-    stages_alpha_ui[1].pSpecializationInfo = &spec_alpha_ui;
-
-    gp_opaque.pStages = stages_opaque;
-    gp_alpha.pStages = stages_alpha;
+    VkPipelineShaderStageCreateInfo ui[2] = { stages[0], stages[1] };
+    ui[1].module = ui_fs;
+    ui[1].pName = "fs_ui";
     VkGraphicsPipelineCreateInfo gp_alpha_ui = gp_alpha;
-    gp_alpha_ui.pStages = stages_alpha_ui;
-
+    gp_alpha_ui.pStages = ui;
     VkGraphicsPipelineCreateInfo infos[3] = { gp_opaque, gp_alpha, gp_alpha_ui };
     VkPipeline out_pipes[3] = { 0, 0, 0 };
-    if (st->pfn_create_pipes(st->device, 0, 3, infos, NULL, out_pipes) != VK_SUCCESS) return -1;
+    int ok = opaque_vs && opaque_fs && ui_fs &&
+        st->pfn_create_pipes(st->device, 0, 3, infos, NULL, out_pipes) == VK_SUCCESS;
+    if (opaque_vs) st->pfn_destroy_shader(st->device, opaque_vs, NULL);
+    if (opaque_fs) st->pfn_destroy_shader(st->device, opaque_fs, NULL);
+    if (ui_fs) st->pfn_destroy_shader(st->device, ui_fs, NULL);
+    // A failed batch still transfers every non-null pipeline to close_device.
     st->pipe_opaque = out_pipes[0];
     st->pipe_alpha = out_pipes[1];
     st->pipe_alpha_ui = out_pipes[2];
-    return 0;
+    return ok ? 0 : -1;
 }
 
 static void destroy_offscreen_target(LinuxGpuState *st, OffscreenTarget *t) {
@@ -1903,11 +1886,11 @@ static int create_post_pipelines(LinuxGpuState *st, VkShaderModule vert, VkShade
     gp_restore.pColorBlendState = &cb_copy;
     VkGraphicsPipelineCreateInfo infos[3] = { gp_copy, gp_blend, gp_restore };
     VkPipeline out_pipes[3] = {0};
-    if (st->pfn_create_pipes(st->device, 0, 3u, infos, NULL, out_pipes) != VK_SUCCESS) return -6;
-    st->pipe_post_restore = out_pipes[2];
+    VkResult r = st->pfn_create_pipes(st->device, 0, 3u, infos, NULL, out_pipes);
     st->pipe_post_copy = out_pipes[0];
     st->pipe_post_blend = out_pipes[1];
-    return 0;
+    st->pipe_post_restore = out_pipes[2];
+    return r == VK_SUCCESS ? 0 : -6;
 }
 
 static void barrier_image(
@@ -1966,14 +1949,13 @@ static void flush_uber_batch(
 {
     if (batch_count == 0u) return;
     st->pfn_cmd_bind_ds(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, st->pipe_layout, 0u, 1u, &desc_set, 0u, NULL);
-    PushGlobals pc = { viewport_w, viewport_h, scale_factor, 1.0f / 262144.0f, 1u, batch_start + batch_start + batch_count - 1u };
+    PushGlobals pc = { 0, 0, 0, viewport_w, viewport_h, scale_factor, batch_start + batch_start + batch_count - 1u };
     if (flags & FLAG_OPAQUE) {
         st->pfn_cmd_bind_pipe(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, st->pipe_opaque);
         st->pfn_cmd_push(cmd, st->pipe_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0u, (uint32_t)sizeof(pc), &pc);
         st->pfn_cmd_draw(cmd, 4u, batch_count, 0u, batch_start);
     }
 
-    pc.opaque_pass = 0u;
     st->pfn_cmd_bind_pipe(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, complex_alpha ? st->pipe_alpha : st->pipe_alpha_ui);
     st->pfn_cmd_push(cmd, st->pipe_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0u, (uint32_t)sizeof(pc), &pc);
     st->pfn_cmd_draw(cmd, 4u, batch_count, 0u, batch_start);

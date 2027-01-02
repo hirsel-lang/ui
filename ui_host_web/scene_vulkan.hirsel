@@ -1,0 +1,226 @@
+// Clip the quad to covered pixel centers before rasterization. Only rounded masks
+// need fragment work. Opaque batches run in reverse to preserve early depth rejection.
+fn position(
+    corner: u32,
+    id: u32,
+    kind: u32,
+    rect: gpu.F4,
+    clip: gpu.F4,
+    uv: gpu.F4,
+    flags: u32,
+    space: u32,
+    instances: gpu.Read,
+    width: f32,
+    height: f32,
+    scale: f32,
+    opaque_pass: bool,
+) -> gpu.F4 {
+    let mut bounds = clip
+    let mut mask = flags
+    if space != 0u32 {
+        let slot = int.wrapping_mul(int.wrapping_sub(space, 1u32), 32u32)
+        let outer = gpu.load4(instances, int.wrapping_add(slot, 24u32))
+        mask = mask | (gpu.load(instances, int.wrapping_add(slot, 30u32)) & 0xfffffff0u32)
+        bounds = gpu.vec4(
+            gpu.max(clip.x, outer.x),
+            gpu.max(clip.y, outer.y),
+            gpu.min(clip.z, outer.z),
+            gpu.min(clip.w, outer.w),
+        )
+    }
+    let solid = geometry.square_clip(mask) && draw.solid(rect, scale, flags)
+    let l = gpu.max(
+        float.floor(rect.x * scale + 0.001953125f32),
+        float.ceil(bounds.x * scale - 0.5f32),
+    )
+    let t = gpu.max(
+        float.floor(rect.y * scale + 0.001953125f32),
+        float.ceil(bounds.y * scale - 0.5f32),
+    )
+    let r = gpu.min(
+        float.ceil((rect.x + rect.z) * scale - 0.001953125f32),
+        float.floor(bounds.z * scale - 0.5f32) + 1.0f32,
+    )
+    let b = gpu.min(
+        float.ceil((rect.y + rect.w) * scale - 0.001953125f32),
+        float.floor(bounds.w * scale - 0.5f32) + 1.0f32,
+    )
+    let x = if corner & 1u32 == 0u32 {
+        l / scale
+    } else {
+        r / scale
+    }
+    let y = if corner & 2u32 == 0u32 {
+        t / scale
+    } else {
+        b / scale
+    }
+    // The opaque fragment consumes only the fill, so its UV input is unused.
+    gpu.uv_out(draw.sample_at(kind, gpu.vec2(x, y), rect, uv))
+    if solid != opaque_pass
+        || l >= r
+        || t >= b
+        || kind == 15u32
+        || (kind >= 8u32 && kind <= 9u32)
+        || (kind >= 12u32 && kind <= 13u32) {
+        gpu.vec4(-2.0f32, -2.0f32, 0.0f32, 1.0f32)
+    } else {
+        let depth = 1.0f32 - gpu.to_float(int.wrapping_add(id, 1u32)) / 262144.0f32
+        gpu.vec4(x / width * 2.0f32 - 1.0f32, y / height * 2.0f32 - 1.0f32, depth, 1.0f32)
+    }
+}
+
+pub fn vs_op(
+    vertex_id: u32,
+    instances: gpu.Read,
+    outlines: gpu.Read,
+    images: gpu.Read,
+    width: f32,
+    height: f32,
+    scale: f32,
+    reverse_base: u32,
+) -> gpu.F4 {
+    let id = int.wrapping_sub(reverse_base, gpu.instance_id())
+    let base = int.wrapping_mul(id, 32u32)
+    let kind = gpu.load(instances, int.wrapping_add(base, 17u32))
+    let space = gpu.load(instances, int.wrapping_add(base, 19u32))
+    let off = draw.placement(instances, space)
+    let rect = draw.placed(gpu.load4(instances, base), off)
+    let clip = draw.shifted(gpu.load4(instances, int.wrapping_add(base, 24u32)), off)
+    let flags = gpu.load(instances, int.wrapping_add(base, 30u32))
+    gpu.flat4_out(1u32, gpu.load4(instances, int.wrapping_add(base, 8u32)))
+    position(
+        vertex_id,
+        id,
+        kind,
+        rect,
+        clip,
+        rect,
+        flags,
+        space,
+        instances,
+        width,
+        height,
+        scale,
+        true,
+    )
+}
+
+pub fn fs_op(p: gpu.F2) -> gpu.F4 {
+    gpu.flat4_in(1u32)
+}
+
+pub fn vs_ui(
+    vertex_id: u32,
+    instances: gpu.Read,
+    outlines: gpu.Read,
+    images: gpu.Read,
+    width: f32,
+    height: f32,
+    scale: f32,
+    reverse_base: u32,
+) -> gpu.F4 {
+    let id = gpu.instance_id()
+    let base = int.wrapping_mul(id, 32u32)
+    let kind = gpu.load(instances, int.wrapping_add(base, 17u32))
+    let space = gpu.load(instances, int.wrapping_add(base, 19u32))
+    let off = draw.placement(instances, space)
+    let rect = draw.placed(gpu.load4(instances, base), off)
+    let clip = draw.shifted(gpu.load4(instances, int.wrapping_add(base, 24u32)), off)
+    let flags = gpu.load(instances, int.wrapping_add(base, 30u32))
+    let local_uv = gpu.load4(instances, int.wrapping_add(base, 20u32))
+    let uv = if kind == 1u32 || kind == 3u32 || kind == 5u32 {
+        draw.shifted(local_uv, off)
+    } else {
+        local_uv
+    }
+    gpu.flat4_out(1u32, gpu.load4(instances, int.wrapping_add(base, 8u32)))
+    gpu.flat_u_out(2u32, base)
+    gpu.flat_u_out(3u32, kind)
+    let mut outer = 0u32
+    if space != 0u32 {
+        let slot = int.wrapping_mul(int.wrapping_sub(space, 1u32), 32u32)
+        if !geometry.square_clip(gpu.load(instances, int.wrapping_add(slot, 30u32))) {
+            outer = space
+        }
+    }
+    gpu.flat_u_out(4u32, outer)
+    gpu.flat4_out(5u32, clip)
+    gpu.flat_u_out(6u32, flags)
+    gpu.flat4_out(7u32, draw.shape(base, kind, rect, scale, instances))
+    gpu.flat4_out(8u32, draw.detail(base, kind, uv, instances))
+    gpu.flat_u_out(9u32, gpu.load(instances, int.wrapping_add(base, 28u32)))
+    gpu.flat_u_out(10u32, gpu.load(instances, int.wrapping_add(base, 29u32)))
+    position(
+        vertex_id,
+        id,
+        kind,
+        rect,
+        clip,
+        uv,
+        flags,
+        space,
+        instances,
+        width,
+        height,
+        scale,
+        false,
+    )
+}
+
+fn mask(scale: f32, instances: gpu.Read) -> f32 {
+    let pixel = gpu.position()
+    let p = gpu.vec2(pixel.x / scale, pixel.y / scale)
+    let space = gpu.flat_u_in(4u32)
+    let clip = gpu.flat4_in(5u32)
+    let flags = gpu.flat_u_in(6u32)
+    let inner = geometry.clip_coverage(clip, flags, p.x, p.y, scale)
+    if space == 0u32 {
+        inner
+    } else {
+        let slot = int.wrapping_mul(int.wrapping_sub(space, 1u32), 32u32)
+        let outer = gpu.load4(instances, int.wrapping_add(slot, 24u32))
+        let bits = gpu.load(instances, int.wrapping_add(slot, 30u32))
+        inner * geometry.clip_coverage(outer, bits, p.x, p.y, scale)
+    }
+}
+
+pub fn fs_ui(
+    p: gpu.F2,
+    instances: gpu.Read,
+    outlines: gpu.Read,
+    images: gpu.Read,
+    width: f32,
+    height: f32,
+    scale: f32,
+) -> gpu.F4 {
+    let fill = gpu.flat4_in(1u32)
+    let base = gpu.flat_u_in(2u32)
+    let kind = gpu.flat_u_in(3u32)
+    let rect = gpu.flat4_in(7u32)
+    let uv = gpu.flat4_in(8u32)
+    let a = gpu.flat_u_in(9u32)
+    let b = gpu.flat_u_in(10u32)
+    let color = draw.foreground(base, kind, p, rect, uv, a, b, fill, scale, instances, outlines)
+    paint.scaled(color, mask(scale, instances))
+}
+
+pub fn fs_vk(
+    p: gpu.F2,
+    instances: gpu.Read,
+    outlines: gpu.Read,
+    images: gpu.Read,
+    width: f32,
+    height: f32,
+    scale: f32,
+) -> gpu.F4 {
+    let fill = gpu.flat4_in(1u32)
+    let base = gpu.flat_u_in(2u32)
+    let kind = gpu.flat_u_in(3u32)
+    let rect = gpu.flat4_in(7u32)
+    let uv = gpu.flat4_in(8u32)
+    let a = gpu.flat_u_in(9u32)
+    let b = gpu.flat_u_in(10u32)
+    let color = draw.shade(base, kind, p, rect, uv, a, b, fill, scale, instances, outlines, images)
+    paint.scaled(color, mask(scale, instances))
+}
