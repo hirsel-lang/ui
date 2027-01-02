@@ -48,11 +48,11 @@ xcrun swiftc "${swift_args[@]}" \
 "$stage/HostTests"
 "$root/tools/pyra/install.sh" "$@"
 mkdir -p "$stage/work/consumer"
-cp -R ui_core ui_edit ui_text ui_host_darwin ui_apple_darwin "$stage/work/"
+cp -R spatial_rtree ui_text ui_edit ui_core ui_widgets ui_app ui_host_darwin ui_apple_darwin "$stage/work/"
 cd "$stage/work"
 cat >hirsel.hdata <<'HDATA'
 pkg_v1.Workspace(
-    members: ["ui_text", "ui_edit", "ui_core", "ui_host_darwin", "ui_apple_darwin", "consumer"],
+    members: ["spatial_rtree", "ui_text", "ui_edit", "ui_core", "ui_widgets", "ui_app", "ui_host_darwin", "ui_apple_darwin", "consumer"],
 )
 HDATA
 cp ui_apple_darwin/tests/consumer.hirsel consumer/main.hirsel

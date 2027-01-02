@@ -11,7 +11,7 @@ import sys
 import tempfile
 
 
-CORE = ("spatial_rtree", "ui_text", "ui_edit", "ui_core", "ui_widgets", "ui_host_darwin")
+CORE = ("spatial_rtree", "ui_text", "ui_edit", "ui_core", "ui_widgets", "ui_app", "ui_host_darwin")
 PACKAGES = CORE + ("ui_apple_darwin", "ui_login_darwin")
 SHARE = Path(sys.argv[0]).resolve().parent
 SDK_VERSION = 1

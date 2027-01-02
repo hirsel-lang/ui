@@ -17,11 +17,11 @@ xcrun clang -Wall -Werror -fblocks -I"$stage" ui_login_darwin/native/test-login.
 "$stage/login"
 # Compile a real consumer too. The positive request targets a deliberately
 # absent channel so the OS cannot open a browser during the test.
-cp -R ui_core ui_edit ui_text ui_host_darwin ui_login_darwin "$stage/"
+cp -R spatial_rtree ui_text ui_edit ui_core ui_widgets ui_app ui_host_darwin ui_login_darwin "$stage/"
 mkdir "$stage/client"
 cat >"$stage/hirsel.hdata" <<'HDATA'
 pkg_v1.Workspace(
-    members: ["ui_text", "ui_edit", "ui_core", "ui_host_darwin", "ui_login_darwin", "client"],
+    members: ["spatial_rtree", "ui_text", "ui_edit", "ui_core", "ui_widgets", "ui_app", "ui_host_darwin", "ui_login_darwin", "client"],
 )
 HDATA
 cat >"$stage/client/hirsel.hdata" <<'HDATA'

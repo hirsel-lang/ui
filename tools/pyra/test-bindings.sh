@@ -8,12 +8,12 @@ work="$(mktemp -d "$root/target/bindings.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
 HIRSEL="${HIRSEL:-hirsel}"
 generator="$root/tools/pyra/macos-bindings"
-cp -R ui_core ui_edit ui_text ui_host_darwin "$work/"
+cp -R spatial_rtree ui_text ui_edit ui_core ui_widgets ui_app ui_host_darwin "$work/"
 cp -R tools/pyra/tests/bindings "$work/probe"
 cd "$work"
 cat >hirsel.hdata <<'HDATA'
 pkg_v1.Workspace(
-    members: ["ui_text", "ui_edit", "ui_core", "ui_host_darwin", "probe"],
+    members: ["spatial_rtree", "ui_text", "ui_edit", "ui_core", "ui_widgets", "ui_app", "ui_host_darwin", "probe"],
 )
 HDATA
 cat >probe/hirsel.hdata <<'HDATA'

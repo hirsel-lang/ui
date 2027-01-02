@@ -56,11 +56,11 @@ PLIST
 # workspace also catches references to archives that happen to be linked
 # by the full demo. No synthetic bookmark bytes are accepted by the app.
 mkdir "$stage/probe"
-cp -R ui_core ui_edit ui_text ui_host_darwin "$stage/"
+cp -R spatial_rtree ui_text ui_edit ui_core ui_widgets ui_app ui_host_darwin "$stage/"
 cp ui_host_darwin/native/standalone_test.hirsel "$stage/probe/main.hirsel"
 cat >"$stage/hirsel.hdata" <<'HDATA'
 pkg_v1.Workspace(
-    members: ["ui_text", "ui_edit", "ui_core", "ui_host_darwin", "probe"],
+    members: ["spatial_rtree", "ui_text", "ui_edit", "ui_core", "ui_widgets", "ui_app", "ui_host_darwin", "probe"],
 )
 HDATA
 cat >"$stage/probe/hirsel.hdata" <<'HDATA'

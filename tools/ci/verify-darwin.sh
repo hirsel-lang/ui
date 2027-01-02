@@ -8,12 +8,12 @@ python3 ui_host_darwin/native/pin-archives.py
 mkdir -p target
 stage="$(mktemp -d "$root/target/rebuild.XXXXXX")"
 trap 'rm -rf "$stage"' EXIT
-cp -R ui_text ui_edit ui_core ui_host_darwin ui_login_darwin ui_apple_darwin shaders hosts native "$stage/"
+cp -R spatial_rtree ui_text ui_edit ui_core ui_widgets ui_app ui_host_darwin ui_login_darwin ui_apple_darwin shaders hosts native "$stage/"
 mkdir -p "$stage/tools/pyra"
 cp tools/pyra/macos-bindings "$stage/tools/pyra/"
 cat >"$stage/hirsel.hdata" <<'HDATA'
 pkg_v1.Workspace(
-    members: ["ui_text", "ui_edit", "ui_core", "ui_host_darwin", "ui_login_darwin", "ui_apple_darwin"],
+    members: ["spatial_rtree", "ui_text", "ui_edit", "ui_core", "ui_widgets", "ui_app", "ui_host_darwin", "ui_login_darwin", "ui_apple_darwin"],
 )
 HDATA
 cd "$stage"

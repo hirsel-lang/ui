@@ -12,7 +12,7 @@ export PREFIX="$stage/prefix"
 export HIRSEL_NO_RESIDENT=1
 "$root/tools/pyra/install.sh"
 mkdir -p "$stage/work/examples"
-cp -R spatial_rtree ui_core ui_edit ui_text ui_widgets ui_host_darwin "$stage/work/"
+cp -R spatial_rtree ui_core ui_edit ui_text ui_widgets ui_app ui_host_darwin "$stage/work/"
 cp -R examples/{native_darwin,notes_app,desktop_darwin,atlas_darwin} "$stage/work/examples/"
 cd "$stage/work"
 mkdir controls
@@ -36,7 +36,7 @@ pkg_v1.Package(
 HDATA
 cat >hirsel.hdata <<'HDATA'
 pkg_v1.Workspace(
-    members: ["controls", "spatial_rtree", "ui_text", "ui_edit", "ui_core", "ui_widgets", "ui_host_darwin",
+    members: ["controls", "spatial_rtree", "ui_text", "ui_edit", "ui_core", "ui_widgets", "ui_app", "ui_host_darwin",
               "examples/native_darwin", "examples/notes_app", "examples/desktop_darwin", "examples/atlas_darwin"],
 )
 HDATA
