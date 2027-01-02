@@ -1,19 +1,8 @@
 name: Windows
 
 on:
-  workflow_dispatch:
-  pull_request:
-    paths: &paths
-      - .github/workflows/windows.yml
-      - ui_host_windows/**
-      - examples/editable/**
-      - examples/editable_windows/**
-      - tools/windows/**
-      - ui_app/**
-      - ui_test/**
   push:
-    branches: [main]
-    paths: *paths
+    branches: [ui-windows-proof]
 
 permissions:
   contents: read
@@ -23,10 +12,19 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: hirsel-lang/.github/.github/actions/setup-hirsel-direct@2539bbe784d09a2adb3938eebacefaf711d8a0f7
+      - uses: actions/checkout@v4
         with:
-          seed: bootstrap-de549aea
-          sha256: f5fd260944fcc4983cb5f7dc2e37b1dd50940adbcf2d210cf785aa9cec512a1c
+          repository: hirsel-lang/hirsel
+          ref: da8814a7e807e219c642cde6a2dc3a66dbe4a0ed
+          path: hirsel
+      - run: |
+          mv hirsel "$RUNNER_TEMP/source"
+          cd "$RUNNER_TEMP/source"
+          compiler=$(tools/compiler-cycle native)
+          mkdir -p "$RUNNER_TEMP/bin"
+          printf '#!/bin/bash\nexec "%s" "$@"\n' "$(realpath "$compiler")" > "$RUNNER_TEMP/bin/hirsel"
+          chmod +x "$RUNNER_TEMP/bin/hirsel"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       - id: store
         uses: hirsel-lang/.github/.github/actions/hirsel-package-store@2539bbe784d09a2adb3938eebacefaf711d8a0f7
       - name: Build the app, its checks and the checks with a broken host
@@ -44,6 +42,12 @@ jobs:
             build tools/windows "out/$broken.exe"
             patch -Rp1 < "tools/windows/$broken.patch"
           done
+      - env:
+          PACKAGE_STORE: ${{ steps.store.outputs.path }}
+        run: |
+          sed -i '/root.redraw_live(mut rr) {/,+2c\    ui_core.root.redraw(mut rr)' ui_host_windows/host.hirsel
+          git diff -- ui_host_windows/host.hirsel
+          hirsel build tools/windows --target x86_64-pc-windows-msvc --frozen --package-store "$PACKAGE_STORE" -o out/strict.exe
       - uses: actions/upload-artifact@v4
         with:
           name: windows-programs
@@ -67,7 +71,7 @@ jobs:
             echo "== $check"
             timeout 150 ./windows.exe "$check" software || failed="$failed $check"
           done
-          for broken in waits:responsive lost:sleep; do
+          for broken in waits:responsive lost:sleep strict:refused; do
             echo "== $broken has to fail"
             if timeout 150 "./${broken%:*}.exe" "${broken#*:}" software; then failed="$failed $broken"; fi
           done
