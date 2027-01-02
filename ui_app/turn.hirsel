@@ -277,7 +277,26 @@ pub fn measured[S: codec, I: codec, O: codec, M: codec + shareable](
     sample: fn(mut S, I, mut Root[M], u64) -> Schedule nowait,
 ) -> Definition[M] {
     let mut def = bind(kind, send)
-    def.measure = fn(mut rr: Root[M], id: u64, mut raw: Bytes, args: Bytes) -> Schedule {
+    def.measure = fn(mut rr: Root[M], id: u64, mut raw: Bytes, args: Bytes) -> (Schedule, bool) {
+        let mut state: S = unpack(raw)
+        let input: I = unpack(args)
+        let next = sample(mut state, input, mut rr, id)
+        let encoded = pack(state)
+        let changed = raw != encoded
+        raw = take encoded
+        (next, changed)
+    }
+    take def
+}
+
+// A passive measurement can arm a timer without a visual change. The
+// callback reports whether the view actually needs another layout.
+pub fn passive[S: codec, I: codec, M: codec + shareable](
+    kind: Kind[S, I, ()],
+    sample: fn(mut S, I, mut Root[M], u64) -> (Schedule, bool) nowait,
+) -> Definition[M] {
+    let mut def: Definition[M] = local(kind)
+    def.measure = fn(mut rr: Root[M], id: u64, mut raw: Bytes, args: Bytes) -> (Schedule, bool) {
         let mut state: S = unpack(raw)
         let input: I = unpack(args)
         let next = sample(mut state, input, mut rr, id)
@@ -299,18 +318,18 @@ fn earlier(a: Option[f64], b: f64) -> Option[f64] {
 pub fn measure[M](mut rr: Root[M], defs: List[Definition[M]]) -> bool {
     let was = replace(mut rr.widgets.moving, false)
     rr.widgets.wake = None
-    if list.is_empty(rr.widgets.measured) {
-        return false
-    }
     let ids = replace(mut rr.widgets.measured, list.new())
     let mut changed = false
     for id in ids {
         let mut e = option.unwrap(map.remove(mut rr.widgets.nodes, id))
         let mut slot = option.unwrap(replace(mut e.slot, None))
-        let before = clone(slot.state)
         for d in defs {
             if d.name == slot.kind {
-                let next = d.measure(mut rr, id, mut slot.state, slot.input)
+                let (next, redraw) = d.measure(mut rr, id, mut slot.state, slot.input)
+                if redraw {
+                    mark(mut rr.widgets, e.parent)
+                    changed = true
+                }
                 match next {
                     Animate => {
                         rr.widgets.moving = true
@@ -324,13 +343,11 @@ pub fn measure[M](mut rr: Root[M], defs: List[Definition[M]]) -> bool {
                 break
             }
         }
-        if before != slot.state {
-            mark(mut rr.widgets, e.parent)
-            changed = true
-        }
         e.slot = Some(take slot)
         map.insert(mut rr.widgets.nodes, id, take e)
     }
+    rr.widgets.pressed = false
+    rr.widgets.escape = false
     rr.widgets.measured = take ids
     changed || (was && !rr.widgets.moving)
 }

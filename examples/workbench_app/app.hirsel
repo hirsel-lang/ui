@@ -173,7 +173,6 @@ pub type WorkbenchState {
     focus_key: u64,
     press_mods: u32,
     // The title bar's tooltips.
-    tips: ui_widgets.tooltip.Tips,
     list_bar: ui_widgets.scrollbar.Bar,
     tree_bar: ui_widgets.scrollbar.Bar,
     // The node outlined from the Scene Tree tab.
@@ -440,15 +439,6 @@ fn split_shared(st: WorkbenchState) -> f32 {
 // The shell: toolbar and sidebar
 // ============================================================================
 
-// The tooltip targets of the toolbar.
-fn tip_theme_key() -> u64 noalloc {
-    ui_core.vnode.key_str("tip_theme")
-}
-
-fn tip_run_key() -> u64 noalloc {
-    ui_core.vnode.key_str("tip_run")
-}
-
 // The main pane's width under which the breadcrumb drops the category.
 const CRUMB_FULL_W: f32 = 620.0
 
@@ -484,22 +474,20 @@ fn crumb(st: WorkbenchState, p: Pal, fonts: FontSet) -> ui_core.vnode.Element[Wo
 // The end of the toolbar: the theme switch and Run Suite. The shell adds the window buttons
 // after them where the system draws none.
 fn toolbar_actions(
+    mut cx: ui.Cx,
     st: WorkbenchState,
     p: Pal,
     fonts: FontSet,
 ) -> List[ui_core.vnode.Element[WorkbenchMsg]] {
     // The toolbar has no room above it, so its tips open below.
-    let theme_btn = ui_widgets.tooltip.tooltip_view(
-        p.th,
-        tip_theme_key(),
-        if st.light {
+    let theme_btn: ui.hints.Tip[WorkbenchMsg] = ui.hints.Tip(
+        name: "theme",
+        text: if st.light {
             "Switch to dark theme"
         } else {
             "Switch to light theme"
         },
-        st.tips,
-        TipBelow,
-        ui_widgets.controls.icon_button(
+        target: ui_widgets.controls.icon_button(
             p.th,
             ui_core.vnode.key_str("btn_theme"),
             "Switch theme",
@@ -516,13 +504,12 @@ fn toolbar_actions(
         string.push(mut run_label, "\(st.runs_completed)")
         string.push(mut run_label, ")")
     }
-    let run_btn = ui_widgets.tooltip.tooltip_view(
-        p.th,
-        tip_run_key(),
-        "Run the test suite (Ctrl+R)",
-        st.tips,
-        TipBelow,
-        ui_core.vnode.clickable(
+    let run_btn: ui.hints.Tip[
+        WorkbenchMsg,
+    ] = ui.hints.Tip(
+        name: "run",
+        text: "Run the test suite (Ctrl+R)",
+        target: ui_core.vnode.clickable(
             ui_core.vnode.key_str("run_suite"),
             [
                 Row,
@@ -541,7 +528,7 @@ fn toolbar_actions(
             ],
         ),
     )
-    [take theme_btn, take run_btn]
+    ui.hints.strip(mut cx, "toolbar", TipBelow, [take theme_btn, take run_btn])
 }
 
 fn side_wrap(take m: ui_widgets.shell_sidebar.SideMsg) -> WorkbenchMsg {
@@ -2430,6 +2417,8 @@ fn widgets() -> List[ui.Definition[WorkbenchMsg]] {
             },
         ),
         ui.disclose.bind(),
+        ui.hints.tips(),
+        ui.hints.cards(),
         ui.split.bind(),
         ui.tabs.bind(
             fn(name: String, take result: ui.tabs.Out) -> WorkbenchMsg {
@@ -2478,6 +2467,7 @@ pub fn render(
     } else {
         overview_tab(mut cx, st, p, fonts, live, anim)
     }
+    let actions = toolbar_actions(mut cx, st, p, fonts)
     ui.finish(mut rr, mut cx, widgets())
     let size = pane_size(st)
     let main_col = ui_core.vnode.named(
@@ -2500,7 +2490,7 @@ pub fn render(
             sidebar(st, p, fonts),
             list.new(),
             crumb(st, p, fonts),
-            toolbar_actions(st, p, fonts),
+            take actions,
             take main_col,
             ui_core.vnode.empty(),
             shell_wrap,
@@ -2770,14 +2760,7 @@ fn page_key(mut st: WorkbenchState, codepoint: u32, key_code: u32, mods: u32) ->
     match nav.module_of(st.page) {
         ModStudio => false,
         ModMenus => demo_menus.on_key(mut st.pg_menus, focus, codepoint, key_code, mods, now),
-        ModControls => demo_controls.on_key(
-            mut st.pg_controls,
-            focus,
-            codepoint,
-            key_code,
-            mods,
-            now,
-        ),
+        ModControls => false,
         ModInputs => demo_inputs.on_key(mut st.pg_inputs, focus, codepoint, key_code, mods, now),
         ModData => demo_data.on_key(mut st.pg_data, focus, codepoint, key_code, mods, now),
         ModViews => demo_views.on_key(mut st.pg_views, focus, codepoint, key_code, mods, now),
@@ -2833,7 +2816,7 @@ fn page_drag(mut st: WorkbenchState, d: ui_core.root.PointerDrag) -> bool {
     match nav.module_of(st.page) {
         ModStudio => false,
         ModMenus => demo_menus.on_drag(mut st.pg_menus, d, now),
-        ModControls => demo_controls.on_drag(mut st.pg_controls, d, now),
+        ModControls => false,
         ModInputs => demo_inputs.on_drag(mut st.pg_inputs, d, now),
         ModData => demo_data.on_drag(mut st.pg_data, d, now),
         ModViews => demo_views.on_drag(mut st.pg_views, d, now),
@@ -2852,7 +2835,7 @@ fn page_drag_end(mut st: WorkbenchState, key: u64, cancelled: bool) -> bool {
     match nav.module_of(st.page) {
         ModStudio => false,
         ModMenus => demo_menus.on_drag_end(mut st.pg_menus, key, cancelled),
-        ModControls => demo_controls.on_drag_end(mut st.pg_controls, key, cancelled),
+        ModControls => false,
         ModInputs => demo_inputs.on_drag_end(mut st.pg_inputs, key, cancelled),
         ModData => demo_data.on_drag_end(mut st.pg_data, key, cancelled),
         ModViews => demo_views.on_drag_end(mut st.pg_views, key, cancelled),
@@ -2890,7 +2873,7 @@ fn page_right_click(mut st: WorkbenchState, key: u64, x: f32, y: f32) -> bool {
     match nav.module_of(st.page) {
         ModStudio => false,
         ModMenus => demo_menus.on_right_click(mut st.pg_menus, key, x, y),
-        ModControls => demo_controls.on_right_click(mut st.pg_controls, key, x, y),
+        ModControls => false,
         ModInputs => demo_inputs.on_right_click(mut st.pg_inputs, key, x, y),
         ModData => demo_data.on_right_click(mut st.pg_data, key, x, y),
         ModViews => demo_views.on_right_click(mut st.pg_views, key, x, y),
@@ -2975,7 +2958,7 @@ fn page_tick(mut st: WorkbenchState) -> bool {
     match nav.module_of(st.page) {
         ModStudio => false,
         ModMenus => demo_menus.tick(mut st.pg_menus, now),
-        ModControls => demo_controls.tick(mut st.pg_controls, now),
+        ModControls => false,
         ModInputs => demo_inputs.tick(mut st.pg_inputs, now),
         ModData => demo_data.tick(mut st.pg_data, now),
         ModViews => demo_views.tick(mut st.pg_views, now),
@@ -2994,7 +2977,7 @@ fn page_wants_frames(st: WorkbenchState) -> bool {
     match nav.module_of(st.page) {
         ModStudio => false,
         ModMenus => demo_menus.wants_frames(st.pg_menus, st.now_s),
-        ModControls => demo_controls.wants_frames(st.pg_controls, st.now_s),
+        ModControls => demo_controls.wants_frames(st.pg_controls),
         ModInputs => demo_inputs.wants_frames(st.pg_inputs, st.now_s),
         ModData => demo_data.wants_frames(st.pg_data, st.now_s),
         ModViews => demo_views.wants_frames(st.pg_views, st.now_s),
@@ -3067,7 +3050,7 @@ fn page_msg(mut st: WorkbenchState, msg: WorkbenchMsg) -> bool {
             true
         },
         PgControls(m) => {
-            demo_controls.update(mut st.pg_controls, m, now);
+            demo_controls.update(mut st.pg_controls, m);
             true
         },
         PgInputs(m) => {
@@ -3577,10 +3560,6 @@ pub fn sync_from_root(
     }
     // Tooltips, the open menus' hover, the selects' lists and the table's layout.
     let now_s = st.now_s
-    let tip_keys: List[u64] = [tip_theme_key(), tip_run_key()]
-    if ui_widgets.tooltip.tips_sync(mut st.tips, rr, tip_keys, now_s) {
-        changed = true
-    }
     if ui_widgets.menu.sync(st.ctx_model, mut st.ctx, mut rr, ctx_key(), now_s) {
         changed = true
     }
@@ -3664,7 +3643,10 @@ pub fn record_frame(mut live: Live, last_frame_us: u64) {
 }
 
 // True while something on screen is changing on its own and the loop should keep drawing.
-pub fn wants_frames(st: WorkbenchState) -> bool {
+pub fn wants_frames(rr: ui.Root[WorkbenchMsg], st: WorkbenchState) -> bool {
+    if option.is_some(rr.widgets.wake) || ui_core.root.in_motion(rr) {
+        return true
+    }
     // A toast counting down needs the clock to keep coming.
     let toast_due = match ui_widgets.toast.next_due(st.toasts) {
         Some(_) => true,
@@ -3676,19 +3658,13 @@ pub fn wants_frames(st: WorkbenchState) -> bool {
     // And the sidebar's rows on their springs, a pane of the shell sliding, a peek waiting.
     let frame = ui_widgets.shell_sidebar.wants_frames(st.side)
         || ui_widgets.shell_page.wants_frames(st.shell, st.now_s)
-    // And a tooltip waiting out its delay, and a submenu about to open or close.
-    let tip_due = match ui_widgets.tooltip.tips_wake(st.tips) {
-        Some(_) => true,
-        None => false,
-    }
+    // A submenu may be about to open or close.
     let ctx_due = match ui_widgets.menu.next_due(st.ctx) {
         Some(_) => true,
         None => false,
     }
     // And any of those popups fading in or out.
-    let fading = ui_widgets.tooltip.tips_moving(st.tips)
-        || ui_widgets.menu.moving(st.ctx)
-        || ui_widgets.select.moving(st.density_sel)
+    let fading = ui_widgets.menu.moving(st.ctx) || ui_widgets.select.moving(st.density_sel)
     let metrics_bars = st.page == nav.PAGE_METRICS
         && ui_widgets.table.animating(st.metrics_tbl, st.now_s)
     st.modal == MODAL_RUNNING
@@ -3698,7 +3674,6 @@ pub fn wants_frames(st: WorkbenchState) -> bool {
         || frame
         || st.paste_pending
         || page_wants_frames(st)
-        || tip_due
         || ctx_due
         || fading
         || metrics_bars
@@ -3749,16 +3724,9 @@ pub fn tick(mut st: WorkbenchState) -> bool {
     let shell_moved = ui_widgets.shell_page.tick(mut st.shell, now_s)
     let columns = ui_widgets.table.tick(mut st.metrics_tbl, now_s)
     let paged = page_tick(mut st)
-    let tipped = ui_widgets.tooltip.tips_poll(mut st.tips, now_s)
     let ctx_moved = ui_widgets.menu.tick(st.ctx_model, mut st.ctx, now_s)
     if st.modal != MODAL_RUNNING {
-        return closed.changed
-            || side_moved
-            || shell_moved
-            || columns
-            || paged
-            || tipped
-            || ctx_moved
+        return closed.changed || side_moved || shell_moved || columns || paged || ctx_moved
     }
     st.run_progress = float.narrow((now_s - st.run_at) / 2.5)
     if float.ge(st.run_progress, 1.0f32) {
@@ -4161,7 +4129,6 @@ pub fn apply_msg(mut st: WorkbenchState, msg: WorkbenchMsg) {
         },
         CopyTrace => {}, // The host signal needs the frozen capture in Live.
         RunSuite => {
-            let _ = ui_widgets.tooltip.tips_dismiss(mut st.tips)
             if st.modal == MODAL_NONE {
                 st.modal = MODAL_CONFIRM
             }
@@ -4177,7 +4144,6 @@ pub fn apply_msg(mut st: WorkbenchState, msg: WorkbenchMsg) {
             }
         },
         ToggleTheme => {
-            let _ = ui_widgets.tooltip.tips_dismiss(mut st.tips)
             st.light = !st.light
         },
         Corner(result) => if let Commit(v) = result {
@@ -4306,7 +4272,6 @@ pub fn initial_state() -> WorkbenchState {
         paste_pending: false,
         focus_key: 0u64,
         press_mods: 0u32,
-        tips: ui_widgets.tooltip.tips_new(),
         list_bar: ui_widgets.scrollbar.bar_new(true, 0.0),
         tree_bar: ui_widgets.scrollbar.bar_new(true, 0.0),
         inspect_on: false,
@@ -4551,6 +4516,7 @@ fn settle(
     fonts: FontSet,
     live: Live,
 ) {
+    ui_core.root.tick(mut rr, st.now_s)
     for _ in 0u64 .. 2 {
         let shown = render(mut rr, st, fonts, live, settled_anim(st))
         ui_core.root.set_view(mut rr, take shown)
@@ -5485,7 +5451,7 @@ fn right_click_menu_opens_its_submenu_under_the_pointer_and_by_the_arrow_keys() 
     route(mut rr, mut st, fonts, live, mut clip, string.new())
     assert(ui_widgets.menu.highlighted(st.ctx) == go)
     assert(!ui_widgets.menu.submenu_open(st.ctx, go))
-    assert(wants_frames(st))
+    assert(wants_frames(rr, st))
     set_clock(mut st, 1.0 + ui_widgets.menu.OPEN_DELAY + 0.05)
     route(mut rr, mut st, fonts, live, mut clip, string.new())
     assert(ui_widgets.menu.submenu_open(st.ctx, go))
@@ -5504,10 +5470,10 @@ fn right_click_menu_opens_its_submenu_under_the_pointer_and_by_the_arrow_keys() 
     assert(st.page == nav.PAGE_METRICS && !st.ctx.open)
     // It fades out, asking for frames meanwhile, and is then gone.
     let leaving = ui_widgets.menu.leaving_key(ctx_key())
-    assert(!mounted(rr, ctx_key()) && mounted(rr, leaving) && wants_frames(st))
+    assert(!mounted(rr, ctx_key()) && mounted(rr, leaving) && wants_frames(rr, st))
     set_clock(mut st, 2.0)
     route(mut rr, mut st, fonts, live, mut clip, string.new())
-    assert(!mounted(rr, leaving) && !wants_frames(st))
+    assert(!mounted(rr, leaving) && !wants_frames(rr, st))
 
     // By keyboard: Down to Go To, Right opens it on its first row, Left closes that level,
     // Escape the menu.
@@ -5546,17 +5512,23 @@ fn title_bar_tooltips_wait_for_a_rest_then_follow_the_pointer_without_delay() ->
     let theme = rect_of(rr, ui_core.vnode.key_str("btn_theme"))
     let run = rect_of(rr, ui_core.vnode.key_str("run_suite"))
     assert(float.gt(theme.w, 0.0f32) && float.gt(run.w, 0.0f32))
-    let theme_tip = ui_core.vnode.key_indexed("tooltip_bubble", tip_theme_key())
-    let run_tip = ui_core.vnode.key_indexed("tooltip_bubble", tip_run_key())
+    let theme_tip = ui_core.vnode.key_indexed(
+        "tooltip_bubble",
+        option.unwrap(ui.lookup(rr, ["toolbar", "targets", "theme"])),
+    )
+    let run_tip = ui_core.vnode.key_indexed(
+        "tooltip_bubble",
+        option.unwrap(ui.lookup(rr, ["toolbar", "targets", "run"])),
+    )
 
     // Nothing shows until the pointer has rested for the delay.
     move_to(mut rr, mid_x(theme), mid_y(theme))
     route(mut rr, mut st, fonts, live, mut clip, string.new())
-    assert(!mounted(rr, theme_tip) && wants_frames(st))
-    set_clock(mut st, 1.0 + ui_widgets.tooltip.OPEN_DELAY - 0.1)
+    assert(!mounted(rr, theme_tip) && wants_frames(rr, st))
+    set_clock(mut st, 1.0 + ui.hints.OPEN_DELAY - 0.1)
     route(mut rr, mut st, fonts, live, mut clip, string.new())
     assert(!mounted(rr, theme_tip))
-    set_clock(mut st, 1.0 + ui_widgets.tooltip.OPEN_DELAY + 0.05)
+    set_clock(mut st, 1.0 + ui.hints.OPEN_DELAY + 0.05)
     route(mut rr, mut st, fonts, live, mut clip, string.new())
     assert(mounted(rr, theme_tip))
     // The title bar has no room above: the bubble is below its button, inside the window.
@@ -5572,7 +5544,7 @@ fn title_bar_tooltips_wait_for_a_rest_then_follow_the_pointer_without_delay() ->
     move_to(mut rr, 500.0, 300.0)
     route(mut rr, mut st, fonts, live, mut clip, string.new())
     assert(!mounted(rr, run_tip))
-    set_clock(mut st, 1.0 + ui_widgets.tooltip.OPEN_DELAY + 0.25)
+    set_clock(mut st, 1.0 + ui.hints.OPEN_DELAY + 0.25)
     move_to(mut rr, mid_x(theme), mid_y(theme))
     route(mut rr, mut st, fonts, live, mut clip, string.new())
     assert(mounted(rr, theme_tip))
@@ -5592,7 +5564,11 @@ fn title_bar_tooltips_wait_for_a_rest_then_follow_the_pointer_without_delay() ->
     press(mut rr, mid_x(run), mid_y(run), 0)
     release(mut rr, mid_x(run), mid_y(run))
     route(mut rr, mut st, fonts, live, mut clip, string.new())
-    assert(st.modal == MODAL_CONFIRM && !ui_widgets.tooltip.is_open(st.tips, tip_run_key()))
+    let _ = ui_core.root.sync_a11y(mut rr)
+    assert(
+        st.modal == MODAL_CONFIRM
+            && a11y_node(rr, RoleTooltip, "Run the test suite (Ctrl+R)") == None,
+    )
     Ok(())
 }
 

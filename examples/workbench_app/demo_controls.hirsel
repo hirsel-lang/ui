@@ -31,15 +31,10 @@ pub type DemoMsg: codec + shareable =
     | LayoutPick(u64)
 
 pub type Demo {
-    // The clock as of the last sync or tick; the view eases its sliding marks with it.
-    now: f64,
-    scroll: f32,
-    tips: ui_widgets.tooltip.Tips,
     tool: u32,
     pop: ui_widgets.popover.Popover,
     branch: String,
     branch_draft: String,
-    card: ui_widgets.popover.HoverCard,
     // The top tab list: the tabs still open, by number, and the list's state.
     open_tabs: List[u32],
     top: u64,
@@ -66,14 +61,10 @@ pub fn demo_new() -> Demo {
         list.push(mut open_tabs, i)
     }
     Demo(
-        now: 0.0f64,
-        scroll: 0.0f32,
-        tips: ui_widgets.tooltip.tips_new(),
         tool: 0u32,
         pop: ui_widgets.popover.popover_new(),
         branch: "main",
         branch_draft: "main",
-        card: ui_widgets.popover.hover_card_new(),
         open_tabs: take open_tabs,
         top: 0,
         side: 0,
@@ -88,10 +79,6 @@ pub fn demo_new() -> Demo {
 
 pub fn scroll_key() -> u64 {
     ui_core.vnode.key_str("controls_scroll")
-}
-
-pub fn tool_key(i: u32) -> u64 {
-    ui_core.vnode.key_indexed("controls_tool", int.widen(i))
 }
 
 pub fn tool_button_key(i: u32) -> u64 {
@@ -112,10 +99,6 @@ pub fn pop_field_key() -> u64 {
 
 pub fn pop_apply_key() -> u64 {
     ui_core.vnode.key_str("controls_pop_apply")
-}
-
-pub fn card_key() -> u64 {
-    ui_core.vnode.key_str("controls_card")
 }
 
 pub fn card_name_key() -> u64 {
@@ -252,13 +235,11 @@ pub fn tab(name: String, take result: ui.tabs.Out) -> DemoMsg {
     }
 }
 
-pub fn update(mut d: Demo, msg: DemoMsg, now: f64) {
-    d.now = now
+pub fn update(mut d: Demo, msg: DemoMsg) {
     match msg {
         Nop => {},
         ToolPressed(i) => {
             d.tool = i + 1
-            let _ = ui_widgets.tooltip.tips_dismiss(mut d.tips)
         },
         PopToggle => {
             if !d.pop.open {
@@ -309,37 +290,6 @@ pub fn update(mut d: Demo, msg: DemoMsg, now: f64) {
     }
 }
 
-pub fn on_key(
-    mut d: Demo,
-    focus_key: u64,
-    codepoint: u32,
-    key_code: u32,
-    mods: u32,
-    now: f64,
-) -> bool {
-    d.now = now
-    let _ = codepoint
-    if key_code == ui_core.root.KEY_ESCAPE {
-        let a = ui_widgets.tooltip.tips_dismiss(mut d.tips)
-        let b = ui_widgets.popover.hover_card_close(mut d.card)
-        return a || b
-    }
-    false
-}
-
-pub fn on_drag(mut d: Demo, drag: ui_core.root.PointerDrag, now: f64) -> bool {
-    let _ = drag
-    d.now = now
-    false
-}
-
-pub fn on_drag_end(mut d: Demo, key: u64, cancelled: bool) -> bool {
-    let _ = d.now
-    let _ = key
-    let _ = cancelled
-    false
-}
-
 pub fn on_text(mut d: Demo, key: u64, value: String) -> bool {
     if key == pop_field_key() {
         d.branch_draft = string.from(value)
@@ -348,55 +298,12 @@ pub fn on_text(mut d: Demo, key: u64, value: String) -> bool {
     false
 }
 
-pub fn on_right_click(mut d: Demo, key: u64, x: f32, y: f32) -> bool {
-    let _ = d.now
-    let _ = key
-    let _ = x
-    let _ = y
-    false
-}
-
 pub fn sync[Msg](mut d: Demo, mut rr: ui_core.root.RenderRoot[Msg], now: f64) -> bool {
-    d.now = now
-    let mut changed = false
-    let sid = ui_core.root.node_of_key(rr, scroll_key())
-    if sid != ui_core.arena.NONE_NODE {
-        d.scroll = rr.tree.scrolls[int.widen(sid)].offset_y
-    }
-    let tools: List[u64] = [tool_key(0), tool_key(1), tool_key(2)]
-    if ui_widgets.tooltip.tips_sync(mut d.tips, rr, tools, now) {
-        changed = true
-    }
-    if ui_widgets.popover.hover_card_sync(mut d.card, rr, card_key(), now) {
-        changed = true
-    }
-    if ui_widgets.popover.popover_sync(mut d.pop, mut rr, pop_key(), pop_field_key(), now) {
-        changed = true
-    }
-    changed
+    ui_widgets.popover.popover_sync(mut d.pop, mut rr, pop_key(), pop_field_key(), now)
 }
 
-pub fn tick(mut d: Demo, now: f64) -> bool {
-    d.now = now
-    let a = ui_widgets.tooltip.tips_poll(mut d.tips, now)
-    let b = ui_widgets.popover.hover_card_poll(mut d.card, now)
-    a || b
-}
-
-fn pending(wake: Option[f64]) -> bool noalloc {
-    match wake {
-        Some(_) => true,
-        None => false,
-    }
-}
-
-// Frames are wanted while a tip or the hover card is counting down and while a mark slides.
-pub fn wants_frames(d: Demo, now: f64) -> bool {
-    pending(ui_widgets.tooltip.tips_wake(d.tips))
-        || pending(ui_widgets.popover.hover_card_wake(d.card))
-        || ui_widgets.tooltip.tips_moving(d.tips)
-        || ui_widgets.popover.popover_moving(d.pop)
-        || ui_widgets.popover.hover_card_moving(d.card)
+pub fn wants_frames(d: Demo) -> bool {
+    ui_widgets.popover.popover_moving(d.pop)
 }
 
 // ---------------------------------------------------------------------------------------
@@ -525,19 +432,20 @@ fn demo_card(
 }
 
 fn tooltips_card(
+    mut cx: ui.Cx,
     th: ui_widgets.theme.Theme,
     d: Demo,
     width: f32,
 ) -> ui_core.vnode.Element[DemoMsg] {
-    let mut tools: List[ui_core.vnode.Element[DemoMsg]] = list.new()
+    let mut items: List[ui.hints.Tip[DemoMsg]] = list.new()
     for i in 0u32 .. 3 {
-        let key = tool_key(i)
         let button = push_button(th, tool_button_key(i), tool_name(i), i == 0, ToolPressed(i))
         list.push(
-            mut tools,
-            ui_widgets.tooltip.tooltip_view(th, key, tool_tip(i), d.tips, TipAbove, take button),
+            mut items,
+            ui.hints.Tip(name: tool_name(i), text: tool_tip(i), target: take button),
         )
     }
+    let tools = ui.hints.strip(mut cx, "tools", TipAbove, take items)
     let last = if d.tool == 0 {
         "Nothing pressed yet."
     } else {
@@ -615,43 +523,46 @@ fn popover_card(th: ui_widgets.theme.Theme, d: Demo, width: f32) -> ui_core.vnod
 }
 
 fn hover_card_card(
+    mut cx: ui.Cx,
     th: ui_widgets.theme.Theme,
-    d: Demo,
     width: f32,
 ) -> ui_core.vnode.Element[DemoMsg] {
-    let handle: ui_core.vnode.Element[
-        DemoMsg,
-    ] = ui_core.vnode.text_v("@ada", [FontSize(12.5), FontId(th.font_ui), TextColor(th.accent)])
-    // Tab reaches the name, and the card opens for it as it does for the pointer.
-    let name = ui_core.vnode.focusable(
-        card_name_key(),
-        0,
-        0u64,
-        ui_core.vnode.box_v(
-            [
-                PadXY(x: 6.0, y: 2.0),
-                Radius(th.radius_sm),
-                Bg(th.surface_alt),
-                Border(
-                    width: 1.0,
-                    color: if d.card.focused {
-                        th.border_focus
-                    } else {
-                        th.border
-                    },
-                ),
-            ],
-            [take handle],
-        ),
-    )
-    let card = ui_widgets.popover.hover_card_view(
-        th,
-        card_key(),
-        d.card,
+    let card = ui.hints.card(
+        mut cx,
+        "author",
         PlaceBottomStart,
         230.0f32,
         "Ada Lovelace",
-        take name,
+        scoped fn(focused: bool) -> ui.Element[DemoMsg] {
+            let handle: ui_core.vnode.Element[
+                DemoMsg,
+            ] = ui_core.vnode.text_v(
+                "@ada",
+                [FontSize(12.5), FontId(th.font_ui), TextColor(th.accent)],
+            )
+            // Tab reaches the name, and the card opens for it as it does for the pointer.
+            ui_core.vnode.focusable(
+                card_name_key(),
+                0,
+                0u64,
+                ui_core.vnode.box_v(
+                    [
+                        PadXY(x: 6.0, y: 2.0),
+                        Radius(th.radius_sm),
+                        Bg(th.surface_alt),
+                        Border(
+                            width: 1.0,
+                            color: if focused {
+                                th.border_focus
+                            } else {
+                                th.border
+                            },
+                        ),
+                    ],
+                    [take handle],
+                ),
+            )
+        },
         [
             txt(th, "Ada Lovelace", 13.0, true),
             txt(th, "Maintainer, layout and text", 11.5, false),
@@ -854,13 +765,13 @@ pub fn demo_view(
     }
     let mut cards: List[ui_core.vnode.Element[DemoMsg]] = list.new()
     if part == PART_ALL || part == PART_TOOLTIPS {
-        list.push(mut cards, tooltips_card(th, d, card_w))
+        list.push(mut cards, tooltips_card(mut cx, th, d, card_w))
     }
     if part == PART_ALL || part == PART_POPOVER {
         list.push(mut cards, popover_card(th, d, card_w))
     }
     if part == PART_ALL || part == PART_HOVER {
-        list.push(mut cards, hover_card_card(th, d, card_w))
+        list.push(mut cards, hover_card_card(mut cx, th, card_w))
     }
     if part == PART_ALL || part == PART_TABS {
         list.push(mut cards, top_tabs_card(mut cx, th, d, card_w))
@@ -871,7 +782,13 @@ pub fn demo_view(
         list.push(mut cards, layout_card(mut cx, th, d, card_w))
     }
     let grid = ui_core.vnode.row([Wrap, Gap(PAGE_GAP), W(room), AlignItems(AlignStart)], take cards)
-    ui_core.vnode.scroll(scroll_key(), [W(w), H(h)], 0.0f32, d.scroll, take grid)
+    ui_core.vnode.scroll(
+        scroll_key(),
+        [W(w), H(h)],
+        ui_core.vnode.SCROLL_KEEP,
+        ui_core.vnode.SCROLL_KEEP,
+        take grid,
+    )
 }
 
 // ---------------------------------------------------------------------------------------
@@ -891,40 +808,23 @@ pub fn pick(name: String, take n: u64) -> DemoMsg {
 fn frame(mut rr: ui_core.root.RenderRoot[DemoMsg], mut d: Demo, w: f32, h: f32, now: f64) {
     for _ in 0u64 .. 3 {
         ui_core.root.tick(mut rr, now)
-        let defs: List[ui.Definition[DemoMsg]] = [ui.choice.bind(pick), ui.tabs.bind(tab)]
+        let defs: List[
+            ui.Definition[DemoMsg],
+        ] = [ui.choice.bind(pick), ui.tabs.bind(tab), ui.hints.tips(), ui.hints.cards()]
         ui.dispatch(mut rr, defs)
         let sigs = ui_core.root.drain_signals(mut rr)
         for take s in take sigs {
             match take s {
-                SigAction(m) => update(mut d, m, now),
-                SigEscape => {
-                    let _ = on_key(
-                        mut d,
-                        ui_core.root.focused_key(rr),
-                        0,
-                        ui_core.root.KEY_ESCAPE,
-                        0,
-                        now,
-                    )
-                },
-                SigKey(codepoint: cp, key_code: kc, mods: m) => {
-                    if kc != ui_core.root.KEY_ESCAPE {
-                        let _ = on_key(mut d, ui_core.root.focused_key(rr), cp, kc, m, now)
-                    }
-                },
+                SigAction(m) => update(mut d, m),
                 SigTextChanged(key: k, value: take v, ..) => {
                     let _ = on_text(mut d, k, v)
                 },
-                SigPointerDrag(dr) => {
-                    let _ = on_drag(mut d, dr, now)
-                },
-                SigPointerDragEnd(key: k, cancelled: c) => {
-                    let _ = on_drag_end(mut d, k, c)
-                },
-                SigRightClick(key: k, x: x, y: y) => {
-                    let _ = on_right_click(mut d, k, x, y)
-                },
-                ui_core.root.SigKeyAction(..)
+                SigEscape
+                    | SigKey(..)
+                    | SigPointerDrag(..)
+                    | SigPointerDragEnd(..)
+                    | SigRightClick(..)
+                    | ui_core.root.SigKeyAction(..)
                     | ui_core.root.SigWheel(..)
                     | ui_core.root.SigImeInput(..)
                     | ui_core.root.SigPaste(..)
@@ -943,7 +843,6 @@ fn frame(mut rr: ui_core.root.RenderRoot[DemoMsg], mut d: Demo, w: f32, h: f32, 
         ui_core.root.redraw(mut rr)
         let _ = ui.measure(mut rr, defs)
         let _ = sync(mut d, mut rr, now)
-        let _ = tick(mut d, now)
     }
 }
 
@@ -1003,8 +902,30 @@ fn key_down(mut rr: ui_core.root.RenderRoot[DemoMsg], codepoint: u32, key_code: 
     )
 }
 
-fn bubble_key(i: u32) -> u64 {
-    ui_core.vnode.key_indexed("tooltip_bubble", tool_key(i))
+fn tool_key(rr: ui.Root[DemoMsg], i: u32) -> u64 {
+    option.unwrap(ui.lookup(rr, ["tools", "targets", tool_name(i)]))
+}
+
+fn bubble_key(rr: ui.Root[DemoMsg], i: u32) -> u64 {
+    ui_core.vnode.key_indexed("tooltip_bubble", tool_key(rr, i))
+}
+
+fn card_key(rr: ui.Root[DemoMsg]) -> u64 {
+    option.unwrap(ui.lookup(rr, ["author"]))
+}
+
+fn scheduled(rr: ui.Root[DemoMsg], d: Demo) -> bool {
+    option.is_some(rr.widgets.wake) || ui_core.root.in_motion(rr) || wants_frames(d)
+}
+
+fn card_open(mut rr: ui.Root[DemoMsg]) -> bool {
+    let _ = ui_core.root.sync_a11y(mut rr)
+    for n in rr.a11y.nodes {
+        if n.role == RoleGroup && n.label == "Ada Lovelace" {
+            return true
+        }
+    }
+    false
 }
 
 @test
@@ -1013,9 +934,9 @@ fn controls_page_lays_out_every_card_inside_a_wide_and_a_narrow_pane() -> Result
     let mut rr = mounted(1000.0, 600.0)
     frame(mut rr, mut d, 1000.0, 600.0, 1.0)
     // Three across: the tooltip, popover and hover cards share the first row.
-    let a = rect_of(rr, tool_key(0))
+    let a = rect_of(rr, tool_key(rr, 0))
     let b = rect_of(rr, pop_trigger_key())
-    let c = rect_of(rr, card_key())
+    let c = rect_of(rr, card_key(rr))
     assert(float.gt(b.x, a.x + 200.0) && float.gt(c.x, b.x + 200.0))
     let seg = rect_of(rr, option.unwrap(ui.lookup(rr, ["layout"])))
     assert(float.gt(seg.w, 200.0f32) && float.le(seg.x + seg.w, 1000.0f32))
@@ -1063,28 +984,34 @@ fn controls_page_tooltip_opens_after_a_rest_and_the_next_one_at_once() -> Result
     let first = rect_of(rr, tool_button_key(0))
     hover(mut rr, mid_x(first), mid_y(first))
     frame(mut rr, mut d, 1000.0, 600.0, 1.1)
-    assert(!shown(rr, bubble_key(0)))
-    assert(wants_frames(d, 1.1))
+    assert(!shown(rr, bubble_key(rr, 0)))
+    assert(scheduled(rr, d))
     frame(mut rr, mut d, 1000.0, 600.0, 1.7)
-    assert(shown(rr, bubble_key(0)))
+    assert(shown(rr, bubble_key(rr, 0)))
     // It fades in, and frames are wanted until it has.
-    assert(wants_frames(d, 1.7))
+    assert(scheduled(rr, d))
     frame(mut rr, mut d, 1000.0, 600.0, 1.9)
-    assert(float.gt(d.tips.fade.alpha, 0.99f32) && !wants_frames(d, 1.9))
+    let face = ui_core.root.node_of_key(
+        rr,
+        ui_core.vnode.key_indexed("tooltip_face", tool_key(rr, 0)),
+    )
+    assert(face != ui_core.arena.NONE_NODE)
+    assert(float.gt(rr.tree.visuals[int.widen(face)].opacity, 0.99f32) && !scheduled(rr, d))
 
     // On to the second button: its tip is there on the next frame.
     let second = rect_of(rr, tool_button_key(1))
     hover(mut rr, mid_x(second), mid_y(second))
     frame(mut rr, mut d, 1000.0, 600.0, 1.95)
-    assert(shown(rr, bubble_key(1)) && !shown(rr, bubble_key(0)))
+    assert(shown(rr, bubble_key(rr, 1)) && !shown(rr, bubble_key(rr, 0)))
 
     // Pressing it closes the tip and counts the press; the bubble fades out and is gone.
     click(mut rr, second)
     frame(mut rr, mut d, 1000.0, 600.0, 2.0)
-    assert(!ui_widgets.tooltip.is_open(d.tips, tool_key(1)) && wants_frames(d, 2.0))
+    let _ = ui_core.root.sync_a11y(mut rr)
+    assert(role_count(rr, RoleTooltip) == 0 && scheduled(rr, d))
     frame(mut rr, mut d, 1000.0, 600.0, 2.3)
     frame(mut rr, mut d, 1000.0, 600.0, 2.3)
-    assert(!shown(rr, bubble_key(1)))
+    assert(!shown(rr, bubble_key(rr, 1)))
     assert(d.tool == 2)
     Ok(())
 }
@@ -1110,7 +1037,7 @@ fn controls_page_popover_edits_the_branch_name_and_escape_discards() -> Result[(
     assert(ui_core.root.focused_key(rr) == pop_trigger_key())
     // The panel fades out, out of the keyboard's way, and is then gone.
     let leaving = ui_core.vnode.key_indexed("popover_leaving", pop_key())
-    assert(!shown(rr, panel) && shown(rr, leaving) && wants_frames(d, 1.3))
+    assert(!shown(rr, panel) && shown(rr, leaving) && scheduled(rr, d))
     frame(mut rr, mut d, 1000.0, 600.0, 1.6)
     assert(!shown(rr, leaving))
 
@@ -1143,11 +1070,11 @@ fn controls_page_hover_card_opens_on_the_name_and_stays_under_the_pointer() -> R
     let mut d = demo_new()
     let mut rr = mounted(1000.0, 600.0)
     frame(mut rr, mut d, 1000.0, 600.0, 1.0)
-    let panel = ui_core.vnode.key_indexed("hover_card_panel", card_key())
-    let name = rect_of(rr, card_key())
+    let panel = ui_core.vnode.key_indexed("hover_card_panel", card_key(rr))
+    let name = rect_of(rr, card_key(rr))
     hover(mut rr, mid_x(name), mid_y(name))
     frame(mut rr, mut d, 1000.0, 600.0, 1.1)
-    assert(!shown(rr, panel) && wants_frames(d, 1.1))
+    assert(!shown(rr, panel) && scheduled(rr, d))
     frame(mut rr, mut d, 1000.0, 600.0, 1.8)
     assert(shown(rr, panel))
     let pr = rect_of(rr, panel)
@@ -1160,7 +1087,7 @@ fn controls_page_hover_card_opens_on_the_name_and_stays_under_the_pointer() -> R
     frame(mut rr, mut d, 1000.0, 600.0, 3.1)
     assert(shown(rr, panel))
     frame(mut rr, mut d, 1000.0, 600.0, 3.5)
-    assert(!d.card.open)
+    assert(!card_open(mut rr))
     frame(mut rr, mut d, 1000.0, 600.0, 3.8)
     frame(mut rr, mut d, 1000.0, 600.0, 3.8)
     assert(!shown(rr, panel))
@@ -1170,21 +1097,21 @@ fn controls_page_hover_card_opens_on_the_name_and_stays_under_the_pointer() -> R
     key_down(mut rr, 0, ui_core.root.KEY_TAB)
     assert(ui_core.root.focus_key(mut rr, card_name_key()))
     frame(mut rr, mut d, 1000.0, 600.0, 4.0)
-    assert(d.card.open && shown(rr, panel))
+    assert(card_open(mut rr) && shown(rr, panel))
     key_down(mut rr, 0, ui_core.root.KEY_ESCAPE)
     frame(mut rr, mut d, 1000.0, 600.0, 4.1)
-    assert(!d.card.open)
+    assert(!card_open(mut rr))
     frame(mut rr, mut d, 1000.0, 600.0, 6.0)
-    assert(!d.card.open && !shown(rr, panel))
+    assert(!card_open(mut rr) && !shown(rr, panel))
     // Focus moves on and comes back: it opens again; moving on closes it at once.
     assert(ui_core.root.focus_key(mut rr, pop_trigger_key()))
     frame(mut rr, mut d, 1000.0, 600.0, 6.1)
     assert(ui_core.root.focus_key(mut rr, card_name_key()))
     frame(mut rr, mut d, 1000.0, 600.0, 6.2)
-    assert(d.card.open)
+    assert(card_open(mut rr))
     assert(ui_core.root.focus_key(mut rr, pop_trigger_key()))
     frame(mut rr, mut d, 1000.0, 600.0, 6.3)
-    assert(!d.card.open)
+    assert(!card_open(mut rr))
     Ok(())
 }
 
@@ -1318,7 +1245,7 @@ fn controls_page_radio_group_and_segmented_control_choose_by_click_and_arrow() -
     assert(ui_core.root.in_motion(rr))
     frame(mut rr, mut d, 1000.0, 600.0, 4.0)
     assert(close_to(rect_of(rr, thumb).x, cal.x))
-    assert(!ui_core.root.in_motion(rr) && !wants_frames(d, 4.0))
+    assert(!ui_core.root.in_motion(rr) && !scheduled(rr, d))
     // Left from Calendar skips Timeline to Board.
     key_down(mut rr, 0, ui_core.root.KEY_LEFT)
     frame(mut rr, mut d, 1000.0, 600.0, 5.0)
@@ -1366,14 +1293,14 @@ fn controls_page_passes_the_accessibility_audit_with_its_tip_popover_and_card_op
     hover(mut rr, mid_x(first), mid_y(first))
     frame(mut rr, mut d, 1000.0, 900.0, 1.1)
     frame(mut rr, mut d, 1000.0, 900.0, 1.7)
-    assert(shown(rr, bubble_key(0)) && audit_clean(mut rr) && role_count(rr, RoleTooltip) == 1)
+    assert(shown(rr, bubble_key(rr, 0)) && audit_clean(mut rr) && role_count(rr, RoleTooltip) == 1)
 
     // The hover card.
-    let name = rect_of(rr, card_key())
+    let name = rect_of(rr, card_key(rr))
     hover(mut rr, mid_x(name), mid_y(name))
     frame(mut rr, mut d, 1000.0, 900.0, 2.0)
     frame(mut rr, mut d, 1000.0, 900.0, 2.8)
-    assert(d.card.open && audit_clean(mut rr))
+    assert(card_open(mut rr) && audit_clean(mut rr))
     hover(mut rr, 5.0, 890.0)
     frame(mut rr, mut d, 1000.0, 900.0, 2.9)
     frame(mut rr, mut d, 1000.0, 900.0, 4.0)
