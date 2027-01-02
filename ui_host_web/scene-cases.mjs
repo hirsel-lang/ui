@@ -55,6 +55,21 @@ const fixtures = [
     expected(x, y) { return x >= 8 && x < 16 && y >= 6 && y < 22 ? [0, 255, 0, 255, 1] : black; },
   },
   {
+    name: 'glyph baseline at each vertical sample', scale: 2, outlines: glyph,
+    records: Array.from({ length: 4 }, (_, i) => {
+      const baseline = (42 + (2 * i + 1) / 8) / 2;
+      return record(2, [8 * i + 0.5, baseline - 11, 7, 12], [0, 0.8, 0, 1], {
+        uv: [0.15, -0.1, 0.85, 1.1], border: [0, 1, 10], sigma: 0.1, aux: [1, 1],
+      });
+    }),
+    expected(x, y) {
+      if (x % 16 < 3 || x % 16 >= 13 || y < 22 || y > 42) return black;
+      const i = Math.floor(x / 16);
+      const covered = y === 22 ? 3 - i : y === 42 ? i + 1 : 4;
+      return [0, 51 * covered, 0, 255, 1];
+    },
+  },
+  {
     name: 'bilinear image through the final texel',
     records: [record(7, [4, 5, 32, 28], white, { uv: [0, 0, 1, 1], aux: [2, 0x20002] })],
     images: [0xffffffff, 0xff000000, ...texels],

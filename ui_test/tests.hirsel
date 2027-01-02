@@ -277,6 +277,52 @@ fn a_clip_paints_the_pixels_whose_centres_it_would_hit() -> Result[(), ()] {
 }
 
 @test
+fn glyph_baselines_include_exact_vertical_samples() {
+    let mut store = ui_text.outline.store_new()
+    let mut curves: List[ui_text.outline.QuadCurve] = []
+    ui_text.outline.push_line_curve(mut curves, 0.25, 0.0, 0.25, 1.0)
+    ui_text.outline.push_line_curve(mut curves, 0.75, 1.0, 0.75, 0.0)
+    let glyph = ui_text.outline.store_insert_glyph(mut store, 0, 1, curves, 1.0)
+    let white = ui_core.geom.hex(0xFFFFFF)
+    let viewport = ui_core.geom.rect(0.0, 0.0, 80.0, 80.0)
+    // The lower edge includes an exact sample. The upper edge excludes it.
+    let levels: List[u8] = [0, 64, 128, 191, 255]
+    for density in [1u32, 2u32] {
+        let scale: f32 = float.from_int(density)
+        for size in [10u32, 11u32, 14u32, 19u32, 31u32] {
+            let em: f32 = float.from_int(size)
+            let bottom = 8 + density * size
+            let row: f32 = float.from_int(bottom)
+            for i in 0u64 .. 4 {
+                let step: f32 = float.from_int(i)
+                for shift in [-0.0625f32, 0.0f32, 0.0625f32] {
+                    let baseline = (row + 0.125 + step * 0.25 + shift) / scale
+                    let mut sc = ui_core.scene.scene_new(viewport)
+                    ui_core.scene.scene_push_glyph(
+                        mut sc,
+                        32.0 / scale - 0.5 * em,
+                        baseline,
+                        em,
+                        glyph,
+                        white,
+                        1,
+                    )
+                    let fb = raster.render_scene(sc, store, 80, 80, scale, ui_core.geom.hex(0))
+                    let n = if float.lt(shift, 0.0f32) {
+                        i
+                    } else {
+                        i + 1
+                    }
+                    let (lo, _, _, _) = raster.fb_pixel_at(fb, 32, bottom)
+                    let (hi, _, _, _) = raster.fb_pixel_at(fb, 32, 8)
+                    assert(lo == levels[n] && hi == levels[4 - n])
+                }
+            }
+        }
+    }
+}
+
+@test
 fn rounded_shadow_follows_the_corner_radius() -> Result[(), ()] {
     let vp = ui_core.geom.rect(0.0, 0.0, 120.0, 120.0)
     let mut sq = ui_core.scene.scene_new(vp)

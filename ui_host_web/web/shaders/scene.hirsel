@@ -147,8 +147,7 @@ fn outside(clip: gpu.F4, p: gpu.F2) -> bool {
 pub fn sample_at(kind: u32, p: gpu.F2, rect: gpu.F4, uv: gpu.F4) -> gpu.F2 {
     if kind == GLYPH {
         let tx = (p.x - rect.x) / gpu.max(rect.z, 0.00001f32)
-        let ty = (p.y - rect.y) / gpu.max(rect.w, 0.00001f32)
-        return gpu.vec2(gpu.mix_f(uv.x, uv.z, tx), gpu.mix_f(uv.w, uv.y, ty))
+        return gpu.vec2(gpu.mix_f(uv.x, uv.z, tx), 0.0f32)
     }
     if kind == RECT {
         return gpu.vec2(p.x - (rect.x + rect.z * 0.5f32), p.y - (rect.y + rect.w * 0.5f32))
@@ -160,12 +159,21 @@ pub fn sample_at(kind: u32, p: gpu.F2, rect: gpu.F4, uv: gpu.F4) -> gpu.F2 {
 }
 
 // These two flat vectors carry the geometry a shape actually consumes. A glyph
-// needs its band limits and em size. Rectangles need half extents and corner radii.
-pub fn shape(base: u32, kind: u32, rect: gpu.F4, scale: f32, instances: gpu.Read) -> gpu.F4 {
+// needs band limits, em size and a flat baseline. Interpolating y in em can
+// put adjacent fragments on opposite sides of the same horizontal edge.
+pub fn shape(
+    base: u32,
+    kind: u32,
+    rect: gpu.F4,
+    uv: gpu.F4,
+    scale: f32,
+    instances: gpu.Read,
+) -> gpu.F4 {
     if kind == GLYPH {
         let limits = gpu.load4(instances, int.wrapping_add(base, 12u32))
         let sigma = gpu.bits_float(gpu.load(instances, int.wrapping_add(base, 18u32)))
-        return gpu.vec4(limits.x, limits.y, sigma / gpu.max(scale, 0.25f32), 0.0f32)
+        let baseline = (rect.y + rect.w + uv.y * limits.z) * scale
+        return gpu.vec4(limits.x, limits.y, sigma / gpu.max(scale, 0.25f32), baseline)
     }
     if kind == RECT || kind == SEGMENT {
         let stroke = gpu.bits_float(gpu.load(instances, int.wrapping_add(base, 16u32)))
@@ -196,7 +204,8 @@ pub fn foreground(
     outlines: gpu.Read,
 ) -> gpu.F4 {
     if kind == GLYPH {
-        let coverage = glyph.coverage(outlines, a, b, geom.x, geom.y, p.x, p.y, geom.z)
+        let pixel = gpu.position()
+        let coverage = glyph.coverage(outlines, a, b, geom.x, geom.y, p.x, geom.w - pixel.y, geom.z)
         return paint.scaled(fill, coverage)
     }
     let stroke = geom.z
@@ -337,7 +346,7 @@ pub fn fs_main(
                     base,
                     kind,
                     sample_at(kind, p, rect, uv),
-                    shape(base, kind, rect, scale, instances),
+                    shape(base, kind, rect, uv, scale, instances),
                     detail(base, kind, uv, instances),
                     gpu.load(instances, int.wrapping_add(base, 28u32)),
                     gpu.load(instances, int.wrapping_add(base, 29u32)),
