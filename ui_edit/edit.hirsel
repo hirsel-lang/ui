@@ -841,10 +841,7 @@ fn break_len(raw: Bytes, i: u64, n: u64) -> u64 noalloc {
     0
 }
 
-// `s` as it may enter the text: CR LF, CR, NEL (U+0085), LS (U+2028) and PS (U+2029) become
-// one line break, other control characters but the tab are left out, and in a one-line field
-// a line break is a space.
-pub fn clean_text(s: String, single_line: bool) -> String {
+fn clean_with_offsets(s: String, single_line: bool, a: u64, b: u64) -> (String, u64, u64) {
     let raw = string.as_bytes(s)
     let n = list.len(raw)
     let mut dirty = false
@@ -863,13 +860,26 @@ pub fn clean_text(s: String, single_line: bool) -> String {
         }
     }
     if !dirty {
-        return string.from(s)
+        return (string.from(s), std.order.min(a, n), std.order.min(b, n))
     }
     let mut out: List[u8] = list.with_capacity(n)
+    let mut ma: u64 = 0
+    let mut has_a = false
+    let mut mb: u64 = 0
+    let mut has_b = false
     let mut i: u64 = 0
     while i < n {
         let bl = break_len(raw, i, n)
         if bl > 0 {
+            let at = list.len(out)
+            if !has_a && a < i + bl {
+                ma = at
+                has_a = true
+            }
+            if !has_b && b < i + bl {
+                mb = at
+                has_b = true
+            }
             list.push(
                 mut out,
                 if single_line {
@@ -880,17 +890,41 @@ pub fn clean_text(s: String, single_line: bool) -> String {
             )
             i += bl
         } else {
-            let b = raw[i]
-            if b == 9 || (b >= 32 && b != 127) {
-                list.push(mut out, b)
+            let ch = raw[i]
+            let at = list.len(out)
+            if !has_a && a <= i {
+                ma = at
+                has_a = true
+            }
+            if !has_b && b <= i {
+                mb = at
+                has_b = true
+            }
+            if ch == 9 || (ch >= 32 && ch != 127) {
+                list.push(mut out, ch)
             }
             i += 1
         }
     }
-    match string.from_utf8(take out) {
-        Ok(take res) => take res,
-        Error(_) => string.new(),
+    let end = list.len(out)
+    if !has_a {
+        ma = end
     }
+    if !has_b {
+        mb = end
+    }
+    match string.from_utf8(take out) {
+        Ok(take res) => (take res, ma, mb),
+        Error(_) => (string.new(), 0u64, 0u64),
+    }
+}
+
+// `s` as it may enter the text: CR LF, CR, NEL (U+0085), LS (U+2028) and PS (U+2029) become
+// one line break, other control characters but the tab are left out, and in a one-line field
+// a line break is a space.
+pub fn clean_text(s: String, single_line: bool) -> String {
+    let (res, _, _) = clean_with_offsets(s, single_line, 0, 0)
+    take res
 }
 
 // `s` cut to the characters that still fit when it replaces `a..b`, at a cluster's edge.
@@ -1701,17 +1735,24 @@ pub fn ime_step(mut ed: TextEdit, take ev: ui_text.text.ImeEvent) -> bool {
     ed.visual += 1
     match take ev {
         ImePreedit(text: take s, cursor_start, cursor_end) => {
-            if string.byte_len(s) == 0 || ed.read_only {
+            if ed.read_only || string.byte_len(s) == 0 {
                 ed.composition = None
             } else {
-                ed
-                    .composition = Some(Composition(
-                    text: take s,
-                    cursor_start: cursor_start,
-                    cursor_end: cursor_end,
-                    start: start,
-                    end: end,
-                ))
+                let (cleaned, cs, ce) = clean_with_offsets(s, ed.single_line, cursor_start, cursor_end)
+                if string.byte_len(cleaned) == 0 {
+                    ed.composition = None
+                } else {
+                    let c0 = ui_text.grapheme.floor_boundary(cleaned, cs)
+                    let c1 = ui_text.grapheme.floor_boundary(cleaned, ce)
+                    ed
+                        .composition = Some(Composition(
+                        text: take cleaned,
+                        cursor_start: c0,
+                        cursor_end: c1,
+                        start: start,
+                        end: end,
+                    ))
+                }
             }
             true
         },
@@ -1758,7 +1799,7 @@ pub fn composition_span(ed: TextEdit) -> Option[(u64, u64)] noalloc {
 pub fn display_caret(ed: TextEdit) -> u64 noalloc {
     match ed.composition {
         None => ed.focus,
-        Some(c) => c.start + std.order.min(c.cursor_end, string.byte_len(c.text)),
+        Some(c) => c.start + ui_text.grapheme.floor_boundary(c.text, c.cursor_end),
     }
 }
 

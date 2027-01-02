@@ -571,6 +571,24 @@ fn composition_shows_without_entering_the_text_until_committed() -> Result[(), (
     let _ = edit.ime_step(mut ed, ImeCommit(text: "に"))
     assert(ed.text == "aにb")
     assert(edit.undo(mut ed) && ed.text == "a日本b")
+
+    // Preedit text is cleaned like typed text, with cursor offsets remapped and snapped to
+    // grapheme cluster edges so composition_span and display_caret stay valid and consistent.
+    let mut single = edit.new_single_line("xy")
+    edit.set_cursor(mut single, 1, false)
+    assert(edit.ime_step(mut single, ImePreedit(text: "a\r\n\u{7}b\u{2028}c", cursor_start: 4, cursor_end: 8)))
+    assert(edit.display_text(single) == "xa b cy")
+    assert(edit.composition_span(single) == Some((1u64, 6u64)))
+    assert(edit.display_caret(single) == 5)
+    // Preedit containing only stripped control characters cancels composition.
+    assert(edit.ime_step(mut single, ImePreedit(text: "\u{7}", cursor_start: 1, cursor_end: 1)))
+    assert(!edit.is_composing(single) && edit.composition_span(single) == None)
+    // Mid-grapheme (e.g. macOS UTF-16 scalar boundary inside NFD e + combining acute) and
+    // mid-scalar (e.g. Wayland raw byte offset inside multi-byte UTF-8) snap to cluster edges.
+    assert(edit.ime_step(mut single, ImePreedit(text: "e\u{301}z", cursor_start: 1, cursor_end: 1)))
+    assert(edit.composition_span(single) == Some((1u64, 5u64)) && edit.display_caret(single) == 1)
+    assert(edit.ime_step(mut single, ImePreedit(text: "にほ", cursor_start: 1, cursor_end: 4)))
+    assert(edit.composition_span(single) == Some((1u64, 7u64)) && edit.display_caret(single) == 4)
     Ok(())
 }
 
