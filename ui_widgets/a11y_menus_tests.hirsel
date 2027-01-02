@@ -1,5 +1,5 @@
 // What the menu, select, combobox, popover, tabs,
-// command palette and toasts tell assistive technology: each view mounted in a
+// command palette tell assistive technology: each view mounted in a
 // RenderRoot, its accessibility tree read back, and read again after the widget changed.
 
 type AmMsg = AmNop | AmToggle | AmDismiss | AmItem(u64) | AmPick(u64) | AmClose(u64)
@@ -8,12 +8,10 @@ fn am_item(i: u64) -> AmMsg noalloc {
     AmItem(i)
 }
 
+fn am_close(i:u64)->AmMsg noalloc { AmClose(i) }
+
 fn am_pick(i: u64) -> AmMsg noalloc {
     AmPick(i)
-}
-
-fn am_close(i: u64) -> AmMsg noalloc {
-    AmClose(i)
 }
 
 type Rr = ui_core.root.RenderRoot[AmMsg]
@@ -589,67 +587,3 @@ fn tabs_are_a_named_tab_list_with_one_selected_tab_and_named_close_buttons() -> 
 // ---------------------------------------------------------------------------------------
 // Toasts
 // ---------------------------------------------------------------------------------------
-
-fn toast_scene(st: toast.ToastStack) -> ui_core.vnode.Element[AmMsg] {
-    let stack = toast.toast_stack(
-        theme.theme_dark(),
-        ui_core.vnode.key_str("am_toasts"),
-        st,
-        280.0f32,
-        am_close,
-    )
-    ui_core.vnode.col([W(800.0), H(600.0)], [take stack])
-}
-
-fn toast_settle(mut rr: Rr, mut st: toast.ToastStack, now: f64) {
-    for i in 0u64 .. 30 {
-        let step: f64 = float.from_int(i)
-        let _ = toast.settle(mut st, now + step * 0.05)
-        show(mut rr, toast_scene(st))
-    }
-}
-
-@test
-fn toasts_are_statuses_and_alerts_named_by_what_they_say() -> Result[(), ()] {
-    let mut st = toast.stack_new()
-    let mut rr: Rr = ui_core.root.root_checked(800.0f32, 600.0f32, 1.0f32)
-    show(mut rr, toast_scene(st))
-    assert(list.len(rr.a11y.nodes) == 1)
-
-    let _ = toast.step(
-        mut st,
-        ToastShown(
-            key: "saved",
-            item: toast.toast_item("Saved", "Snapshot written", ToastSuccess),
-            secs: None,
-        ),
-        0.0,
-    )
-    let _ = toast.step(
-        mut st,
-        ToastShown(key: "disk", item: toast.toast_item("Disk full", "", ToastDanger), secs: None),
-        0.0,
-    )
-    toast_settle(mut rr, mut st, 0.0)
-    let area = node_at(rr, RoleGroup, "Notifications")
-    assert(area != 9999 && list.len(rr.a11y.nodes[area].children) == 2)
-    // The one stacked behind is still named, though its text is not drawn.
-    assert(has(rr, RoleStatus, "Saved. Snapshot written"))
-    let alert = node_at(rr, RoleAlert, "Disk full")
-    assert(alert != 9999 && list.len(rr.a11y.nodes[alert].children) == 1)
-    assert(count_role(rr, RoleDialog) == 0 && clean(rr))
-
-    // Its close button is named, and pressing it takes the toast out of the tree at once.
-    click_node(mut rr, RoleButton, "Dismiss")
-    let mut closed: u64 = 0
-    for take s in ui_core.root.drain_signals(mut rr) {
-        if let SigAction(AmClose(id)) = take s {
-            closed = id
-        }
-    }
-    assert(closed != 0)
-    let _ = toast.step(mut st, ToastDismissed(id: Some(closed)), 2.0)
-    show(mut rr, toast_scene(st))
-    assert(count_role(rr, RoleAlert) == 0 && has(rr, RoleStatus, "Saved. Snapshot written"))
-    Ok(())
-}

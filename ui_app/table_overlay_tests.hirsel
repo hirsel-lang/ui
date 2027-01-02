@@ -1,4 +1,4 @@
-type WidgetMsg =
+type WidgetMsg: codec + shareable =
     ToggleCheck
     | ToggleSwitch
     | ToggleSelect
@@ -12,10 +12,6 @@ type WidgetMsg =
     | MenuAction(u32)
     | Noop
 
-fn make_dismiss_msg(id: u64) -> WidgetMsg {
-    DismissToast(id)
-}
-
 fn make_menu_msg(item: u64) -> WidgetMsg {
     MenuAction(int.narrow(item))
 }
@@ -26,7 +22,8 @@ fn make_sort_msg(_: u64, col: u32) -> ui_core.vnode.Activation[WidgetMsg] {
 
 @test
 fn context_menu_over_a_tree_a_table_and_toasts_takes_the_press_that_closes_it() -> Result[(), ()] {
-    let dark = ui_widgets.theme.theme_dark()
+    let mut dark = ui_widgets.theme.theme_dark()
+    dark.font_mono = dark.font_ui
     let mut rr: ui_core.root.RenderRoot[
         WidgetMsg,
     ] = ui_core.root.root_checked(640.0f32, 420.0f32, 1.0f32)
@@ -61,25 +58,32 @@ fn context_menu_over_a_tree_a_table_and_toasts_takes_the_press_that_closes_it() 
     let mut open = ui_widgets.menu.menu_new()
     ui_widgets.menu.open_menu(mut open)
 
-    let mut toasts = ui_widgets.toast.stack_new()
-    let _ = ui_widgets.toast.step(
-        mut toasts,
-        ToastShown(
-            key: "saved",
-            item: ui_widgets.toast.toast_item("Saved", "Workspace snapshot written", ToastSuccess),
-            secs: Some(5.0f64),
-        ),
-        0.0,
+    let mut cx = ui_app.begin(mut rr, dark)
+    let (
+        _,
+        take stack,
+    ): (
+        bool,
+        ui_app.Element[WidgetMsg],
+    ) = toast.show(
+        mut cx,
+        "notices",
+        1,
+        [
+            toast.Notice(
+                key: "saved",
+                item: toast.toast_item("Saved", "Workspace snapshot written", ToastSuccess),
+                secs: Some(5.0f64),
+            ),
+            toast.Notice(
+                key: "warn",
+                item: toast.toast_item("Warning", "High frame latency", ToastWarning),
+                secs: None,
+            ),
+        ],
+        280.0,
     )
-    let _ = ui_widgets.toast.step(
-        mut toasts,
-        ToastShown(
-            key: "warn",
-            item: ui_widgets.toast.toast_item("Warning", "High frame latency", ToastWarning),
-            secs: None,
-        ),
-        0.0,
-    )
+    ui_app.finish(mut rr, mut cx, [toast.bind()])
 
     let mut kids: List[ui_core.vnode.Element[WidgetMsg]] = list.new()
     list.push(
@@ -150,16 +154,7 @@ fn context_menu_over_a_tree_a_table_and_toasts_takes_the_press_that_closes_it() 
             CloseCtx,
         ),
     )
-    list.push(
-        mut kids,
-        ui_widgets.toast.toast_stack(
-            dark,
-            ui_core.vnode.key_str("toasts"),
-            toasts,
-            280.0f32,
-            make_dismiss_msg,
-        ),
-    )
+    list.push(mut kids, take stack)
 
     ui_core.root.set_view(
         mut rr,

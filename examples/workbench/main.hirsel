@@ -250,10 +250,6 @@ fn stage_metrics(mut st: workbench_app.app.WorkbenchState) {
 fn stage_page(mut st: workbench_app.app.WorkbenchState, slug: String) {
     if slug == "pass_metrics" {
         stage_metrics(mut st)
-    } else if slug == "toasts" {
-        workbench_app.app.apply_msg(mut st, PgFeedback(FbToast(0u32)))
-        workbench_app.app.apply_msg(mut st, PgFeedback(FbToast(2u32)))
-        workbench_app.app.apply_msg(mut st, PgFeedback(FbToast(1u32)))
     } else if slug == "dialogs_and_popups" {
         workbench_app.app.apply_msg(
             mut st,
@@ -303,9 +299,14 @@ fn settle_page(
     slug: String,
 ) {
     for step in 0u64 .. 6 {
+        if step < 3 && slug == "toasts" {
+            let notices = [0u32, 2u32, 1u32]
+            workbench_app.app.apply_msg(mut st, PgFeedback(FbToast(notices[step])))
+        }
         if step == 3 {
             workbench_app.app.set_clock(mut st, st.now_s + 0.5)
         }
+        ui_core.root.tick(mut rr, st.now_s)
         let _ = workbench_app.app.tick(mut st)
         let shown = workbench_app.app.render(
             mut rr,
@@ -656,7 +657,7 @@ fn workbench_reconciles_with_memo_skip_and_overlay() -> Result[(), ()] {
     assert(workbench_app.app.handle_key(mut st, 0, ui_core.root.KEY_DOWN, 0))
     assert(workbench_app.app.handle_key(mut st, 0, ui_core.root.KEY_DOWN, 0))
     assert(workbench_app.app.handle_key(mut st, 0, ui_core.root.KEY_ENTER, 0))
-    assert(!st.ctx.open && list.len(st.toasts.entries) == 1)
+    assert(!st.ctx.open && list.len(st.notices) == 1)
     let shown = workbench_app.app.render(
         mut rr,
         st,
@@ -666,9 +667,18 @@ fn workbench_reconciles_with_memo_skip_and_overlay() -> Result[(), ()] {
     )
     ui_core.root.set_view(mut rr, take shown)
     ui_core.root.redraw(mut rr)
-    assert(workbench_app.app.handle_key(mut st, 0, ui_core.root.KEY_ESCAPE, 0))
-    // The toast is on its way out, and a second Escape is no longer its.
-    assert(ui_widgets.toast.live_count(st.toasts) == 0)
+    ui_core.root.handle_key_event(
+        mut rr,
+        KeyDown(codepoint: 0, key_code: ui_core.root.KEY_ESCAPE, mods: 0),
+    )
+    drain_and_apply_headless(mut rr, mut st, mut live, fonts)
+    let _ = workbench_app.app.sync_from_root(mut rr, mut st, live)
+    let next = workbench_app.app.render(mut rr, st, fonts, live, workbench_app.app.settled_anim(st))
+    ui_core.root.set_view(mut rr, take next)
+    let _ = ui_core.root.sync_a11y(mut rr)
+    for n in rr.a11y.nodes {
+        assert(n.label != "Notifications" || n.value == "0")
+    }
     assert(!workbench_app.app.handle_key(mut st, 0, ui_core.root.KEY_ESCAPE, 0))
     Ok(())
 }

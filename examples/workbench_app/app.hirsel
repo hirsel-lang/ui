@@ -70,8 +70,6 @@ pub type WorkbenchMsg: codec + shareable =
     | CloseContextMenu
     // A press on a row of the right-click menu.
     | CtxItem(u64)
-    | DismissToasts
-    | DismissToast(u64)
     // The pages built from the demo modules; each carries that page's own message.
     | PgMenus(demo_menus.DemoMsg)
     | PgControls(demo_controls.DemoMsg)
@@ -194,7 +192,8 @@ pub type WorkbenchState {
     metrics_sort: ui.table.Sort,
     // How far the Metrics page is scrolled, when the window is too short for it.
     metrics_scroll: f32,
-    toasts: ui_widgets.toast.ToastStack,
+    publication: u64,
+    notices: List[ui.toast.Notice],
     // The host's monotonic clock in seconds, as of its last `set_clock`.
     now_s: f64,
     // Who draws the title bar and window buttons, as the host last reported it.
@@ -2361,6 +2360,7 @@ fn run_modal(st: WorkbenchState, p: Pal, fonts: FontSet) -> ui_core.vnode.Elemen
 fn widgets() -> List[ui.Definition[WorkbenchMsg]] {
     [
         ui.rows.bind(),
+        ui.toast.bind(),
         ui.code_editor.bind(
             fn(_, take out) {
                 PgCodeEditor(Edited(take out))
@@ -2527,6 +2527,13 @@ pub fn render(
         overview_tab(mut cx, st, p, fonts, live, anim)
     }
     let actions = toolbar_actions(mut cx, st, p, fonts)
+    let (
+        active,
+        take notices,
+    ): (
+        bool,
+        ui.Element[WorkbenchMsg],
+    ) = ui.toast.show(mut cx, "notices", st.publication, st.notices, 300.0)
     ui.finish(mut rr, mut cx, widgets())
     let size = pane_size(st)
     let main_col = ui_core.vnode.named(
@@ -2555,17 +2562,8 @@ pub fn render(
             shell_wrap,
         ),
     ]
-    if list.len(st.toasts.entries) > 0 {
-        list.push(
-            mut root,
-            ui_widgets.toast.toast_stack(
-                p.th,
-                ui_core.vnode.key_str("wb_toasts"),
-                st.toasts,
-                300.0f32,
-                dismiss_toast_msg,
-            ),
-        )
+    if active {
+        list.push(mut root, take notices)
     } else if st.page == nav.PAGE_OVERVIEW {
         // What the package strip and the pipeline's filter last chose: the Overview page's own.
         list.push(mut root, toast(st, p, fonts, anim))
@@ -3100,18 +3098,21 @@ fn page_msg(mut st: WorkbenchState, msg: WorkbenchMsg) -> bool {
         PgFeedback(m) => {
             demo_feedback.update(mut st.pg_feedback, m, now)
             // The toasts it asked for go to the window's one stack.
-            for take a in demo_feedback.take_asks(mut st.pg_feedback) {
-                match take a {
-                    AskShow(key: take key, item: take item, secs) => {
-                        let _ = ui_widgets.toast.step(
-                            mut st.toasts,
-                            ToastShown(key: take key, item: take item, secs: secs),
-                            now,
-                        )
-                    },
-                    AskClear => {
-                        clear_toasts(mut st)
-                    },
+            let requests = demo_feedback.take_asks(mut st.pg_feedback)
+            if !list.is_empty(requests) {
+                clear_toasts(mut st)
+                for take a in take requests {
+                    match take a {
+                        AskShow(
+                            key: take key,
+                            item: take item,
+                            secs,
+                        ) => list.push(
+                            mut st.notices,
+                            ui.toast.Notice(key: take key, item: take item, secs),
+                        ),
+                        AskClear => clear_toasts(mut st),
+                    }
                 }
             }
             true
@@ -3167,8 +3168,6 @@ fn page_msg(mut st: WorkbenchState, msg: WorkbenchMsg) -> bool {
             | SortMetrics(..)
             | CloseContextMenu
             | CtxItem(..)
-            | DismissToasts
-            | DismissToast(..)
             | Noop => false,
     }
 }
@@ -3284,8 +3283,6 @@ pub fn on_signal(
                 | SortMetrics(..)
                 | CloseContextMenu
                 | CtxItem(..)
-                | DismissToasts
-                | DismissToast(..)
                 | PgMenus(..)
                 | PgControls(..)
                 | PgInputs(..)
@@ -3573,14 +3570,6 @@ pub fn sync_from_root(
             }
         }
     }
-    if ui_widgets.toast.sync_pointer(
-        mut st.toasts,
-        rr,
-        ui_core.vnode.key_str("wb_toasts"),
-        st.now_s,
-    ) {
-        changed = true
-    }
     // Tooltips, the open menus' hover, the selects' lists and the table's layout.
     let now_s = st.now_s
     if ui_widgets.menu.sync(st.ctx_model, mut st.ctx, mut rr, ctx_key(), now_s) {
@@ -3666,11 +3655,6 @@ pub fn wants_frames(rr: ui.Root[WorkbenchMsg], st: WorkbenchState) -> bool {
     if option.is_some(rr.widgets.wake) || ui_core.root.in_motion(rr) {
         return true
     }
-    // A toast counting down needs the clock to keep coming.
-    let toast_due = match ui_widgets.toast.next_due(st.toasts) {
-        Some(_) => true,
-        None => false,
-    }
     // So does a scrollbar fading out or paging under a held press.
     let bars = ui_widgets.scrollbar.animating(st.list_bar, st.now_s)
         || ui_widgets.scrollbar.animating(st.tree_bar, st.now_s)
@@ -3685,9 +3669,7 @@ pub fn wants_frames(rr: ui.Root[WorkbenchMsg], st: WorkbenchState) -> bool {
     // And any of those popups fading in or out.
     let fading = ui_widgets.menu.moving(st.ctx) || ui_widgets.select.moving(st.density_sel)
     st.modal == MODAL_RUNNING
-        || toast_due
         || bars
-        || ui_widgets.toast.animating(st.toasts)
         || frame
         || st.paste_pending
         || page_wants_frames(st)
@@ -3701,10 +3683,6 @@ pub fn set_clock(mut st: WorkbenchState, now_s: f64) noalloc {
     st.now_s = now_s
 }
 
-fn dismiss_toast_msg(id: u64) -> WorkbenchMsg noalloc {
-    DismissToast(id)
-}
-
 // Seconds a toast stays before it closes on its own.
 const TOAST_SECS: f64 = 5.0
 
@@ -3712,27 +3690,27 @@ fn push_toast(
     mut st: WorkbenchState,
     take title: String,
     take detail: String,
-    level: ui_widgets.toast.ToastLevel,
+    level: ui.toast.ToastLevel,
 ) {
     // The same message shown again updates the toast already on screen.
     let mut key = string.from(title)
     string.push(mut key, "\n")
     string.push(mut key, detail)
-    let item = ui_widgets.toast.toast_item(take title, take detail, level)
-    let _ = ui_widgets.toast.step(
-        mut st.toasts,
-        ToastShown(key: take key, item: take item, secs: Some(TOAST_SECS)),
-        st.now_s,
+    let item = ui.toast.toast_item(take title, take detail, level)
+    clear_toasts(mut st)
+    list.push(
+        mut st.notices,
+        ui.toast.Notice(key: take key, item: take item, secs: Some(TOAST_SECS)),
     )
 }
 
 fn clear_toasts(mut st: WorkbenchState) {
-    let _ = ui_widgets.toast.step(mut st.toasts, ToastDismissed(id: None), st.now_s)
+    st.publication += 1
+    st.notices = list.new()
 }
 
 // Brings what moves with time up to the clock. Returns true when the view must be rebuilt.
 pub fn tick(mut st: WorkbenchState) -> bool {
-    let closed = ui_widgets.toast.step(mut st.toasts, ToastTick, st.now_s)
     // An empty clipboard answers nothing; one frame is as long as a paste is waited for.
     st.paste_pending = false
     let now_s = st.now_s
@@ -3741,7 +3719,7 @@ pub fn tick(mut st: WorkbenchState) -> bool {
     let paged = page_tick(mut st)
     let ctx_moved = ui_widgets.menu.tick(st.ctx_model, mut st.ctx, now_s)
     if st.modal != MODAL_RUNNING {
-        return closed.changed || side_moved || shell_moved || paged || ctx_moved
+        return side_moved || shell_moved || paged || ctx_moved
     }
     st.run_progress = float.narrow((now_s - st.run_at) / 2.5)
     if float.ge(st.run_progress, 1.0f32) {
@@ -3965,10 +3943,6 @@ pub fn handle_key(mut st: WorkbenchState, codepoint: u32, key_code: u32, mods: u
     // The dialogs and the selects' lists close themselves on Escape: they are popups, and the
     // root sends their dismiss message before this is reached.
     if key_code == ui_core.root.KEY_ESCAPE {
-        if ui_widgets.toast.live_count(st.toasts) > 0 {
-            clear_toasts(mut st)
-            return true
-        }
         if st.editor_focused {
             st.editor_focused = false
             return true
@@ -4025,8 +3999,6 @@ pub fn apply_msg(mut st: WorkbenchState, msg: WorkbenchMsg) {
             | SortMetrics(..)
             | CloseContextMenu
             | CtxItem(..)
-            | DismissToasts
-            | DismissToast(..)
             | PgMenus(..)
             | PgControls(..)
             | PgInputs(..)
@@ -4070,8 +4042,6 @@ pub fn apply_msg(mut st: WorkbenchState, msg: WorkbenchMsg) {
             | ToggleEditorMode
             | SortMetrics(..)
             | CloseContextMenu
-            | DismissToasts
-            | DismissToast(..)
             | PgMenus(..)
             | PgControls(..)
             | PgInputs(..)
@@ -4190,12 +4160,6 @@ pub fn apply_msg(mut st: WorkbenchState, msg: WorkbenchMsg) {
             let o = ui_widgets.menu.clicked(st.ctx_model, mut st.ctx, item)
             let _ = ctx_outcome(mut st, o)
         },
-        DismissToasts => {
-            clear_toasts(mut st)
-        },
-        DismissToast(id) => {
-            let _ = ui_widgets.toast.step(mut st.toasts, ToastDismissed(id: Some(id)), st.now_s)
-        },
         Noop => {},
         // The pages' messages were taken by `page_msg` above.
         PgMenus(..)
@@ -4289,7 +4253,8 @@ pub fn initial_state() -> WorkbenchState {
         ctx_row: 0u64,
         metrics_sort: ui.table.Sort(col: Some(0u64), descending: false),
         metrics_scroll: 0.0f32,
-        toasts: ui_widgets.toast.stack_new(),
+        publication: 0,
+        notices: list.new(),
         now_s: 0.0f64,
         chrome: ui_core.window.chrome_default(),
         window_request: WINDOW_REQ_NONE,
@@ -5998,6 +5963,16 @@ fn editor_page_types_and_pastes_and_the_shell_page_closes_a_tab_on_a_middle_clic
     Ok(())
 }
 
+fn notification_count(mut rr: ui.Root[WorkbenchMsg]) -> String {
+    let _ = ui_core.root.sync_a11y(mut rr)
+    for n in rr.a11y.nodes {
+        if n.role == RoleGroup && n.label == "Notifications" {
+            return string.from(n.value)
+        }
+    }
+    "0"
+}
+
 @test
 fn toasts_page_stacks_what_its_buttons_ask_for_and_escape_clears_the_stack() -> Result[(), ()] {
     let mut rr: ui_core.root.RenderRoot[
@@ -6011,10 +5986,10 @@ fn toasts_page_stacks_what_its_buttons_ask_for_and_escape_clears_the_stack() -> 
     settle(mut rr, mut st, fonts, live)
     click_key(mut rr, mut st, fonts, live, demo_feedback.toast_button_key(0))
     click_key(mut rr, mut st, fonts, live, demo_feedback.toast_button_key(2))
-    assert(ui_widgets.toast.live_count(st.toasts) == 2)
+    assert(notification_count(mut rr) == "2")
     // The same toast again updates the one on screen; a reminder is a new one each time.
     click_key(mut rr, mut st, fonts, live, demo_feedback.toast_button_key(0))
-    assert(ui_widgets.toast.live_count(st.toasts) == 2)
+    assert(notification_count(mut rr) == "2")
     click_key(
         mut rr,
         mut st,
@@ -6029,14 +6004,14 @@ fn toasts_page_stacks_what_its_buttons_ask_for_and_escape_clears_the_stack() -> 
         live,
         demo_feedback.toast_button_key(demo_feedback.TOAST_STICKY),
     )
-    assert(ui_widgets.toast.live_count(st.toasts) == 4)
-    assert(float.gt(rect_of(rr, ui_core.vnode.key_str("wb_toasts")).w, 100.0f32))
+    assert(notification_count(mut rr) == "4")
+    assert(float.gt(rect_of(rr, option.unwrap(ui.lookup(rr, ["notices"]))).w, 100.0f32))
     click_key(mut rr, mut st, fonts, live, demo_feedback.clear_key())
-    assert(ui_widgets.toast.live_count(st.toasts) == 0)
+    assert(notification_count(mut rr) == "0")
     click_key(mut rr, mut st, fonts, live, demo_feedback.toast_button_key(3))
-    assert(ui_widgets.toast.live_count(st.toasts) == 1)
+    assert(notification_count(mut rr) == "1")
     tap_key(mut rr, mut st, fonts, live, 0, ui_core.root.KEY_ESCAPE, 0)
-    assert(ui_widgets.toast.live_count(st.toasts) == 0)
+    assert(notification_count(mut rr) == "0")
     Ok(())
 }
 
@@ -6470,7 +6445,7 @@ fn every_workbench_page_passes_the_accessibility_audit() -> Result[(), ()] {
             status += 1
         }
     }
-    assert(list.len(st.toasts.entries) == 0 && status == 1)
+    assert(notification_count(mut rr) == "0" && status == 1)
 
     // Reorderable list: a pressed favourite is the selected option and the one reported as
     // focused.

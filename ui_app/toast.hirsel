@@ -12,36 +12,32 @@
 // it there. A leaving toast has no place in the stack and takes no input; `settle` removes it
 // once it has faded. Showing its key again brings it back from wherever it had got to.
 //
-// The app keeps a `ToastStack` in its state, steps it with what happens (`step`, or
-// `sync_pointer` after each batch of input) and shows it with `toast_stack`.
-//
-// The machine is ported from anomalyco/rune (MIT, Copyright (c) 2026 Anomaly):
-// crates/rune-kit/src/overlays/toast/stack.rs.
+// Adapted under MIT, Copyright (c) 2026 Anomaly.
 
 // Pixels between two toasts of an expanded stack.
-pub const GAP: f32 = 12.0
+const GAP: f32 = 12.0
 
 // Pixels each toast behind the front one rises in a collapsed stack.
-pub const PEEK: f32 = 12.0
+const PEEK: f32 = 12.0
 
 // How much narrower each toast behind the front one is in a collapsed stack.
-pub const SHRINK: f32 = 0.05
+const SHRINK: f32 = 0.05
 
 // Toasts that show; those behind them are hidden.
-pub const VISIBLE: u64 = 3
+const VISIBLE: u64 = 3
 
 // Height assumed for a toast the view has not measured yet.
-pub const DEFAULT_HEIGHT: f32 = 56.0
+const DEFAULT_HEIGHT: f32 = 56.0
 
 // Pixels below its place a new toast starts from.
-pub const ENTER_DROP: f32 = 24.0
+const ENTER_DROP: f32 = 24.0
 
 // How fast a toast closes on its place: the share of the way left that it covers a second.
-pub const MOTION_RATE: f32 = 16.0
+const MOTION_RATE: f32 = 16.0
 
-pub type ToastLevel: key = ToastInfo | ToastSuccess | ToastWarning | ToastDanger
+pub type ToastLevel: key + codec + shareable = ToastInfo | ToastSuccess | ToastWarning | ToastDanger
 
-pub type ToastItem {
+pub type ToastItem: codec + shareable {
     title: String,
     detail: String,
     level: ToastLevel,
@@ -52,19 +48,19 @@ pub fn toast_item(take title: String, take detail: String, level: ToastLevel) ->
 }
 
 // When a toast closes on its own. Times are seconds on the app's monotonic clock.
-pub type ToastTimer =
+type ToastTimer: codec =
 // It stays until dismissed.
     TimerForever
     | TimerRunning(due: f64)
     // The stack is expanded or held, or the window is hidden: `left` seconds remain.
     | TimerPaused(left: f64)
 
-pub type ToastPhase =
+type ToastPhase: codec =
     ToastLive
     // On its way out, toward `lift` and `scale`; `content` when its contents showed as it left.
     | ToastLeaving(lift: f32, scale: f32, content: bool)
 
-pub type ToastEntry {
+type ToastEntry: codec {
     id: u64,
     // Coalesces copies: a toast shown again with the same key updates the one on screen.
     key: String,
@@ -80,7 +76,7 @@ pub type ToastEntry {
     shown_alpha: f32,
 }
 
-pub type ToastStackState: key =
+type ToastStackState: key + codec =
 // Newest in front, the rest peeking out behind it.
     StackCollapsed
     // The pointer is over the stack: every toast at its own height.
@@ -91,7 +87,7 @@ pub type ToastStackState: key =
     | StackHeldOutside
 
 // Oldest first; the last entry is in front.
-pub type ToastStack {
+type ToastStack: codec {
     issued: u64,
     entries: List[ToastEntry],
     stack: ToastStackState,
@@ -103,7 +99,7 @@ pub type ToastStack {
     still: bool,
 }
 
-pub fn stack_new() -> ToastStack {
+fn stack_new() -> ToastStack {
     ToastStack(
         issued: 0u64,
         entries: list.new(),
@@ -114,7 +110,7 @@ pub fn stack_new() -> ToastStack {
     )
 }
 
-pub type ToastEvent =
+type ToastEvent =
 // A toast shows: `secs` until it closes on its own, or None to stay.
     ToastShown(key: String, item: ToastItem, secs: Option[f64])
     // One toast closed (its close button, the app), or every toast (None).
@@ -132,7 +128,7 @@ pub type ToastEvent =
     | ToastTick
     | ToastPage(hidden: bool)
 
-pub type ToastEffects {
+type ToastEffects {
     // The toast in front was shown again: draw attention to it.
     pulsed: Option[u64],
     // These toasts' time ran out and they closed.
@@ -143,7 +139,7 @@ pub type ToastEffects {
     changed: bool,
 }
 
-pub fn is_leaving(e: ToastEntry) -> bool noalloc {
+fn is_leaving(e: ToastEntry) -> bool noalloc {
     match e.phase {
         ToastLive => false,
         ToastLeaving(lift: _, scale: _, content: _) => true,
@@ -151,7 +147,7 @@ pub fn is_leaving(e: ToastEntry) -> bool noalloc {
 }
 
 // Toasts that have not been dismissed and have not run out of time.
-pub fn live_count(st: ToastStack) -> u64 noalloc {
+fn live_count(st: ToastStack) -> u64 noalloc {
     let mut n: u64 = 0
     for i in 0u64 .. list.len(st.entries) {
         if !is_leaving(st.entries[i]) {
@@ -188,7 +184,7 @@ fn leave(mut st: ToastStack, at: u64) noalloc {
     st.entries[at].timer = TimerForever
 }
 
-pub fn is_expanded(st: ToastStack) -> bool noalloc {
+fn is_expanded(st: ToastStack) -> bool noalloc {
     st.stack != StackCollapsed
 }
 
@@ -197,7 +193,7 @@ fn paused(st: ToastStack) -> bool noalloc {
 }
 
 // The timer that comes due first.
-pub fn next_due(st: ToastStack) -> Option[f64] noalloc {
+fn next_due(st: ToastStack) -> Option[f64] noalloc {
     let mut best: Option[f64] = None
     for i in 0u64 .. list.len(st.entries) {
         if let TimerRunning(due) = st.entries[i].timer {
@@ -314,7 +310,7 @@ fn shown(
 }
 
 // Advances the stack by one event at time `now`.
-pub fn step(mut st: ToastStack, take event: ToastEvent, now: f64) -> ToastEffects {
+fn step(mut st: ToastStack, take event: ToastEvent, now: f64) -> ToastEffects {
     // What is on its way gets as far as it would have by now before anything changes.
     let moved = settle(mut st, now)
     let was_paused = paused(st)
@@ -437,7 +433,7 @@ fn height_of(e: ToastEntry) -> f32 noalloc {
 }
 
 // Where a toast sits, measured from the front toast's place at the foot of the stack.
-pub type ToastPlacement {
+type ToastPlacement {
     // Pixels from the front toast's bottom edge up to this toast's bottom edge.
     lift: f32,
     // Its width as a fraction of the stack's.
@@ -454,7 +450,7 @@ pub type ToastPlacement {
 
 // Placement of the entry at position `at` in `st.entries`. Leaving toasts have no place among
 // the others: each heads for where it is going out.
-pub fn place(st: ToastStack, at: u64) -> ToastPlacement noalloc {
+fn place(st: ToastStack, at: u64) -> ToastPlacement noalloc {
     let n = list.len(st.entries)
     let own = height_of(st.entries[at])
     match st.entries[at].phase {
@@ -523,7 +519,7 @@ fn toward(cur: f32, target: f32, share: f32, snap: f32) -> f32 noalloc {
 }
 
 // The toasts are still on their way to their places, or one is leaving: keep drawing frames.
-pub fn animating(st: ToastStack) -> bool noalloc {
+fn animating(st: ToastStack) -> bool noalloc {
     for at in 0u64 .. list.len(st.entries) {
         let p = place(st, at)
         let e = st.entries[at]
@@ -546,7 +542,7 @@ pub fn animating(st: ToastStack) -> bool noalloc {
 
 // Moves each toast part of the way to its place, for the time since the last call, and drops
 // the leaving ones that have faded out. True when any moved or went.
-pub fn settle(mut st: ToastStack, now: f64) -> bool {
+fn settle(mut st: ToastStack, now: f64) -> bool {
     let dt: f32 = float.narrow(std.float.max(now - st.moved_at, 0.0f64))
     st.moved_at = now
     if !animating(st) {
@@ -582,7 +578,7 @@ pub fn settle(mut st: ToastStack, now: f64) -> bool {
 }
 
 // Height of the whole stack as `place` lays it out.
-pub fn stack_height(st: ToastStack) -> f32 noalloc {
+fn stack_height(st: ToastStack) -> f32 noalloc {
     let n = list.len(st.entries)
     let mut top = 0.0f32
     for at in 0 .. n {
@@ -598,7 +594,7 @@ pub fn stack_height(st: ToastStack) -> f32 noalloc {
 // pointer is over it, holds it while a press that began in it lasts, and records each
 // toast's own height. `key` is the one given to `toast_stack`. True when the view must be
 // rebuilt.
-pub fn sync_pointer[Msg](
+fn sync_pointer[Msg](
     mut st: ToastStack,
     rr: ui_core.root.RenderRoot[Msg],
     key: u64,
@@ -660,7 +656,7 @@ pub fn sync_pointer[Msg](
     changed
 }
 
-fn level_color(th: theme.Theme, level: ToastLevel) -> ui_core.geom.Color noalloc {
+fn level_color(th: ui_widgets.theme.Theme, level: ToastLevel) -> ui_core.geom.Color noalloc {
     match level {
         ToastInfo => th.accent,
         ToastSuccess => th.success,
@@ -671,12 +667,12 @@ fn level_color(th: theme.Theme, level: ToastLevel) -> ui_core.geom.Color noalloc
 
 // The stack at the bottom right of its parent, above everything else. `on_dismiss` makes
 // the message a toast's close button sends, from the toast's id.
-pub fn toast_stack[Msg](
-    th: theme.Theme,
+fn toast_stack[Msg](
+    th: ui_widgets.theme.Theme,
     key: u64,
     st: ToastStack,
     width: f32,
-    on_dismiss: fn(u64) -> Msg,
+    on_dismiss: fn(u64, u64) -> ui_core.vnode.Activation[Msg],
 ) -> ui_core.vnode.Element[Msg] {
     let n = list.len(st.entries)
     if n == 0 {
@@ -710,7 +706,11 @@ pub fn toast_stack[Msg](
                 ] = [
                     ui_core.vnode.text_v(
                         string.from(e.item.title),
-                        [FontSize(theme.size(th, Label)), FontId(th.font_ui), TextColor(th.text)],
+                        [
+                            FontSize(ui_widgets.theme.size(th, Label)),
+                            FontId(th.font_ui),
+                            TextColor(th.text),
+                        ],
                     ),
                 ]
                 if string.byte_len(e.item.detail) > 0 {
@@ -718,7 +718,11 @@ pub fn toast_stack[Msg](
                         mut body_kids,
                         ui_core.vnode.text_v(
                             string.from(e.item.detail),
-                            [FontSize(theme.size(th, Detail)), FontId(th.font_ui), TextColor(th.text_muted)],
+                            [
+                                FontSize(ui_widgets.theme.size(th, Detail)),
+                                FontId(th.font_ui),
+                                TextColor(th.text_muted),
+                            ],
                         ),
                     )
                 }
@@ -756,14 +760,14 @@ pub fn toast_stack[Msg](
                 } else {
                     list.push(
                         mut card_kids,
-                        controls.icon_button(
+                        ui_widgets.controls.icon_target(
                             th,
                             ui_core.vnode.key_indexed("toast_close", key ^ e.id),
                             "Dismiss",
                             ui_text.outline.ICON_CLOSE,
                             10.0f32,
                             th.text_muted,
-                            on_dismiss(e.id),
+                            on_dismiss(key, e.id),
                         ),
                     )
                 }
@@ -839,14 +843,111 @@ pub fn toast_stack[Msg](
         }
     }
     // The area the pointer has to stay in for the stack to stay expanded: gaps included.
-    let area = ui_core.vnode.box_v([W(width), H(stack_height(st))], take cards)
-    ui_core.vnode.named(
-        ui_core.vnode.overlay(
-            key,
-            ui_core.vnode.spec_top(AnchorBottomRight, AnchorBottomRight, -16.0, -16.0, 95),
-            [SemRole(RoleGroup)],
-            take area,
-        ),
-        "Notifications",
+    let area = ui_core.vnode.described(
+        ui_core.vnode.box_v([W(width), H(stack_height(st)), SemRole(RoleGroup)], take cards),
+        "Notifications", "\(live_count(st))",
     )
+    ui_core.vnode.overlay(
+        key,
+        ui_core.vnode.spec_top(AnchorBottomRight, AnchorBottomRight, -16.0, -16.0, 95),
+        [SemRole(RoleGroup)],
+        take area,
+    )
+}
+
+// Changing the publication number announces a new batch, even when the words
+// are the same. An empty batch clears it. Redraws never restart the timers.
+pub type Notice: codec + shareable {
+    key: String,
+    item: ToastItem,
+    secs: Option[f64],
+}
+
+type State: codec {
+    stack: ToastStack,
+    posted: Option[u64],
+    now: f64,
+}
+
+fn initial(_: ()) -> State {
+    State(stack: stack_new(), posted: None, now: 0.0)
+}
+
+fn update(mut s: State, _: (), take e: ui_app.Event) -> Option[()] {
+    if let Choice(n, _) = e {
+        let id: u64 = int.widen(n)
+        let _ = step(mut s.stack, ToastDismissed(id: Some(id)), s.now)
+    }
+    None
+}
+
+fn kind() -> ui_app.Kind[State, (), ()] {
+    ui_app.Kind(name: "toast", initial, update)
+}
+
+fn clock(mut s: State, now: f64) {
+    s.now = now
+}
+
+fn sample[M](mut s: State, _: (), mut rr: ui_app.Root[M], id: u64) -> (ui_app.Schedule, bool) {
+    let now = rr.now
+    let mut changed = false
+    if rr.widgets.escape && live_count(s.stack) > 0 {
+        changed = step(mut s.stack, ToastDismissed(id: None), now).changed
+    }
+    if let Some(due) = next_due(s.stack) {
+        if float.ge(now, due) && step(mut s.stack, ToastTick, now).changed {
+            changed = true
+        }
+    }
+    let previous = s.stack.moved_at
+    if sync_pointer(mut s.stack, rr, id, now) && (float.gt(now, previous) || !animating(s.stack)) {
+        changed = true
+    }
+    if animating(s.stack) {
+        return (Animate, changed)
+    }
+    if let Some(due) = next_due(s.stack) {
+        return (Wake(due), changed)
+    }
+    (Still, changed)
+}
+
+pub fn bind[M: codec + shareable]() -> ui_app.Definition[M] {
+    ui_app.animated(kind(), clock, sample)
+}
+
+pub fn show[M](
+    mut cx: ui_app.Cx,
+    name: String,
+    publication: u64,
+    notices: List[Notice],
+    width: f32,
+) -> (bool, ui_app.Element[M]) {
+    let (id, mut s) = ui_app.mount(mut cx, name, kind(), ())
+    if s.posted != Some(publication) {
+        s.posted = Some(publication)
+        if list.is_empty(notices) {
+            let _ = step(mut s.stack, ToastDismissed(id: None), cx.now)
+        }
+        for item in notices {
+            let _ = step(
+                mut s.stack,
+                ToastShown(key: string.from(item.key), item: clone(item.item), secs: item.secs),
+                cx.now,
+            )
+        }
+        ui_app.retain(mut cx, id, s)
+    }
+    ui_app.watch(mut cx, id)
+    let result: ui_app.Element[M] = toast_stack(
+        cx.theme,
+        id,
+        s.stack,
+        width,
+        fn(key, n) {
+            Select(key, int.narrow(n))
+        },
+    )
+    (!list.is_empty(s.stack.entries), take result)
 }

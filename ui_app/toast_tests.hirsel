@@ -1,0 +1,465 @@
+type WidgetMsg = DismissToast(u64)
+
+fn make_dismiss_msg(_:u64,id:u64) -> ui_core.vnode.Activation[WidgetMsg] { Send(DismissToast(id)) }
+
+fn post_test(mut st: ToastStack, key: String, secs: Option[f64], now: f64) -> ToastEffects {
+    let item = toast_item(string.from(key), string.new(), ToastInfo)
+    step(mut st, ToastShown(key: string.from(key), item: take item, secs: secs), now)
+}
+
+// When the stack wants its next tick, or -1 when no timer runs.
+fn wake(fx: ToastEffects) -> f64 noalloc {
+    match fx.wake_at {
+        Some(t) => t,
+        None => -1.0,
+    }
+}
+
+fn running_due(st: ToastStack, at: u64) -> f64 noalloc {
+    if let TimerRunning(due) = st.entries[at].timer {
+        due
+    } else {
+        -1.0
+    }
+}
+
+@test
+fn toast_stack_peeks_collapsed_spreads_under_the_pointer_and_pauses_its_timers() -> Result[(), ()] {
+    let mut st = stack_new()
+    let _ = post_test(mut st, "a", Some(5.0f64), 0.0)
+    let second = post_test(mut st, "b", Some(5.0f64), 1.0)
+    assert(float.eq(wake(second), 5.0f64))
+    assert(list.len(st.entries) == 2)
+
+    // Collapsed: the newer toast in front, the older peeking out behind it without contents.
+    let behind = place(st, 0)
+    let front = place(st, 1)
+    assert(front.index == 0 && front.content && float.eq(front.lift, 0.0f32))
+    assert(behind.index == 1 && !behind.content)
+    assert(float.eq(behind.lift, PEEK) && float.eq(behind.scale, 0.95f32))
+
+    // The pointer over the stack spreads it out and stops the clocks.
+    assert(step(mut st, ToastPointerOver, 2.0).changed)
+    let spread = place(st, 0)
+    assert(spread.content && float.eq(spread.lift, DEFAULT_HEIGHT + GAP))
+    assert(float.eq(stack_height(st), DEFAULT_HEIGHT * 2.0 + GAP))
+    let waiting = step(mut st, ToastTick, 10.0)
+    assert(list.len(waiting.closed) == 0 && float.lt(wake(waiting), 0.0f64))
+
+    // Leaving resumes each with what it had left: 3 and 4 seconds.
+    let resumed = step(mut st, ToastPointerLeft, 10.0)
+    assert(float.eq(wake(resumed), 13.0f64))
+    assert(float.eq(running_due(st, 1), 14.0f64))
+    let closed = step(mut st, ToastTick, 13.0)
+    assert(list.len(closed.closed) == 1 && closed.closed[0] == 1)
+    // The one whose time ran out is on its way out; the other is the stack now.
+    assert(live_count(st) == 1 && is_leaving(st.entries[0]) && st.entries[1].id == 2)
+    assert(place(st, 1).index == 0)
+    Ok(())
+}
+
+@test
+fn toast_shown_again_updates_the_front_one_and_a_held_press_keeps_the_stack_open() -> Result[
+    (),
+    (),
+] {
+    let mut st = stack_new()
+    let _ = post_test(mut st, "a", None, 0.0)
+    let _ = post_test(mut st, "b", Some(5.0f64), 0.0)
+    // The front toast shown again pulses and restarts its time; no copy is stacked.
+    let again = post_test(mut st, "b", Some(5.0f64), 2.0)
+    assert(again.pulsed == Some(2u64))
+    assert(list.len(st.entries) == 2 && float.eq(running_due(st, 1), 7.0f64))
+    // A buried one shown again comes to the front as a new toast.
+    let buried = post_test(mut st, "a", None, 3.0)
+    assert(buried.pulsed == None)
+    assert(list.len(st.entries) == 2 && st.entries[1].id == 3 && st.entries[0].id == 2)
+
+    // A press holds the stack open while the pointer wanders off; letting go collapses it.
+    let _ = step(mut st, ToastPointerOver, 4.0)
+    let _ = step(mut st, ToastPressed, 4.0)
+    let _ = step(mut st, ToastPointerLeft, 4.5)
+    assert(is_expanded(st))
+    let _ = step(mut st, ToastReleased, 5.0)
+    assert(!is_expanded(st))
+
+    // With one toast left an expanded stack collapses by itself.
+    let _ = step(mut st, ToastPointerOver, 6.0)
+    let _ = step(mut st, ToastDismissed(id: Some(2u64)), 6.0)
+    assert(live_count(st) == 1 && !is_expanded(st))
+    let _ = step(mut st, ToastDismissed(id: None), 6.0)
+    assert(live_count(st) == 0)
+    Ok(())
+}
+
+@test
+fn toast_stack_expands_when_the_pointer_enters_its_view() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[
+        WidgetMsg,
+    ] = ui_core.root.root_checked(640.0f32, 420.0f32, 1.0f32)
+    let dark = ui_widgets.theme.theme_dark()
+    let key = ui_core.vnode.key_str("toasts")
+    let mut st = stack_new()
+    let _ = post_test(mut st, "first", Some(5.0f64), 0.0)
+    let _ = post_test(mut st, "second", Some(5.0f64), 0.0)
+    ui_core.root.set_view(
+        mut rr,
+        ui_core.vnode.col(
+            [W(640.0), H(420.0)],
+            [toast_stack(dark, key, st, 280.0f32, make_dismiss_msg)],
+        ),
+    )
+    ui_core.root.redraw(mut rr)
+    // The first sync only measures the front toast.
+    let _ = sync_pointer(mut st, rr, key, 0.1f64)
+    assert(float.gt(st.entries[1].height, 0.0f32) && !is_expanded(st))
+
+    // The stack sits 16 pixels in from the bottom right corner.
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: 500.0f32, y: 390.0f32))
+    assert(sync_pointer(mut st, rr, key, 0.2f64))
+    assert(is_expanded(st))
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: 100.0f32, y: 100.0f32))
+    assert(sync_pointer(mut st, rr, key, 0.3f64))
+    assert(!is_expanded(st))
+    Ok(())
+}
+
+fn close(a: f32, b: f32) -> bool {
+    float.lt(float.abs(a - b), 0.01f32)
+}
+
+fn close64(a: f64, b: f64) -> bool {
+    float.lt(float.abs(a - b), 0.01)
+}
+
+fn some_close64(got: Option[f64], want: f64) -> bool {
+    match got {
+        Some(v) => close64(v, want),
+        None => false,
+    }
+}
+
+@test
+fn toasts_slide_to_their_places_and_a_new_one_fades_in_from_below() -> Result[(), ()] {
+    let mut st = stack_new()
+    let _ = step(
+        mut st,
+        ToastShown(key: "a", item: toast_item("First", string.new(), ToastInfo), secs: None),
+        0.0,
+    )
+    // New: below its place and clear.
+    assert(
+        close(st.entries[0].shown_lift, 0.0 - ENTER_DROP)
+            && close(st.entries[0].shown_alpha, 0.0),
+    )
+    assert(animating(st))
+    let _ = settle(mut st, 0.0)
+    assert(settle(mut st, 0.016))
+    assert(
+        float.gt(st.entries[0].shown_lift, 0.0 - ENTER_DROP)
+            && float.lt(st.entries[0].shown_lift, 0.0f32),
+    )
+    assert(
+        float.gt(st.entries[0].shown_alpha, 0.0f32) && float.lt(st.entries[0].shown_alpha, 1.0f32),
+    )
+    // A second or so of frames later it has arrived, and nothing asks for more.
+    let mut now = 0.016f64
+    for _ in 0u64 .. 80 {
+        now += 0.016
+        let _ = settle(mut st, now)
+    }
+    assert(close(st.entries[0].shown_lift, 0.0) && close(st.entries[0].shown_alpha, 1.0))
+    assert(!animating(st) && !settle(mut st, now + 0.016))
+    // A second toast sends the first one up behind it, narrower, by degrees.
+    let _ = step(
+        mut st,
+        ToastShown(key: "b", item: toast_item("Second", string.new(), ToastInfo), secs: None),
+        now,
+    )
+    assert(animating(st))
+    let _ = settle(mut st, now + 0.032)
+    assert(
+        float.gt(st.entries[0].shown_lift, 0.0f32)
+            && float.lt(st.entries[0].shown_lift, PEEK),
+    )
+    assert(float.lt(st.entries[0].shown_scale, 1.0f32))
+    Ok(())
+}
+
+fn run_toasts(mut st: ToastStack, now: f64, frames: u64) -> f64 {
+    let mut t = now
+    for _ in 0 .. frames {
+        t += 0.016
+        let _ = settle(mut st, t)
+    }
+    t
+}
+
+@test
+fn a_dismissed_toast_fades_out_while_the_rest_close_the_gap_and_its_key_brings_it_back() -> Result[
+    (),
+    (),
+] {
+    let mut st = stack_new()
+    let _ = post_test(mut st, "a", None, 0.0)
+    let _ = post_test(mut st, "b", None, 0.0)
+    let _ = post_test(mut st, "c", Some(5.0f64), 0.0)
+    let _ = settle(mut st, 0.0)
+    let mut now = run_toasts(mut st, 0.0, 80)
+    assert(!animating(st) && close(st.entries[0].shown_lift, PEEK * 2.0))
+
+    // Dismissing the front one leaves it in the list, leaving, and the others move up a place.
+    let gone = step(mut st, ToastDismissed(id: Some(3u64)), now)
+    assert(gone.changed && list.len(st.entries) == 3 && live_count(st) == 2)
+    assert(is_leaving(st.entries[2]) && is_none_f64(gone.wake_at))
+    assert(place(st, 1).index == 0 && place(st, 0).index == 1)
+    assert(close(stack_height(st), DEFAULT_HEIGHT + PEEK))
+    assert(animating(st))
+    // Part of the way: it has faded and narrowed some where it was, without dropping; the
+    // one behind has come down some.
+    now = run_toasts(mut st, now, 3)
+    assert(
+        float.lt(st.entries[2].shown_alpha, 1.0f32) && float.gt(st.entries[2].shown_alpha, 0.0f32),
+    )
+    assert(close(st.entries[2].shown_lift, 0.0))
+    assert(
+        float.lt(st.entries[2].shown_scale, 1.0f32)
+            && float.gt(st.entries[2].shown_scale, 1.0f32 - SHRINK),
+    )
+    assert(
+        float.lt(st.entries[1].shown_lift, PEEK)
+            && float.gt(st.entries[1].shown_lift, 0.0f32),
+    )
+    let mid_alpha = st.entries[2].shown_alpha
+
+    // Shown again under its key it comes back from where it was, as the same toast.
+    let back = post_test(mut st, "c", Some(5.0f64), now)
+    assert(live_count(st) == 3 && st.entries[2].id == 3 && !is_leaving(st.entries[2]))
+    assert(close(st.entries[2].shown_alpha, mid_alpha) && float.eq(wake(back), now + 5.0))
+    now = run_toasts(mut st, now, 80)
+    assert(
+        !animating(st)
+            && close(st.entries[2].shown_alpha, 1.0)
+            && close(st.entries[2].shown_lift, 0.0),
+    )
+
+    // Its time running out starts the same exit, and the exit's end removes it.
+    let late = step(mut st, ToastTick, now + 5.0)
+    assert(list.len(late.closed) == 1 && late.closed[0] == 3 && list.len(st.entries) == 3)
+    now = run_toasts(mut st, now + 5.0, 80)
+    assert(list.len(st.entries) == 2 && st.entries[1].id == 2 && !animating(st))
+    assert(close(st.entries[1].shown_lift, 0.0) && close(st.entries[0].shown_lift, PEEK))
+
+    // Dismissing everything empties the stack once the exits end.
+    let _ = step(mut st, ToastDismissed(id: None), now)
+    assert(live_count(st) == 0 && list.len(st.entries) == 2)
+    let _ = run_toasts(mut st, now, 80)
+    assert(list.len(st.entries) == 0)
+    Ok(())
+}
+
+fn is_none_f64(got: Option[f64]) -> bool {
+    match got {
+        Some(_) => false,
+        None => true,
+    }
+}
+
+@test
+fn a_leaving_toast_is_drawn_but_takes_no_press() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[
+        WidgetMsg,
+    ] = ui_core.root.root_checked(640.0f32, 420.0f32, 1.0f32)
+    let dark = ui_widgets.theme.theme_dark()
+    let key = ui_core.vnode.key_str("toasts")
+    let mut st = stack_new()
+    let _ = post_test(mut st, "only", None, 0.0)
+    let _ = settle(mut st, 0.0)
+    let now = run_toasts(mut st, 0.0, 80)
+    ui_core.root.set_view(
+        mut rr,
+        ui_core.vnode.col(
+            [W(640.0), H(420.0)],
+            [toast_stack(dark, key, st, 280.0f32, make_dismiss_msg)],
+        ),
+    )
+    ui_core.root.redraw(mut rr)
+    let card = match ui_core.root.rect_of_key(
+        rr,
+        ui_core.vnode.key_indexed("toast_card", key ^ 1),
+    ) {
+        Some(r) => r,
+        None => return Error(()),
+    }
+    let close_btn = match ui_core.root.rect_of_key(
+        rr,
+        ui_core.vnode.key_indexed("toast_close", key ^ 1),
+    ) {
+        Some(r) => r,
+        None => return Error(()),
+    }
+
+    // While it leaves it is still mounted, but its close button is gone and a press on it
+    // goes through to what is underneath.
+    let _ = step(mut st, ToastDismissed(id: Some(1u64)), now)
+    let _ = settle(mut st, now + 0.016)
+    ui_core.root.set_view(
+        mut rr,
+        ui_core.vnode.col(
+            [W(640.0), H(420.0)],
+            [toast_stack(dark, key, st, 280.0f32, make_dismiss_msg)],
+        ),
+    )
+    ui_core.root.redraw(mut rr)
+    assert(
+        ui_core.root.node_of_key(rr, ui_core.vnode.key_indexed("toast_card", key ^ 1))
+            != ui_core.arena.NONE_NODE,
+    )
+    assert(
+        ui_core.root.node_of_key(rr, ui_core.vnode.key_indexed("toast_close", key ^ 1))
+            == ui_core.arena.NONE_NODE,
+    )
+    let _ = ui_core.root.drain_signals(mut rr)
+    let cx = close_btn.x + close_btn.w / 2.0
+    let cy = close_btn.y + close_btn.h / 2.0
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: cx, y: cy))
+    ui_core.root.handle_pointer_event(
+        mut rr,
+        PointerDown(x: cx, y: cy, button: 0u32, mods: 0u32, clicks: 1u32),
+    )
+    assert(!ui_core.root.press_within(rr, key) && !ui_core.root.hover_within(rr, key))
+    ui_core.root.handle_pointer_event(mut rr, PointerUp(x: cx, y: cy, button: 0u32, mods: 0u32))
+    let sigs = ui_core.root.drain_signals(mut rr)
+    for take s in take sigs {
+        if let SigAction(_) = take s {
+            return Error(())
+        }
+    }
+    // The pointer over it does not open the stack either.
+    assert(float.gt(card.h, 0.0f32))
+    let _ = sync_pointer(mut st, rr, key, now + 0.032)
+    assert(!is_expanded(st))
+    Ok(())
+}
+
+type AmMsg = AmClose(u64)
+
+fn am_close(_:u64,i:u64) -> ui_core.vnode.Activation[AmMsg] { Send(AmClose(i)) }
+
+type Rr = ui_core.root.RenderRoot[AmMsg]
+
+fn a11y_view(mut rr: Rr, take v: ui_core.vnode.Element[AmMsg]) {
+    ui_core.root.set_view(mut rr, take v)
+    ui_core.root.redraw(mut rr)
+    let _ = ui_core.root.sync_a11y(mut rr)
+}
+
+// Index of the node with `role` and name `label`, or 9999.
+fn node_at(rr: Rr, role: ui_core.a11y.A11yRole, label: String) -> u64 {
+    for i in 0u64 .. list.len(rr.a11y.nodes) {
+        if rr.a11y.nodes[i].role == role && rr.a11y.nodes[i].label == label {
+            return i
+        }
+    }
+    9999
+}
+
+fn has(rr: Rr, role: ui_core.a11y.A11yRole, label: String) -> bool {
+    node_at(rr, role, label) != 9999
+}
+
+fn count_role(rr: Rr, role: ui_core.a11y.A11yRole) -> u64 {
+    let mut n: u64 = 0
+    for node in rr.a11y.nodes {
+        if node.role == role {
+            n += 1
+        }
+    }
+    n
+}
+
+fn clean(rr: Rr) -> bool {
+    list.len(ui_core.a11y.audit(rr.a11y)) == 0
+}
+
+fn click_at(mut rr: Rr, r: ui_core.geom.Rect) {
+    let x = r.x + r.w / 2.0
+    let y = r.y + r.h / 2.0
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: x, y: y))
+    ui_core.root.handle_pointer_event(
+        mut rr,
+        PointerDown(x: x, y: y, button: 0u32, mods: 0u32, clicks: 1u32),
+    )
+    ui_core.root.handle_pointer_event(mut rr, PointerUp(x: x, y: y, button: 0u32, mods: 0u32))
+}
+
+fn click_node(mut rr: Rr, role: ui_core.a11y.A11yRole, label: String) {
+    let i = node_at(rr, role, label)
+    assert(i != 9999)
+    let r = rr.a11y.nodes[i].bounds
+    click_at(mut rr, r)
+}
+
+fn toast_scene(st: ToastStack) -> ui_core.vnode.Element[AmMsg] {
+    let stack = toast_stack(
+        ui_widgets.theme.theme_dark(),
+        ui_core.vnode.key_str("am_toasts"),
+        st,
+        280.0f32,
+        am_close,
+    )
+    ui_core.vnode.col([W(800.0), H(600.0)], [take stack])
+}
+
+fn toast_settle(mut rr: Rr, mut st: ToastStack, now: f64) {
+    for i in 0u64 .. 30 {
+        let step: f64 = float.from_int(i)
+        let _ = settle(mut st, now + step * 0.05)
+        a11y_view(mut rr, toast_scene(st))
+    }
+}
+
+@test
+fn toasts_are_statuses_and_alerts_named_by_what_they_say() -> Result[(), ()] {
+    let mut st = stack_new()
+    let mut rr: Rr = ui_core.root.root_checked(800.0f32, 600.0f32, 1.0f32)
+    a11y_view(mut rr, toast_scene(st))
+    assert(list.len(rr.a11y.nodes) == 1)
+
+    let _ = step(
+        mut st,
+        ToastShown(
+            key: "saved",
+            item: toast_item("Saved", "Snapshot written", ToastSuccess),
+            secs: None,
+        ),
+        0.0,
+    )
+    let _ = step(
+        mut st,
+        ToastShown(key: "disk", item: toast_item("Disk full", "", ToastDanger), secs: None),
+        0.0,
+    )
+    toast_settle(mut rr, mut st, 0.0)
+    let area = node_at(rr, RoleGroup, "Notifications")
+    assert(area != 9999 && list.len(rr.a11y.nodes[area].children) == 2)
+    // The one stacked behind is still named, though its text is not drawn.
+    assert(has(rr, RoleStatus, "Saved. Snapshot written"))
+    let alert = node_at(rr, RoleAlert, "Disk full")
+    assert(alert != 9999 && list.len(rr.a11y.nodes[alert].children) == 1)
+    assert(count_role(rr, RoleDialog) == 0 && clean(rr))
+
+    // Its close button is named, and pressing it takes the toast out of the tree at once.
+    click_node(mut rr, RoleButton, "Dismiss")
+    let mut closed: u64 = 0
+    for take s in ui_core.root.drain_signals(mut rr) {
+        if let SigAction(AmClose(id)) = take s {
+            closed = id
+        }
+    }
+    assert(closed != 0)
+    let _ = step(mut st, ToastDismissed(id: Some(closed)), 2.0)
+    a11y_view(mut rr, toast_scene(st))
+    assert(count_role(rr, RoleAlert) == 0 && has(rr, RoleStatus, "Saved. Snapshot written"))
+    Ok(())
+}
