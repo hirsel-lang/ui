@@ -8,7 +8,8 @@ work="$(mktemp -d "$root/target/bindings.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
 HIRSEL="${HIRSEL:-hirsel}"
 generator="$root/tools/pyra/macos-bindings"
-cp -R spatial_rtree ui_text ui_edit ui_core ui_widgets ui_app ui_host_darwin "$work/"
+# The plugin wire header includes the shared Apple ABI via darwin_objc.h.
+cp -R spatial_rtree ui_text ui_edit ui_core ui_widgets ui_app ui_host_darwin native hosts "$work/"
 cp -R tools/pyra/tests/bindings "$work/probe"
 cd "$work"
 cat >hirsel.hdata <<'HDATA'
