@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { copyFile, cp, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { copyFile, cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { fixtures, height, opaque, width } from './scene-cases.mjs';
@@ -58,6 +58,12 @@ async function prepare(dir) {
   await copyFile(join(root, 'native/fixture.hdata'), join(pkg, 'hirsel.hdata'));
   for (const file of ['test.hirsel', 'render.hirsel']) await copyFile(join(root, 'native', file), join(pkg, file));
   for (const pass of passes) build(pkg, pass);
+  execFileSync(hirsel, ['pack', '.', '--frozen', '-o', join(pkg, 'gfx.hpkg')], {
+    cwd: gfx, stdio: 'inherit',
+  });
+  execFileSync(hirsel, ['add', './gfx.hpkg', '--as', 'gpu', '--allow', 'Foreign', '--offline'], {
+    cwd: pkg, stdio: 'inherit',
+  });
   const tests = [...fixtures, ...cases.map(panel)];
   assert.equal(width, 64);
   assert.equal(height, 48);
@@ -89,11 +95,12 @@ if (process.argv[2] === '--emit-native') {
 const dir = await mkdtemp(join(target, 'check-native-'));
 try {
   const { pkg, data, tests } = await prepare(dir);
-  const receipt = execFileSync('sh', [join(gfx, 'tools/headless.sh'), hirsel,
-    '--grant', 'Stdout', '--grant', 'Fs', '--fixture', 'cases=' + data], {
-    env: { ...process.env, GFX_HEADLESS_CONSUMER: pkg, GFX_HEADLESS_LAW: law },
-    stdio: ['ignore', 'pipe', 'inherit'], encoding: 'utf8',
-  });
+  const driver = process.env.VK_DRIVER_FILES;
+  execFileSync(hirsel, ['test', '.', '--frozen', '--exact', law, '--test-outputs', '.hirsel/receipts',
+    '--grant', 'Foreign=hirsel.ai/gfx@1/gfx/Gfx', '--grant', 'Stdout', '--grant', 'Fs',
+    '--fixture', 'cases=' + data, ...(driver ? ['--vulkan-icd', driver] : [])],
+  { cwd: pkg, stdio: 'inherit' });
+  const receipt = await readFile(join(pkg, '.hirsel/receipts', law + '.stdout'), 'utf8');
   const stages = new Set(passes.flatMap(pass => [pass + '.vert', pass + '.frag']));
   let next = 0;
   for (const line of receipt.trim().split('\n')) {

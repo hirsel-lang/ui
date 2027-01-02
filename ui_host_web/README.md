@@ -227,7 +227,8 @@ destination under premultiplied blending.
 Run `node check-native.mjs` from `ui_host_web` with `HIRSEL` pointing to Hirsel,
 `GFX_ROOT` pointing to a Gfx checkout and `spirv-val` on PATH. Set
 `VK_DRIVER_FILES` to the Vulkan driver's ICD manifest to select the adapter.
-The law requires a physical GPU and uses the headless Gfx harness.
+The law requires a physical GPU. It packs the selected Gfx checkout and its
+shader dependency into one archive, then imports it into a separate consumer.
 
 The check builds the scene, opaque and post plans with `--emit native`, for example
 `hirsel build . --gpu scene.gpu.json --emit native -o target/scene_gpu.hirsel`.
@@ -238,13 +239,13 @@ browser checks. It also checks the encoded draw range for the clipped pair.
 The post fixtures use a full-size intermediate. Browser compositing,
 cropped intermediates and shader reload are covered separately.
 
-For Metal, run `node check-native.mjs --emit-native DIR` with a new directory.
-The output includes the same consumer, cases and generated products. Put
-Gfx at `DIR/gfx` and use a workspace containing `gfx` and `consumer`.
-With the Darwin arm64 target installed, run from that workspace
+For Metal, keep `GFX_ROOT` set and run `node check-native.mjs --emit-native DIR`
+with a new directory. The output includes the same consumer, cases, generated
+products, Gfx archive and lock. With the Darwin arm64 target installed, run
+from `DIR`
 
 ```sh
-"$HIRSEL" build consumer --target aarch64-apple-darwin -o ui-metal \
+"$HIRSEL" build consumer --frozen --target aarch64-apple-darwin -o ui-metal \
   --grant Stdout --grant ReadOnlyDir=cases --grant Foreign=hirsel.ai/gfx@1/gfx/Gfx \
   --set build.root_limit=67108864
 ```
