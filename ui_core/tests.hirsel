@@ -6003,3 +6003,51 @@ fn the_index_finds_the_hitbox_that_looking_at_each_finds() -> Result[(), ()] {
         found_as_by_looking_at_each,
     )
 }
+
+@test
+fn state_paint_overrides_keep_the_edge_and_cut_without_changing_layout() {
+    let edge_of_plot = brush.Curve(
+        side: Below,
+        u1: 0.2,
+        u2: 0.7,
+        v0: 0.6,
+        v1: 0.5,
+        v2: 0.2,
+        v3: 0.1,
+    )
+    let ink = geom.hex(0x443399)
+    let line = brush.Edge(
+        curve: edge_of_plot,
+        fill: geom.transparent(),
+        stroke: ink,
+        width: 1.0,
+        glow: geom.transparent(),
+        falloff: 0.0,
+    )
+    let wash = brush.linear(0.0, 1.0, ink, geom.transparent())
+    let mut rr: root.RenderRoot[TestMsg] = root.root_checked(80.0, 60.0, 1.0)
+    root.set_view(
+        mut rr,
+        vnode.clickable_states(
+            17,
+            [W(80.0), H(60.0), ClipCurve(edge_of_plot), CurveEdge(line), BgLinear(wash)],
+            [W(13.0), Bg(ink)],
+            [BgLinear(wash)],
+            Clicked(1),
+            [],
+        ),
+    )
+    let i: u64 = int.widen(rr.tree.root)
+    let rest = option.unwrap(arena.shown_drawing(rr.tree, i))
+    assert(brush.same_linear(option.unwrap(rest.linear), wash))
+    root.handle_pointer_event(mut rr, PointerMove(x: 45.0, y: 50.0))
+    let over = option.unwrap(arena.shown_drawing(rr.tree, i))
+    assert(option.is_none(over.linear) && brush.same_edge(option.unwrap(over.edge), line))
+    assert(brush.same_curve(option.unwrap(over.cut), edge_of_plot))
+    assert(arena.color_eq(arena.effective_visual(rr.tree, i).bg, ink))
+    assert(float.eq(rr.tree.window_rects[i].w, 80.0f32))
+    root.handle_pointer_event(mut rr, PointerDown(x: 45.0, y: 50.0, button: 0, mods: 0, clicks: 1))
+    let held = option.unwrap(arena.shown_drawing(rr.tree, i))
+    assert(brush.same_linear(option.unwrap(held.linear), wash))
+    assert(!geom.color_is_visible(arena.effective_visual(rr.tree, i).bg))
+}

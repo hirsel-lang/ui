@@ -1792,13 +1792,11 @@ fn sync_pressed[Msg](mut rr: RenderRoot[Msg]) {
     let mut want = arena.NONE_NODE
     if rr.captured_node != arena.NONE_NODE && rr.hover_styled_node != arena.NONE_NODE {
         let idx: u64 = int.widen(rr.hover_styled_node)
-        if idx < list.len(rr.tree.pressed_visuals) {
-            match rr.tree.pressed_visuals[idx] {
-                Some(_) => {
-                    want = rr.hover_styled_node
-                },
-                None => {},
-            }
+        if idx < list.len(rr.tree.pressed_visuals)
+            && (
+                rr.tree.styles[idx].release_inside || option.is_some(rr.tree.pressed_visuals[idx])
+            ) {
+            want = rr.hover_styled_node
         }
     }
     if want == rr.pressed_node {
@@ -5107,7 +5105,7 @@ fn paint_text_input_content[Msg](
 ) {
     let idx: u64 = int.widen(id)
     let vis = arena.effective_visual(t, idx)
-    let eff_opacity = if option.is_some(arena.shown_curve(t, idx)) {
+    let eff_opacity = if (vis.touched & style.VIS_CUT) != 0 {
         1.0f32
     } else {
         vis.opacity
@@ -5304,7 +5302,7 @@ fn paint_long_text[Msg](
         oy: oy,
         scale: scale,
         color: vis.text_color,
-        opacity: if option.is_some(arena.shown_curve(t, idx)) {
+        opacity: if (vis.touched & style.VIS_CUT) != 0 {
             1.0f32
         } else {
             vis.opacity
@@ -5465,7 +5463,7 @@ fn paint_node_into_fragment[Msg](
     let idx: u64 = int.widen(id)
     let wr = t.window_rects[idx]
     let vis = arena.effective_visual(t, idx)
-    let is_group_layer = option.is_some(arena.shown_curve(t, idx))
+    let is_group_layer = (vis.touched & style.VIS_CUT) != 0
         || t.links[idx].first_child != arena.NONE_NODE && float.lt(vis.opacity, 0.999f32)
     let eff_opacity = if is_group_layer {
         1.0f32
@@ -5525,28 +5523,30 @@ fn paint_node_into_fragment[Msg](
             id,
         )
     }
-    if let Some(draw) = arena.shown_drawing(t, idx) {
-        if let Some(fill) = draw.linear {
-            scene.scene_push_linear(
-                mut t.fragments,
-                wr,
-                vis.radii,
-                vis.squircle,
-                fill,
-                eff_opacity,
-                id,
-            )
-        }
-        if let Some(edge) = draw.edge {
-            scene.scene_push_edge(
-                mut t.fragments,
-                wr,
-                vis.radii,
-                vis.squircle,
-                edge,
-                eff_opacity,
-                id,
-            )
+    if (vis.touched & style.VIS_BRUSH) != 0 {
+        if let Some(draw) = arena.shown_drawing(t, idx) {
+            if let Some(fill) = draw.linear {
+                scene.scene_push_linear(
+                    mut t.fragments,
+                    wr,
+                    vis.radii,
+                    vis.squircle,
+                    fill,
+                    eff_opacity,
+                    id,
+                )
+            }
+            if let Some(edge) = draw.edge {
+                scene.scene_push_edge(
+                    mut t.fragments,
+                    wr,
+                    vis.radii,
+                    vis.squircle,
+                    edge,
+                    eff_opacity,
+                    id,
+                )
+            }
         }
     }
     if has_inset_shadow {
@@ -5942,10 +5942,9 @@ fn stitch_paint_tree[Msg](mut rr: RenderRoot[Msg], id: u32, x: f32, y: f32, arou
     let dy = y - fr.cached_origin_y
 
     let edge = arena.shown_edge(rr.tree, idx)
-    let cut = arena.shown_curve(rr.tree, idx)
-    let is_group_layer = option.is_some(cut)
+    let is_group_layer = edge.cut
         || rr.tree.links[idx].first_child != arena.NONE_NODE && float.lt(edge.opacity, 0.999f32)
-    let layer_bounds = if option.is_some(cut) {
+    let layer_bounds = if edge.cut {
         // The group is composited in the window, even when its draws use a scroll space.
         let space = rr.scene.frame.space
         geom.rect(here.x + space.dx, here.y + space.dy, here.w, here.h)
@@ -5957,19 +5956,21 @@ fn stitch_paint_tree[Msg](mut rr: RenderRoot[Msg], id: u32, x: f32, y: f32, arou
     }
 
     // Pre-paint (unclipped: shadow, background).
-    scene.scene_append_translated(
-        mut rr.scene,
-        rr.tree.fragments.words,
-        fr.pre_start,
-        fr.pre_count,
-        dx,
-        dy,
-    )
+    if fr.pre_count != 0 {
+        scene.scene_append_translated(
+            mut rr.scene,
+            rr.tree.fragments.words,
+            fr.pre_start,
+            fr.pre_count,
+            dx,
+            dy,
+        )
+    }
 
     if rr.tree.styles[idx].thumb_of != 0 {
         rr.scene.bound += 1
     }
-    let clips = arena.clips(rr.tree, idx)
+    let clips = edge.cut || arena.clips_box(rr.tree, idx)
     let scrolls = rr.tree.links[idx].kind == KindScroll
     let mut within = if scrolls || around.now == arena.NO_RUN {
         NOTHING_AROUND
@@ -6018,7 +6019,7 @@ fn stitch_paint_tree[Msg](mut rr: RenderRoot[Msg], id: u32, x: f32, y: f32, arou
             id,
             here,
         )
-    } else {
+    } else if fr.content_count != 0 {
         scene.scene_append_translated(
             mut rr.scene,
             rr.tree.fragments.words,
@@ -6139,14 +6140,16 @@ fn stitch_paint_tree[Msg](mut rr: RenderRoot[Msg], id: u32, x: f32, y: f32, arou
     }
 
     // Post-paint (unclipped: the border over the children, then keyboard-only focus rings).
-    scene.scene_append_translated(
-        mut rr.scene,
-        rr.tree.fragments.words,
-        fr.post_start,
-        fr.post_count,
-        dx,
-        dy,
-    )
+    if fr.post_count != 0 {
+        scene.scene_append_translated(
+            mut rr.scene,
+            rr.tree.fragments.words,
+            fr.post_start,
+            fr.post_count,
+            dx,
+            dy,
+        )
+    }
     // A text input shows its focus itself (its caret, its border), the root's own node and
     // one an app draws and steps alike.
     let edits_text = rr.tree.links[idx].kind == KindTextInput
@@ -6156,7 +6159,8 @@ fn stitch_paint_tree[Msg](mut rr: RenderRoot[Msg], id: u32, x: f32, y: f32, arou
         rr.scene.bound += 1
     }
 
-    if let Some(curve) = cut {
+    if edge.cut {
+        let curve = option.unwrap(arena.shown_curve(rr.tree, idx))
         flush_focus_ring(mut rr)
         scene.scene_push_curve_end(mut rr.scene, layer_bounds, curve, id)
     } else if is_group_layer {

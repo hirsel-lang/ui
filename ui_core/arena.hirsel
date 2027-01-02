@@ -905,6 +905,7 @@ pub fn effective_visual[Msg](t: RetainedTree[Msg], idx: u64) -> style.VisualStyl
 
 // The part of a look that the nodes inside it depend on.
 pub type Edge {
+    cut: bool,
     radii: geom.Corners,
     border: f32,
     opacity: f32,
@@ -912,6 +913,7 @@ pub type Edge {
 
 fn edge_of(v: style.VisualStyle) -> Edge noalloc {
     Edge(
+        cut: (v.touched & style.VIS_CUT) != 0,
         radii: v.radii,
         border: if geom.color_is_visible(v.border_color) {
             v.border_width
@@ -979,10 +981,13 @@ pub fn shown_curve[Msg](t: RetainedTree[Msg], idx: u64) -> Option[brush.Curve] n
 
 // What is inside the node is cut to it.
 pub fn clips[Msg](t: RetainedTree[Msg], idx: u64) -> bool noalloc {
+    clips_box(t, idx) || t.curve_seen && shown_edge(t, idx).cut
+}
+
+pub fn clips_box[Msg](t: RetainedTree[Msg], idx: u64) -> bool noalloc {
     t.styles[idx].overflow_x != OverflowVisible
         || t.styles[idx].overflow_y != OverflowVisible
         || t.links[idx].kind == KindTextInput
-        || option.is_some(shown_curve(t, idx))
 }
 
 // The shape a node that clips cuts its content to when it is at `wr` and has `edge`: the
@@ -1096,6 +1101,20 @@ fn shadow_reach_eq(a: style.VisualStyle, b: style.VisualStyle) -> bool noalloc {
         && float.eq(a.shadow_offset_y, b.shadow_offset_y)
 }
 
+fn reach_changed[Msg](
+    t: RetainedTree[Msg],
+    idx: u64,
+    was: style.VisualStyle,
+    now: style.VisualStyle,
+) -> bool noalloc {
+    !shadow_reach_eq(was, now)
+        || clips(t, idx)
+            && !geom.clip_eq(
+                clip_of(t, idx, t.window_rects[idx], edge_of(was)),
+                clip_of(t, idx, t.window_rects[idx], edge_of(now)),
+            )
+}
+
 // The node looked like `was` until now. A look with another border or other corners cuts what
 // is inside the node differently, for the pointer as well, and one with another shadow reaches
 // another distance out of it.
@@ -1114,13 +1133,7 @@ fn look_changed[Msg](
     if option.is_some(curve(after)) {
         t.curve_seen = true
     }
-    if !same_cut(curve(before), curve(after))
-        || !shadow_reach_eq(was, now)
-        || clips(t, idx)
-            && !geom.clip_eq(
-                clip_of(t, idx, t.window_rects[idx], edge_of(was)),
-                clip_of(t, idx, t.window_rects[idx], edge_of(now)),
-            ) {
+    if !same_cut(curve(before), curve(after)) || reach_changed(t, idx, was, now) {
         mark_dirty_compose_only(mut t, id)
     }
     mark_dirty_paint_only(mut t, id)
@@ -1159,14 +1172,6 @@ fn set_looks[Msg](
     look_changed(mut t, id, was, before)
 }
 
-// Compare a resting drawing in place before retaining it.
-fn retained_eq(old: Option[Box[style.Drawing]], d: style.Drawing) -> bool noalloc {
-    match old {
-        Some(v) => drawing_eq(Some(v), Some(d)),
-        None => option.is_none(d.linear) && option.is_none(d.edge) && option.is_none(d.cut),
-    }
-}
-
 fn set_looks_rs[Msg](
     mut t: RetainedTree[Msg],
     id: u32,
@@ -1181,8 +1186,21 @@ fn set_looks_rs[Msg](
     }
     let state = t.flags[idx]
     let resting = !state.active && !state.focused && !state.hovered
-    let same_drawing = retained_eq(t.drawings[idx], rs.drawing)
-    if resting && same_drawing && visual_style_eq_rs(t.visuals, idx, rs) {
+    let same_drawing = if option.is_none(t.drawings[idx]) {
+        option.is_none(rs.drawing)
+    } else {
+        drawing_eq(unbox_drawing(t.drawings[idx]), unbox_drawing(rs.drawing))
+    }
+    // At rest we already know both looks. Compare in place, even when the
+    // background changes, without copying two full looks and two drawings.
+    if resting && same_drawing {
+        if !visual_style_eq_rs(t.visuals, idx, rs) {
+            if reach_changed(t, idx, t.visuals[idx], rs.visual) {
+                mark_dirty_compose_only(mut t, id)
+            }
+            t.visuals[idx] = rs.visual
+            mark_dirty_paint_only(mut t, id)
+        }
         t.hover_visuals[idx] = take hover
         t.pressed_visuals[idx] = take pressed
         t.focus_visuals[idx] = take focus
@@ -1191,7 +1209,7 @@ fn set_looks_rs[Msg](
     let was = effective_visual(t, idx)
     let before = shown_drawing(t, idx)
     if !same_drawing {
-        t.drawings[idx] = style.retain_drawing(rs.drawing)
+        t.drawings[idx] = clone(rs.drawing)
     }
     t.visuals[idx] = rs.visual
     t.hover_visuals[idx] = take hover
@@ -2120,7 +2138,7 @@ fn reconcile_node[Msg](
                     let was_edge = if does_clip {
                         edge_of(t.visuals[idx])
                     } else {
-                        Edge(radii: geom.corners_all(0.0), border: 0.0, opacity: 1.0)
+                        Edge(cut: false, radii: geom.corners_all(0.0), border: 0.0, opacity: 1.0)
                     }
                     if extra_vis {
                         t.visuals[idx] = style.visual_default()

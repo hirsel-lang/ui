@@ -113,6 +113,11 @@ pub const VIS_CHROME: u32 = 1024
 // Distinguish an explicit FontId(0) (the built-in face) from no FontId.
 pub const VIS_FACE: u32 = 2048
 
+// Retained brushes are cold. Painting only reads them for a look that uses one.
+pub const VIS_BRUSH: u32 = 4096
+
+pub const VIS_CUT: u32 = 8192
+
 // Hot layout fields kept compact and cache-friendly (plain, no heap pointers).
 pub type CompactStyle {
     touched: u32,
@@ -172,8 +177,8 @@ pub type CompactStyle {
     tab_skip: bool,
 }
 
-// Resolved by value while building a view. Retained separately so that a plain
-// node's VisualStyle never carries stops or control points.
+// Only brushes carry stops and control points. Keep them out of plain controls
+// while building the view as well as in the retained tree.
 pub type Drawing {
     linear: Option[brush.Linear],
     edge: Option[brush.Edge],
@@ -185,15 +190,11 @@ pub type Look {
     drawing: Option[Box[Drawing]],
 }
 
-pub fn retain_drawing(d: Drawing) -> Option[Box[Drawing]] {
-    if option.is_some(d.linear) || option.is_some(d.edge) || option.is_some(d.cut) {
-        return Some(box.new(d))
+fn brush_data(drawing: Option[Box[Drawing]]) -> Drawing noalloc {
+    match drawing {
+        Some(d) => d,
+        None => Drawing(linear: None, edge: None, cut: None),
     }
-    None
-}
-
-pub fn look(s: ResolvedStyle) -> Look {
-    Look(visual: s.visual, drawing: retain_drawing(s.drawing))
 }
 
 // Visual/paint properties stored in a parallel cold SoA table.
@@ -353,7 +354,7 @@ pub fn sem_eq(a: SemStyle, b: SemStyle) -> bool noalloc {
 
 pub type ResolvedStyle {
     layout: CompactStyle,
-    drawing: Drawing,
+    drawing: Option[Box[Drawing]],
     visual: VisualStyle,
     sem: SemStyle,
 }
@@ -652,455 +653,485 @@ pub fn visual_default() -> VisualStyle noalloc {
     RESTING_LOOK
 }
 
-const RESTING: ResolvedStyle = ResolvedStyle(
-    layout: RESTING_LAYOUT,
-    visual: RESTING_LOOK,
-    drawing: Drawing(linear: None, edge: None, cut: None),
-    sem: RESTING_SEM,
-)
-
 pub fn resolved_default() -> ResolvedStyle noalloc {
-    RESTING
+    ResolvedStyle(layout: RESTING_LAYOUT, visual: RESTING_LOOK, drawing: None, sem: RESTING_SEM)
 }
 
-pub fn apply_op(mut s: ResolvedStyle, op: StyleOp) noalloc {
+// A state look varies only paint. The same resolver writes its temporary
+// layout and semantics locally, so neither can change where the node sits.
+fn apply_op(
+    mut layout: CompactStyle,
+    mut sem: SemStyle,
+    mut visual: VisualStyle,
+    mut drawing: Option[Box[Drawing]],
+    op: StyleOp,
+) {
     match op {
         Row => {
-            s.layout.dir = RowDir
-            s.layout.touched |= LAY_DIR_ALIGN
+            layout.dir = RowDir
+            layout.touched |= LAY_DIR_ALIGN
         },
         Col => {
-            s.layout.dir = ColDir
-            s.layout.touched |= LAY_DIR_ALIGN
+            layout.dir = ColDir
+            layout.touched |= LAY_DIR_ALIGN
         },
         AlignItems(a) => {
-            s.layout.align = a
-            s.layout.touched |= LAY_DIR_ALIGN
+            layout.align = a
+            layout.touched |= LAY_DIR_ALIGN
         },
         JustifyContent(j) => {
-            s.layout.justify = j
-            s.layout.touched |= LAY_DIR_ALIGN
+            layout.justify = j
+            layout.touched |= LAY_DIR_ALIGN
         },
         W(v) => {
-            s.layout.width = SizePx(v)
-            s.layout.touched |= LAY_SIZE
+            layout.width = SizePx(v)
+            layout.touched |= LAY_SIZE
         },
         H(v) => {
-            s.layout.height = SizePx(v)
-            s.layout.touched |= LAY_SIZE
+            layout.height = SizePx(v)
+            layout.touched |= LAY_SIZE
         },
         WPct(v) => {
-            s.layout.width = SizePct(v)
-            s.layout.touched |= LAY_SIZE
+            layout.width = SizePct(v)
+            layout.touched |= LAY_SIZE
         },
         HPct(v) => {
-            s.layout.height = SizePct(v)
-            s.layout.touched |= LAY_SIZE
+            layout.height = SizePct(v)
+            layout.touched |= LAY_SIZE
         },
         WGrow(w) => {
-            s.layout.width = SizeGrow(w)
-            s.layout.touched |= LAY_SIZE
+            layout.width = SizeGrow(w)
+            layout.touched |= LAY_SIZE
         },
         HGrow(w) => {
-            s.layout.height = SizeGrow(w)
-            s.layout.touched |= LAY_SIZE
+            layout.height = SizeGrow(w)
+            layout.touched |= LAY_SIZE
         },
         Grow => {
-            s.layout.width = SizeGrow(1.0)
-            s.layout.height = SizeGrow(1.0)
-            s.layout.touched |= LAY_SIZE
+            layout.width = SizeGrow(1.0)
+            layout.height = SizeGrow(1.0)
+            layout.touched |= LAY_SIZE
         },
         MinW(v) => {
-            s.layout.min_w = v
-            s.layout.touched |= LAY_BOUNDS
+            layout.min_w = v
+            layout.touched |= LAY_BOUNDS
         },
         MinH(v) => {
-            s.layout.min_h = v
-            s.layout.touched |= LAY_BOUNDS
+            layout.min_h = v
+            layout.touched |= LAY_BOUNDS
         },
         MaxW(v) => {
-            s.layout.max_w = v
-            s.layout.touched |= LAY_BOUNDS
+            layout.max_w = v
+            layout.touched |= LAY_BOUNDS
         },
         MaxH(v) => {
-            s.layout.max_h = v
-            s.layout.touched |= LAY_BOUNDS
+            layout.max_h = v
+            layout.touched |= LAY_BOUNDS
         },
         Pad(v) => {
-            s.layout.pad = geom.edges_all(v)
-            s.layout.touched |= LAY_SPACE
+            layout.pad = geom.edges_all(v)
+            layout.touched |= LAY_SPACE
         },
         PadXY(x, y) => {
-            s.layout.pad = geom.edges_xy(x, y)
-            s.layout.touched |= LAY_SPACE
+            layout.pad = geom.edges_xy(x, y)
+            layout.touched |= LAY_SPACE
         },
         PadEdges(e) => {
-            s.layout.pad = e
-            s.layout.touched |= LAY_SPACE
+            layout.pad = e
+            layout.touched |= LAY_SPACE
         },
         Gap(v) => {
-            s.layout.gap = v
-            s.layout.gap_y = v
-            s.layout.touched |= LAY_SPACE
+            layout.gap = v
+            layout.gap_y = v
+            layout.touched |= LAY_SPACE
         },
         GapXY(x, y) => {
-            s.layout.gap = x
-            s.layout.gap_y = y
-            s.layout.touched |= LAY_SPACE
+            layout.gap = x
+            layout.gap_y = y
+            layout.touched |= LAY_SPACE
         },
         FlexGrow(v) => {
-            s.layout.flex_grow = std.float.max_f32(0.0f32, v)
-            s.layout.touched |= LAY_FLEX
+            layout.flex_grow = std.float.max_f32(0.0f32, v)
+            layout.touched |= LAY_FLEX
         },
         FlexBasis(v) => {
-            s.layout.flex_basis = SizePx(v)
-            s.layout.touched |= LAY_FLEX
+            layout.flex_basis = SizePx(v)
+            layout.touched |= LAY_FLEX
         },
         FlexBasisPct(v) => {
-            s.layout.flex_basis = SizePct(v)
-            s.layout.touched |= LAY_FLEX
+            layout.flex_basis = SizePct(v)
+            layout.touched |= LAY_FLEX
         },
         Shrink(v) => {
-            s.layout.flex_shrink = v
-            s.layout.touched |= LAY_FLEX
+            layout.flex_shrink = v
+            layout.touched |= LAY_FLEX
         },
         Wrap => {
-            s.layout.flex_wrap = true
-            s.layout.touched |= LAY_FLEX
+            layout.flex_wrap = true
+            layout.touched |= LAY_FLEX
         },
         GridCols(c) => {
-            s.layout.grid_cols = c
-            s.layout.touched |= LAY_FLEX
+            layout.grid_cols = c
+            layout.touched |= LAY_FLEX
         },
         Clip => {
-            s.layout.overflow_x = OverflowClip
-            s.layout.overflow_y = OverflowClip
-            s.layout.touched |= LAY_OVERFLOW
+            layout.overflow_x = OverflowClip
+            layout.overflow_y = OverflowClip
+            layout.touched |= LAY_OVERFLOW
         },
         ScrollY => {
-            s.layout.overflow_x = OverflowClip
-            s.layout.overflow_y = OverflowScroll
-            s.layout.touched |= LAY_OVERFLOW
+            layout.overflow_x = OverflowClip
+            layout.overflow_y = OverflowScroll
+            layout.touched |= LAY_OVERFLOW
         },
         ScrollXY => {
-            s.layout.overflow_x = OverflowScroll
-            s.layout.overflow_y = OverflowScroll
-            s.layout.touched |= LAY_OVERFLOW
-        },
-        ScrollEdgeFade(points, surface) => {
-            s.visual.scroll_fade = std.float.max_f32(0.0f32, points)
-            s.visual.scroll_surface = surface
-            s.visual.touched |= VIS_SCROLL
-        },
-        ScrollMargin(size) => {
-            s.visual.scroll_margin = std.float.max_f32(0.0f32, size)
-            s.visual.touched |= VIS_SCROLL
-        },
-        Bg(c) => {
-            s.visual.bg = c
-            s.drawing.linear = None
-            s.visual.touched |= VIS_BG
-        },
-        BgLinear(fill) => {
-            s.drawing.linear = Some(fill)
-            s.visual.bg = TRANSPARENT_COLOR
-            s.visual.touched |= VIS_BG
-        },
-        CurveEdge(edge) => {
-            s.drawing.edge = Some(edge)
-        },
-        ClipCurve(cut) => {
-            s.drawing.cut = Some(cut)
-        },
-        Border(width, color) => {
-            s.visual.border_width = width
-            s.visual.border_color = color
-            s.visual.border_dash = 0.0
-            s.visual.border_gap = 0.0
-            s.visual.touched |= VIS_BORDER
-        },
-        DashedBorder(width, dash, gap, color) => {
-            s.visual.border_width = width
-            s.visual.border_color = color
-            s.visual.border_dash = dash
-            s.visual.border_gap = gap
-            s.visual.touched |= VIS_BORDER
-        },
-        Stroke(y0, y1, width, color) => {
-            s.visual.stroke_y0 = y0
-            s.visual.stroke_y1 = y1
-            s.visual.stroke_width = width
-            s.visual.stroke_color = color
-            s.visual.touched |= VIS_STROKE
-        },
-        Arc(from, sweep, width, color) => {
-            s.visual.arc_from = from
-            s.visual.arc_sweep = sweep
-            s.visual.arc_width = width
-            s.visual.arc_color = color
-            s.visual.touched |= VIS_ARC
-        },
-        Radius(r) => {
-            s.visual.radii = geom.corners_all(r)
-            s.visual.squircle = false
-            s.visual.touched |= VIS_RADII
-        },
-        Squircle(r) => {
-            s.visual.radii = geom.corners_all(r)
-            s.visual.squircle = true
-            s.visual.touched |= VIS_RADII
-        },
-        Radii(c) => {
-            s.visual.radii = c
-            s.visual.touched |= VIS_RADII
-        },
-        Shadow(blur, dy, color) => {
-            s.visual.shadow_blur = blur
-            s.visual.shadow_offset_y = dy
-            s.visual.shadow_color = color
-            s.visual.shadow_inset = false
-            s.visual.touched |= VIS_SHADOW
-        },
-        InsetShadow(blur, color) => {
-            s.visual.shadow_blur = blur
-            s.visual.shadow_color = color
-            s.visual.shadow_inset = true
-            s.visual.touched |= VIS_SHADOW
-        },
-        BackdropBlur(sigma) => {
-            s.visual.backdrop_blur = sigma
-            s.visual.touched |= VIS_EFFECT
-        },
-        Opacity(a) => {
-            s.visual.opacity = std.float.clamp(a, 0.0f32, 1.0f32)
-            s.visual.touched |= VIS_EFFECT
-        },
-        TextColor(c) => {
-            s.visual.text_color = c
-            s.visual.touched |= VIS_TEXT
-        },
-        FontSize(sz) => {
-            s.visual.font_size = sz
-            s.visual.touched |= VIS_TEXT
-        },
-        FontId(id) => {
-            s.visual.font_id = id
-            s.visual.touched |= VIS_TEXT | VIS_FACE
-        },
-        LineHeight(h) => {
-            s.visual.line_height = h
-            s.visual.touched |= VIS_TEXT
-        },
-        NoWrap => {
-            s.visual.no_wrap = true
-            s.visual.touched |= VIS_TEXT
-        },
-        Ellipsis => {
-            s.visual.no_wrap = true
-            s.visual.ellipsis = true
-            s.visual.touched |= VIS_TEXT
-        },
-        TextCaret(at, affinity, color) => {
-            s.visual.caret = true
-            s.visual.caret_at = at
-            s.visual.caret_affinity = affinity
-            s.visual.caret_color = color
-            s.visual.touched |= VIS_EDIT
-        },
-        TextSel(lo, hi, color) => {
-            s.visual.sel_lo = lo
-            s.visual.sel_hi = hi
-            s.visual.sel_color = color
-            s.visual.touched |= VIS_EDIT
-        },
-        FocusRingInset => {
-            s.visual.focus_ring_inset = true
-            s.visual.touched |= VIS_CHROME
-        },
-        Scrim(color) => {
-            s.visual.scrim = color
-            s.visual.touched |= VIS_CHROME
-        },
-        FocusRingGap(gap) => {
-            s.visual.focus_ring_gap = std.float.max_f32(gap, 0.0f32)
-            s.visual.touched |= VIS_CHROME
+            layout.overflow_x = OverflowScroll
+            layout.overflow_y = OverflowScroll
+            layout.touched |= LAY_OVERFLOW
         },
         BlockMouse => {
-            s.layout.hit_behavior = HitBlockMouse
-            s.layout.touched |= LAY_INPUT
+            layout.hit_behavior = HitBlockMouse
+            layout.touched |= LAY_INPUT
         },
         BlockExceptScroll => {
-            s.layout.hit_behavior = HitBlockExceptScroll
-            s.layout.touched |= LAY_INPUT
+            layout.hit_behavior = HitBlockExceptScroll
+            layout.touched |= LAY_INPUT
         },
         NoPointer => {
-            s.layout.hit_behavior = HitNone
-            s.layout.touched |= LAY_INPUT
+            layout.hit_behavior = HitNone
+            layout.touched |= LAY_INPUT
         },
         NoPointerSelf => {
-            s.layout.hit_behavior = HitChildren
-            s.layout.touched |= LAY_INPUT
+            layout.hit_behavior = HitChildren
+            layout.touched |= LAY_INPUT
         },
         HitSlop(x, y) => {
-            s.layout.hit_slop = geom.pt(std.float.max_f32(0.0f32, x), std.float.max_f32(0.0f32, y))
-            s.layout.touched |= LAY_INPUT
+            layout.hit_slop = geom.pt(std.float.max_f32(0.0f32, x), std.float.max_f32(0.0f32, y))
+            layout.touched |= LAY_INPUT
         },
         Cursor(c) => {
-            s.layout.cursor = c
-            s.layout.touched |= LAY_INPUT
+            layout.cursor = c
+            layout.touched |= LAY_INPUT
         },
         LongPress => {
-            s.layout.long_press = true
-            s.layout.touched |= LAY_INPUT
+            layout.long_press = true
+            layout.touched |= LAY_INPUT
         },
         Pinch => {
-            s.layout.pinch = true
-            s.layout.touched |= LAY_INPUT
+            layout.pinch = true
+            layout.touched |= LAY_INPUT
         },
         Draggable => {
-            s.layout.draggable = true
-            s.layout.touched |= LAY_INPUT
+            layout.draggable = true
+            layout.touched |= LAY_INPUT
         },
         TakesWheel => {
-            s.layout.takes_wheel = true
-            s.layout.touched |= LAY_INPUT
+            layout.takes_wheel = true
+            layout.touched |= LAY_INPUT
         },
         Offset(x, y) => {
-            s.layout.offset_x = x
-            s.layout.offset_y = y
-            s.layout.touched |= LAY_LAYER
+            layout.offset_x = x
+            layout.offset_y = y
+            layout.touched |= LAY_LAYER
         },
         StickyTop(margin) => {
-            s.layout.sticky = true
-            s.layout.sticky_top = margin
-            s.layout.touched |= LAY_LAYER
+            layout.sticky = true
+            layout.sticky_top = margin
+            layout.touched |= LAY_LAYER
         },
         ThumbOf(scroll, horizontal) => {
-            s.layout.thumb_of = scroll
-            s.layout.thumb_x = horizontal
-            s.layout.touched |= LAY_LAYER
+            layout.thumb_of = scroll
+            layout.thumb_x = horizontal
+            layout.touched |= LAY_LAYER
         },
         ScrollSpan(before, after) => {
-            s.layout.span_before = before
-            s.layout.span_after = after
-            s.layout.touched |= LAY_LAYER
+            layout.span_before = before
+            layout.span_after = after
+            layout.touched |= LAY_LAYER
         },
         Raise => {
-            s.layout.raised = true
-            s.layout.touched |= LAY_LAYER
+            layout.raised = true
+            layout.touched |= LAY_LAYER
         },
         WindowDrag => {
-            s.layout.window_drag = true
-            s.layout.touched |= LAY_INPUT
+            layout.window_drag = true
+            layout.touched |= LAY_INPUT
         },
         Multiline => {
-            s.layout.multiline = true
-            s.layout.touched |= LAY_LAYER
+            layout.multiline = true
+            layout.touched |= LAY_LAYER
         },
         EnterSubmits => {
-            s.layout.enter_submits = true
-            s.layout.touched |= LAY_LAYER
+            layout.enter_submits = true
+            layout.touched |= LAY_LAYER
         },
         CompositorLayer => {
-            s.layout.compositor_layer = true
-            s.layout.touched |= LAY_LAYER
+            layout.compositor_layer = true
+            layout.touched |= LAY_LAYER
         },
         NoTabStop => {
-            s.layout.tab_skip = true
-            s.layout.touched |= LAY_INPUT
+            layout.tab_skip = true
+            layout.touched |= LAY_INPUT
         },
         SemRole(r) => {
-            s.sem.has_sem = true
-            s.sem.has_role = true
-            s.sem.role = r
+            sem.has_sem = true
+            sem.has_role = true
+            sem.role = r
         },
         SemChecked(on) => {
-            s.sem.has_sem = true
-            s.sem.checked = sem_flag(on)
+            sem.has_sem = true
+            sem.checked = sem_flag(on)
         },
         SemMixed => {
-            s.sem.has_sem = true
-            s.sem.checked = SemMixedState
+            sem.has_sem = true
+            sem.checked = SemMixedState
         },
         SemSelected(on) => {
-            s.sem.has_sem = true
-            s.sem.selected = sem_flag(on)
+            sem.has_sem = true
+            sem.selected = sem_flag(on)
         },
         SemExpanded(on) => {
-            s.sem.has_sem = true
-            s.sem.expanded = sem_flag(on)
+            sem.has_sem = true
+            sem.expanded = sem_flag(on)
         },
         SemPressed(on) => {
-            s.sem.has_sem = true
-            s.sem.pressed = sem_flag(on)
+            sem.has_sem = true
+            sem.pressed = sem_flag(on)
         },
         SemDisabled => {
-            s.sem.has_sem = true
-            s.sem.disabled = true
+            sem.has_sem = true
+            sem.disabled = true
         },
         SemPopup => {
-            s.sem.has_sem = true
-            s.sem.has_popup = true
+            sem.has_sem = true
+            sem.has_popup = true
         },
         SemModal => {
-            s.sem.has_sem = true
-            s.sem.modal = true
+            sem.has_sem = true
+            sem.modal = true
         },
         SemReadOnly => {
-            s.sem.has_sem = true
-            s.sem.read_only = true
+            sem.has_sem = true
+            sem.read_only = true
         },
         SemHidden => {
-            s.sem.has_sem = true
-            s.sem.hidden = true
+            sem.has_sem = true
+            sem.hidden = true
         },
         SemActive => {
-            s.sem.has_sem = true
-            s.sem.active = true
+            sem.has_sem = true
+            sem.active = true
         },
         SemVertical => {
-            s.sem.has_sem = true
-            s.sem.vertical = true
+            sem.has_sem = true
+            sem.vertical = true
         },
         SemAdjustable => {
-            s.sem.adjustable = true;
-            s.sem.has_sem = true
+            sem.adjustable = true;
+            sem.has_sem = true
         },
         SemRange(now, min, max) => {
-            s.sem.has_sem = true
-            s.sem.has_range = true
-            s.sem.val_now = now
-            s.sem.val_min = min
-            s.sem.val_max = max
+            sem.has_sem = true
+            sem.has_range = true
+            sem.val_now = now
+            sem.val_min = min
+            sem.val_max = max
         },
         SemLevel(n) => {
-            s.sem.has_sem = true
-            s.sem.level = n
+            sem.has_sem = true
+            sem.level = n
         },
         SemRevision(revision) => {
-            s.sem.has_sem = true
-            s.sem.revision = revision
+            sem.has_sem = true
+            sem.revision = revision
         },
         SemPos(pos, count) => {
-            s.sem.has_sem = true
-            s.sem.pos = pos
-            s.sem.count = count
+            sem.has_sem = true
+            sem.pos = pos
+            sem.count = count
+        },
+        ScrollEdgeFade(points, surface) => {
+            visual.scroll_fade = std.float.max_f32(0.0f32, points)
+            visual.scroll_surface = surface
+            visual.touched |= VIS_SCROLL
+        },
+        ScrollMargin(size) => {
+            visual.scroll_margin = std.float.max_f32(0.0f32, size)
+            visual.touched |= VIS_SCROLL
+        },
+        Bg(c) => {
+            visual.bg = c
+            if option.is_some(drawing) {
+                let mut d = brush_data(drawing)
+                d.linear = None
+                drawing = if option.is_none(d.cut) && option.is_none(d.edge) {
+                    None
+                } else {
+                    Some(box.new(d))
+                }
+            }
+            visual.touched |= VIS_BG
+        },
+        BgLinear(fill) => {
+            let mut d = brush_data(drawing)
+            visual.touched |= VIS_BRUSH
+            d.linear = Some(fill)
+            drawing = Some(box.new(d))
+            visual.bg = TRANSPARENT_COLOR
+            visual.touched |= VIS_BG
+        },
+        CurveEdge(edge) => {
+            let mut d = brush_data(drawing)
+            visual.touched |= VIS_BRUSH
+            d.edge = Some(edge)
+            drawing = Some(box.new(d))
+        },
+        ClipCurve(cut) => {
+            let mut d = brush_data(drawing)
+            visual.touched |= VIS_CUT
+            d.cut = Some(cut)
+            drawing = Some(box.new(d))
+        },
+        Border(width, color) => {
+            visual.border_width = width
+            visual.border_color = color
+            visual.border_dash = 0.0
+            visual.border_gap = 0.0
+            visual.touched |= VIS_BORDER
+        },
+        DashedBorder(width, dash, gap, color) => {
+            visual.border_width = width
+            visual.border_color = color
+            visual.border_dash = dash
+            visual.border_gap = gap
+            visual.touched |= VIS_BORDER
+        },
+        Stroke(y0, y1, width, color) => {
+            visual.stroke_y0 = y0
+            visual.stroke_y1 = y1
+            visual.stroke_width = width
+            visual.stroke_color = color
+            visual.touched |= VIS_STROKE
+        },
+        Arc(from, sweep, width, color) => {
+            visual.arc_from = from
+            visual.arc_sweep = sweep
+            visual.arc_width = width
+            visual.arc_color = color
+            visual.touched |= VIS_ARC
+        },
+        Radius(r) => {
+            visual.radii = geom.corners_all(r)
+            visual.squircle = false
+            visual.touched |= VIS_RADII
+        },
+        Squircle(r) => {
+            visual.radii = geom.corners_all(r)
+            visual.squircle = true
+            visual.touched |= VIS_RADII
+        },
+        Radii(c) => {
+            visual.radii = c
+            visual.touched |= VIS_RADII
+        },
+        Shadow(blur, dy, color) => {
+            visual.shadow_blur = blur
+            visual.shadow_offset_y = dy
+            visual.shadow_color = color
+            visual.shadow_inset = false
+            visual.touched |= VIS_SHADOW
+        },
+        InsetShadow(blur, color) => {
+            visual.shadow_blur = blur
+            visual.shadow_color = color
+            visual.shadow_inset = true
+            visual.touched |= VIS_SHADOW
+        },
+        BackdropBlur(sigma) => {
+            visual.backdrop_blur = sigma
+            visual.touched |= VIS_EFFECT
+        },
+        Opacity(a) => {
+            visual.opacity = std.float.clamp(a, 0.0f32, 1.0f32)
+            visual.touched |= VIS_EFFECT
+        },
+        TextColor(c) => {
+            visual.text_color = c
+            visual.touched |= VIS_TEXT
+        },
+        FontSize(sz) => {
+            visual.font_size = sz
+            visual.touched |= VIS_TEXT
+        },
+        FontId(id) => {
+            visual.font_id = id
+            visual.touched |= VIS_TEXT | VIS_FACE
+        },
+        LineHeight(h) => {
+            visual.line_height = h
+            visual.touched |= VIS_TEXT
+        },
+        NoWrap => {
+            visual.no_wrap = true
+            visual.touched |= VIS_TEXT
+        },
+        Ellipsis => {
+            visual.no_wrap = true
+            visual.ellipsis = true
+            visual.touched |= VIS_TEXT
+        },
+        TextCaret(at, affinity, color) => {
+            visual.caret = true
+            visual.caret_at = at
+            visual.caret_affinity = affinity
+            visual.caret_color = color
+            visual.touched |= VIS_EDIT
+        },
+        TextSel(lo, hi, color) => {
+            visual.sel_lo = lo
+            visual.sel_hi = hi
+            visual.sel_color = color
+            visual.touched |= VIS_EDIT
+        },
+        FocusRingInset => {
+            visual.focus_ring_inset = true
+            visual.touched |= VIS_CHROME
+        },
+        Scrim(color) => {
+            visual.scrim = color
+            visual.touched |= VIS_CHROME
+        },
+        FocusRingGap(gap) => {
+            visual.focus_ring_gap = std.float.max_f32(gap, 0.0f32)
+            visual.touched |= VIS_CHROME
         },
     }
 }
 
-pub fn resolve_ops(ops: List[StyleOp]) -> ResolvedStyle noalloc {
+pub fn resolve_ops(ops: List[StyleOp]) -> ResolvedStyle {
     let mut s = resolved_default()
     for op in ops {
-        apply_op(mut s, op)
+        apply_op(mut s.layout, mut s.sem, mut s.visual, mut s.drawing, op)
     }
-    s
+    take s
 }
 
-pub fn resolve_ops_base(base: ResolvedStyle, ops: List[StyleOp]) -> ResolvedStyle noalloc {
-    let mut s = base
-    for op in ops {
-        apply_op(mut s, op)
+fn change(take base: Look, ops: List[StyleOp]) -> Look {
+    let mut v = take base
+    if !list.is_empty(ops) {
+        let mut layout = RESTING_LAYOUT
+        let mut sem = RESTING_SEM
+        for op in ops {
+            apply_op(mut layout, mut sem, mut v.visual, mut v.drawing, op)
+        }
     }
-    s
+    take v
+}
+
+pub fn look(base: ResolvedStyle, ops: List[StyleOp]) -> Look {
+    change(Look(visual: base.visual, drawing: clone(base.drawing)), ops)
+}
+
+pub fn pressed(hover: Look, ops: List[StyleOp]) -> Look {
+    change(clone(hover), ops)
 }
