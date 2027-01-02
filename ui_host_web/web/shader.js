@@ -236,11 +236,18 @@ export async function createShaders(device, base, specs, lifetime) {
   const prior = new Map();
   let active, pending, request, closed = false, submission = 0;
 
+  function withdraw() {
+    const old = pending;
+    pending = null;
+    old?.selected?.(false);
+  }
+
   function close() {
     closed = true;
     lifetime?.removeEventListener('abort', close);
     request?.abort();
-    pending = active = null;
+    withdraw();
+    active = null;
     retiring.clear();
     prior.clear();
   }
@@ -248,18 +255,18 @@ export async function createShaders(device, base, specs, lifetime) {
   lifetime?.addEventListener('abort', close);
   device.lost.then(close);
 
-  async function reload(events, editSignal) {
+  async function reload(events, editSignal, selected) {
     editSignal?.throwIfAborted();
     if (closed) throw new DOMException('WebGPU device closed', 'AbortError');
     request?.abort(new DOMException('Superseded shader edit', 'AbortError'));
-    pending = null;
+    withdraw();
     const job = request = new AbortController();
     const signal = editSignal ? AbortSignal.any([job.signal, editSignal]) : job.signal;
     if (editSignal) {
       // A newer compiler failure or an incomplete shared edit can cancel a
       // request after it was prepared but before the next animation frame.
       signal.addEventListener('abort', () => {
-        if (job === request) pending = null;
+        if (job === request) withdraw();
       }, { once: true });
     }
     const requested = performance.now();
@@ -324,7 +331,11 @@ export async function createShaders(device, base, specs, lifetime) {
         }
       }));
       signal.throwIfAborted();
-      if (!active || names.some(name => next[name] !== active[name])) pending = next;
+      if (!active || names.some(name => next[name] !== active[name])) {
+        pending = { programs: next, selected };
+      } else {
+        selected?.(true);
+      }
       return edits;
     } catch (error) {
       signal.throwIfAborted();
@@ -338,7 +349,7 @@ export async function createShaders(device, base, specs, lifetime) {
     close();
     throw error;
   }
-  active = pending;
+  active = pending.programs;
   pending = null;
   return {
     bindings: Object.fromEntries(Object.entries(active).map(([name, state]) => [name, state.host])),
@@ -347,7 +358,8 @@ export async function createShaders(device, base, specs, lifetime) {
     beginFrame(panels) {
       if (pending) {
         const previous = active;
-        active = pending;
+        const { programs, selected } = pending;
+        active = programs;
         pending = null;
         // Save one previous program per changed pass. Keep no input hashes, receipts,
         // frame state or source maps. A map-only edit leaves the undo slot intact.
@@ -362,6 +374,7 @@ export async function createShaders(device, base, specs, lifetime) {
           device.queue.onSubmittedWorkDone().then(retire, retire);
           panels.trim();
         }
+        selected?.(true);
       }
       return active;
     },

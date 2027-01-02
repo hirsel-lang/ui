@@ -169,9 +169,13 @@ export async function connect(page, { member = join(root, 'ui_host_web'),
       if (!edits || closed) continue;
       // Do not block subsequent saves on a slow pipeline. The renderer resolves
       // races on the device and verifies every receipt against the downloaded bytes.
-      page.evaluate(edits => {
-        window.studioEdit = new AbortController();
-        return window.reloadShaders(edits, window.studioEdit.signal);
+      page.evaluate(async edits => {
+        const { signal } = window.studioEdit = new AbortController();
+        const selected = Promise.withResolvers();
+        const ready = await window.reloadShaders(edits, signal, selected.resolve);
+        // A prepared program can still be withdrawn before the frame selects it.
+        if (!await selected.promise) throw new DOMException('Shader edit withdrawn', 'AbortError');
+        return ready;
       }, edits).then(
         ready => {
           if (files.finish(edits, true) && !closed) {

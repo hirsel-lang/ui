@@ -167,7 +167,9 @@ async function check(page) {
     await save('scene', delayed);
     await page.waitForFunction(() => window.delayedPipelines.length > 0);
     assert.deepEqual(fetches.splice(0), ['scene']);
-    await save('scene', colored + '\npub fn incomplete(');
+    const broken = colored.replace('gpu.vec4(1.0f32, 0.0f32, 1.0f32, 1.0f32)', 'missing_shader_name(1.0f32)');
+    assert.notEqual(broken, colored);
+    await save('scene', broken);
     const error = await next('compiler');
     assert.match(JSON.stringify(error), /scene\.hirsel/);
     await page.waitForFunction(() => window.studioEdit.signal.aborted);
@@ -178,6 +180,39 @@ async function check(page) {
     assert(!events.some(e => e.kind === 'ready'));
     const retained = await magenta(page);
     assert(retained > before + 1000, 'The failed edit displaced the good frame');
+
+    // Hold the frame itself. A newer refusal after preparation must still
+    // prevent the pending replacement from entering the live or undo slot.
+    await page.evaluate(() => {
+      const raf = window.requestAnimationFrame.bind(window);
+      const reload = window.reloadShaders;
+      const waiting = [];
+      let paused = true;
+      window.requestAnimationFrame = fn => raf(time => paused ? waiting.push(fn) : fn(time));
+      window.reloadShaders = async (...args) => {
+        const ready = await reload(...args);
+        window.prepared = ready;
+        return ready;
+      };
+      window.resumeFrames = () => {
+        paused = false;
+        window.requestAnimationFrame = raf;
+        window.reloadShaders = reload;
+        for (const fn of waiting) raf(fn);
+      };
+    });
+    await save('scene', delayed);
+    await page.waitForFunction(() => window.prepared?.scene, undefined, { polling: 20 });
+    assert.deepEqual(fetches.splice(0), ['scene']);
+    await save('scene', broken.replace('missing_shader_name', 'another_missing_name'));
+    await next('compiler');
+    await page.evaluate(() => {
+      window.resumeFrames();
+      return new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)));
+    });
+    assert(await page.evaluate(() => window.studioEdit.signal.aborted), 'Prepared edit survived a newer failure');
+    assert(!events.some(e => e.kind === 'ready'), 'An unactivated edit reached Studio');
+    assert(await magenta(page) > before + 1000, 'Unactivated edit replaced the good frame');
 
     await save('scene', source);
     const recovered = await submitted(await next('ready'));

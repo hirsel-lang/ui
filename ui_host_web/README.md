@@ -108,7 +108,12 @@ edition and artifact match without downloading it. An explicit refresh of
 an unchanged set still checks the files. A newer request supersedes outstanding edits.
 Pass an optional `AbortSignal` as the second argument to withdraw a pending
 edit before the next frame. Studio does this if a newer save fails or changes
-a shared helper while only one pass is ready. A failed fetch, mixed sources,
+a shared helper while only one pass is ready. The optional third argument
+receives `true` when the frame selects the prepared set or it was already
+active, and `false` if a prepared set is withdrawn before selection.
+Studio waits for this acknowledgement before promoting the files it serves
+after a device restart. First use of each pass is tracked separately.
+A failed fetch, mixed sources,
 changed layout or device diagnostic leaves the
 displayed shaders active. Rebuild the host and reload the page for a layout
 change. Diagnostics use Hirsel source locations when the device points at a

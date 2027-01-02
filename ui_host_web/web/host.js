@@ -194,8 +194,10 @@ async function start({
     }
   }
 
-  async function reloadShaders(event, signal) {
-    const edit = await presenter.reloadShaders(event, signal);
+  async function reloadShaders(event, signal, selected) {
+    if (selected !== undefined && typeof selected !== 'function') throw TypeError('Expected a selection callback');
+    const report = selected && (active => queueMicrotask(() => selected(active)));
+    const edit = await presenter.reloadShaders(event, signal, report);
     schedule();
     return edit;
   }

@@ -154,6 +154,49 @@ test('compiler cancellation discards in-flight and prepared edits without distur
   assert.equal(panels.trims, 1);
 });
 
+test('each prepared edit confirms selection once, independently of first use', async t => {
+  const { open, panels, server, lost } = host(t);
+  for (const action of ['cancel', 'supersede', 'close', 'swap', 'loss']) {
+    server.pair = edit(0);
+    const shaders = await open();
+    const results = [];
+    const confirm = live => results.push(live);
+    await shaders.reload(undefined, undefined, confirm);
+    assert.deepEqual(results, [true], 'already active');
+    results.length = 0;
+    const controller = new AbortController();
+    server.pair = edit(1);
+    await shaders.reload(undefined, controller.signal, confirm);
+    assert(shaders.ready);
+    assert.deepEqual(results, [], 'still awaiting a frame');
+    switch (action) {
+      case 'swap':
+        checkActive(shaders, panels, 1);
+        checkActive(shaders, panels, 1);
+        break;
+      case 'cancel':
+        controller.abort();
+        checkActive(shaders, panels, 0);
+        break;
+      case 'supersede':
+        server.pair = edit(2);
+        await shaders.reload(undefined, undefined, selected => assert.equal(selected, true));
+        checkActive(shaders, panels, 2);
+        break;
+      case 'loss':
+        lost.resolve();
+        await lost.promise;
+        break;
+      case 'close':
+        shaders.close();
+    }
+    assert.deepEqual(results, [action === 'swap'], action);
+    controller.abort();
+    shaders.close();
+    assert.deepEqual(results, [action === 'swap'], 'no late or duplicate acknowledgement');
+  }
+});
+
 test('failed edits invalidate pending work, including same-class swaps and changed interfaces', async t => {
   const { gpu, server, open, panels, completions } = host(t);
   const post = await open();

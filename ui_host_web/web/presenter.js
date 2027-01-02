@@ -161,10 +161,10 @@ export async function createPresenter({ canvas, webGpu, webGl2, size, sleep = wa
     get backend() {
       return renderer ? renderer.backend : 'Restoring the GPU';
     },
-    async reloadShaders(event, signal) {
+    async reloadShaders(event, signal, selected) {
       const current = renderer;
       if (!current?.reloadShaders) throw Error('Shader reload requires an active WebGPU renderer');
-      const edit = await current.reloadShaders(event, signal);
+      const edit = await current.reloadShaders(event, signal, selected);
       if (current !== renderer) throw new DOMException('WebGPU device changed', 'AbortError');
       return edit;
     },
