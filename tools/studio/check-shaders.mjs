@@ -187,7 +187,7 @@ async function check(page) {
 
     // Hold the frame itself. A newer refusal after preparation must still
     // prevent the pending replacement from entering the live or undo slot.
-    await page.evaluate(() => {
+    await page.evaluate(async () => {
       const raf = window.requestAnimationFrame.bind(window);
       const reload = window.reloadShaders;
       const waiting = [];
@@ -195,6 +195,8 @@ async function check(page) {
       window.requestAnimationFrame = fn => raf(time => paused ? waiting.push(fn) : fn(time));
       window.reloadShaders = async (...args) => {
         const ready = await reload(...args);
+        await new Promise(raf);
+        if (!waiting.length) throw Error('Expected a pending Workbench frame after shader preparation');
         window.prepared = ready;
         return ready;
       };
@@ -204,12 +206,15 @@ async function check(page) {
         window.reloadShaders = reload;
         for (const fn of waiting) raf(fn);
       };
+      // An animation may already have scheduled a tick with the original function.
+      await new Promise(raf);
     });
     await save('scene', delayed);
     await page.waitForFunction(() => window.prepared?.scene, undefined, { polling: 20 });
     assert.deepEqual(fetches.splice(0), ['scene']);
     await save('scene', broken.replace('missing_shader_name', 'another_missing_name'));
     await next('compiler');
+    await page.waitForFunction(() => window.studioEdit.signal.aborted, undefined, { polling: 20 });
     await page.evaluate(() => {
       window.resumeFrames();
       return new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)));
