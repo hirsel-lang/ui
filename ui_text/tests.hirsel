@@ -53,6 +53,40 @@ fn ttf_parser_end_to_end_outline_and_kerning() -> Result[(), ()] {
     Ok(())
 }
 
+fn minimal_ttf_with_units_per_em(upem: u16) -> Bytes {
+    let mut raw = testfont.minimal_ttf()
+    let font = result.unwrap(ttf.parse(clone(raw)))
+    let at: u64 = int.widen(font.tables.head_off) + 18
+    raw[at] = int.truncate((upem >> 8) & 0xFF)
+    raw[at + 1] = int.truncate(upem & 0xFF)
+    raw
+}
+
+@test
+fn ttf_parse_rejects_malformed_fonts() -> Result[(), ()] {
+    // OpenType head.unitsPerEm valid range is 16..=16384.
+    let cases: List[
+        (u16, bool),
+    ] = [
+        (0u16, false),
+        (15u16, false),
+        (16u16, true),
+        (16384u16, true),
+        (16385u16, false),
+        (65535u16, false),
+    ]
+    for (upem, valid) in cases {
+        let res = ttf.parse(minimal_ttf_with_units_per_em(upem))
+        assert(result.is_ok(res) == valid)
+    }
+    let truncated: Bytes = [0u8, 1u8, 0u8, 0u8]
+    assert(!result.is_ok(ttf.parse(take truncated)))
+    let mut bad_tag = testfont.minimal_ttf()
+    bad_tag[0] = 0xFF
+    assert(!result.is_ok(ttf.parse(take bad_tag)))
+    Ok(())
+}
+
 @test
 fn outline_box_coverage_center_and_outside() -> Result[(), ()] {
     let mut store = outline.store_new()
@@ -588,11 +622,32 @@ fn multiline_hit_test_and_selection_rects() -> Result[(), ()] {
     // UAX #9: U+0085 and U+2029 (BC_B) isolate bidi paragraphs; U+2028 (BC_WS) breaks the
     // line while keeping the paragraph's base direction.
     let fid = real_font(mut reg, shape_cases.dejavu_font())
-    let ps_bidi = text.layout_text(mut reg, "\u{5E9}\u{5DC}\u{5D5}\u{5DD}\u{2029}abc", fid, 16.0, 0, None)
+    let ps_bidi = text.layout_text(
+        mut reg,
+        "\u{5E9}\u{5DC}\u{5D5}\u{5DD}\u{2029}abc",
+        fid,
+        16.0,
+        0,
+        None,
+    )
     assert(list.len(ps_bidi.lines) == 2 && ps_bidi.lines[0].rtl && !ps_bidi.lines[1].rtl)
-    let nel_bidi = text.layout_text(mut reg, "\u{5E9}\u{5DC}\u{5D5}\u{5DD}\u{0085}abc", fid, 16.0, 0, None)
+    let nel_bidi = text.layout_text(
+        mut reg,
+        "\u{5E9}\u{5DC}\u{5D5}\u{5DD}\u{0085}abc",
+        fid,
+        16.0,
+        0,
+        None,
+    )
     assert(list.len(nel_bidi.lines) == 2 && nel_bidi.lines[0].rtl && !nel_bidi.lines[1].rtl)
-    let ls_bidi = text.layout_text(mut reg, "\u{5E9}\u{5DC}\u{5D5}\u{5DD}\u{2028}abc", fid, 16.0, 0, None)
+    let ls_bidi = text.layout_text(
+        mut reg,
+        "\u{5E9}\u{5DC}\u{5D5}\u{5DD}\u{2028}abc",
+        fid,
+        16.0,
+        0,
+        None,
+    )
     assert(list.len(ls_bidi.lines) == 2 && ls_bidi.lines[0].rtl && ls_bidi.lines[1].rtl)
 
     // Incremental relayout across U+2029 matches fresh layout.
@@ -646,7 +701,10 @@ fn grapheme_clusters_keep_accents_flags_and_joined_emoji_whole() -> Result[(), (
     // Unicode letters/digits/Hangul are WD_WORD, Katakana is WD_KATAKANA, Han/Hiragana are
     // WD_SINGLE, and non-ASCII punctuation, spaces, symbols and emoji are WD_OTHER.
     for b in 0u32 .. 128 {
-        let ascii_word = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+        let ascii_word = (b >= 48 && b <= 57)
+            || (b >= 65 && b <= 90)
+            || (b >= 97 && b <= 122)
+            || b == 95
         assert(
             ucd.word(b)
                 == if ascii_word {
