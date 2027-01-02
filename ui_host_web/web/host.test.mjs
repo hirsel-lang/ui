@@ -599,6 +599,40 @@ test('navigation keys prevent browser scrolling while printable ASCII 35..40 sta
   app.dispose();
 });
 
+test('another text box on the page keeps its keys, clipboard and focus', async () => {
+  const { win, imeInput, flush, mount, pending } = page();
+  const app = await mount();
+  flush();
+  const other = new Element();
+  const from = (el) => ({ composedPath: () => [el] });
+  const clipboardData = { getData: () => 'pasted', setData() {} };
+  const act = (el) => [
+    win.emit('keydown', { key: 'Backspace', ...from(el) }),
+    win.emit('copy', { clipboardData, ...from(el) }),
+    win.emit('cut', { clipboardData, ...from(el) }),
+    win.emit('paste', { clipboardData, ...from(el) }),
+  ];
+  const seen = app.batches.length;
+  app.output.clipboard_write = { tag: 'Some', value: 'app selection' };
+  assert.deepEqual(act(other), [false, false, false, false]);
+  assert.equal(pending.size, 0);
+  assert.equal(app.batches.length, seen);
+  assert.deepEqual(act(app.canvas), [true, true, true, true]);
+  flush();
+
+  // An app text field takes the focus from the canvas, never from the other box.
+  let focuses = 0;
+  imeInput.focus = () => { focuses++; };
+  Object.assign(app.output, { ime_active: true, ime_x: 0, ime_y: 0 });
+  for (const [el, want] of [[other, 0], [app.canvas, 1]]) {
+    document.activeElement = el;
+    win.emit('keydown', { key: 'a', ...from(app.canvas) });
+    flush();
+    assert.equal(focuses, want);
+  }
+  app.dispose();
+});
+
 test('cancelled IME composition emits an empty commit and soft keyboard edits map without duplicating hardware keys', async () => {
   const { win, imeInput, flush, mount } = page();
   const app = await mount();

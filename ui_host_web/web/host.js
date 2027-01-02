@@ -193,6 +193,18 @@ async function start({
   let clipboardNotice = null;
   let clipboardNoticeUntil = 0;
 
+  // The page may hold more than the app. Keys, clipboard actions and focus that belong to
+  // another element of it stay there; with nothing else focused they are the app's.
+  function elsewhere(el) {
+    return Boolean(el) && el !== window && el !== document && el !== document.body &&
+      el !== canvas && el !== imeInput && !el.contains?.(canvas) && !a11yRoot?.contains?.(el);
+  }
+  function focusedElement() {
+    let el = document.activeElement;
+    while (el?.shadowRoot?.activeElement) el = el.shadowRoot.activeElement;
+    return el;
+  }
+
   function schedule() {
     if (rafId === null && !signal.aborted) {
       consecutive = ticking;
@@ -334,10 +346,11 @@ async function start({
       if (frame.ime_active) {
         imeInput.style.left = `${frame.ime_x}px`;
         imeInput.style.top = `${frame.ime_y}px`;
-        if (document.activeElement !== imeInput) {
+        const focused = focusedElement();
+        if (focused !== imeInput && !elsewhere(focused)) {
           imeInput.focus({ preventScroll: true });
         }
-      } else if (document.activeElement === imeInput) {
+      } else if (focusedElement() === imeInput) {
         if (typeof canvas.focus === 'function') canvas.focus({ preventScroll: true });
         else imeInput.blur();
       }
@@ -575,6 +588,7 @@ async function start({
       schedule();
       return;
     }
+    if (elsewhere(e.composedPath()[0])) return;
     const cmd = e.ctrlKey || e.metaKey;
     const keyLower = e.key.toLowerCase();
     // Allow browser native paste event to fire so we receive clipboard text cleanly.
@@ -611,7 +625,7 @@ async function start({
   }, { signal });
 
   function handleClipboardAction(e, keyCode) {
-    if (signal.aborted) return;
+    if (signal.aborted || elsewhere(e.composedPath()[0])) return;
     activeClipboardEvent = e;
     try {
       pushEvent({ tag: 'EvKeyDown', value: { codepoint: 0, key_code: keyCode, mods: 2 } }, e.timeStamp);
@@ -625,6 +639,7 @@ async function start({
   window.addEventListener('cut', (e) => handleClipboardAction(e, 88), { signal });
 
   window.addEventListener('paste', (e) => {
+    if (elsewhere(e.composedPath()[0])) return;
     const text = e.clipboardData ? e.clipboardData.getData('text/plain') : '';
     if (text) {
       e.preventDefault();
