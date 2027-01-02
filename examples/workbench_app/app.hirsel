@@ -2361,6 +2361,20 @@ fn run_modal(st: WorkbenchState, p: Pal, fonts: FontSet) -> ui_core.vnode.Elemen
 fn widgets() -> List[ui.Definition[WorkbenchMsg]] {
     [
         ui.rows.bind(),
+        ui.tree.bind(
+            fn(name: String, take n: u64) -> WorkbenchMsg {
+                if name == "fruit" {
+                    PgLists(KeysPick(n))
+                } else {
+                    PgLists(FileOpened(n))
+                }
+            },
+        ),
+        ui.reorder.bind(
+            fn(_, take movement) {
+                PgLists(FavouriteMoved(movement))
+            },
+        ),
         ui.zoom.bind(),
         ui.review.bind(
             fn(_, take request) {
@@ -2759,7 +2773,7 @@ fn page_view(mut cx: ui.Cx, st: WorkbenchState, p: Pal) -> ui_core.vnode.Element
             wrap_feedback,
         ),
         ModLists => ui_core.vnode.map_msg(
-            demo_lists.demo_view(p.th, st.pg_lists, part, w, h),
+            demo_lists.demo_view(mut cx, p.th, st.pg_lists, part, w, h),
             wrap_lists,
         ),
         ModContainers => ui_core.vnode.map_msg(
@@ -2807,15 +2821,7 @@ fn page_key(mut st: WorkbenchState, codepoint: u32, key_code: u32, mods: u32) ->
             mods,
             now,
         ),
-        ModLists => demo_lists.on_key(
-            mut st.pg_lists,
-            nav.part_of(st.page),
-            focus,
-            codepoint,
-            key_code,
-            mods,
-            now,
-        ),
+        ModLists => demo_lists.on_key(mut st.pg_lists, nav.part_of(st.page), key_code, mods),
         ModContainers => false,
         ModCharts => false,
         ModEditor => demo_editor.on_key(mut st.pg_editor, focus, codepoint, key_code, mods, now),
@@ -2887,7 +2893,7 @@ fn page_text(mut st: WorkbenchState, key: u64, value: String) -> bool {
         ModData => false,
         ModViews => false,
         ModFeedback => false,
-        ModLists => demo_lists.on_text(mut st.pg_lists, key, value),
+        ModLists => false,
         ModContainers => false,
         ModCharts => false,
         ModEditor => demo_editor.on_text(mut st.pg_editor, key, value),
@@ -3113,7 +3119,6 @@ fn page_msg(mut st: WorkbenchState, msg: WorkbenchMsg) -> bool {
             true
         },
         PgLists(m) => {
-            demo_lists.pressed_with(mut st.pg_lists, st.press_mods)
             demo_lists.update(mut st.pg_lists, m, now)
             true
         },
@@ -4665,6 +4670,25 @@ fn popups_page_dialog_closes_on_a_press_on_its_scrim() -> Result[(), ()] {
     Ok(())
 }
 
+fn active_fruit(rr: ui.Root[WorkbenchMsg]) -> Option[u64] {
+    let labels = demo_lists.keys_labels()
+    for i in 0u64 .. list.len(labels) {
+        if let Some(k) = ui.lookup(rr, ["fruit", "rows", string.from(labels[i])]) {
+            let n = ui_core.root.node_of_key(rr, k)
+            if n != ui_core.arena.NONE_NODE && rr.tree.sems[int.widen(n)].selected == SemOn {
+                return Some(i)
+            }
+        }
+    }
+    None
+}
+
+fn fruit_pos(rr: ui.Root[WorkbenchMsg]) -> (f32, f32) {
+    let k = option.unwrap(ui.lookup(rr, ["fruit", "scroll"]))
+    let node: u64 = int.widen(ui_core.root.node_of_key(rr, k))
+    (rr.tree.scrolls[node].offset_y, rr.tree.local_rects[node].h)
+}
+
 @test
 fn keyboard_list_page_list_follows_the_keys_and_scrolls_the_row_into_view() -> Result[(), ()] {
     let mut rr: ui_core.root.RenderRoot[
@@ -4676,32 +4700,36 @@ fn keyboard_list_page_list_follows_the_keys_and_scrolls_the_row_into_view() -> R
     apply_msg(mut st, SelectPage(nav.page_of("keyboard_list")))
     settle(mut rr, mut st, fonts, live)
     // The list is shorter than its 24 rows, so its bar shows, and stays.
-    assert(float.lt(st.pg_lists.keys_h, 24.0 * 30.0))
-    assert(float.gt(st.pg_lists.keys_bar.alpha, 0.99f32))
+    let (_, height) = fruit_pos(rr)
+    assert(float.lt(height, 24.0 * 30.0))
+    let track = option.unwrap(ui.lookup(rr, ["fruit", "track"]))
+    let thumb = rr.tree.links[int.widen(ui_core.root.node_of_key(rr, track))].first_child
+    assert(
+        thumb != ui_core.arena.NONE_NODE
+            && float.gt(rr.tree.visuals[int.widen(thumb)].opacity, 0.99f32),
+    )
 
     set_clock(mut st, 1.0)
     for _ in 0u64 .. 4 {
-        assert(handle_key(mut st, 0, ui_core.root.KEY_DOWN, 0))
+        tap_key(mut rr, mut st, fonts, live, 0, ui_core.root.KEY_DOWN, 0)
     }
     // Apricot, Avocado, Banana, then over Blackberry to Blueberry.
-    assert(st.pg_lists.keys_at == Some(4u64))
+    assert(active_fruit(rr) == Some(4u64))
     // "g" finds Grape, "g" again Grapefruit.
     set_clock(mut st, 3.0)
-    assert(handle_key(mut st, 103, 71, 0))
-    assert(st.pg_lists.keys_at == Some(11u64))
+    tap_key(mut rr, mut st, fonts, live, 103, 71, 0)
+    assert(active_fruit(rr) == Some(11u64))
     set_clock(mut st, 3.2)
-    assert(handle_key(mut st, 103, 71, 0))
-    assert(st.pg_lists.keys_at == Some(12u64))
+    tap_key(mut rr, mut st, fonts, live, 103, 71, 0)
+    assert(active_fruit(rr) == Some(12u64))
     // End goes to the last row, and the list scrolls to show it.
-    assert(handle_key(mut st, 0, ui_core.root.KEY_END, 0))
-    assert(st.pg_lists.keys_at == Some(23u64))
+    tap_key(mut rr, mut st, fonts, live, 0, ui_core.root.KEY_END, 0)
+    assert(active_fruit(rr) == Some(23u64))
     settle(mut rr, mut st, fonts, live)
-    assert(float.lt(
-        float.abs(st.pg_lists.keys_scroll - (24.0 * 30.0 - st.pg_lists.keys_h)),
-        1.0f32,
-    ))
+    let (offset, h) = fruit_pos(rr)
+    assert(float.lt(float.abs(offset - (24.0 * 30.0 - h)), 1.0f32))
     // Enter picks it.
-    assert(handle_key(mut st, 0, ui_core.root.KEY_ENTER, 0))
+    tap_key(mut rr, mut st, fonts, live, 0, ui_core.root.KEY_ENTER, 0)
     assert(st.pg_lists.keys_picked == Some(23u64))
     Ok(())
 }
@@ -4800,6 +4828,18 @@ fn interaction_lab_copies_the_last_capture_only_on_request() -> Result[(), ()] {
     Ok(())
 }
 
+fn favourite(rr: ui.Root[WorkbenchMsg], item: u32) -> u64 {
+    option.unwrap(ui.lookup(rr, ["favourites", "rows", "\(item)"]))
+}
+
+fn favourite_selected(rr: ui.Root[WorkbenchMsg], item: u32) -> bool {
+    rr.tree.sems[int.widen(ui_core.root.node_of_key(rr, favourite(rr, item)))].selected == SemOn
+}
+
+fn raised_row(rr: ui.Root[WorkbenchMsg], item: u32) -> bool {
+    rr.tree.styles[int.widen(ui_core.root.node_of_key(rr, favourite(rr, item)))].raised
+}
+
 @test
 fn reorder_page_rows_drag_to_a_new_place_and_escape_puts_them_back() -> Result[(), ()] {
     let mut rr: ui_core.root.RenderRoot[
@@ -4813,7 +4853,7 @@ fn reorder_page_rows_drag_to_a_new_place_and_escape_puts_them_back() -> Result[(
     settle(mut rr, mut st, fonts, live)
 
     // The first row, dragged two rows down, lands third.
-    let top = rect_of(rr, ui_core.vnode.key_indexed("fav_row", 0))
+    let top = rect_of(rr, favourite(rr, 0))
     assert(float.gt(top.w, 0.0f32))
     let x = mid_x(top)
     let y = mid_y(top)
@@ -4823,9 +4863,9 @@ fn reorder_page_rows_drag_to_a_new_place_and_escape_puts_them_back() -> Result[(
     ui_core.root.handle_pointer_event(mut rr, PointerMove(x: x, y: y + pitch))
     route(mut rr, mut st, fonts, live, mut clip, "")
     // The dragged row is drawn where the pointer took it, the next one has moved up.
-    let lifted = rect_of(rr, ui_core.vnode.key_indexed("fav_row", 0))
+    let lifted = rect_of(rr, favourite(rr, 0))
     assert(float.gt(lifted.y, top.y + pitch - 2.0))
-    let second = rect_of(rr, ui_core.vnode.key_indexed("fav_row", 1))
+    let second = rect_of(rr, favourite(rr, 1))
     assert(float.lt(second.y, top.y + 2.0))
     ui_core.root.handle_pointer_event(mut rr, PointerMove(x: x, y: y + pitch * 2.0))
     route(mut rr, mut st, fonts, live, mut clip, "")
@@ -4837,7 +4877,7 @@ fn reorder_page_rows_drag_to_a_new_place_and_escape_puts_them_back() -> Result[(
             && st.pg_lists.fav[2] == 0
             && st.pg_lists.fav[3] == 3,
     )
-    assert(st.pg_lists.fav_focus)
+    assert(favourite_selected(rr, 0))
 
     // Escape in mid drag leaves the order alone.
     press(mut rr, x, y, 0)
@@ -4849,7 +4889,7 @@ fn reorder_page_rows_drag_to_a_new_place_and_escape_puts_them_back() -> Result[(
     release(mut rr, x, y + pitch * 3.0)
     route(mut rr, mut st, fonts, live, mut clip, "")
     assert(st.pg_lists.fav[0] == 1 && st.pg_lists.fav[1] == 2 && st.pg_lists.fav[2] == 0)
-    assert(!ui_widgets.reorder.held(st.pg_lists.fav_drag))
+    assert(rr.drag_key == 0 && !raised_row(rr, 1))
     Ok(())
 }
 
@@ -4867,47 +4907,39 @@ fn reorder_page_rows_are_lifted_carried_and_dropped_by_the_keyboard() -> Result[
     let pitch = 34.0f32 + 4.0
 
     // A click puts the cursor on the second row; Down moves it to the third.
-    let second = rect_of(rr, ui_core.vnode.key_indexed("fav_row", 1))
+    let second = rect_of(rr, favourite(rr, 1))
     press(mut rr, mid_x(second), mid_y(second), 0)
     route(mut rr, mut st, fonts, live, mut clip, "")
     release(mut rr, mid_x(second), mid_y(second))
     route(mut rr, mut st, fonts, live, mut clip, "")
-    assert(st.pg_lists.fav_focus && st.pg_lists.fav_at == Some(1u64))
+    assert(favourite_selected(rr, 1))
     key_down(mut rr, 0, ui_core.root.KEY_DOWN, 0)
     route(mut rr, mut st, fonts, live, mut clip, "")
-    assert(st.pg_lists.fav_at == Some(2u64) && st.pg_lists.fav[2] == 2)
+    assert(favourite_selected(rr, 2) && st.pg_lists.fav[2] == 2)
 
     // Space lifts it, Up twice carries it to the top: it is drawn there, raised, and the two
     // rows it passed have stepped down. The list itself has not changed yet.
     key_down(mut rr, 32, ui_core.root.KEY_SPACE, 0)
     route(mut rr, mut st, fonts, live, mut clip, "")
-    assert(ui_widgets.reorder.carried(st.pg_lists.fav_drag) == Some(2u64))
-    let rest = rect_of(rr, ui_core.vnode.key_indexed("fav_row", 0))
+    assert(raised_row(rr, 2))
+    let rest = rect_of(rr, favourite(rr, 0))
     key_down(mut rr, 0, ui_core.root.KEY_UP, 0)
     route(mut rr, mut st, fonts, live, mut clip, "")
     key_down(mut rr, 0, ui_core.root.KEY_UP, 0)
     route(mut rr, mut st, fonts, live, mut clip, "")
-    let carried = rect_of(rr, ui_core.vnode.key_indexed("fav_row", 2))
-    let pushed = rect_of(rr, ui_core.vnode.key_indexed("fav_row", 0))
+    let carried = rect_of(rr, favourite(rr, 2))
+    let pushed = rect_of(rr, favourite(rr, 0))
     assert(float.lt(float.abs(carried.y - rest.y), 1.0f32))
     assert(float.lt(float.abs(pushed.y - (rest.y + pitch)), 1.0f32))
     assert(st.pg_lists.fav[0] == 0 && st.pg_lists.fav[2] == 2)
-    assert(
-        rr.tree.styles[
-            int.widen(ui_core.root.node_of_key(rr, ui_core.vnode.key_indexed("fav_row", 2)))
-        ]
-            .raised,
-    )
+    assert(rr.tree.styles[int.widen(ui_core.root.node_of_key(rr, favourite(rr, 2)))].raised)
 
     // Escape puts it back where it was lifted.
     key_down(mut rr, 0, ui_core.root.KEY_ESCAPE, 0)
     route(mut rr, mut st, fonts, live, mut clip, "")
-    assert(
-        ui_widgets.reorder.carried(st.pg_lists.fav_drag) == None
-            && st.pg_lists.fav_at == Some(2u64),
-    )
+    assert(!raised_row(rr, 2) && favourite_selected(rr, 2))
     assert(st.pg_lists.fav[0] == 0 && st.pg_lists.fav[1] == 1 && st.pg_lists.fav[2] == 2)
-    let back = rect_of(rr, ui_core.vnode.key_indexed("fav_row", 2))
+    let back = rect_of(rr, favourite(rr, 2))
     assert(float.lt(float.abs(back.y - (rest.y + pitch * 2.0)), 1.0f32))
 
     // Lifted again, End sends it to the bottom and Enter drops it there.
@@ -4918,10 +4950,8 @@ fn reorder_page_rows_are_lifted_carried_and_dropped_by_the_keyboard() -> Result[
     key_down(mut rr, 0, ui_core.root.KEY_ENTER, 0)
     route(mut rr, mut st, fonts, live, mut clip, "")
     let last = list.len(st.pg_lists.fav) - 1
-    assert(
-        st.pg_lists.fav[last] == 2 && st.pg_lists.fav[2] == 3 && st.pg_lists.fav_at == Some(last),
-    )
-    assert(ui_widgets.reorder.lifted(st.pg_lists.fav_drag) == None)
+    assert(st.pg_lists.fav[last] == 2 && st.pg_lists.fav[2] == 3 && favourite_selected(rr, 2))
+    assert(!raised_row(rr, 2))
     Ok(())
 }
 
@@ -4999,6 +5029,17 @@ fn board_page_moves_cards_by_keyboard_and_by_pointer_between_groups() -> Result[
     Ok(())
 }
 
+fn file_count(mut rr: ui.Root[WorkbenchMsg], selected: bool) -> u64 {
+    let _ = ui_core.root.sync_a11y(mut rr)
+    let mut n = 0u64
+    for node in rr.a11y.nodes {
+        if node.role == RoleTreeItem && (!selected || node.sem.selected == SemOn) {
+            n += 1
+        }
+    }
+    n
+}
+
 @test
 fn tree_page_selects_a_range_filters_and_follows_the_keys() -> Result[(), ()] {
     let mut rr: ui_core.root.RenderRoot[
@@ -5012,8 +5053,8 @@ fn tree_page_selects_a_range_filters_and_follows_the_keys() -> Result[(), ()] {
     settle(mut rr, mut st, fonts, live)
 
     // A click, then a Shift+click two rows on: three files selected.
-    let a = rect_of(rr, ui_core.vnode.key_indexed("file_row", 7))
-    let b = rect_of(rr, ui_core.vnode.key_indexed("file_row", 9))
+    let a = rect_of(rr, option.unwrap(ui.lookup(rr, ["files", "rows", "scrollbar.hirsel"])))
+    let b = rect_of(rr, option.unwrap(ui.lookup(rr, ["files", "rows", "split.hirsel"])))
     assert(float.gt(a.w, 0.0f32) && float.gt(b.w, 0.0f32))
     press(mut rr, mid_x(a), mid_y(a), 0)
     release(mut rr, mid_x(a), mid_y(a))
@@ -5021,22 +5062,35 @@ fn tree_page_selects_a_range_filters_and_follows_the_keys() -> Result[(), ()] {
     press(mut rr, mid_x(b), mid_y(b), ui_core.root.MOD_SHIFT)
     release(mut rr, mid_x(b), mid_y(b))
     route(mut rr, mut st, fonts, live, mut clip, "")
-    assert(list.len(ui_widgets.tree.selected(st.pg_lists.files)) == 3)
-    assert(st.pg_lists.files_focus)
+    assert(file_count(mut rr, true) == 3)
+    assert(ui_core.root.focused_key(rr) == option.unwrap(ui.lookup(rr, ["files", "list"])))
 
     // Down moves the cursor on, and the selection with it.
     key_down(mut rr, 0, ui_core.root.KEY_DOWN, 0)
     route(mut rr, mut st, fonts, live, mut clip, "")
-    assert(st.pg_lists.files.cursor == Some(10u64))
-
+    let focus = option.unwrap(ui.lookup(rr, ["files", "rows", "toast.hirsel"]))
+    assert(
+        file_count(mut rr, true) == 1
+            && rr.tree.sems[int.widen(ui_core.root.node_of_key(rr, focus))].selected == SemOn,
+    )
     // The filter keeps the match and the folders it sits in.
-    assert(handle_text_changed(mut st, ui_core.vnode.key_str("files_filter"), "SORT"))
-    assert(ui_widgets.tree.visible_len(st.pg_lists.files) == 3)
-    settle(mut rr, mut st, fonts, live)
-    assert(float.gt(rect_of(rr, ui_core.vnode.key_indexed("file_row", 8)).w, 0.0f32))
-    assert(float.lt(rect_of(rr, ui_core.vnode.key_indexed("file_row", 7)).x, 0.0f32))
-    assert(handle_text_changed(mut st, ui_core.vnode.key_str("files_filter"), string.new()))
-    assert(ui_widgets.tree.visible_len(st.pg_lists.files) > 3)
+    let field = option.unwrap(ui.lookup(rr, ["files", "filter"]))
+    click_key(mut rr, mut st, fonts, live, field)
+    for code in [83u32, 79u32, 82u32, 84u32] {
+        tap_key(mut rr, mut st, fonts, live, code, code, 0)
+    }
+    assert(file_count(mut rr, false) == 3)
+    assert(float.gt(
+        rect_of(rr, option.unwrap(ui.lookup(rr, ["files", "rows", "sortable.hirsel"]))).w,
+        0.0f32,
+    ))
+    assert(float.lt(
+        rect_of(rr, option.unwrap(ui.lookup(rr, ["files", "rows", "scrollbar.hirsel"]))).x,
+        0.0f32,
+    ))
+    tap_key(mut rr, mut st, fonts, live, 0, ui_core.root.KEY_A, ui_core.root.MOD_CTRL)
+    tap_key(mut rr, mut st, fonts, live, 0, ui_core.root.KEY_BACKSPACE, 0)
+    assert(file_count(mut rr, false) > 3)
     Ok(())
 }
 
@@ -5790,7 +5844,7 @@ fn demo_pages_take_clicks_keys_and_the_wheel_through_the_app() -> Result[(), ()]
             "log" => option.unwrap(ui.lookup(rr, ["log", "list"])),
             "diff" => option.unwrap(ui.lookup(rr, ["review", "changes"])),
             "dialogs_and_popups" => demo_feedback.popup_button_key(demo_feedback.POPUP_CARD),
-            "keyboard_list" => demo_lists.keys_scroll_key(),
+            "keyboard_list" => option.unwrap(ui.lookup(rr, ["fruit", "scroll"])),
             "cards" => option.unwrap(ui.lookup(rr, ["containers"])),
             "line_chart" => ui_widgets.chart.band_key(option.unwrap(ui.lookup(rr, ["line"])), 3),
             "rich_text_editor" => demo_editor.doc_key(),
@@ -6191,14 +6245,20 @@ fn sidebar_takes_arrows_enter_and_typed_letters_while_it_has_the_keyboard() -> R
     click_key(mut rr, mut st, fonts, live, side_row(keys))
     assert(st.page == keys && st.side.focused)
     tap_key(mut rr, mut st, fonts, live, 0, ui_core.root.KEY_DOWN, 0)
-    assert(st.pg_lists.keys_at == None && st.page == keys + 1)
+    assert(active_fruit(rr) == None && st.page == keys + 1)
     // Once the page has it, they are the page's.
     apply_msg(mut st, SelectPage(keys))
     settle(mut rr, mut st, fonts, live)
-    click_key(mut rr, mut st, fonts, live, demo_lists.keys_row_key(2))
-    assert(!st.side.focused && st.pg_lists.keys_at == Some(2u64))
+    click_key(
+        mut rr,
+        mut st,
+        fonts,
+        live,
+        option.unwrap(ui.lookup(rr, ["fruit", "rows", "Banana"])),
+    )
+    assert(!st.side.focused && active_fruit(rr) == Some(2u64))
     tap_key(mut rr, mut st, fonts, live, 0, ui_core.root.KEY_DOWN, 0)
-    assert(st.pg_lists.keys_at == Some(4u64) && st.page == keys)
+    assert(active_fruit(rr) == Some(4u64) && st.page == keys)
     Ok(())
 }
 
@@ -6406,7 +6466,7 @@ fn every_workbench_page_passes_the_accessibility_audit() -> Result[(), ()] {
     // focused.
     apply_msg(mut st, SelectPage(nav.page_of("reorderable_list")))
     settle(mut rr, mut st, fonts, live)
-    let fb = option.unwrap(ui_core.root.rect_of_key(rr, demo_lists.fav_row_key(1)))
+    let fb = option.unwrap(ui_core.root.rect_of_key(rr, favourite(rr, 1)))
     press(mut rr, mid_x(fb), mid_y(fb), 0)
     release(mut rr, mid_x(fb), mid_y(fb))
     route(mut rr, mut st, fonts, live, mut clip, string.new())

@@ -1,5 +1,5 @@
 // Unit tests for ui_widgets: the virtual list, the text area, themes and controls, list
-// navigation, toasts, scrollbars, reorder, split, sortable and tree. The newer widgets have
+// navigation, toasts, scrollbars, split and sortable. The newer widgets have
 // their own `*_tests.hirsel`.
 
 type WidgetMsg =
@@ -756,52 +756,6 @@ fn scrollbar_thumb_drags_from_its_grab_and_the_track_pages() -> Result[(), ()] {
     Ok(())
 }
 
-@test
-fn reorder_carries_a_row_and_its_neighbours_step_aside() -> Result[(), ()] {
-    // Five rows 30 high, 2 apart: a pitch of 32.
-    let mut r = reorder.reorder_new(2.0)
-    assert(!reorder.dragged(mut r, 1, 5, 0.0, 0.0, 30.0))
-    assert(reorder.held(r) && reorder.dragging(r) == None)
-    // Inside the slop it is still a press.
-    assert(!reorder.dragged(mut r, 1, 5, 0.0, 3.0, 30.0))
-    assert(reorder.dragging(r) == None)
-    // Two rows down: rows 2 and 3 step up into the space it left.
-    assert(reorder.dragged(mut r, 1, 5, 0.0, 61.0, 30.0))
-    assert(reorder.dragging(r) == Some(1u64) && reorder.target(r) == Some(3u64))
-    assert(close(reorder.shift(r, 1), 64.0))
-    assert(close(reorder.shift(r, 2), -32.0) && close(reorder.shift(r, 3), -32.0))
-    assert(close(reorder.shift(r, 0), 0.0) && close(reorder.shift(r, 4), 0.0))
-    // Past the end it stops at the last slot.
-    assert(reorder.dragged(mut r, 1, 5, 0.0, 400.0, 30.0))
-    assert(reorder.target(r) == Some(4u64))
-    let mv = reorder.ended(mut r, false)
-    assert(mv == Some(reorder.ReorderMove(from: 1u64, to: 4u64)))
-    let mut names: List[u64] = [10u64, 11u64, 12u64, 13u64, 14u64]
-    match mv {
-        Some(m) => {
-            reorder.apply(mut names, m)
-        },
-        None => {},
-    }
-    assert(names[0] == 10 && names[1] == 12 && names[3] == 14 && names[4] == 11)
-
-    // Sideways past the margin nothing would move, and the others sit still.
-    let mut c = reorder.with_cancel_x(reorder.reorder_new(0.0), 80.0)
-    let _ = reorder.dragged(mut c, 3, 5, 0.0, 0.0, 30.0)
-    let _ = reorder.dragged(mut c, 3, 5, 0.0, -60.0, 30.0)
-    assert(reorder.target(c) == Some(1u64) && close(reorder.shift(c, 1), 30.0))
-    let _ = reorder.dragged(mut c, 3, 5, 120.0, 0.0, 30.0)
-    assert(reorder.target(c) == None && close(reorder.shift(c, 1), 0.0))
-    assert(reorder.ended(mut c, false) == None)
-
-    // Escape cancels a drop that would have moved the row; so does dropping in place.
-    let mut e = reorder.reorder_new(0.0)
-    let _ = reorder.dragged(mut e, 0, 3, 0.0, 0.0, 30.0)
-    let _ = reorder.dragged(mut e, 0, 3, 0.0, 40.0, 30.0)
-    assert(reorder.ended(mut e, true) == None && !reorder.held(e))
-    Ok(())
-}
-
 // Two groups in a 300-high viewport at y 100. Group 0: header 100..124, items of 40, 60 and
 // 40, 4 apart. Group 1: header at 280, empty, body 308..348.
 fn board() -> sortable.SortLayout {
@@ -957,120 +911,6 @@ fn sortable_scrolls_at_the_edges_and_the_keyboard_walks_every_slot() -> Result[(
     assert(!sortable.is_active(s))
     // A plain arrow with nothing lifted is not the list's.
     assert(!sortable.key_pressed(mut s, at, ui_core.root.KEY_DOWN, 0).handled)
-    Ok(())
-}
-
-// src/ (a.rs, b.rs, sub/ (c.rs)), docs/ (readme.md), notes.txt
-fn sample_tree(multi: bool) -> tree.Tree {
-    let mut t = tree.tree_new(multi)
-    let src = tree.insert(mut t, None, true)
-    let _ = tree.insert(mut t, Some(src), false)
-    let _ = tree.insert(mut t, Some(src), false)
-    let sub = tree.insert(mut t, Some(src), true)
-    let _ = tree.insert(mut t, Some(sub), false)
-    let docs = tree.insert(mut t, None, true)
-    let _ = tree.insert(mut t, Some(docs), false)
-    let _ = tree.insert(mut t, None, false)
-    t
-}
-
-fn sample_labels() -> List[String] {
-    ["src", "a.rs", "b.rs", "sub", "c.rs", "docs", "readme.md", "notes.txt"]
-}
-
-fn tree_handled(k: tree.TreeKey) -> bool {
-    if let TreeHandled = k {
-        true
-    } else {
-        false
-    }
-}
-
-@test
-fn tree_flattens_open_folders_and_closing_one_brings_the_cursor_up() -> Result[(), ()] {
-    let mut t = sample_tree(false)
-    // Closed: the three roots.
-    assert(tree.visible_len(t) == 3)
-    tree.set_open(mut t, 0, true)
-    tree.set_open(mut t, 3, true)
-    // src, a.rs, b.rs, sub, c.rs, docs, notes.txt
-    assert(tree.visible_len(t) == 7)
-    assert(tree.row(t, 4).node == 4 && tree.row(t, 4).depth == 2)
-    assert(tree.row(t, 3).expandable && tree.row(t, 3).expanded && !tree.row(t, 5).expanded)
-    tree.select_only(mut t, 4)
-    assert(tree.cursor_row(t) == Some(4u64))
-    // Closing src hides c.rs: the cursor and the selection move to src.
-    tree.set_open(mut t, 0, false)
-    assert(tree.visible_len(t) == 3)
-    assert(t.cursor == Some(0u64) && t.nodes[0].selected && !t.nodes[4].selected)
-
-    // Keys: Right opens, Right again steps in, Left steps out to the parent, Left closes.
-    let labels = sample_labels()
-    assert(tree_handled(tree.key_pressed(mut t, 0, ui_core.root.KEY_RIGHT, 0, 1.0, labels, 10)))
-    assert(tree.is_open(t, 0) && t.cursor == Some(0u64))
-    let _ = tree.key_pressed(mut t, 0, ui_core.root.KEY_RIGHT, 0, 1.0, labels, 10)
-    assert(t.cursor == Some(1u64))
-    let _ = tree.key_pressed(mut t, 0, ui_core.root.KEY_LEFT, 0, 1.0, labels, 10)
-    assert(t.cursor == Some(0u64) && tree.is_open(t, 0))
-    let _ = tree.key_pressed(mut t, 0, ui_core.root.KEY_LEFT, 0, 1.0, labels, 10)
-    assert(!tree.is_open(t, 0))
-    // Typing "n" jumps to notes.txt; Enter on a leaf asks the app to open it.
-    let _ = tree.key_pressed(mut t, 110, 78, 0, 3.0, labels, 10)
-    assert(t.cursor == Some(7u64))
-    let opened = if let TreeOpen(
-        i,
-    ) = tree.key_pressed(mut t, 0, ui_core.root.KEY_ENTER, 0, 3.0, labels, 10) {
-        i
-    } else {
-        99u64
-    }
-    assert(opened == 7)
-    Ok(())
-}
-
-@test
-fn tree_filter_keeps_paths_to_matches_and_shift_selects_a_range() -> Result[(), ()] {
-    let mut t = sample_tree(true)
-    tree.set_open(mut t, 5, true)
-    tree.select_only(mut t, 6)
-    // Only c.rs matches: its folders show, open, though the user never opened them.
-    let keep: List[bool] = [false, false, false, false, true, false, false, false]
-    tree.filter(mut t, keep)
-    assert(tree.visible_len(t) == 3)
-    assert(tree.row(t, 0).node == 0 && !tree.row(t, 0).matched && tree.row(t, 0).expanded)
-    assert(tree.row(t, 2).node == 4 && tree.row(t, 2).matched)
-    // The cursor was on a row that no longer shows.
-    assert(t.cursor == None)
-    // Closing a folder while filtering does not touch what the user had open.
-    tree.set_open(mut t, 0, false)
-    assert(tree.visible_len(t) == 1)
-    tree.clear_filter(mut t)
-    // Back to how it was: src closed, docs open.
-    assert(tree.visible_len(t) == 4 && !tree.is_open(t, 0) && tree.is_open(t, 5))
-
-    // Shift+click selects from the anchor through the visible rows; Ctrl+click toggles one.
-    tree.set_open(mut t, 0, true)
-    tree.click_row(mut t, 1, 0)
-    tree.click_row(mut t, 5, ui_core.root.MOD_SHIFT)
-    // a.rs, b.rs, sub, docs: sub is closed, so c.rs is not in the range.
-    let picked = tree.selected(t)
-    assert(list.len(picked) == 4 && picked[0] == 1 && picked[3] == 5)
-    assert(tree.is_open(t, 5))
-    tree.click_row(mut t, 2, ui_core.root.MOD_CTRL)
-    assert(list.len(tree.selected(t)) == 3 && t.cursor == Some(2u64))
-    // Shift+Down from there extends from the new anchor.
-    let labels = sample_labels()
-    let _ = tree.key_pressed(
-        mut t,
-        0,
-        ui_core.root.KEY_DOWN,
-        ui_core.root.MOD_SHIFT,
-        1.0,
-        labels,
-        10,
-    )
-    let ranged = tree.selected(t)
-    assert(list.len(ranged) == 2 && ranged[0] == 2 && ranged[1] == 3)
     Ok(())
 }
 
@@ -1428,85 +1268,6 @@ fn a_leaving_toast_is_drawn_but_takes_no_press() -> Result[(), ()] {
     assert(float.gt(card.h, 0.0f32))
     let _ = toast.sync_pointer(mut st, rr, key, now + 0.032)
     assert(!toast.is_expanded(st))
-    Ok(())
-}
-
-@test
-fn reorder_keyboard_lifts_carries_to_the_ends_drops_and_escape_puts_back() -> Result[(), ()] {
-    let mut r = reorder.reorder_new(4.0)
-    let up = ui_core.root.KEY_UP
-    let down = ui_core.root.KEY_DOWN
-    let space = ui_core.root.KEY_SPACE
-    // With nothing lifted the arrows move the cursor and stop at the ends.
-    let first = reorder.key_pressed(mut r, None, 4, 30.0, down, 0)
-    assert(first.handled && first.cursor == Some(0u64) && first.moved == None)
-    assert(reorder.key_pressed(mut r, Some(0u64), 4, 30.0, up, 0).cursor == Some(0u64))
-    assert(
-        reorder.key_pressed(mut r, Some(1u64), 4, 30.0, ui_core.root.KEY_END, 0).cursor
-            == Some(3u64),
-    )
-    // Escape and modified keys are not the list's while nothing is lifted.
-    assert(!reorder.key_pressed(mut r, Some(1u64), 4, 30.0, ui_core.root.KEY_ESCAPE, 0).handled)
-    assert(!reorder.key_pressed(mut r, Some(1u64), 4, 30.0, down, ui_core.root.MOD_CTRL).handled)
-
-    // Space lifts row 1; Down twice carries it to 3: it is drawn two rows down and rows 2
-    // and 3 one row up.
-    assert(reorder.key_pressed(mut r, Some(1u64), 4, 30.0, space, 0).handled)
-    assert(reorder.carried(r) == Some(1u64) && reorder.lifted(r) == Some(1u64) && !reorder.held(r))
-    let _ = reorder.key_pressed(mut r, Some(1u64), 4, 30.0, down, 0)
-    let far = reorder.key_pressed(mut r, Some(2u64), 4, 30.0, down, 0)
-    assert(far.cursor == Some(3u64) && far.moved == None && reorder.target(r) == Some(3u64))
-    assert(
-        close(reorder.shift(r, 1), 68.0)
-            && close(reorder.shift(r, 2), -34.0)
-            && close(reorder.shift(r, 3), -34.0),
-    )
-    assert(close(reorder.shift(r, 0), 0.0))
-    // It stops at the end; Home takes it to the top, where the rows above its old place
-    // step down instead.
-    assert(reorder.key_pressed(mut r, Some(3u64), 4, 30.0, down, 0).cursor == Some(3u64))
-    let _ = reorder.key_pressed(mut r, Some(3u64), 4, 30.0, ui_core.root.KEY_HOME, 0)
-    assert(
-        close(reorder.shift(r, 1), -34.0)
-            && close(reorder.shift(r, 0), 34.0)
-            && close(reorder.shift(r, 2), 0.0),
-    )
-
-    // Enter drops it: one move, and the list is in the new order.
-    let dropped = reorder.key_pressed(mut r, Some(0u64), 4, 30.0, ui_core.root.KEY_ENTER, 0)
-    assert(
-        dropped.moved == Some(reorder.ReorderMove(from: 1u64, to: 0u64))
-            && dropped.cursor == Some(0u64),
-    )
-    assert(reorder.lifted(r) == None)
-    let mut items: List[u32] = [10u32, 11u32, 12u32, 13u32]
-    match dropped.moved {
-        Some(mv) => {
-            reorder.apply(mut items, mv)
-        },
-        None => {},
-    }
-    assert(items[0] == 11 && items[1] == 10)
-
-    // Escape puts a carried row back, with the cursor on it; a drop in place is no move.
-    let _ = reorder.key_pressed(mut r, Some(2u64), 4, 30.0, space, 0)
-    let _ = reorder.key_pressed(mut r, Some(2u64), 4, 30.0, up, 0)
-    let back = reorder.key_pressed(mut r, Some(1u64), 4, 30.0, ui_core.root.KEY_ESCAPE, 0)
-    assert(
-        back.handled
-            && back.cursor == Some(2u64)
-            && back.moved == None
-            && reorder.lifted(r) == None,
-    )
-    let _ = reorder.key_pressed(mut r, Some(2u64), 4, 30.0, space, 0)
-    assert(reorder.key_pressed(mut r, Some(2u64), 4, 30.0, space, 0).moved == None)
-
-    // A press while a row is carried puts it back and starts a drag; the end of a drag that
-    // is not the keyboard's leaves a carried row alone.
-    let _ = reorder.key_pressed(mut r, Some(2u64), 4, 30.0, space, 0)
-    assert(reorder.ended(mut r, false) == None && reorder.carried(r) == Some(2u64))
-    assert(reorder.dragged(mut r, 0, 4, 0.0, 0.0, 30.0))
-    assert(reorder.carried(r) == None && reorder.held(r))
     Ok(())
 }
 

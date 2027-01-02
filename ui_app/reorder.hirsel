@@ -9,19 +9,12 @@
 // cursor, the arrows carry it a row at a time, Home and End send it to the ends, Space or
 // Enter drops it and Escape puts it back. With nothing lifted the same keys move the cursor.
 //
-// The app keeps a `Reorder` per list, hands the row's drag to `dragged` and `ended`
-// (`SigPointerDrag`, `SigPointerDragEnd`), its key presses to `key_pressed`, and gives each
-// row `row_ops`. On a `ReorderMove` it moves the row itself: take it out at `from`, put it
-// back at `to`.
-//
-// Ported from anomalyco/rune (MIT, Copyright (c) 2026 Anomaly):
-// crates/rune-kit/src/shell/reorder.rs. The keyboard carry follows the same crate's
-// sortable/machine.rs.
+// Adapted under MIT, Copyright (c) 2026 Anomaly.
 
 // Pixels the pointer travels before a press on a row becomes a drag.
 pub const SLOP: f32 = 4.0
 
-pub type Lift =
+type Lift: codec =
     LiftNone
     // Held, still inside the slop.
     | LiftPressed(index: u64, dx: f32, dy: f32)
@@ -30,7 +23,7 @@ pub type Lift =
     // Lifted by the keyboard at `from` and carried to `to`.
     | LiftCarried(from: u64, to: u64, pitch: f32)
 
-pub type Reorder {
+type Reorder: codec {
     lift: Lift,
     // Pixels between rows.
     gap: f32,
@@ -38,21 +31,21 @@ pub type Reorder {
     cancel_x: f32,
 }
 
-pub type ReorderMove: key {
+pub type ReorderMove: key + codec + shareable {
     from: u64,
     to: u64,
 }
 
-pub fn reorder_new(gap: f32) -> Reorder noalloc {
+fn reorder_new(gap: f32) -> Reorder noalloc {
     Reorder(lift: LiftNone, gap: std.float.max_f32(gap, 0.0f32), cancel_x: -1.0f32)
 }
 
-pub fn with_cancel_x(r: Reorder, max_dx: f32) -> Reorder noalloc {
+fn with_cancel_x(r: Reorder, max_dx: f32) -> Reorder noalloc {
     Reorder(lift: r.lift, gap: r.gap, cancel_x: std.float.max_f32(max_dx, 0.0f32))
 }
 
 // A press holds a row, dragging or not yet.
-pub fn held(r: Reorder) -> bool noalloc {
+fn held(r: Reorder) -> bool noalloc {
     match r.lift {
         LiftNone => false,
         LiftCarried(..) => false,
@@ -61,7 +54,7 @@ pub fn held(r: Reorder) -> bool noalloc {
 }
 
 // The row the keyboard has lifted, by its place before the lift.
-pub fn carried(r: Reorder) -> Option[u64] noalloc {
+fn carried(r: Reorder) -> Option[u64] noalloc {
     if let LiftCarried(from, ..) = r.lift {
         Some(from)
     } else {
@@ -70,7 +63,7 @@ pub fn carried(r: Reorder) -> Option[u64] noalloc {
 }
 
 // The row off its place, dragged or carried, by its place before that.
-pub fn lifted(r: Reorder) -> Option[u64] noalloc {
+fn lifted(r: Reorder) -> Option[u64] noalloc {
     match r.lift {
         LiftDragging(from, ..) => Some(from),
         LiftCarried(from, ..) => Some(from),
@@ -79,7 +72,7 @@ pub fn lifted(r: Reorder) -> Option[u64] noalloc {
 }
 
 // The row being dragged, by its place before the drag.
-pub fn dragging(r: Reorder) -> Option[u64] noalloc {
+fn dragging(r: Reorder) -> Option[u64] noalloc {
     if let LiftDragging(from, ..) = r.lift {
         Some(from)
     } else {
@@ -88,7 +81,7 @@ pub fn dragging(r: Reorder) -> Option[u64] noalloc {
 }
 
 // Where the dragged or carried row would land if dropped now.
-pub fn target(r: Reorder) -> Option[u64] noalloc {
+fn target(r: Reorder) -> Option[u64] noalloc {
     match r.lift {
         LiftDragging(to, ..) => to,
         LiftCarried(to, ..) => Some(to),
@@ -114,14 +107,7 @@ fn place(r: Reorder, from: u64, count: u64, dx: f32, dy: f32, pitch: f32) -> Opt
 
 // One step of the drag on row `index` of `count`, each `row_h` high: the press (`dx`, `dy`
 // zero) or a move by (`dx`, `dy`). Returns true when what the list shows changed.
-pub fn dragged(
-    mut r: Reorder,
-    index: u64,
-    count: u64,
-    dx: f32,
-    dy: f32,
-    row_h: f32,
-) -> bool noalloc {
+fn dragged(mut r: Reorder, index: u64, count: u64, dx: f32, dy: f32, row_h: f32) -> bool noalloc {
     let pitch_new = std.float.max_f32(row_h + r.gap, 1.0f32)
     match r.lift {
         LiftNone => {
@@ -155,7 +141,7 @@ pub fn dragged(
 }
 
 // The drag ended. A move for a drop somewhere else; None for a cancel or a drop in place.
-pub fn ended(mut r: Reorder, cancelled: bool) -> Option[ReorderMove] noalloc {
+fn ended(mut r: Reorder, cancelled: bool) -> Option[ReorderMove] noalloc {
     let was = r.lift
     if let LiftCarried(..) = was {
         // Not a drag: the keyboard still carries its row.
@@ -178,14 +164,14 @@ pub fn ended(mut r: Reorder, cancelled: bool) -> Option[ReorderMove] noalloc {
 
 // Puts a carried row back where it was lifted, as Escape does. For when the list loses the
 // keyboard with a row still up.
-pub fn put_back(mut r: Reorder) noalloc {
+fn put_back(mut r: Reorder) noalloc {
     if let LiftCarried(..) = r.lift {
         r.lift = LiftNone
     }
 }
 
 // What a key press did (`key_pressed`).
-pub type ReorderKey {
+type ReorderKey {
     // The key was the list's.
     handled: bool,
     // Where the cursor is after it.
@@ -217,7 +203,7 @@ fn stepped(at: u64, count: u64, key_code: u32) -> u64 noalloc {
 // A key press with the list focused: `cursor` is the row the keyboard is on, of `count` rows
 // each `row_h` high. See the top of the file for what each key does. A press with Ctrl, Alt
 // or Cmd held is not the list's.
-pub fn key_pressed(
+fn key_pressed(
     mut r: Reorder,
     cursor: Option[u64],
     count: u64,
@@ -312,7 +298,7 @@ pub fn key_pressed(
 // How far row `index` is drawn from its resting place: the dragged row by the pointer's
 // travel, a carried row by the rows it has been carried, the rows either passes by one row
 // toward the gap it left.
-pub fn shift(r: Reorder, index: u64) -> f32 noalloc {
+fn shift(r: Reorder, index: u64) -> f32 noalloc {
     match r.lift {
         LiftCarried(from, to, pitch) => {
             if index == from {
@@ -351,7 +337,7 @@ pub fn shift(r: Reorder, index: u64) -> f32 noalloc {
 
 // Style for row `index`: where the drag or carry puts it, the lifted row above the others. Add
 // `Draggable` and the row's own look.
-pub fn row_ops(r: Reorder, index: u64) -> List[ui_core.style.StyleOp] {
+fn row_ops(r: Reorder, index: u64) -> List[ui_core.style.StyleOp] {
     let mut ops: List[ui_core.style.StyleOp] = list.new()
     let dy = shift(r, index)
     if float.gt(float.abs(dy), 0.0f32) {
@@ -374,4 +360,284 @@ pub fn apply[T](mut items: List[T], mv: ReorderMove) {
     }
     let item = list.remove(mut items, mv.from)
     list.insert(mut items, mv.to, take item)
+}
+
+type Input: codec {
+    keys: List[u64],
+    height: f32,
+    gap: f32,
+    cancel_x: f32,
+}
+
+type State: codec {
+    hand: Reorder,
+    cursor: Option[u64],
+}
+
+fn position(i: Input, k: Option[u64]) -> Option[u64] {
+    let key = k?
+    for at in 0u64 .. list.len(i.keys) {
+        if i.keys[at] == key {
+            return Some(at)
+        }
+    }
+    None
+}
+
+fn update(mut s: State, i: Input, take e: ui_app.Event) -> Option[ReorderMove] {
+    let count = list.len(i.keys)
+    if let Drag(d, _) = e {
+        let at = position(i, Some(d.key))?
+        s.cursor = Some(d.key)
+        let _ = dragged(mut s.hand, at, count, d.dx, d.dy, i.height)
+    } else if let Release = e {
+        return ended(mut s.hand, false)
+    } else if let Cancel = e {
+        let _ = ended(mut s.hand, true)
+        put_back(mut s.hand)
+    } else if let Choice(n, _) = e {
+        let at: u64 = int.widen(n)
+        if at < count {
+            s.cursor = Some(i.keys[at])
+        }
+        put_back(mut s.hand)
+    } else if let Key(code, mods, ..) = e {
+        let at = position(i, s.cursor)
+        let result = key_pressed(mut s.hand, at, count, i.height, code, mods)
+        if result.handled && option.is_none(result.moved) && option.is_none(carried(s.hand)) {
+            if let Some(next) = result.cursor {
+                s.cursor = Some(i.keys[next])
+            }
+        }
+        return result.moved
+    } else if let Step(up, part: Some(n)) = e {
+        let at: u64 = int.widen(n)
+        if at < count {
+            put_back(mut s.hand)
+            s.cursor = Some(i.keys[at])
+            let to = stepped(
+                at,
+                count,
+                if up {
+                    ui_core.root.KEY_UP
+                } else {
+                    ui_core.root.KEY_DOWN
+                },
+            )
+            if to != at {
+                return Some(ReorderMove(from: at, to))
+            }
+        }
+    }
+    None
+}
+
+fn kind() -> ui_app.Kind[State, Input, ReorderMove] {
+    ui_app.Kind(
+        name: "reorder-list",
+        initial: fn(i: Input) -> State {
+            State(hand: with_cancel_x(reorder_new(i.gap), i.cancel_x), cursor: None)
+        },
+        update,
+    )
+}
+
+pub fn bind[M: codec + shareable](
+    send: fn(String, take ReorderMove) -> M nowait,
+) -> ui_app.Definition[M] {
+    ui_app.tracked(
+        kind(),
+        send,
+        fn(mut s: State, _: Input, mut rr: ui_app.Root[M], id: u64) -> (ui_app.Schedule, bool) {
+            if option.is_some(carried(s.hand)) && ui_core.root.focused_key(rr) != id {
+                put_back(mut s.hand)
+                return (Still, true)
+            }
+            (Still, false)
+        },
+    )
+}
+
+pub fn show[M, T](
+    mut cx: ui_app.Cx,
+    name: String,
+    take label: String,
+    items: List[T],
+    key: fn(T) -> String nowait,
+    title: fn(T) -> String nowait,
+    height: f32,
+    gap: f32,
+    cancel_x: f32,
+) -> ui_app.Element[M] {
+    let path = ui_app.group(mut cx, name)
+    let mut keys: List[u64] = list.new()
+    let content = ui_app.group(mut cx, "rows")
+    for item in items {
+        list.push(mut keys, ui_app.key(mut cx, key(item)))
+    }
+    ui_app.leave(mut cx, take content)
+    let i = Input(keys: take keys, height, gap, cancel_x)
+    let (id, mut s) = ui_app.mount(mut cx, "list", kind(), i)
+    let current = position(i, s.cursor)
+    if option.is_some(s.cursor) && option.is_none(current) {
+        s.cursor = None
+        s.hand.lift = LiftNone
+    } else if let Some(at) = current {
+        match s.hand.lift {
+            LiftPressed(dx, dy, ..) => {
+                s.hand.lift = LiftPressed(index: at, dx, dy)
+            },
+            LiftDragging(dx, dy, pitch, ..) => {
+                let to = place(s.hand, at, list.len(items), dx, dy, pitch)
+                s.hand.lift = LiftDragging(from: at, to, dx, dy, pitch)
+            },
+            LiftCarried(to, pitch, ..) => {
+                let last = list.len(items) - 1
+                s.hand.lift = LiftCarried(
+                    from: at,
+                    to: if to > last {
+                        last
+                    } else {
+                        to
+                    },
+                    pitch,
+                )
+            },
+            LiftNone => {},
+        }
+    }
+    s.hand.gap = std.float.max_f32(gap, 0.0f32)
+    s.hand.cancel_x = cancel_x
+    ui_app.retain(mut cx, id, s)
+    ui_app.watch(mut cx, id)
+    let mut nodes: List[ui_app.Element[M]] = list.new()
+    for at in 0u64 .. list.len(items) {
+        let k = i.keys[at]
+        let n: u32 = int.narrow(at)
+        ui_app.attach(mut cx, id, k, n)
+        list.push(
+            mut nodes,
+            row(
+                cx.theme,
+                id,
+                k,
+                at,
+                list.len(items),
+                title(items[at]),
+                s.hand,
+                height,
+                cx.focus == id && current == Some(at),
+            ),
+        )
+    }
+    ui_app.leave(mut cx, take path)
+    ui_core.vnode.focusable(
+        id,
+        0,
+        0,
+        ui_core.vnode.named(
+            ui_core.vnode.col([Gap(gap), SemRole(RoleListBox)], take nodes),
+            take label,
+        ),
+    )
+}
+
+// Six dots: where a row is taken hold of.
+pub fn grip[M](th: ui_widgets.theme.Theme) -> ui_app.Element[M] {
+    let mut cols: List[ui_app.Element[M]] = list.new()
+    for _ in 0u64 .. 2 {
+        let mut dots: List[ui_app.Element[M]] = list.new()
+        for _ in 0u64 .. 3 {
+            list.push(
+                mut dots,
+                ui_core.vnode.box_v([W(3.0), H(3.0), Radius(1.5), Bg(th.text_muted)], list.new()),
+            )
+        }
+        list.push(mut cols, ui_core.vnode.col([Gap(2.5)], take dots))
+    }
+    ui_core.vnode.row([Gap(2.5), AlignItems(AlignCenter), SemHidden], take cols)
+}
+
+fn row[M](
+    th: ui_widgets.theme.Theme,
+    id: u64,
+    key: u64,
+    i: u64,
+    count: u64,
+    take title: String,
+    hand: Reorder,
+    height: f32,
+    selected: bool,
+) -> ui_app.Element[M] {
+    let lifted = lifted(hand) == Some(i)
+    let picked = selected && !lifted
+    let mut ops = row_ops(hand, i)
+    list.append(
+        mut ops,
+        [
+            Row,
+            H(height),
+            AlignItems(AlignCenter),
+            Gap(10.0),
+            PadXY(x: 10.0, y: 0.0),
+            Radius(8.0),
+            // A lifted row is tinted and wears a heavier accent edge, so it reads as held rather
+            // than as the cursor's thin ring.
+            Bg(
+                if lifted {
+                    th.selected
+                } else {
+                    th.surface_alt
+                },
+            ),
+            Border(
+                width: if lifted {
+                    1.5f32
+                } else {
+                    1.0f32
+                },
+                color: if lifted {
+                    th.accent
+                } else if picked {
+                    th.border_focus
+                } else {
+                    th.border
+                },
+            ),
+            Draggable,
+            NoTabStop,
+            SemRole(RoleOption),
+            SemAdjustable,
+            SemSelected(picked || lifted),
+            SemPos(pos: int.narrow(i + 1), count: int.narrow(count)),
+        ],
+    )
+    if lifted {
+        list.push(mut ops, Shadow(blur: 14.0, dy: 6.0, color: th.shadow))
+    }
+    // A row that can be taken hold of answers the pointer; the lifted one keeps its look.
+    let hover: List[ui_core.style.StyleOp] = if lifted {
+        list.new()
+    } else {
+        [Bg(th.hover)]
+    }
+    if selected {
+        list.push(mut ops, SemActive)
+    }
+    let size = ui_widgets.theme.size(th, Label)
+    let text: ui_app.Element[
+        M,
+    ] = ui_core.vnode.text_v(
+        string.from(title),
+        [FontSize(size), FontId(th.font_ui), TextColor(th.text), LineHeight(size + 5.0)],
+    )
+    ui_core.vnode.described(
+        ui_core.vnode.on_press(key, ops, hover, Select(id, int.narrow(i)), [grip(th), take text]),
+        take title,
+        if lifted {
+            "being moved"
+        } else {
+            string.new()
+        },
+    )
 }

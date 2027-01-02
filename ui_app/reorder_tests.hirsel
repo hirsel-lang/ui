@@ -1,0 +1,109 @@
+fn close(a: f32, b: f32) -> bool {
+    float.lt(float.abs(a - b), 0.01f32)
+}
+
+@test
+fn reorder_carries_a_row_and_its_neighbours_step_aside() -> Result[(), ()] {
+    // Five rows 30 high, 2 apart: a pitch of 32.
+    let mut r = reorder_new(2.0)
+    assert(!dragged(mut r, 1, 5, 0.0, 0.0, 30.0))
+    assert(held(r) && dragging(r) == None)
+    // Inside the slop it is still a press.
+    assert(!dragged(mut r, 1, 5, 0.0, 3.0, 30.0))
+    assert(dragging(r) == None)
+    // Two rows down: rows 2 and 3 step up into the space it left.
+    assert(dragged(mut r, 1, 5, 0.0, 61.0, 30.0))
+    assert(dragging(r) == Some(1u64) && target(r) == Some(3u64))
+    assert(close(shift(r, 1), 64.0))
+    assert(close(shift(r, 2), -32.0) && close(shift(r, 3), -32.0))
+    assert(close(shift(r, 0), 0.0) && close(shift(r, 4), 0.0))
+    // Past the end it stops at the last slot.
+    assert(dragged(mut r, 1, 5, 0.0, 400.0, 30.0))
+    assert(target(r) == Some(4u64))
+    let mv = ended(mut r, false)
+    assert(mv == Some(ReorderMove(from: 1u64, to: 4u64)))
+    let mut names: List[u64] = [10u64, 11u64, 12u64, 13u64, 14u64]
+    match mv {
+        Some(m) => {
+            apply(mut names, m)
+        },
+        None => {},
+    }
+    assert(names[0] == 10 && names[1] == 12 && names[3] == 14 && names[4] == 11)
+
+    // Sideways past the margin nothing would move, and the others sit still.
+    let mut c = with_cancel_x(reorder_new(0.0), 80.0)
+    let _ = dragged(mut c, 3, 5, 0.0, 0.0, 30.0)
+    let _ = dragged(mut c, 3, 5, 0.0, -60.0, 30.0)
+    assert(target(c) == Some(1u64) && close(shift(c, 1), 30.0))
+    let _ = dragged(mut c, 3, 5, 120.0, 0.0, 30.0)
+    assert(target(c) == None && close(shift(c, 1), 0.0))
+    assert(ended(mut c, false) == None)
+
+    // Escape cancels a drop that would have moved the row; so does dropping in place.
+    let mut e = reorder_new(0.0)
+    let _ = dragged(mut e, 0, 3, 0.0, 0.0, 30.0)
+    let _ = dragged(mut e, 0, 3, 0.0, 40.0, 30.0)
+    assert(ended(mut e, true) == None && !held(e))
+    Ok(())
+}
+
+@test
+fn reorder_keyboard_lifts_carries_to_the_ends_drops_and_escape_puts_back() -> Result[(), ()] {
+    let mut r = reorder_new(4.0)
+    let up = ui_core.root.KEY_UP
+    let down = ui_core.root.KEY_DOWN
+    let space = ui_core.root.KEY_SPACE
+    // With nothing lifted the arrows move the cursor and stop at the ends.
+    let first = key_pressed(mut r, None, 4, 30.0, down, 0)
+    assert(first.handled && first.cursor == Some(0u64) && first.moved == None)
+    assert(key_pressed(mut r, Some(0u64), 4, 30.0, up, 0).cursor == Some(0u64))
+    assert(key_pressed(mut r, Some(1u64), 4, 30.0, ui_core.root.KEY_END, 0).cursor == Some(3u64))
+    // Escape and modified keys are not the list's while nothing is lifted.
+    assert(!key_pressed(mut r, Some(1u64), 4, 30.0, ui_core.root.KEY_ESCAPE, 0).handled)
+    assert(!key_pressed(mut r, Some(1u64), 4, 30.0, down, ui_core.root.MOD_CTRL).handled)
+
+    // Space lifts row 1; Down twice carries it to 3: it is drawn two rows down and rows 2
+    // and 3 one row up.
+    assert(key_pressed(mut r, Some(1u64), 4, 30.0, space, 0).handled)
+    assert(carried(r) == Some(1u64) && lifted(r) == Some(1u64) && !held(r))
+    let _ = key_pressed(mut r, Some(1u64), 4, 30.0, down, 0)
+    let far = key_pressed(mut r, Some(2u64), 4, 30.0, down, 0)
+    assert(far.cursor == Some(3u64) && far.moved == None && target(r) == Some(3u64))
+    assert(close(shift(r, 1), 68.0) && close(shift(r, 2), -34.0) && close(shift(r, 3), -34.0))
+    assert(close(shift(r, 0), 0.0))
+    // It stops at the end; Home takes it to the top, where the rows above its old place
+    // step down instead.
+    assert(key_pressed(mut r, Some(3u64), 4, 30.0, down, 0).cursor == Some(3u64))
+    let _ = key_pressed(mut r, Some(3u64), 4, 30.0, ui_core.root.KEY_HOME, 0)
+    assert(close(shift(r, 1), -34.0) && close(shift(r, 0), 34.0) && close(shift(r, 2), 0.0))
+
+    // Enter drops it: one move, and the list is in the new order.
+    let dropped = key_pressed(mut r, Some(0u64), 4, 30.0, ui_core.root.KEY_ENTER, 0)
+    assert(dropped.moved == Some(ReorderMove(from: 1u64, to: 0u64)) && dropped.cursor == Some(0u64))
+    assert(lifted(r) == None)
+    let mut items: List[u32] = [10u32, 11u32, 12u32, 13u32]
+    match dropped.moved {
+        Some(mv) => {
+            apply(mut items, mv)
+        },
+        None => {},
+    }
+    assert(items[0] == 11 && items[1] == 10)
+
+    // Escape puts a carried row back, with the cursor on it; a drop in place is no move.
+    let _ = key_pressed(mut r, Some(2u64), 4, 30.0, space, 0)
+    let _ = key_pressed(mut r, Some(2u64), 4, 30.0, up, 0)
+    let back = key_pressed(mut r, Some(1u64), 4, 30.0, ui_core.root.KEY_ESCAPE, 0)
+    assert(back.handled && back.cursor == Some(2u64) && back.moved == None && lifted(r) == None)
+    let _ = key_pressed(mut r, Some(2u64), 4, 30.0, space, 0)
+    assert(key_pressed(mut r, Some(2u64), 4, 30.0, space, 0).moved == None)
+
+    // A press while a row is carried puts it back and starts a drag; the end of a drag that
+    // is not the keyboard's leaves a carried row alone.
+    let _ = key_pressed(mut r, Some(2u64), 4, 30.0, space, 0)
+    assert(ended(mut r, false) == None && carried(r) == Some(2u64))
+    assert(dragged(mut r, 0, 4, 0.0, 0.0, 30.0))
+    assert(carried(r) == None && held(r))
+    Ok(())
+}

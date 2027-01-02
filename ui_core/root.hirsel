@@ -115,7 +115,7 @@ pub type Contest: codec {
 
 pub type ControlEvent =
     Pressed
-    | Picked(u32)
+    | Picked(u32, u32)
     | Closed
     | Nudge(bool)
     | Value(f32)
@@ -2361,10 +2361,14 @@ pub fn native_placement[Msg](rr: RenderRoot[Msg], key: u64) -> Option[(geom.Rect
 }
 
 fn fire[Msg](mut rr: RenderRoot[Msg], take action: vnode.Activation[Msg]) {
+    fire_with_mods(mut rr, take action, 0)
+}
+
+fn fire_with_mods[Msg](mut rr: RenderRoot[Msg], take action: vnode.Activation[Msg], mods: u32) {
     match take action {
         Send(take msg) => list.push(mut rr.signals, SigAction(take msg)),
         Invoke(k) => control(mut rr, k, Pressed),
-        Select(k, n) => control(mut rr, k, Picked(n)),
+        Select(k, n) => control(mut rr, k, Picked(n, mods)),
         Dismiss(k) => control(mut rr, k, Closed),
         ToggleMeter => {
             let _ = handle_builtin_key_action(mut rr, ACTION_TOGGLE_FPS)
@@ -4047,6 +4051,22 @@ fn pointer[Msg: shareable](mut rr: RenderRoot[Msg], ev: PointerEvent) {
                     }
                     if clicked_focus == arena.NONE_NODE && rr.tree.focus_meta[idx].focusable {
                         clicked_focus = cur
+                        // A compound list has a single tab stop. A press on a part
+                        // moves its active descendant, keeping keys on the owner.
+                        if rr.tree.styles[idx].tab_skip {
+                            if let Some(Select(owner, _)) = rr.tree.clicks[idx] {
+                                let mut up = rr.tree.links[idx].parent
+                                while up != arena.NONE_NODE {
+                                    let u: u64 = int.widen(up)
+                                    if rr.tree.links[u].key == owner
+                                        && rr.tree.focus_meta[u].focusable {
+                                        clicked_focus = up
+                                        break
+                                    }
+                                    up = rr.tree.links[u].parent
+                                }
+                            }
+                        }
                     }
                     if rr.drag_node == arena.NONE_NODE && rr.tree.styles[idx].draggable {
                         rr.drag_node = cur
@@ -4077,7 +4097,7 @@ fn pointer[Msg: shareable](mut rr: RenderRoot[Msg], ev: PointerEvent) {
                             }
                             break
                         } else if let Some(take msg) = message_at(rr.tree.clicks, idx) {
-                            fire(mut rr, take msg)
+                            fire_with_mods(mut rr, take msg, mods)
                             fired_click = true
                         }
                     }

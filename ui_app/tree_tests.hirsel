@@ -1,0 +1,222 @@
+fn sample_tree(multi: bool) -> Tree {
+    let mut t = tree_new(multi)
+    let src = insert(mut t, None, true)
+    let _ = insert(mut t, Some(src), false)
+    let _ = insert(mut t, Some(src), false)
+    let sub = insert(mut t, Some(src), true)
+    let _ = insert(mut t, Some(sub), false)
+    let docs = insert(mut t, None, true)
+    let _ = insert(mut t, Some(docs), false)
+    let _ = insert(mut t, None, false)
+    t
+}
+
+fn sample_labels() -> List[String] {
+    ["src", "a.rs", "b.rs", "sub", "c.rs", "docs", "readme.md", "notes.txt"]
+}
+
+fn tree_handled(k: TreeKey) -> bool {
+    if let TreeHandled = k {
+        true
+    } else {
+        false
+    }
+}
+
+@test
+fn tree_flattens_open_folders_and_closing_one_brings_the_cursor_up() -> Result[(), ()] {
+    let mut t = sample_tree(false)
+    // Closed: the three roots.
+    assert(visible_len(t) == 3)
+    set_open(mut t, 0, true)
+    set_open(mut t, 3, true)
+    // src, a.rs, b.rs, sub, c.rs, docs, notes.txt
+    assert(visible_len(t) == 7)
+    assert(row(t, 4).node == 4 && row(t, 4).depth == 2)
+    assert(row(t, 3).expandable && row(t, 3).expanded && !row(t, 5).expanded)
+    select_only(mut t, 4)
+    assert(cursor_row(t) == Some(4u64))
+    // Closing src hides c.rs: the cursor and the selection move to src.
+    set_open(mut t, 0, false)
+    assert(visible_len(t) == 3)
+    assert(t.cursor == Some(0u64) && t.nodes[0].selected && !t.nodes[4].selected)
+
+    // Keys: Right opens, Right again steps in, Left steps out to the parent, Left closes.
+    let labels = sample_labels()
+    assert(tree_handled(key_pressed(mut t, 0, ui_core.root.KEY_RIGHT, 0, 1.0, labels, 10)))
+    assert(is_open(t, 0) && t.cursor == Some(0u64))
+    let _ = key_pressed(mut t, 0, ui_core.root.KEY_RIGHT, 0, 1.0, labels, 10)
+    assert(t.cursor == Some(1u64))
+    let _ = key_pressed(mut t, 0, ui_core.root.KEY_LEFT, 0, 1.0, labels, 10)
+    assert(t.cursor == Some(0u64) && is_open(t, 0))
+    let _ = key_pressed(mut t, 0, ui_core.root.KEY_LEFT, 0, 1.0, labels, 10)
+    assert(!is_open(t, 0))
+    // Typing "n" jumps to notes.txt; Enter on a leaf asks the app to open it.
+    let _ = key_pressed(mut t, 110, 78, 0, 3.0, labels, 10)
+    assert(t.cursor == Some(7u64))
+    let opened = if let TreeOpen(
+        i,
+    ) = key_pressed(mut t, 0, ui_core.root.KEY_ENTER, 0, 3.0, labels, 10) {
+        i
+    } else {
+        99u64
+    }
+    assert(opened == 7)
+    Ok(())
+}
+
+@test
+fn tree_filter_keeps_paths_to_matches_and_shift_selects_a_range() -> Result[(), ()] {
+    let mut t = sample_tree(true)
+    set_open(mut t, 5, true)
+    select_only(mut t, 6)
+    // Only c.rs matches: its folders show, open, though the user never opened them.
+    let keep: List[bool] = [false, false, false, false, true, false, false, false]
+    filter(mut t, keep)
+    assert(visible_len(t) == 3)
+    assert(row(t, 0).node == 0 && !row(t, 0).matched && row(t, 0).expanded)
+    assert(row(t, 2).node == 4 && row(t, 2).matched)
+    // The cursor was on a row that no longer shows.
+    assert(t.cursor == None)
+    // Closing a folder while filtering does not touch what the user had open.
+    set_open(mut t, 0, false)
+    assert(visible_len(t) == 1)
+    clear_filter(mut t)
+    // Back to how it was: src closed, docs open.
+    assert(visible_len(t) == 4 && !is_open(t, 0) && is_open(t, 5))
+
+    // Shift+click selects from the anchor through the visible rows; Ctrl+click toggles one.
+    set_open(mut t, 0, true)
+    click_row(mut t, 1, 0)
+    click_row(mut t, 5, ui_core.root.MOD_SHIFT)
+    // a.rs, b.rs, sub, docs: sub is closed, so c.rs is not in the range.
+    let picked = selected(t)
+    assert(list.len(picked) == 4 && picked[0] == 1 && picked[3] == 5)
+    assert(is_open(t, 5))
+    click_row(mut t, 2, ui_core.root.MOD_CTRL)
+    assert(list.len(selected(t)) == 3 && t.cursor == Some(2u64))
+    // Shift+Down from there extends from the new anchor.
+    let labels = sample_labels()
+    let _ = key_pressed(mut t, 0, ui_core.root.KEY_DOWN, ui_core.root.MOD_SHIFT, 1.0, labels, 10)
+    let ranged = selected(t)
+    assert(list.len(ranged) == 2 && ranged[0] == 2 && ranged[1] == 3)
+    Ok(())
+}
+
+type AMsg = Sort(u32) | RowClick(u64) | Expand(u64)
+
+fn find(
+    rr: ui_core.root.RenderRoot[AMsg],
+    role: ui_core.a11y.A11yRole,
+    label: String,
+) -> Option[u64] {
+    for i in 0u64 .. list.len(rr.a11y.nodes) {
+        if rr.a11y.nodes[i].role == role && rr.a11y.nodes[i].label == label {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn has(rr: ui_core.root.RenderRoot[AMsg], role: ui_core.a11y.A11yRole, label: String) -> bool {
+    match find(rr, role, label) {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+fn count_of(rr: ui_core.root.RenderRoot[AMsg], role: ui_core.a11y.A11yRole) -> u64 {
+    let mut n: u64 = 0
+    for node in rr.a11y.nodes {
+        if node.role == role {
+            n += 1
+        }
+    }
+    n
+}
+
+fn clean(rr: ui_core.root.RenderRoot[AMsg]) -> bool {
+    list.len(ui_core.a11y.audit(rr.a11y)) == 0
+}
+
+fn present(mut rr: ui_core.root.RenderRoot[AMsg], take v: ui_core.vnode.Element[AMsg]) {
+    ui_core.root.set_view(mut rr, take v)
+    ui_core.root.redraw(mut rr)
+    let _ = ui_core.root.sync_a11y(mut rr)
+}
+
+// The root node is the window, so what is under test sits one level in.
+fn tree_labels() -> List[String] {
+    ["src", "main.rs", "README"]
+}
+
+fn tree_view(t: Tree, focused: bool) -> ui_core.vnode.Element[AMsg] {
+    let th = ui_widgets.theme.theme_dark()
+    let labels = tree_labels()
+    let mut kids: List[ui_core.vnode.Element[AMsg]] = list.new()
+    for r in 0u64 .. visible_len(t) {
+        let st = row(t, r)
+        list.push(
+            mut kids,
+            ui_widgets.tree.tree_row_view(
+                th,
+                ui_core.vnode.key_indexed("a11y_tree_row", st.node),
+                st,
+                string.from(labels[st.node]),
+                false,
+                focused,
+                Send(RowClick(st.node)),
+            ),
+        )
+    }
+    let body: ui_core.vnode.Element[
+        AMsg,
+    ] = ui_core.vnode.named(ui_core.vnode.col([W(200.0), SemRole(RoleTree)], take kids), "Project")
+    let mut page: List[
+        ui_core.vnode.Element[AMsg],
+    ] = [ui_core.vnode.focusable(ui_core.vnode.key_str("a11y_tree"), 0, 0u64, take body)]
+    ui_core.vnode.col([W(200.0), H(200.0)], take page)
+}
+
+@test
+fn tree_rows_say_their_level_whether_they_are_open_and_which_one_the_cursor_is_on() -> Result[
+    (),
+    (),
+] {
+    let mut rr: ui_core.root.RenderRoot[
+        AMsg,
+    ] = ui_core.root.root_checked(200.0f32, 200.0f32, 1.0f32)
+    let mut t = tree_new(false)
+    let dir = insert(mut t, None, true)
+    let _ = insert(mut t, Some(dir), false)
+    let readme = insert(mut t, None, false)
+    select_only(mut t, readme)
+    present(mut rr, tree_view(t, false))
+
+    let src = option.unwrap(find(rr, RoleTreeItem, "src"))
+    assert(rr.a11y.nodes[src].sem.level == 1 && rr.a11y.nodes[src].sem.expanded == SemOff)
+    assert(rr.a11y.nodes[src].sem.selected == SemOff)
+    assert(!has(rr, RoleTreeItem, "main.rs"))
+    let rd = option.unwrap(find(rr, RoleTreeItem, "README"))
+    assert(rr.a11y.nodes[rd].sem.expanded == SemNone && rr.a11y.nodes[rd].sem.selected == SemOn)
+    // The icons and the label inside a row are its name, not more nodes.
+    assert(count_of(rr, RoleImage) == 0 && count_of(rr, RoleLabel) == 0)
+    let tr = option.unwrap(find(rr, RoleTree, "Project"))
+    assert(list.len(rr.a11y.nodes[tr].children) == 2)
+    assert(clean(rr))
+
+    // With the tree focused, Up moves to the folder and Right opens it; the row the cursor
+    // is on is the one reported as focused.
+    assert(ui_core.root.focus_key(mut rr, ui_core.vnode.key_str("a11y_tree")))
+    let labels = tree_labels()
+    let _ = key_pressed(mut t, 0, ui_core.root.KEY_UP, 0, 0.0, labels, 5)
+    let _ = key_pressed(mut t, 0, ui_core.root.KEY_RIGHT, 0, 0.0, labels, 5)
+    present(mut rr, tree_view(t, true))
+    let src2 = option.unwrap(find(rr, RoleTreeItem, "src"))
+    assert(rr.a11y.nodes[src2].sem.expanded == SemOn && rr.a11y.nodes[src2].sem.selected == SemOn)
+    assert(rr.a11y.focused_id == rr.a11y.nodes[src2].node_id && rr.a11y.nodes[src2].focused)
+    let child = option.unwrap(find(rr, RoleTreeItem, "main.rs"))
+    assert(rr.a11y.nodes[child].sem.level == 2)
+    assert(clean(rr))
+    Ok(())
+}
