@@ -1,0 +1,127 @@
+type Values = ui_widgets.range_slider.RangeSlider
+
+type Handle = ui_widgets.range_slider.Handle
+
+type Grip = ui_widgets.range_slider.Grip
+
+pub type Out: codec + shareable =
+    Preview(low: f64, high: f64)
+    | Commit(low: f64, high: f64)
+    | Cancelled
+
+type Settings: codec {
+    values: Values,
+    handle: Option[Handle],
+    width: f32,
+    disabled: bool,
+}
+
+fn update(mut drag: Option[Grip], i: Settings, take ev: ui_app.Event) -> Option[Out] {
+    if let Cancel = ev {
+        let _ = replace(mut drag, None)?
+        return Some(Cancelled)
+    }
+    if i.disabled {
+        drag = None;
+        return None
+    }
+    let mut next = i.values
+    if let Some(h) = i.handle {
+        if let Set(v) = ev {
+            next = ui_widgets.range_slider.proposed(i.values, h, float.widen(v))
+        } else if let Step(up) = ev {
+            let _ = ui_widgets.range_slider.step_by(
+                mut next,
+                h,
+                if up {
+                    1
+                } else {
+                    -1
+                },
+            )
+        } else if let Key(code, mods) = ev {
+            if !ui_widgets.range_slider.step_key(mut next, h, code, mods) {
+                return None
+            }
+        } else {
+            return None
+        }
+    } else if let Drag(d) = ev {
+        let g = ui_widgets.range_slider.pull(i.values, drag, d.rel_x * i.width, i.width)
+        drag = Some(g)
+        next = ui_widgets.range_slider.proposed(i.values, g.handle, g.value)
+        return Some(Preview(low: next.low, high: next.high))
+    } else if let Release = ev {
+        let g = replace(mut drag, None)?
+        next = ui_widgets.range_slider.proposed(i.values, g.handle, g.value)
+    } else {
+        return None
+    }
+    Some(Commit(low: next.low, high: next.high))
+}
+
+fn kind() -> ui_app.Kind[Option[Grip], Settings, Out] {
+    ui_app.Kind(
+        name: "range",
+        initial: fn(_: Settings) -> Option[Grip] {
+            None
+        },
+        update,
+    )
+}
+
+pub fn bind[M: codec + shareable](send: fn(String, take Out) -> M nowait) -> ui_app.Definition[M] {
+    ui_app.bind(kind(), send)
+}
+
+pub fn show[M](
+    mut cx: ui_app.Cx,
+    name: String,
+    owner: String,
+    label: String,
+    values: Values,
+    width: f32,
+    disabled: bool,
+) -> (Values, ui_core.vnode.Element[M]) {
+    let level = ui_app.group(mut cx, name)
+    let w = std.float.max_f32(width, ui_widgets.range_slider.KNOB)
+    let mut i = Settings(values, handle: None, width: w, disabled)
+    let (rail, drag) = ui_app.mount(mut cx, "rail", owner, kind(), i)
+    i.handle = Some(HandleLow)
+    let (low, _) = ui_app.mount(mut cx, "minimum", owner, kind(), i)
+    i.handle = Some(HandleHigh)
+    let (high, _) = ui_app.mount(mut cx, "maximum", owner, kind(), i)
+    ui_app.leave(mut cx, take level)
+    let mut visible = values
+    let mut focus: Option[Handle] = if cx.focus == low {
+        Some(HandleLow)
+    } else if cx.focus == high {
+        Some(HandleHigh)
+    } else {
+        None
+    }
+    if let Some(g) = drag {
+        if !disabled {
+            visible = ui_widgets.range_slider.proposed(values, g.handle, g.value)
+            focus = Some(g.handle)
+            cx.focus_request = if g.handle == HandleLow {
+                low
+            } else {
+                high
+            }
+        }
+    }
+    let parts = ui_widgets.range_slider.Parts(rail, low, high)
+    (
+        visible,
+        ui_widgets.range_slider.range_slider_view(
+            cx.theme,
+            parts,
+            visible,
+            label,
+            w,
+            focus,
+            disabled,
+        ),
+    )
+}

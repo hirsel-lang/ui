@@ -93,6 +93,8 @@ pub type Cx {
     removed: List[(u64, Slot)],
     rebuild: bool,
     builds: u64,
+    focus: u64,
+    focus_request: u64,
 }
 
 fn context(width: f32, height: f32, scale: f32) -> Cx {
@@ -106,6 +108,8 @@ fn context(width: f32, height: f32, scale: f32) -> Cx {
         removed: list.new(),
         rebuild: false,
         builds: 0,
+        focus: 0,
+        focus_request: 0,
     )
 }
 
@@ -236,6 +240,35 @@ pub fn mount[S: codec, I: codec, O: codec](
     (k, option.unwrap(take shown))
 }
 
+type Level {
+    key: u64,
+    parent: u64,
+    outer: List[u64]
+}
+
+fn enter(mut cx: Cx, key: u64) -> Level {
+    Level(key, parent: replace(mut cx.at, key), outer: replace(mut cx.children, list.new()))
+}
+
+pub fn group(mut cx: Cx, name: String) -> Level {
+    let key = identify(mut cx, name, "")
+    enter(mut cx, key)
+}
+
+pub fn leave(mut cx: Cx, take level: Level) {
+    let Level(key: k, parent, outer: take outer) = take level
+    cx.at = parent
+    let mut children = replace(mut cx.children, take outer)
+    let _ = map.update(
+        mut cx.tree.nodes,
+        k,
+        scoped fn(mut e: Entry) {
+            children = replace(mut e.children, replace(mut children, list.new()))
+        },
+    )
+    sweep(mut cx, children)
+}
+
 pub fn scope[T: codec, M: codec + shareable](
     mut cx: Cx,
     name: String,
@@ -261,20 +294,10 @@ pub fn scope[T: codec, M: codec + shareable](
             return KeptNode(key: k, node: node)
         }
     }
-    let parent = replace(mut cx.at, k)
-    let outer = replace(mut cx.children, list.new())
+    let level = enter(mut cx, k)
     cx.builds += 1
     let child = build(mut cx, input)
-    cx.at = parent
-    let mut children = replace(mut cx.children, take outer)
-    let _ = map.update(
-        mut cx.tree.nodes,
-        k,
-        scoped fn(mut e: Entry) {
-            children = replace(mut e.children, replace(mut children, list.new()))
-        },
-    )
-    sweep(mut cx, children)
+    leave(mut cx, take level)
     RegionNode(key: k, input: take arg, child: box.new(take child))
 }
 
