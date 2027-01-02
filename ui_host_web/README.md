@@ -1,46 +1,120 @@
-# WebGPU post-processing
+# WebGPU renderer
 
-Edit [post.hirsel](web/shaders/post.hirsel) to change group opacity or
-backdrop blur. From `ui_host_web`, build the asset for `hirsel assets export`
-and Studio with
+Edit [scene.hirsel](web/shaders/scene.hirsel) for scene geometry and painting
+or [post.hirsel](web/shaders/post.hirsel) for group opacity and backdrop blur.
+Both passes use [geometry.hirsel](web/shaders/geometry.hirsel) for clipping.
+The [scene plan](scene.gpu.json) also imports the glyph, paint and card helpers.
+Each plan links vertex and fragment stages into one `web` product. From
+`ui_host_web`, regenerate both packaged assets with
 
 ```sh
-hirsel build . --gpu post.gpu.json -o web/shaders/post.json
+for pass in scene post; do
+  hirsel build . --gpu "$pass.gpu.json" -o "web/shaders/$pass.json"
+done
 ```
 
-The [plan](post.gpu.json) selects the linked `web` product. The browser
-loads [post.json](web/shaders/post.json) as one artifact, creates a separate
-module for each stage and takes the entry names, resource slots and parameter
-word offsets directly from the compiler. The host checks that it can supply
-every named input with its declared type. The vertex stage has no bindings.
-WebGL2 keeps its own renderer.
+The renderer takes entry names, resource slots and parameter word offsets
+from the compiler. It verifies the interface digest and every named host
+input. Opaque depth and translucent paint share the scene stages. The
+WebGL2 renderer uses its own shaders.
+
+## Browser bundles
+
+Pass the generated SDK module as `sdkModule` and import `digest` from the
+same SDK's `artifact.js` as `wasmDigest`. The loader checks the Wasm bytes
+before opening the machine. Serve `artifact.js`, `index.js`, `codec.js` and
+`compute.wasm` together with the web assets listed in `hirsel.hdata`.
+
+From the repository root, build and check the packaged examples with a
+GPU-enabled Hirsel installation, Node 22 or newer and Chrome. The check
+opens the actual apps with WebGPU and WebGL2 and samples their canvases.
+Card Field runs disconnected. All requests stay inside Playwright.
+
+```sh
+npm ci --prefix tools/studio
+for app in workbench_web chat_web card_field_web; do
+  ./examples/"$app"/build.sh
+done
+node tools/studio/check-examples.mjs
+```
 
 ## Edit a running page
 
-The example builds compile the pair into their output directory. To change
-a running workbench, open it with `?post=dev`, edit the shader, then run
-this command from the repository root.
+From the repository root, use a Hirsel build with GPU edit profiles, Node
+22 or newer and Chrome with WebGPU enabled. Set `HIRSEL` to an absolute
+compiler path and `STUDIO_CHROME` to a Chromium executable if needed.
 
 ```sh
-hirsel build ui_host_web --gpu post.gpu.json -o examples/workbench_web/dist/web/shaders/post.json
+npm ci --prefix tools/studio
+./examples/workbench_web/build.sh
+node tools/studio/lab.mjs shaders
 ```
 
-Press **Ctrl+Alt+Shift+P** after a successful build. The console reports the
-first submission that uses the new pair. An embedding page can instead call
-`await app.reloadPost()` on the handle returned by `mountHirselApp`. The promise
-resolves once both replacement pipelines are ready and a redraw is scheduled.
-Its timing fields use the page's `performance.now()` clock in milliseconds.
-See the [interaction lab](../docs/interaction-lab.md#what-a-page-can-and-cannot-time)
-for frame correlation. No watcher or periodic fetch runs.
+Studio opens a Workbench window and starts one `hirsel dev` process per
+plan. Edit `ui_host_web/web/shaders/*.hirsel`. The terminal reports the
+compiler and its phases, the stages that changed and the first frame that
+used them. A shared helper waits for both products. Fixing an error resumes
+the preview. Closing the window stops both watchers. Playwright serves
+the built files inside that browser session without a listening port.
 
-The newest request supersedes every outstanding edit. The presenter can
-redraw a retained scene even when the machine has nothing new to paint.
-The swap invalidates cached panels and retains the old pipelines through
-completion of their last submission. A failed fetch, changed interface,
-reordered field or rejected device pipeline leaves the current pair active.
-After changing the interface, rebuild the host and reload the page.
-Device errors use overlapping Hirsel source ranges when the compiler supplies
-them. Generated code keeps its WGSL position.
+Add `--output /tmp/workbench.perfetto.json` and press **Ctrl+Alt+Shift+T**
+after a save to [export the last five seconds with shader timings](../docs/interaction-lab.md#what-a-page-can-and-cannot-time).
+
+To test the whole path on a disposable copy of the shader sources after
+building the Workbench, run `node tools/studio/check-shaders.mjs`.
+It defaults to SwiftShader. Set `STUDIO_WEBGPU=hardware` to require
+a physical adapter. To keep the joined trace and time 21 real fragment
+edits on the 1024×768 Workbench, use
+
+```sh
+STUDIO_TEST_TRACE=/tmp/workbench.perfetto.json GPU_WORKBENCH_ROUNDS=21 \
+  node tools/studio/check-shaders.mjs
+```
+
+Each edit changes the shader, waits for a submission notice and checks
+the color in a canvas screenshot. The command keeps raw samples and reports
+median and p90. Save-to-notice includes delivery to the test process.
+Save-to-capture includes taking, decoding and checking a screenshot.
+Neither measurement establishes when a display showed the frame.
+
+### Manual reload
+
+Open a separately served Workbench with `?shaders=dev`. Run each command
+in its own terminal from the repository root while editing the source files.
+
+```sh
+hirsel dev ui_host_web --gpu scene.gpu.json -o examples/workbench_web/dist/web/shaders/scene.json --json
+hirsel dev ui_host_web --gpu post.gpu.json -o examples/workbench_web/dist/web/shaders/post.json --json
+```
+
+Press **Ctrl+Alt+Shift+P** after the affected products publish. The console
+reports the first submission that draws with each new edition. An embedding
+page can call `await app.reloadShaders()` on the handle from `mountHirselApp`.
+To track exact builds, pass the published JSON events keyed by pass, such as
+`await app.reloadShaders({ scene: sceneEvent, post: postEvent })`. A post-only
+edit needs just `{ post: postEvent }`. The page verifies each event against
+the downloaded bytes. A shared file must have identical bytes in both plans.
+Once both passes have compiler receipts, a partial edit must match the
+retained compiler. Submit both events together to change toolchains.
+
+The promise resolves after the replacements are ready and a redraw has
+been scheduled. Its result lists the passes fetched for this edit. Given
+both events, a change to one pass can reuse the other's active compiler,
+edition and artifact match without downloading it. An explicit refresh of
+an unchanged set still checks the files. A newer request supersedes outstanding edits.
+Pass an optional `AbortSignal` as the second argument to withdraw a pending
+edit before the next frame. Studio does this if a newer save fails or changes
+a shared helper while only one pass is ready. A failed fetch, mixed sources,
+changed layout or device diagnostic leaves the
+displayed shaders active. Rebuild the host and reload the page for a layout
+change. Diagnostics use Hirsel source locations when the device points at a
+mapped range, and WGSL positions for compiler-generated code.
+
+Unchanged stages keep their modules. The presenter swaps the full set at
+a frame boundary, invalidates cached panels when pipelines change and keeps
+old pipelines alive until submitted work finishes. A retained scene can
+redraw without a new machine paint. See the [interaction lab](../docs/interaction-lab.md#what-a-page-can-and-cannot-time)
+for frame correlation. The production page starts no watcher or periodic fetch.
 
 ## Compositing
 
@@ -57,25 +131,68 @@ pass applies both panel and clip coverage. A negative panel radius selects
 a squircle. Fully clipped pixels output transparent black, preserving the
 destination under premultiplied blending.
 
-## Browser check
+## Headless Vulkan and Metal checks
 
-Use the studio's Playwright dependency and a locally installed Chromium.
-Set `STUDIO_CHROME` to an executable path or an installed Playwright channel.
+Run `node check-native.mjs` from `ui_host_web` with `HIRSEL` pointing to Hirsel,
+`GFX_ROOT` pointing to a Gfx checkout and `spirv-val` on PATH. Set
+`VK_DRIVER_FILES` to the Vulkan driver's ICD manifest to select the adapter.
+The law requires a physical GPU and uses the headless Gfx harness.
+
+The check changes only the product field of each plan in a temporary
+directory. It validates the four submitted SPIR-V modules for Vulkan 1.3
+and compares every RGBA8 and D32 pixel against the same CPU fixtures as the
+browser checks. It also checks the encoded draw range for the clipped pair.
+The post fixtures use a full-size intermediate. Browser compositing,
+cropped intermediates and shader reload are covered separately.
+
+For Metal, run `node check-native.mjs --emit-native DIR` with a new directory.
+The output includes the same consumer, cases and generated products. Put
+Gfx at `DIR/gfx` and use a workspace containing `gfx` and `consumer`.
+With the Darwin arm64 target installed, run from that workspace
+
+```sh
+"$HIRSEL" build consumer --target aarch64-apple-darwin -o ui-metal \
+  --grant Stdout --grant ReadOnlyDir=cases --grant Foreign=hirsel.ai/gfx@1/gfx/Gfx \
+  --set build.root_limit=67108864
+```
+
+Run `./ui-metal` beside `cases/` on the Mac. This entry requires Metal and
+loads separate scene and post libraries because both use the same entry
+names. Check the adapter line to distinguish a virtualized Metal device.
+The `msl` lines contain the exact source sent to Metal in base64.
+
+## Browser checks
+
+Use the Studio Playwright dependency and an installed Chromium. Set
+`STUDIO_CHROME` to an executable path or an installed Playwright channel
+and `HIRSEL` to the compiler under test. From `ui_host_web` run
 
 ```sh
 npm ci --prefix ../tools/studio
-node --test web/post.test.mjs
-STUDIO_CHROME=/path/to/chrome node check-post.mjs
+node --test web/*.test.mjs
+node check-scene.mjs
+GPU_EDIT_ROUNDS=21 node check-post.mjs
 ```
 
-Set `HIRSEL` to select the compiler for the browser check. It rebuilds the
-pair in a temporary directory, compares it byte for byte with the packaged
-JSON, then compiles a blur edit. Chromium draws through the WebGPU presenter
-using SwiftShader. The check compares all pixels before and after the edit,
-a refused layout, an invalid device module and restoration. The independent
-CPU calculation uses
-a two-dimensional box sum and device-space corner distances. It allows
-two channel levels for intermediate 8-bit storage and final blending.
-The fixtures include the maximum blur radius, fractional edges, asymmetric
-corners, packed clip radii, squircle panels and layer opacity outside the
-normal range.
+The default adapter is SwiftShader. Set `STUDIO_WEBGPU=hardware` to require
+a physical adapter. Both checks inspect the device that owns the canvas.
+The scene check reads color and depth, including overlapping glyphs,
+clipping and animated cards. An optional path to an archived `web` directory
+adds a comparison with that renderer. Set `SCENE_BENCH=100` to measure
+completed frames and `SCENE_TIMESTAMPS=1` for render-pass time on supported
+devices.
+
+The post check starts both development sessions in a temporary directory.
+It compares initial products byte for byte with the packaged JSON, saves
+edits, checks refused changes and matches the first submitted frames to the
+compiler events. Set `GPU_EDIT_ROUNDS=31` to time a series of opacity edits.
+`saveToNoticeMs` ends when Node receives the first matching queue submission
+notice. `readPixelsMs` measures the canvas copy and forced readback inside the
+browser. `saveToReadbackMs` includes the file publication, browser transport,
+animation scheduling, readback and transfer of every pixel to Node. The
+browser provides no timestamp for display scanout. The independent
+CPU pixel calculation uses a two-dimensional box sum and device-space
+corner distances. It allows two channel levels for intermediate 8-bit storage
+and final blending. Cases include maximum blur, fractional edges,
+asymmetric corners, packed clip radii, squircle panels and layer opacity
+outside the normal range.

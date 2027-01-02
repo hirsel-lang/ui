@@ -17,12 +17,16 @@ const source = name => readFile(new URL(name, import.meta.url), 'utf8');
 if (opt.help || !cmd) {
   console.log('lab.mjs check|record --sdk DIR --scenarios FILE --output DIR [--title NAME] [--quick]');
   console.log('lab.mjs report --output FILE.html [--run FILE] [--baseline FILE] [--trace FILE] [--show-trace] [--references DIR]');
+  console.log('lab.mjs shaders [--output PERFETTO.json]');
   console.log('lab.mjs trace --trace FILE [--output PERFETTO.json]');
 } else if (cmd === 'check' || cmd === 'record') {
   const suite = await import(pathToFileURL(resolve(opt.scenarios)));
   const run = await record({ make: await suite.workbench(opt.sdk), scenes:suite.scenes, matrix:suite.matrix,
     title:opt.title || 'Current', output:opt.output, quick:opt.quick, images:cmd === 'record' });
   if (!run.pass) process.exitCode = 1;
+} else if (cmd === 'shaders') {
+  const { preview } = await import('./shaders.mjs');
+  await preview(opt.output);
 } else if (cmd === 'trace') {
   const rows = readTrace(await json(opt.trace));
   console.log(JSON.stringify({ unit:'µs', ...summary(rows) }, null, 2));

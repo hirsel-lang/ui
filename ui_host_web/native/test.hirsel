@@ -1,0 +1,160 @@
+fn report(out: Stdout, text: String) {
+    if let Error(_) = stdout.write_line(out, text) {
+        fail("writing native test output")
+    }
+}
+
+fn module_bytes(out: Stdout, name: String, raw: Bytes) {
+    let mut line = "\(name) "
+    string.push_base64(mut line, raw)
+    report(out, line)
+}
+
+fn read(cases: Dir, file: String) -> Bytes {
+    let mut data: Bytes = []
+    let _ = result.unwrap(std.file.read(cases, mut data, file))
+    take data
+}
+
+fn verify(id: u64, expected: Bytes, got: Bytes, tolerance: u32) -> u32 {
+    assert(list.len(expected) == 12 * PIXELS && list.len(got) == 8 * PIXELS)
+    let mut worst = 0u32
+    for i in 0u64 .. PIXELS {
+        let x = i % 64
+        let y = i / 64
+        let z: u32 = list.word_le(got, 4 * (PIXELS + i))
+        let a: u32 = list.word_le(expected, 12 * i + 4)
+        let b: u32 = list.word_le(expected, 12 * i + 8)
+        if z != a && z != b {
+            fail("case \(id) at (\(x),\(y)) D32 bits expected \(a) or \(b), got \(z)")
+        }
+        for k in 0u64 .. 4 {
+            let actual: u32 = int.widen(got[4 * i + k])
+            let wanted: u32 = int.widen(expected[12 * i + k])
+            let delta = order.max(actual, wanted) - order.min(actual, wanted)
+            if delta > tolerance {
+                fail("case \(id) at (\(x),\(y)) channel \(k) expected \(wanted), got \(actual)")
+            }
+            worst = order.max(worst, delta)
+        }
+    }
+    worst
+}
+
+fn storage(mut ctx: gpu.Context, raw: Bytes) -> Result[gpu.Buffer, gpu.GfxError] {
+    let size = order.max(list.len(raw), 4u64)
+    let buffer = gpu.create_buffer(mut ctx, size, gpu.USAGE_STORAGE)?
+    if list.is_empty(raw) {
+        gpu.upload_u32(mut ctx, buffer, 0, [0xdeadbeef])?
+    } else {
+        gpu.upload_u8(mut ctx, buffer, 0, raw)?
+    }
+    Ok(take buffer)
+}
+
+fn field(data: Bytes, at: u64) -> u64 {
+    int.widen((list.word_le(data, at) : u32))
+}
+
+fn verify_range(commands: Bytes, first: u32, count: u32, out: Stdout) {
+    if count == 0 {
+        return
+    }
+    let mut draws = 0u32
+    for packet in result.unwrap(gpu.gfx_core_cmd.decode_all(commands)) {
+        if let DrawIndexed(index_count: 6, instance_count: n, first_instance: start, ..) = packet {
+            if n == count && start == first {
+                draws += 1
+            }
+        }
+    }
+    assert(draws == 2)
+    report(out, "firstInstance=\(first) instanceCount=\(count) draws=\(draws)")
+}
+
+fn run_case(mut ctx: gpu.Context, r: Renderer, id: u64, data: Bytes, out: Stdout) -> Result[u32, gpu.GfxError] {
+    let scale: f32 = float.from_int(field(data, 0))
+    let count = field(data, 8)
+    let outline = 28 + count * 128
+    let image = outline + field(data, 12) * 4
+    let expected = image + field(data, 16) * 4
+    let records = list.slice(data, 28, outline)
+    let instances = storage(mut ctx, records)?
+    let outlines = storage(mut ctx, list.slice(data, outline, image))?
+    let images = storage(mut ctx, list.slice(data, image, expected))?
+    let total: f64 = float.from_int(order.max(count + 2, 16u64))
+    let args = scene.Args_fs_main(
+        width: 64.0f32 / scale,
+        height: 48.0f32 / scale,
+        scale: scale,
+        depth_scale: float.narrow(0.9 / total),
+        opaque_pass: 0,
+        instances: scene.ReadBuffer_fs_main(slot: gpu.buffer_id(instances)),
+        outlines: scene.ReadBuffer_fs_main(slot: gpu.buffer_id(outlines)),
+        images: scene.ReadBuffer_fs_main(slot: gpu.buffer_id(images)),
+    )
+    let Ready(_) = gpu.frame_begin(mut ctx)? else {
+        fail("headless acquire")
+    }
+    let mut enc = gpu.gfx_core_cmd.new_encoder(2048)
+    encode(mut enc, r, args, records)
+    verify_range(enc.buf, list.word_le(data, 20), list.word_le(data, 24), out)
+    gpu.frame_encode(mut ctx, enc.buf)?
+    gpu.frame_latch_and_submit(mut ctx, r.readback, 0, [])?
+    let mut got: Bytes = list.filled(8 * PIXELS, 0xcd)
+    gpu.download_u8(mut ctx, r.readback, 0, mut got)?
+    Ok(verify(id, list.slice(data, expected, list.len(data)), got, list.word_le(data, 4)))
+}
+
+@test
+fn scene_and_post(f: Foreign[gpu.Gfx], cases: Dir, out: Stdout) -> Result[(), gpu.GfxError] {
+    run_scene(f, cases, out, gpu.BACKEND_VULKAN)
+}
+
+pub fn main(f: Foreign[gpu.Gfx], cases: Dir, out: Stdout) -> Result[(), Exit] {
+    match run_scene(f, cases, out, gpu.BACKEND_METAL) {
+        Ok(()) => Ok(()),
+        Error(e) => {
+            report(out, "Metal failed \(e.code) \(e.message)")
+            Error(Exit(status: 1))
+        },
+    }
+}
+
+fn run_scene(
+    f: Foreign[gpu.Gfx],
+    cases: Dir,
+    out: Stdout,
+    backend: u32,
+) -> Result[(), gpu.GfxError] {
+    let flags = gpu.FLAG_HEADLESS | gpu.FLAG_GPU_REQUIRED | gpu.FLAG_VALIDATION
+    let mut ctx = gpu.create(f, 64, 48, flags, "", [])?
+    let caps = gpu.compute_capabilities(ctx)?
+    assert(caps.backend_id == backend)
+    assert(
+        caps.device_type == gpu.DEVICE_INTEGRATED_GPU
+            || caps.device_type == gpu.DEVICE_DISCRETE_GPU,
+    )
+    report(
+        out, "adapter=\(caps.adapter_name) type=\(caps.device_type) vendor=\(caps.vendor_id) device=\(caps.device_id) driver=\(caps.driver_version) backend=\(caps.backend_id)",
+    )
+    let r = renderer(mut ctx, out, backend == gpu.BACKEND_METAL)?
+    let count = field(read(cases, "count"), 0)
+    assert(count > 0)
+    for i in 0u64 .. count {
+        let worst = run_case(mut ctx, r, i, read(cases, "\(i)"), out)?
+        report(out, "case \(i) maxDelta=\(worst) depth=exact")
+    }
+    match gpu.validation_counts(ctx) {
+        Ok(v) => {
+            report(out, "validation errors=\(v.errors) warnings=\(v.warnings)")
+            assert(v.errors == 0)
+        },
+        Error(e) => {
+            assert(e.code == gpu.ERR_UNSUPPORTED)
+            report(out, "validation counters unavailable")
+        },
+    }
+    gpu.destroy(take ctx)
+    Ok(())
+}

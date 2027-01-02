@@ -24,8 +24,9 @@ echo "== Building card field WASM + TypeScript SDK =="
 
 echo "== Staging browser host runtime and shaders =="
 cp "$ROOT"/ui_host_web/web/*.js "$DIST/web/"
-cp "$ROOT/ui_host_web/web/shaders/uber.wgsl" "$DIST/web/shaders/"
-(cd "$ROOT" && "$HIRSEL" build ui_host_web --gpu post.gpu.json -o "$DIST/web/shaders/post.json")
+for pass in scene post; do
+    (cd "$ROOT" && "$HIRSEL" build ui_host_web --gpu "$pass.gpu.json" -o "$DIST/web/shaders/$pass.json")
+done
 cp "$ROOT/examples/card_field_web/index.html" "$DIST/"
 
 # text.ttf is the panel's face, digits.ttf the numbers on the cards. The first pair found is

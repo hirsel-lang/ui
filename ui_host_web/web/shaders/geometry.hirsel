@@ -1,0 +1,48 @@
+pub fn rounded_box(x: f32, y: f32, half_w: f32, half_h: f32, radii: gpu.F4) -> f32 {
+    let top = float.lt(y, 0.0f32)
+    let raw = if float.lt(x, 0.0f32) {
+        if top {
+            radii.x
+        } else {
+            radii.w
+        }
+    } else {
+        if top {
+            radii.y
+        } else {
+            radii.z
+        }
+    }
+    let r = gpu.min(gpu.abs(raw), gpu.min(half_w, half_h))
+    let qx = gpu.abs(x) - half_w + r
+    let qy = gpu.abs(y) - half_h + r
+    let dx = gpu.max(qx, 0.0f32)
+    let dy = gpu.max(qy, 0.0f32)
+    let outside = if float.lt(raw, 0.0f32) && float.gt(r, 0.0f32) {
+        gpu.pow(dx * dx * dx + dy * dy * dy, 1.0f32 / 3.0f32)
+    } else {
+        gpu.length(gpu.vec2(dx, dy))
+    }
+    outside + gpu.min(gpu.max(qx, qy), 0.0f32) - r
+}
+
+pub fn square_clip(flags: u32) -> bool {
+    flags & 0xfffffff0u32 == 0u32
+}
+
+pub fn clip_coverage(clip: gpu.F4, flags: u32, x: f32, y: f32, scale: f32) -> f32 {
+    if square_clip(flags) {
+        1.0f32
+    } else {
+        let corners = gpu.vec4(
+            gpu.to_float(gpu.field(flags, 4u32, 7u32)) * 0.5f32,
+            gpu.to_float(gpu.field(flags, 11u32, 7u32)) * 0.5f32,
+            gpu.to_float(gpu.field(flags, 18u32, 7u32)) * 0.5f32,
+            gpu.to_float(gpu.field(flags, 25u32, 7u32)) * 0.5f32,
+        )
+        let cw = (clip.z - clip.x) * 0.5f32
+        let ch = (clip.w - clip.y) * 0.5f32
+        let d = rounded_box(x - clip.x - cw, y - clip.y - ch, cw, ch, corners)
+        gpu.saturate(0.5f32 - d * scale)
+    }
+}

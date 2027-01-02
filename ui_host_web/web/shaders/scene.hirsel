@@ -1,0 +1,287 @@
+// The 32-word instance layout and kinds are defined in ui_core/scene.hirsel.
+const RECT: u32 = 0
+
+const SHADOW: u32 = 1
+
+const GLYPH: u32 = 2
+
+const INSET_SHADOW: u32 = 3
+
+const GRADIENT: u32 = 4
+
+const SEGMENT: u32 = 5
+
+const IMAGE: u32 = 7
+
+const LAYER: u32 = 8
+
+const LAYER_END: u32 = 9
+
+const DASHED: u32 = 10
+
+const BACKDROP_BLUR: u32 = 11
+
+const CARD_FIELD: u32 = 12
+
+const FIELD_DATA: u32 = 13
+
+const ARC: u32 = 14
+
+const EDGE_SLACK: f32 = 0.001953125
+
+fn aligned(x: f32) -> bool {
+    gpu.abs(x - float.round_even(x)) < EDGE_SLACK
+}
+
+fn solid(rect: gpu.F4, scale: f32, flags: u32) -> bool {
+    flags & 1u32 != 0u32
+        && aligned(rect.x * scale)
+        && aligned(rect.y * scale)
+        && aligned((rect.x + rect.z) * scale)
+        && aligned((rect.y + rect.w) * scale)
+}
+
+fn extent(start: f32, size: f32, last: bool, scale: f32) -> f32 {
+    if last {
+        float.ceil((start + size) * scale - EDGE_SLACK) / scale
+    } else {
+        float.floor(start * scale + EDGE_SLACK) / scale
+    }
+}
+
+fn placement(instances: gpu.Read, space: u32) -> gpu.F2 {
+    if space == 0u32 {
+        gpu.vec2(0.0f32, 0.0f32)
+    } else {
+        let base = int.wrapping_mul(int.wrapping_sub(space, 1u32), 32u32)
+        gpu.vec2(
+            gpu.bits_float(gpu.load(instances, base)),
+            gpu.bits_float(gpu.load(instances, int.wrapping_add(base, 1u32))),
+        )
+    }
+}
+
+fn placed(rect: gpu.F4, offset: gpu.F2) -> gpu.F4 {
+    gpu.vec4(rect.x + offset.x, rect.y + offset.y, rect.z, rect.w)
+}
+
+fn shifted(bounds: gpu.F4, offset: gpu.F2) -> gpu.F4 {
+    gpu.vec4(bounds.x + offset.x, bounds.y + offset.y, bounds.z + offset.x, bounds.w + offset.y)
+}
+
+pub fn vs_main(
+    vertex_id: u32,
+    width: f32,
+    height: f32,
+    scale: f32,
+    depth_scale: f32,
+    opaque_pass: u32,
+    instances: gpu.Read,
+) -> gpu.F4 {
+    let id = gpu.instance_id()
+    let base = int.wrapping_mul(id, 32u32)
+    let space = gpu.load(instances, int.wrapping_add(base, 19u32))
+    let kind = gpu.load(instances, int.wrapping_add(base, 17u32))
+    let local_rect = gpu.load4(instances, base)
+    let offset = placement(instances, space)
+    let rect = placed(local_rect, offset)
+    let flags = gpu.load(instances, int.wrapping_add(base, 30u32))
+    // Two rectangular clips are exactly their intersection. Rounded masks still need
+    // both original bounds and their separate coverage in the fragment stage.
+    let mut clip = shifted(gpu.load4(instances, int.wrapping_add(base, 24u32)), offset)
+    let mut outer = space
+    if space != 0u32 && geometry.square_clip(flags) {
+        let slot = int.wrapping_mul(int.wrapping_sub(space, 1u32), 32u32)
+        let outer_flags = gpu.load(instances, int.wrapping_add(slot, 30u32))
+        if geometry.square_clip(outer_flags) {
+            let shown = gpu.load4(instances, int.wrapping_add(slot, 24u32))
+            clip = gpu.vec4(
+                gpu.max(clip.x, shown.x),
+                gpu.max(clip.y, shown.y),
+                gpu.min(clip.z, shown.z),
+                gpu.min(clip.w, shown.w),
+            )
+            outer = 0u32
+        }
+    }
+    // Only shadows and line segments store positions in their UV words.
+    let local_uv = gpu.load4(instances, int.wrapping_add(base, 20u32))
+    let uv = if kind == SHADOW || kind == INSET_SHADOW || kind == SEGMENT {
+        shifted(local_uv, offset)
+    } else {
+        local_uv
+    }
+    // The card field's camera is relative to the original local rectangle.
+    let paint_rect = if kind == CARD_FIELD {
+        local_rect
+    } else {
+        rect
+    }
+    let draw = (opaque_pass != 0u32) == solid(rect, scale, flags)
+    let x = extent(rect.x, rect.z, vertex_id & 1u32 != 0u32, scale)
+    let y = extent(rect.y, rect.w, vertex_id & 2u32 != 0u32, scale)
+    gpu.uv_out(gpu.vec2(x, y))
+    // These are constant across each quad. Fetch them once per vertex.
+    gpu.flat_u_out(1u32, id)
+    gpu.flat_u_out(2u32, kind)
+    gpu.flat_u_out(3u32, outer)
+    gpu.flat4_out(4u32, clip)
+    gpu.flat4_out(5u32, gpu.load4(instances, int.wrapping_add(base, 8u32)))
+    gpu.flat_u_out(6u32, flags)
+    gpu.flat4_out(7u32, paint_rect)
+    gpu.flat4_out(8u32, uv)
+    if draw {
+        let depth = 1.0f32 - gpu.to_float(int.wrapping_add(id, 1u32)) * depth_scale
+        gpu.vec4(x / width * 2.0f32 - 1.0f32, 1.0f32 - y / height * 2.0f32, depth, 1.0f32)
+    } else {
+        gpu.vec4(-2.0f32, -2.0f32, 0.0f32, 1.0f32)
+    }
+}
+
+fn outside(clip: gpu.F4, p: gpu.F2) -> bool {
+    p.x < clip.x || p.y < clip.y || p.x > clip.z || p.y > clip.w
+}
+
+fn shade(
+    base: u32,
+    kind: u32,
+    p: gpu.F2,
+    rect: gpu.F4,
+    uv: gpu.F4,
+    fill: gpu.F4,
+    scale: f32,
+    instances: gpu.Read,
+    outlines: gpu.Read,
+    images: gpu.Read,
+) -> gpu.F4 {
+    let border = gpu.load4(instances, int.wrapping_add(base, 12u32))
+    let sigma = gpu.bits_float(gpu.load(instances, int.wrapping_add(base, 18u32)))
+    let a = gpu.load(instances, int.wrapping_add(base, 28u32))
+    let b = gpu.load(instances, int.wrapping_add(base, 29u32))
+    let tx = (p.x - rect.x) / gpu.max(rect.z, 0.00001f32)
+    let ty = (p.y - rect.y) / gpu.max(rect.w, 0.00001f32)
+    if kind == GLYPH {
+        let x = gpu.mix_f(uv.x, uv.z, tx)
+        let y = gpu.mix_f(uv.w, uv.y, ty)
+        let coverage = glyph.coverage(
+            outlines,
+            a,
+            b,
+            border.x,
+            border.y,
+            x,
+            y,
+            sigma / gpu.max(scale, 0.25f32),
+        )
+        return paint.scaled(fill, coverage)
+    }
+    let hw = rect.z * 0.5f32
+    let hh = rect.w * 0.5f32
+    let radii = gpu.load4(instances, int.wrapping_add(base, 4u32))
+    let x = p.x - (rect.x + hw)
+    let y = p.y - (rect.y + hh)
+    let stroke = gpu.bits_float(gpu.load(instances, int.wrapping_add(base, 16u32)))
+    if kind == SEGMENT {
+        let d = paint.segment(p.x, p.y, uv, stroke)
+        return paint.scaled(fill, gpu.saturate(0.5f32 - d * scale))
+    }
+    if kind == ARC {
+        let d = paint.arc(x, y, uv.x, uv.y, uv.z, stroke)
+        return paint.scaled(fill, gpu.saturate(0.5f32 - d * scale))
+    }
+    let d = geometry.rounded_box(x, y, hw, hh, radii)
+    let coverage = gpu.saturate(0.5f32 - d * scale)
+    if kind == RECT || kind == DASHED {
+        let inner = gpu.saturate(0.5f32 - (d + stroke) * scale)
+        let ring = gpu.max(0.0f32, coverage - inner)
+        if kind == DASHED {
+            let dash = paint.dashed(x, y, rect.z, rect.w, sigma, uv.x, scale)
+            return paint.scaled(fill, ring * dash)
+        }
+        if stroke > 0.0f32 && border.w > 0.0f32 {
+            return gpu.vec4(
+                fill.x * inner + border.x * ring,
+                fill.y * inner + border.y * ring,
+                fill.z * inner + border.z * ring,
+                fill.w * inner + border.w * ring,
+            )
+        }
+        return paint.scaled(fill, coverage)
+    }
+    if kind == GRADIENT {
+        let t = gpu.saturate((p.y - rect.y) / gpu.max(rect.w, 0.0001f32))
+        return paint.scaled(gpu.mix4(fill, border, t), coverage)
+    }
+    if kind == SHADOW || kind == INSET_SHADOW {
+        let blur = paint.shadow(p.x, p.y, uv, sigma, radii)
+        let alpha = if kind == SHADOW {
+            blur
+        } else {
+            coverage * (1.0f32 - blur)
+        }
+        return paint.scaled(fill, alpha)
+    }
+    if kind == BACKDROP_BLUR {
+        let frost = gpu.max(0.0f32, gpu.min(0.14f32, sigma * 0.012f32)) * coverage
+        return gpu.vec4(0.85f32 * frost, 0.90f32 * frost, frost, frost)
+    }
+    if kind == IMAGE {
+        let tex = paint.image(images, a, b, gpu.mix_f(uv.x, uv.z, tx), gpu.mix_f(uv.y, uv.w, ty))
+        return paint.scaled(
+            gpu.vec4(tex.x * fill.x, tex.y * fill.y, tex.z * fill.z, tex.w * fill.w),
+            coverage,
+        )
+    }
+    gpu.vec4(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+}
+
+pub fn fs_main(
+    p: gpu.F2,
+    width: f32,
+    height: f32,
+    scale: f32,
+    depth_scale: f32,
+    opaque_pass: u32,
+    instances: gpu.Read,
+    outlines: gpu.Read,
+    images: gpu.Read,
+) -> gpu.F4 {
+    let id = gpu.flat_u_in(1u32)
+    let kind = gpu.flat_u_in(2u32)
+    let space = gpu.flat_u_in(3u32)
+    let clip = gpu.flat4_in(4u32)
+    let fill = gpu.flat4_in(5u32)
+    let flags = gpu.flat_u_in(6u32)
+    let rect = gpu.flat4_in(7u32)
+    let uv = gpu.flat4_in(8u32)
+    let base = int.wrapping_mul(id, 32u32)
+    let mut coverage = 1.0f32
+    if space != 0u32 {
+        let slot = int.wrapping_mul(int.wrapping_sub(space, 1u32), 32u32)
+        let shown = gpu.load4(instances, int.wrapping_add(slot, 24u32))
+        let shown_flags = gpu.load(instances, int.wrapping_add(slot, 30u32))
+        if outside(shown, p) {
+            gpu.discard()
+        }
+        coverage = geometry.clip_coverage(shown, shown_flags, p.x, p.y, scale)
+    }
+    if outside(clip, p) {
+        gpu.discard()
+    }
+    if opaque_pass != 0u32 {
+        fill
+    } else {
+        if kind == LAYER || kind == LAYER_END || kind == FIELD_DATA {
+            gpu.discard()
+        }
+        let k = coverage * geometry.clip_coverage(clip, flags, p.x, p.y, scale)
+        if kind == CARD_FIELD {
+            paint.scaled(card.evaluate(base, p, scale, instances, outlines, rect, uv, fill.w), k)
+        } else {
+            paint.scaled(
+                shade(base, kind, p, rect, uv, fill, scale, instances, outlines, images),
+                k,
+            )
+        }
+    }
+}

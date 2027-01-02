@@ -1,0 +1,335 @@
+const PIXELS: u64 = 64 * 48
+
+type Renderer {
+    opaque: gpu.Pipeline,
+    blend: gpu.Pipeline,
+    replace: gpu.Pipeline,
+    composite: gpu.Pipeline,
+    indices: gpu.Buffer,
+    targets: List[gpu.Texture],
+    intermediate: gpu.Texture,
+    depth: gpu.Texture,
+    readback: gpu.Buffer
+}
+
+fn texture(mut ctx: gpu.Context, depth: bool) -> Result[gpu.Texture, gpu.GfxError] {
+    let usage = if depth {
+        gpu.TEX_DEPTH
+    } else {
+        gpu.TEX_RT | gpu.TEX_SAMPLED
+    }
+    gpu.create_texture(
+        mut ctx,
+        gpu.TextureDesc(
+            width: 64,
+            height: 48,
+            mips: 1,
+            layers: 1,
+            format: if depth {
+                gpu.FORMAT_D32_FLOAT
+            } else {
+                gpu.FORMAT_RGBA8_UNORM
+            },
+            usage: usage | gpu.TEX_TRANSFER_SRC,
+            sample_count: 1,
+        ),
+    )
+}
+
+fn pipeline(
+    mut ctx: gpu.Context,
+    vs: Bytes,
+    fs: Bytes,
+    size: u32,
+    flags: u32,
+) -> Result[gpu.Pipeline, gpu.GfxError] {
+    gpu.create_graphics_pipeline(
+        mut ctx,
+        vs,
+        fs,
+        gpu.GraphicsPipelineDesc(
+            slot_id: 0,
+            color_format: gpu.FORMAT_RGBA8_UNORM,
+            depth_format: if flags & gpu.PSO_DEPTH_TEST == 0 {
+                0
+            } else {
+                gpu.FORMAT_D32_FLOAT
+            },
+            sample_count: 1,
+            flags: flags,
+            push_const_bytes: size,
+            vs_entry_len: 0,
+            fs_entry_len: 0,
+        ),
+    )
+}
+
+fn renderer(mut ctx: gpu.Context, out: Stdout, metal: bool) -> Result[Renderer, gpu.GfxError] {
+    let vs = scene.shader_vs_main(metal)
+    let fs = scene.shader_fs_main(metal)
+    let post_vs = post.shader_vs_main(metal)
+    let post_fs = post.shader_fs_main(metal)
+    if metal {
+        let source = "\(scene.msl_vs_main())\n\(scene.msl_fs_main())"
+        module_bytes(out, "msl scene", string.as_bytes(source))
+        gpu.load_shader_library(mut ctx, string.as_bytes(source))?
+    } else {
+        module_bytes(out, "spirv scene.vert", vs)
+        module_bytes(out, "spirv scene.frag", fs)
+        module_bytes(out, "spirv post.vert", post_vs)
+        module_bytes(out, "spirv post.frag", post_fs)
+    }
+    let size = scene.push_bytes_fs_main()
+    let post_size = post.push_bytes_fs_main()
+    assert(post.push_bytes_vs_main() == 0)
+    let blend = gpu.PSO_BLEND_ENABLE | gpu.PSO_PREMULTIPLIED_ALPHA
+    let indices = gpu.create_buffer(mut ctx, 24, gpu.USAGE_INDEX)?
+    gpu.upload_u32(mut ctx, indices, 0, [0, 1, 2, 2, 1, 3])?
+    let mut targets: List[gpu.Texture] = []
+    for _i in 0u32 .. 3 {
+        list.push(mut targets, texture(mut ctx, false)?)
+    }
+    let solid = pipeline(mut ctx, vs, fs, size, gpu.PSO_DEPTH_TEST | gpu.PSO_DEPTH_WRITE)?
+    let alpha = pipeline(mut ctx, vs, fs, size, gpu.PSO_DEPTH_TEST | blend)?
+    if metal {
+        let source = "\(post.msl_vs_main())\n\(post.msl_fs_main())"
+        module_bytes(out, "msl post", string.as_bytes(source))
+        gpu.load_shader_library(mut ctx, string.as_bytes(source))?
+    }
+    Ok(Renderer(
+        opaque: take solid,
+        blend: take alpha,
+        replace: pipeline(mut ctx, post_vs, post_fs, post_size, 0)?,
+        composite: pipeline(mut ctx, post_vs, post_fs, post_size, blend)?,
+        indices: take indices,
+        targets: take targets,
+        intermediate: texture(mut ctx, false)?,
+        depth: texture(mut ctx, true)?,
+        readback: gpu.create_buffer(mut ctx, 8 * PIXELS, gpu.USAGE_READBACK)?,
+    ))
+}
+
+fn push(mut enc: gpu.gfx_core_cmd.Encoder, data: Bytes) {
+    result
+        .unwrap(gpu.gfx_core_cmd.push_const(
+        mut enc,
+        gpu.gfx_core_cmd.STAGE_VERTEX | gpu.gfx_core_cmd.STAGE_FRAGMENT,
+        0,
+        data,
+    ))
+}
+
+fn begin(
+    mut enc: gpu.gfx_core_cmd.Encoder,
+    r: Renderer,
+    color: gpu.Texture,
+    depth: u32,
+    clear: bool,
+    alpha: f32,
+) {
+    let load = if clear {
+        gpu.gfx_core_cmd.LOAD_CLEAR
+    } else {
+        gpu.gfx_core_cmd.LOAD_LOAD
+    }
+    let store = gpu.gfx_core_cmd.STORE_STORE
+    gpu.gfx_core_cmd.begin_render(
+        mut enc,
+        gpu.texture_id(color),
+        gpu.TEX_ID_NONE,
+        depth,
+        gpu.gfx_core_cmd.pack_render_flags(load, store, gpu.gfx_core_cmd.LOAD_CLEAR, store, 1),
+        0.0,
+        0.0,
+        0.0,
+        alpha,
+        1.0,
+        64,
+        48,
+    )
+    gpu.gfx_core_cmd.bind_index(mut enc, gpu.buffer_id(r.indices), 0, gpu.gfx_core_cmd.INDEX_U32)
+}
+
+fn draw(
+    mut enc: gpu.gfx_core_cmd.Encoder,
+    r: Renderer,
+    args: scene.Args_fs_main,
+    layer: u64,
+    clear: bool,
+    first: u32,
+    end: u32,
+) {
+    let alpha = if layer == 0 {
+        1.0f32
+    } else {
+        0.0f32
+    }
+    begin(mut enc, r, r.targets[layer], gpu.texture_id(r.depth), clear, alpha)
+    if first < end {
+        for pass in [1u32, 0u32] {
+            let pipeline_id = if pass == 1 {
+                gpu.pipeline_id(r.opaque)
+            } else {
+                gpu.pipeline_id(r.blend)
+            }
+            gpu.gfx_core_cmd.bind_graphics(mut enc, pipeline_id)
+            let mut params = args
+            params.opaque_pass = pass
+            let mut data: Bytes = list.with_capacity(int.widen(scene.push_bytes_fs_main()))
+            assert(scene.pack_fs_main(mut data, params))
+            let mut vertex: Bytes = list.with_capacity(int.widen(scene.push_bytes_vs_main()))
+            assert(scene.pack_vs_main(
+                mut vertex,
+                scene.Args_vs_main(
+                    width: params.width,
+                    height: params.height,
+                    scale: params.scale,
+                    depth_scale: params.depth_scale,
+                    opaque_pass: pass,
+                    instances: scene.ReadBuffer_vs_main(slot: params.instances.slot),
+                ),
+            ))
+            assert(list.slice(data, 0, list.len(vertex)) == vertex)
+            push(mut enc, data)
+            gpu.gfx_core_cmd.draw_indexed(mut enc, 6, end - first, 0, 0, first)
+        }
+    }
+    gpu.gfx_core_cmd.end_render(mut enc)
+}
+
+fn scalar(data: Bytes, word: u64) -> f32 {
+    float.from_bits32(list.word_le(data, 4 * word))
+}
+
+fn composite(
+    mut enc: gpu.gfx_core_cmd.Encoder,
+    r: Renderer,
+    src: gpu.Texture,
+    dst: gpu.Texture,
+    record: Bytes,
+    mode: u32,
+    scale: f32,
+) {
+    gpu.gfx_core_cmd.barrier(mut enc, gpu.gfx_core_cmd.BARRIER_RENDER_TO_SAMPLED, 0, 0, 0, 0)
+    begin(mut enc, r, dst, gpu.TEX_ID_NONE, mode == 0, 0.0)
+    let pipe = if mode == 0 {
+        gpu.pipeline_id(r.replace)
+    } else {
+        gpu.pipeline_id(r.composite)
+    }
+    gpu.gfx_core_cmd.bind_graphics(mut enc, pipe)
+    let amount = scalar(record, 18)
+    let radius = if mode == 2 {
+        0u32
+    } else {
+        result.unwrap(float.to_int(amount * scale))
+    }
+    let mut data: Bytes = list.with_capacity(int.widen(post.push_bytes_fs_main()))
+    assert(post.pack_fs_main(
+        mut data,
+        post.Args_fs_main(
+            src: post.Texture_fs_main(slot: gpu.texture_id(src)),
+            taps: post.Sampler_fs_main(
+                slot: if mode == 2 {
+                    0
+                } else {
+                    1
+                },
+            ),
+            src_w: 64.0,
+            src_h: 48.0,
+            x: scalar(record, 0),
+            y: scalar(record, 1),
+            width: scalar(record, 2),
+            height: scalar(record, 3),
+            tl: scalar(record, 4),
+            tr: scalar(record, 5),
+            br: scalar(record, 6),
+            bl: scalar(record, 7),
+            clip_l: scalar(record, 24),
+            clip_t: scalar(record, 25),
+            clip_r: scalar(record, 26),
+            clip_b: scalar(record, 27),
+            origin_x: 0.0,
+            origin_y: 0.0,
+            scale: scale,
+            opacity: amount,
+            mode: mode,
+            radius: radius,
+            clip_flags: list.word_le(record, 120),
+        ),
+    ))
+    push(mut enc, data)
+    gpu.gfx_core_cmd.draw_indexed(mut enc, 3, 1, 0, 0, 0)
+    gpu.gfx_core_cmd.end_render(mut enc)
+}
+
+fn encode(
+    mut enc: gpu.gfx_core_cmd.Encoder,
+    r: Renderer,
+    args: scene.Args_fs_main,
+    records: Bytes,
+) {
+    let count = list.len(records) / 128
+    let mut layer = 0u64
+    let mut starts: Inline[u64, 3] = [0, 0, 0]
+    let mut first = 0u64
+    let mut clear = true
+    for i in 0u64 .. count {
+        let kind: u32 = list.word_le(records, i * 128 + 68)
+        if kind != 8 && kind != 9 && kind != 11 {
+            continue
+        }
+        if first < i || clear {
+            draw(mut enc, r, args, layer, clear, int.narrow(first), int.narrow(i))
+        }
+        clear = false
+        if kind == 8 {
+            layer += 1
+            starts[layer] = i
+            clear = true
+        } else if kind == 9 {
+            assert(layer > 0)
+            let off = starts[layer] * 128
+            composite(
+                mut enc,
+                r,
+                r.targets[layer],
+                r.targets[layer - 1],
+                list.slice(records, off, off + 128),
+                2,
+                args.scale,
+            )
+            layer -= 1
+        } else {
+            let record = list.slice(records, i * 128, i * 128 + 128)
+            composite(mut enc, r, r.targets[layer], r.intermediate, record, 0, args.scale)
+            composite(mut enc, r, r.intermediate, r.targets[layer], record, 1, args.scale)
+        }
+        first = i + 1
+    }
+    assert(layer == 0)
+    if first < count {
+        draw(mut enc, r, args, 0, clear, int.narrow(first), int.narrow(count))
+    }
+    gpu.gfx_core_cmd.barrier(mut enc, gpu.gfx_core_cmd.BARRIER_RENDER_TO_TRANSFER, 0, 0, 0, 0)
+    let dst = gpu.buffer_id(r.readback)
+    gpu.gfx_core_cmd.copy_texture_to_buffer(
+        mut enc,
+        gpu.texture_id(r.targets[0]),
+        dst,
+        0,
+        0,
+        64,
+        48,
+    )
+    gpu.gfx_core_cmd.copy_texture_to_buffer(
+        mut enc,
+        gpu.texture_id(r.depth),
+        dst,
+        0,
+        4 * PIXELS,
+        64,
+        48,
+    )
+}

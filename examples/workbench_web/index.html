@@ -47,6 +47,28 @@
       border: 0;
       padding: 0;
     }
+    #shader-fault {
+      position: fixed;
+      bottom: 42px;
+      left: 12px;
+      z-index: 11;
+      max-width: min(94vw, 88ch);
+      max-height: 36vh;
+      overflow: auto;
+      padding: 10px 12px;
+      border-left: 3px solid #f38ba8;
+      background: rgba(17, 17, 27, 0.96);
+      color: #f5e0dc;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      user-select: text;
+      font: 12px/1.6 ui-monospace, monospace;
+    }
+    #shader-fault:empty { display: none; }
+    #shader-fault mark {
+      background: #f38ba8;
+      color: #11111b;
+    }
     #hud {
       position: fixed;
       right: 10px;
@@ -84,18 +106,22 @@
     <canvas id="canvas" tabindex="0" role="application" aria-label="Hirsel Studio"></canvas>
     <div id="a11y-root"></div>
     <textarea id="ime-input" tabindex="-1"></textarea>
+    <pre id="shader-fault" role="status" aria-live="polite"></pre>
     <div id="hud"><span id="status">Booting Hirsel Studio WASM...</span><a href="./interactions/index.html" target="_blank" rel="noopener">Interaction lab ↗</a></div>
   </div>
   <script type="module">
     import * as sdk from './sdk/index.js';
+    import { digest } from './sdk/artifact.js';
     import { mountHirselApp } from './web/host.js';
 
     const hud = document.getElementById('status');
+    const preview = new URLSearchParams(location.search).get('shaders') === 'dev';
     mountHirselApp({
       canvas: document.getElementById('canvas'),
       a11yRoot: document.getElementById('a11y-root'),
       imeInput: document.getElementById('ime-input'),
       sdkModule: sdk,
+      wasmDigest: digest,
       wasmUrl: './sdk/compute.wasm',
       shaderBaseUrl: './web/shaders',
       fonts: [
@@ -105,13 +131,16 @@
         './fonts/italic.ttf',
       ],
       keys: ['f'],
-      onCapture(web, capture, hitch) {
+      onCapture(web, capture, hitch, shaders) {
+        if (preview && capture) window.recordShaderTrace?.(capture, shaders);
         const out = web.record_capture(capture, hitch, { bytes: 60_000_000n, steps: 2_000_000_000n });
         if (out.tag !== 'Returned') throw new Error(`capture failed: ${JSON.stringify(out)}`);
       },
       onStatus(msg) {
         hud.textContent = msg;
       },
+    }).then(app => {
+      if (preview) window.reloadShaders = app.reloadShaders;
     }).catch((err) => {
       console.error(err);
       hud.parentElement.classList.add('error');

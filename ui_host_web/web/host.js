@@ -90,6 +90,7 @@ async function start({
   a11yRoot,
   imeInput,
   sdkModule,
+  wasmDigest,
   wasmUrl,
   shaderBaseUrl,
   fonts = [],
@@ -123,7 +124,7 @@ async function start({
   onStatus(`Loading WASM (${presenter.backend})...`);
   const response = await fetch(wasmUrl);
   // The loader refuses bytes that are not the module it was made with, so it goes first.
-  const binding = await sdkModule.load(response.clone());
+  const binding = await sdkModule.load(response.clone(), { digest: wasmDigest });
   const limit = wireLimit(new Uint8Array(await response.arrayBuffer()));
   const unwrapOutcome = (label, out) => unwrap(label, out, limit);
 
@@ -142,8 +143,7 @@ async function start({
   }
 
   let dims = readSize();
-  // The generated SDK moved module exports under modules.<name>.entries.
-  const open = binding.open.modules?.web?.entries ?? binding.open.web;
+  const open = binding.open.modules.web.entries;
   const machine = unwrapOutcome('open', open.open(dims.cssW, dims.cssH, dims.dpr, LIMITS));
   let rafId = null;
   let ro;
@@ -160,7 +160,7 @@ async function start({
       if (!machine.retired) machine.close();
     }
   };
-  const web = machine.step.modules?.web?.entries ?? machine.step.web;
+  const web = machine.step.modules.web.entries;
   if (setup) unwrapOutcome('setup', setup(web, LIMITS));
 
   for (let slot = 0; slot < fonts.length; slot++) {
@@ -177,9 +177,9 @@ async function start({
     unwrapOutcome('commit_font', web.commit_font(slot, LIMITS));
   }
 
-  const devPost = params.get('post') === 'dev';
-  const trace = onCapture || devPost ? createFrameTrace({
-    onPost: devPost ? event => console.info('WebGPU post submitted', event) : null,
+  const devShaders = params.get('shaders') === 'dev';
+  const trace = onCapture || devShaders ? createFrameTrace({
+    onShader: devShaders ? event => console.info('WebGPU shader submitted', event) : null,
   }) : null;
   const queue = [{ tag: 'EvWireLimit', value: { bytes: limit } }];
   let ticking = false;
@@ -194,8 +194,8 @@ async function start({
     }
   }
 
-  async function reloadPost() {
-    const edit = await presenter.reloadPost();
+  async function reloadShaders(event, signal) {
+    const edit = await presenter.reloadShaders(event, signal);
     schedule();
     return edit;
   }
@@ -437,9 +437,9 @@ async function start({
     // Key code 229 is a key the input method took: Safari sends the one that ends a
     // composition after compositionend, with isComposing already false.
     if (composing || e.isComposing || e.keyCode === 229) return;
-    if (devPost && e.ctrlKey && e.altKey && e.shiftKey && !e.metaKey && e.code === 'KeyP') {
+    if (devShaders && e.ctrlKey && e.altKey && e.shiftKey && !e.metaKey && e.code === 'KeyP') {
       e.preventDefault();
-      if (!e.repeat) reloadPost().catch(error => {
+      if (!e.repeat) reloadShaders().catch(error => {
         if (error.name !== 'AbortError') console.error(error);
       });
       return;
@@ -448,7 +448,7 @@ async function start({
       e.preventDefault();
       if (e.repeat) return;
       const hitch = e.code === 'KeyH';
-      onCapture(web, hitch ? trace.hitch() : trace.capture(), hitch, trace.posts);
+      onCapture(web, hitch ? trace.hitch() : trace.capture(), hitch, trace.shaders);
       schedule();
       return;
     }
@@ -508,5 +508,5 @@ async function start({
   window.addEventListener('beforeunload', dispose, { signal });
 
   schedule();
-  return { presenter, machine, web, schedule, reloadPost, dispose };
+  return { presenter, machine, web, schedule, reloadShaders, dispose };
 }

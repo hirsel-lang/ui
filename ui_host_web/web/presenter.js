@@ -102,8 +102,8 @@ export async function createPresenter({ canvas, webGpu, webGl2, size, sleep = wa
       return false;
     }
     const [w, h] = size();
-    const post = renderer.render(scene, w, h);
-    trace?.submitted(true, post);
+    const notices = renderer.render(scene, w, h);
+    trace?.submitted(true, notices);
     return true;
   }
 
@@ -161,17 +161,17 @@ export async function createPresenter({ canvas, webGpu, webGl2, size, sleep = wa
     get backend() {
       return renderer ? renderer.backend : 'Restoring the GPU';
     },
-    async reloadPost() {
+    async reloadShaders(event, signal) {
       const current = renderer;
-      if (!current?.reloadPost) throw Error('Post reload requires an active WebGPU renderer');
-      const edit = await current.reloadPost();
+      if (!current?.reloadShaders) throw Error('Shader reload requires an active WebGPU renderer');
+      const edit = await current.reloadShaders(event, signal);
       if (current !== renderer) throw new DOMException('WebGPU device changed', 'AbortError');
       return edit;
     },
     // Whether the browser has a new frame.
     present(frame, trace) {
       scene.apply(frame);
-      if (!frame.rendered && !renderer?.postReady) return false;
+      if (!frame.rendered && !renderer?.shadersReady) return false;
       return draw(trace);
     },
   };

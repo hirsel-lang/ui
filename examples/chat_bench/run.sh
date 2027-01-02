@@ -7,7 +7,7 @@ set -eu
 H="${HIRSEL:-hirsel}"
 CORES="${CORES:-0-3}"; RUNS="${RUNS:-5}"
 mkdir -p out
-"$H" build --release -o out/chat_bench examples/chat_bench >/dev/null
+"$H" build -o out/chat_bench examples/chat_bench >/dev/null
 "$H" build -o out/chat_bench_report examples/chat_bench/report >/dev/null
 RAW=out/chat_bench_raw.txt
 : > "$RAW"

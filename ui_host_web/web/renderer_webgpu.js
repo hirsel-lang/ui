@@ -1,9 +1,10 @@
-// WebGPU renderer for Hirsel UI (uber.wgsl + post.json).
+// WebGPU renderer for the linked Hirsel scene and post pairs.
 // Implements early-Z opaque pre-pass, translucent painter's pass, Windfoil GPU glyph curves,
 // bilinear images, multi-pass BackdropBlur frosted glass, and offscreen KIND_LAYER group opacity.
 
 import { Backdrops } from './presenter.js';
-import { createPost } from './post.js';
+import { postShader } from './post.js';
+import { createShaders } from './shader.js';
 
 const KIND_LAYER = 8;
 const KIND_LAYER_END = 9;
@@ -12,6 +13,60 @@ const INSTANCE_WORDS = 32;
 
 function align16(n) {
   return Math.max(16, (n + 15) & ~15);
+}
+
+function sceneBindings(device, { vertex, fragment }) {
+  const { VERTEX, FRAGMENT } = GPUShaderStage;
+  const both = VERTEX | FRAGMENT;
+  const required = new Map([
+    ['width', 'f32'], ['height', 'f32'], ['scale', 'f32'], ['depth_scale', 'f32'],
+    ['opaque_pass', 'u32'], ['instances', 'ReadBuffer'], ['outlines', 'ReadBuffer'], ['images', 'ReadBuffer'],
+  ]);
+  const word = Object.create(null);
+  for (const [i, [name, type]] of fragment.fields.entries()) {
+    if (required.get(name) !== type) throw Error(`Unexpected scene binding ${name} (${type}) at word ${i}`);
+    word[name] = i;
+    required.delete(name);
+  }
+  if (required.size) throw Error(`Missing scene bindings: ${[...required.keys()].join(', ')}`);
+  if (vertex.fields.length > fragment.fields.length ||
+      vertex.fields.some(([name, type], i) => word[name] !== i || fragment.fields[i][1] !== type)) {
+    throw Error('Scene stages disagree on shared parameters');
+  }
+  const uses = new Map();
+  for (const [stage, visibility] of [[vertex, VERTEX], [fragment, FRAGMENT]]) {
+    for (const [i, access] of stage.uses) {
+      if (access !== 'read' || stage.fields[i]?.[1] !== 'ReadBuffer') throw Error('Invalid scene buffer access');
+      uses.set(i, (uses.get(i) ?? 0) | visibility);
+    }
+  }
+  if (uses.get(word.instances) !== both || !uses.has(word.images) || !uses.has(word.outlines)) {
+    throw Error('Missing scene buffer access');
+  }
+  const buffers = device.createBindGroupLayout({
+    entries: [...uses].map(([binding, visibility]) => ({ binding, visibility, buffer: { type: 'read-only-storage' } })),
+  });
+  const params = device.createBindGroupLayout({
+    entries: [{ binding: 0, visibility: both,
+      buffer: { type: 'read-only-storage', minBindingSize: fragment.push_bytes } }],
+  });
+  const layout = device.createPipelineLayout({ bindGroupLayouts: [buffers, params] });
+  return { word, bytes: fragment.push_bytes, buffers, params, layout };
+}
+
+function sceneShader(format, blend) {
+  return {
+    bindings: sceneBindings,
+    pipelines(layout, vertex, fragment) {
+      const plan = opaque => ({
+        label: opaque ? 'scene-opaque' : 'scene-blend', layout, vertex,
+        fragment: { ...fragment, targets: [{ format, blend: opaque ? undefined : blend }] },
+        primitive: { topology: 'triangle-strip' },
+        depthStencil: { format: 'depth32float', depthWriteEnabled: opaque, depthCompare: 'less-equal' },
+      });
+      return { opaque: plan(true), translucent: plan(false) };
+    },
+  };
 }
 
 export async function createWebGpuRenderer(canvas, shaderBaseUrl, signal) {
@@ -41,45 +96,13 @@ async function configure(canvas, shaderBaseUrl, device, signal) {
     alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
   };
 
-  const [uberCode, postPass] = await Promise.all([
-    fetch(`${shaderBaseUrl}/uber.wgsl`, { signal }).then((r) => {
-      if (!r.ok) throw new Error(`Failed to fetch uber.wgsl: ${r.status}`);
-      return r.text();
-    }),
-    createPost(device, format, premulBlend, `${shaderBaseUrl}/post.json`, signal),
-  ]);
+  const shaders = await createShaders(device, shaderBaseUrl, {
+    scene: sceneShader(format, premulBlend),
+    post: postShader(format, premulBlend),
+  }, signal);
+  const { scene: scenePass, post: postPass } = shaders.bindings;
   const { word: POST, bytes: POST_BYTES } = postPass;
-
-  signal?.throwIfAborted();
-  const uberMod = device.createShaderModule({ label: 'hirsel-uber', code: uberCode });
-
-  const uberBgl = device.createBindGroupLayout({
-    entries: [
-      { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
-      { binding: 1, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
-      { binding: 2, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
-      { binding: 3, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
-    ],
-  });
-  const uberLayout = device.createPipelineLayout({ bindGroupLayouts: [uberBgl] });
-
-  const pipeOpaque = device.createRenderPipeline({
-    label: 'uber-opaque',
-    layout: uberLayout,
-    vertex: { module: uberMod, entryPoint: 'vs_main' },
-    fragment: { module: uberMod, entryPoint: 'fs_main', targets: [{ format }] },
-    primitive: { topology: 'triangle-strip', stripIndexFormat: undefined },
-    depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'less-equal' },
-  });
-
-  const pipeBlend = device.createRenderPipeline({
-    label: 'uber-blend',
-    layout: uberLayout,
-    vertex: { module: uberMod, entryPoint: 'vs_main' },
-    fragment: { module: uberMod, entryPoint: 'fs_main', targets: [{ format, blend: premulBlend }] },
-    primitive: { topology: 'triangle-strip', stripIndexFormat: undefined },
-    depthStencil: { format: 'depth32float', depthWriteEnabled: false, depthCompare: 'less-equal' },
-  });
+  const { word: SCENE, bytes: SCENE_BYTES } = scenePass;
 
   // A canvas that has given out a WebGPU context gives out no WebGL2 one.
   signal?.throwIfAborted();
@@ -99,14 +122,6 @@ async function configure(canvas, shaderBaseUrl, device, signal) {
     magFilter: 'nearest', minFilter: 'nearest', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge',
   });
 
-  const globalsOpaqueBuf = device.createBuffer({
-    size: 32,
-    usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-  });
-  const globalsBlendBuf = device.createBuffer({
-    size: 32,
-    usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-  });
   let postParamsBuf;
   let postParamsGroup;
   const alignment = device.limits.minStorageBufferOffsetAlignment;
@@ -121,30 +136,25 @@ async function configure(canvas, shaderBaseUrl, device, signal) {
   let instBuf = createStorage(256);
   let outlineBuf = createStorage(64);
   let imageBuf = createStorage(64);
-  let bgOpaque = null;
-  let bgBlend = null;
+  const globalsOpaqueBuf = createStorage(SCENE_BYTES);
+  const globalsBlendBuf = createStorage(SCENE_BYTES);
+  const globals = buffer => device.createBindGroup({
+    layout: scenePass.params, entries: [{ binding: 0, resource: { buffer } }],
+  });
+  const bgOpaque = globals(globalsOpaqueBuf);
+  const bgBlend = globals(globalsBlendBuf);
 
-  function rebuildUberBindGroups() {
-    bgOpaque = device.createBindGroup({
-      layout: uberBgl,
+  function sceneGroup() {
+    return device.createBindGroup({
+      layout: scenePass.buffers,
       entries: [
-        { binding: 0, resource: { buffer: globalsOpaqueBuf } },
-        { binding: 1, resource: { buffer: instBuf } },
-        { binding: 2, resource: { buffer: outlineBuf } },
-        { binding: 3, resource: { buffer: imageBuf } },
-      ],
-    });
-    bgBlend = device.createBindGroup({
-      layout: uberBgl,
-      entries: [
-        { binding: 0, resource: { buffer: globalsBlendBuf } },
-        { binding: 1, resource: { buffer: instBuf } },
-        { binding: 2, resource: { buffer: outlineBuf } },
-        { binding: 3, resource: { buffer: imageBuf } },
+        { binding: SCENE.instances, resource: { buffer: instBuf } },
+        { binding: SCENE.outlines, resource: { buffer: outlineBuf } },
+        { binding: SCENE.images, resource: { buffer: imageBuf } },
       ],
     });
   }
-  rebuildUberBindGroups();
+  let sceneBuffers = sceneGroup();
 
   let texW = 0;
   let texH = 0;
@@ -172,29 +182,40 @@ async function configure(canvas, shaderBaseUrl, device, signal) {
   }
 
   // Writes what changed in a region of the scene, or all of it into a larger buffer.
-  function sync(cur, region) {
+  function sync(cur, region, traffic) {
     const changes = region.take();
     const need = align16(region.length * 4);
     if (cur.size >= need) {
       for (const [start, end] of changes) {
         device.queue.writeBuffer(cur, start * 4, region.words, start, end - start);
+        if (traffic) {
+          traffic.writes++;
+          if (start === 0 && end === region.length) traffic.fullBytes += end * 4;
+          else traffic.changedBytes += (end - start) * 4;
+        }
       }
       return cur;
     }
     cur.destroy();
     const grown = createStorage(align16(Math.max(need, cur.size * 2)));
     device.queue.writeBuffer(grown, 0, region.words, 0, region.length);
+    if (traffic) {
+      traffic.writes++;
+      traffic.growthBytes += region.length * 4;
+    }
     return grown;
   }
 
-  function syncScene(scene) {
-    const next = [sync(instBuf, scene.instances), sync(outlineBuf, scene.outlines), sync(imageBuf, scene.images)];
+  function syncScene(scene, traffic) {
+    const next = [sync(instBuf, scene.instances, traffic), sync(outlineBuf, scene.outlines, traffic),
+      sync(imageBuf, scene.images, traffic)];
     if (next[0] === instBuf && next[1] === outlineBuf && next[2] === imageBuf) return;
     [instBuf, outlineBuf, imageBuf] = next;
-    rebuildUberBindGroups();
+    sceneBuffers = sceneGroup();
   }
 
-  const globalsScratch = new ArrayBuffer(32);
+  const counters = {};
+  const globalsScratch = new ArrayBuffer(SCENE_BYTES);
   const globalsF32 = new Float32Array(globalsScratch);
   const globalsU32 = new Uint32Array(globalsScratch);
   const postScratch = new ArrayBuffer(POST_BYTES);
@@ -204,40 +225,47 @@ async function configure(canvas, shaderBaseUrl, device, signal) {
   return {
     backend: 'WebGPU',
     lost: device.lost,
-    reloadPost: postPass.reload,
-    get postReady() { return postPass.ready; },
+    reloadShaders: shaders.reload,
+    get shadersReady() { return shaders.ready; },
     dispose() {
-      postPass.close();
+      shaders.close();
       panels.trim();
       context.unconfigure();
       device.destroy();
     },
 
     render(scene, physW, physH) {
-      const generation = postPass.beginFrame(panels);
+      const passes = shaders.beginFrame(panels);
+      let drewScene = false;
       ensureTargets(physW, physH);
-      syncScene(scene);
       const frame = scene.view;
       const count = scene.count;
-
-      const depthScale = 0.9 / Math.max(count + 2, 16);
-      globalsF32[0] = frame.width;
-      globalsF32[1] = frame.height;
-      globalsF32[2] = frame.scale;
-      globalsF32[3] = depthScale;
-      globalsU32[4] = 1;
-      device.queue.writeBuffer(globalsOpaqueBuf, 0, globalsScratch);
-      globalsU32[4] = 0;
-      device.queue.writeBuffer(globalsBlendBuf, 0, globalsScratch);
-
       const words = scene.instances.words;
-      const fwords = new Float32Array(words.buffer, words.byteOffset, words.length);
-      panels.begin();
       let slots = 0;
       for (let i = 17; i < count * INSTANCE_WORDS; i += INSTANCE_WORDS) {
         if (words[i] === KIND_BACKDROP_BLUR) slots += 2;
         if (words[i] === KIND_LAYER_END) slots++;
       }
+      let traffic;
+      if ((count && passes.scene.first) || (slots && passes.post.first)) {
+        traffic = counters;
+        traffic.writes = traffic.changedBytes = traffic.fullBytes = traffic.growthBytes = 0;
+        traffic.copies = traffic.panelCopyBytes = 0;
+      }
+      syncScene(scene, traffic);
+
+      const depthScale = 0.9 / Math.max(count + 2, 16);
+      globalsF32[SCENE.width] = frame.width;
+      globalsF32[SCENE.height] = frame.height;
+      globalsF32[SCENE.scale] = frame.scale;
+      globalsF32[SCENE.depth_scale] = depthScale;
+      globalsU32[SCENE.opaque_pass] = 1;
+      device.queue.writeBuffer(globalsOpaqueBuf, 0, globalsScratch);
+      globalsU32[SCENE.opaque_pass] = 0;
+      device.queue.writeBuffer(globalsBlendBuf, 0, globalsScratch);
+
+      const fwords = new Float32Array(words.buffer, words.byteOffset, words.length);
+      panels.begin();
       const bytes = slots * postStride;
       if (bytes > (postParamsBuf?.size ?? 0)) {
         postParamsBuf?.destroy();
@@ -291,7 +319,7 @@ async function configure(canvas, shaderBaseUrl, device, signal) {
         });
         if (mode === 0) pass.setScissorRect(0, 0, panel.w, panel.ey - panel.sy);
         if (mode === 1) pass.setScissorRect(panel.x, panel.y, panel.w, panel.h);
-        pass.setPipeline(mode === 0 ? generation.replace : generation.blend);
+        pass.setPipeline(mode === 0 ? passes.post.pipelines.replace : passes.post.pipelines.blend);
         pass.setBindGroup(0, group);
         pass.setBindGroup(1, postParamsGroup, [offset]);
         pass.draw(3);
@@ -325,12 +353,14 @@ async function configure(canvas, shaderBaseUrl, device, signal) {
         });
         const span = end - start;
         if (span > 0) {
-          pass.setPipeline(pipeOpaque);
-          pass.setBindGroup(0, bgOpaque);
+          drewScene = true;
+          pass.setPipeline(passes.scene.pipelines.opaque);
+          pass.setBindGroup(0, sceneBuffers);
+          pass.setBindGroup(1, bgOpaque);
           pass.draw(4, span, 0, start);
 
-          pass.setPipeline(pipeBlend);
-          pass.setBindGroup(0, bgBlend);
+          pass.setPipeline(passes.scene.pipelines.translucent);
+          pass.setBindGroup(1, bgBlend);
           pass.draw(4, span, 0, start);
         }
         pass.end();
@@ -359,6 +389,10 @@ async function configure(canvas, shaderBaseUrl, device, signal) {
               post(panel.texture, active.tex, 1, 0, panel);
               encoder.copyTextureToTexture(region, crop, size);
             }
+            if (traffic) {
+              traffic.copies++;
+              traffic.panelCopyBytes += panel.w * panel.h * 4;
+            }
           }
         } else if (kind === KIND_LAYER) {
           if (targetStack.length <= 4) {
@@ -383,17 +417,18 @@ async function configure(canvas, shaderBaseUrl, device, signal) {
 
       panels.end();
       const swapTex = context.getCurrentTexture();
-      encoder.copyTextureToTexture(
-        { texture: mainTex },
-        { texture: swapTex },
-        [Math.min(texW, swapTex.width), Math.min(texH, swapTex.height), 1],
-      );
+      const size = [Math.min(texW, swapTex.width), Math.min(texH, swapTex.height), 1];
+      encoder.copyTextureToTexture({ texture: mainTex }, { texture: swapTex }, size);
       device.queue.submit([encoder.finish()]);
-      if (postSlot && generation.first) {
-        const first = generation.first;
-        generation.first = null;
-        return first;
+      const notices = shaders.submitted(drewScene && passes.scene, postSlot && passes.post);
+      if (notices) {
+        notices[0].traffic = Object.freeze({
+          ...traffic, writes: traffic.writes + 2 + postSlot, copies: traffic.copies + 1,
+          sceneUniformBytes: 2 * globalsScratch.byteLength, postUniformBytes: postSlot * postScratch.byteLength,
+          canvasCopyBytes: size[0] * size[1] * 4,
+        });
       }
+      return notices;
     },
   };
 }

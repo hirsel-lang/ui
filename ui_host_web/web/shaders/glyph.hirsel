@@ -1,0 +1,71 @@
+// ui_text stores band headers in texels and each quadratic in two four-word texels.
+pub fn coverage(
+    curves: gpu.Read,
+    band: u32,
+    count: u32,
+    bottom: f32,
+    top: f32,
+    x: f32,
+    y: f32,
+    em_px: f32,
+) -> f32 {
+    let span = top - bottom
+    if count == 0u32 || em_px <= 0.0f32 || span <= 0.000001f32 {
+        return 0.0f32
+    }
+    let inv_px = 1.0f32 / em_px
+    let mut total = 0.0f32
+    let mut sample = 0u32
+    while sample < 4u32 {
+        let sy = y + ((gpu.to_float(sample) + 0.5f32) * 0.25f32 - 0.5f32) * em_px
+        sample = int.wrapping_add(sample, 1u32)
+        if sy < bottom || sy > top {
+            continue
+        }
+        let norm = gpu.min((sy - bottom) / span, 0.9999f32)
+        let index = gpu.bounded_index(norm * gpu.to_float(count), int.wrapping_sub(count, 1u32))
+        let header = int.wrapping_mul(int.wrapping_add(band, index), 4u32)
+        let start = int.wrapping_mul(gpu.load(curves, header), 4u32)
+        let n = gpu.load(curves, int.wrapping_add(header, 1u32))
+        let mut winding = 0.0f32
+        let mut i = 0u32
+        while i < n {
+            let at = int.wrapping_add(start, int.wrapping_mul(i, 8u32))
+            i = int.wrapping_add(i, 1u32)
+            let v = gpu.load4(curves, at)
+            let end_x = gpu.bits_float(gpu.load(curves, int.wrapping_add(at, 4u32)))
+            let end_y = gpu.bits_float(gpu.load(curves, int.wrapping_add(at, 5u32)))
+            // A half-open crossing has exactly one endpoint above this sample.
+            if (sy < v.y) == (sy < end_y) {
+                continue
+            }
+            let a = v.y - 2.0f32 * v.w + end_y
+            let b = v.w - v.y
+            let c = v.y - sy
+            let t = if gpu.abs(a) < 0.000001f32 {
+                if gpu.abs(b) < 0.0000001f32 {
+                    continue
+                }
+                gpu.saturate(-c / (2.0f32 * b))
+            } else {
+                let root = float.sqrt(gpu.max(b * b - a * c, 0.0f32))
+                let first = (-b + root) / a
+                if first >= -0.0001f32 && first <= 1.0001f32 {
+                    gpu.saturate(first)
+                } else {
+                    gpu.saturate((-b - root) / a)
+                }
+            }
+            let u = 1.0f32 - t
+            let ix = u * u * v.x + 2.0f32 * u * t * v.z + t * t * end_x
+            let alpha = gpu.saturate((ix - x) * inv_px + 0.5f32)
+            if v.y < end_y {
+                winding = winding + alpha
+            } else {
+                winding = winding - alpha
+            }
+        }
+        total = total + gpu.saturate(gpu.abs(winding))
+    }
+    gpu.saturate(total * 0.25f32)
+}

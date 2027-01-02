@@ -7,7 +7,7 @@ the right thing. A run that shows the wrong thing fails, however fast it was.
 ## Commands
 
 ```sh
-hirsel build --release -o out/bench examples/bench
+hirsel build -o out/bench examples/bench
 out/bench list                                       # the workloads, their size and sample counts
 out/bench check controls                             # briefly and twice: the result and the counts
 out/bench run controls.mixed.one_edit to=base.jsonl rounds=3 profile=release rev=COMMIT host=NAME
@@ -75,8 +75,8 @@ laws pin snapped card, bar and leaf bounds. Cross-toolkit pixel equality is unve
 ```sh
 mkdir -p out
 cp examples/bench/Inter-Regular.ttf out/
-hirsel build --release -o out/bench examples/bench
-hirsel build --release -o out/bench_gpu examples/bench_gpu
+hirsel build -o out/bench examples/bench
+hirsel build -o out/bench_gpu examples/bench_gpu
 set -- font=Inter-Regular.ttf strong=Inter-Regular.ttf
 out/bench check bamboui "$@"
 out/bench check inbox.blur "$@"

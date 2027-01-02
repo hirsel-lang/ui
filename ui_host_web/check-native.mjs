@@ -1,0 +1,115 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { fixtures, height, opaque, width } from './scene-cases.mjs';
+import { cases, reference, scene } from './post-cases.mjs';
+
+const root = fileURLToPath(new URL('.', import.meta.url));
+const gfx = resolve(process.env.GFX_ROOT ?? join(root, '..', 'gfx'));
+const hirsel = process.env.HIRSEL ?? 'hirsel';
+const law = 'local/ui_headless_law@0/native/scene_and_post';
+
+function panel(fixture) {
+  const { words, scale } = scene(fixture);
+  const records = Array.from({ length: words.length / 32 }, (_, i) => words.slice(i * 32, (i + 1) * 32));
+  return {
+    name: fixture.name, records, scale, tolerance: 2,
+    expected(x, y) {
+      const tile = (y >> 2) * (width >> 2) + (x >> 2);
+      const id = fixture.rect ? tile : records.length - 2;
+      return [...reference(x, y, fixture), 255, opaque(id, records.length)];
+    },
+  };
+}
+
+function encode({ records, scale = 1, tolerance = 0, images = [], outlines = [], drawRange = [0, 0], expected }) {
+  assert(records.length && records.every(row => row.length === 32));
+  const words = [scale, tolerance, records.length, outlines.length, images.length, ...drawRange,
+    ...records.flat(), ...outlines, ...images];
+  const bytes = Buffer.alloc(words.length * 4 + width * height * 12);
+  for (const [i, word] of words.entries()) bytes.writeUInt32LE(word, i * 4);
+  let at = words.length * 4;
+  for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
+    const [r, g, b, a, z] = expected(x, y);
+    const [lo, hi] = Array.isArray(z) ? z : [z, z];
+    bytes.set([r, g, b, a], at);
+    bytes.writeFloatLE(lo, at + 4);
+    bytes.writeFloatLE(hi, at + 8);
+    at += 12;
+  }
+  return bytes;
+}
+
+async function build(dir, pkg, pass) {
+  const plan = JSON.parse(await readFile(join(root, pass + '.gpu.json')));
+  for (const source of plan.sources) {
+    const path = Array.isArray(source) ? source[0] : source;
+    await copyFile(join(root, path), join(dir, path));
+  }
+  const input = pass + '.gpu.json';
+  await writeFile(join(dir, input), JSON.stringify({ ...plan, product: 'native' }));
+  execFileSync(hirsel, ['build', '.', '--gpu', input, '-o', join(pkg, pass + '_gpu.hirsel')],
+    { cwd: dir, stdio: 'inherit' });
+}
+
+async function prepare(dir) {
+  const pkg = join(dir, 'consumer'), data = join(dir, 'cases');
+  await mkdir(join(dir, 'web/shaders'), { recursive: true });
+  await mkdir(pkg);
+  await mkdir(data);
+  await copyFile(join(root, 'native/fixture.hdata'), join(pkg, 'hirsel.hdata'));
+  for (const file of ['test.hirsel', 'render.hirsel']) await copyFile(join(root, 'native', file), join(pkg, file));
+  for (const pass of ['scene', 'post']) await build(dir, pkg, pass);
+  const tests = [...fixtures, ...cases.map(panel)];
+  assert.equal(width, 64);
+  assert.equal(height, 48);
+  const count = Buffer.alloc(4);
+  count.writeUInt32LE(tests.length);
+  await writeFile(join(data, 'count'), count);
+  for (const [i, test] of tests.entries()) {
+    await writeFile(join(data, String(i)), encode(test));
+  }
+  return { pkg, data, tests };
+}
+
+if (process.argv[2] === '--emit-native') {
+  const dir = resolve(process.argv[3]);
+  await mkdir(dir);
+  const { tests } = await prepare(dir);
+  await writeFile(join(dir, 'names.json'), JSON.stringify(tests.map(t => t.name)));
+  process.exit(0);
+}
+
+const target = join(root, 'target');
+await mkdir(target, { recursive: true });
+const dir = await mkdtemp(join(target, 'check-native-'));
+try {
+  const { pkg, data, tests } = await prepare(dir);
+  const receipt = execFileSync('sh', [join(gfx, 'tools/headless.sh'), hirsel,
+    '--grant', 'Stdout', '--grant', 'Fs', '--fixture', 'cases=' + data], {
+    env: { ...process.env, GFX_HEADLESS_CONSUMER: pkg, GFX_HEADLESS_LAW: law },
+    stdio: ['ignore', 'pipe', 'inherit'], encoding: 'utf8',
+  });
+  const stages = new Set(['scene.vert', 'scene.frag', 'post.vert', 'post.frag']);
+  let next = 0;
+  for (const line of receipt.trim().split('\n')) {
+    if (line.startsWith('spirv ')) {
+      const [, stage, encoded] = line.split(' ');
+      assert(stages.delete(stage), 'Unexpected module ' + stage);
+      const bytes = Buffer.from(encoded, 'base64');
+      execFileSync('spirv-val', ['--target-env', 'vulkan1.3', '-'], { input: bytes });
+      console.log(stage, 'Vulkan 1.3', createHash('sha256').update(bytes).digest('hex'));
+    } else if (line.startsWith('case ')) {
+      assert.equal(Number(line.split(' ')[1]), next);
+      console.log(line, tests[next++].name);
+    } else console.log(line);
+  }
+  assert.equal(stages.size, 0);
+  assert.equal(next, tests.length);
+  console.log(next, 'cases,', next * width * height, 'RGBA8 and D32 pixel pairs');
+} finally {
+  await rm(dir, { recursive: true, force: true });
+}

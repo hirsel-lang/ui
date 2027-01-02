@@ -174,7 +174,7 @@ function page() {
       },
     };
     const machine = {
-      step: { web }, held: 0, closes: 0,
+      step: { modules: { web: { entries: web } } }, held: 0, closes: 0,
       close() {
         this.closes++;
         if (canvas.observer) assert.ok(canvas.observer.disconnected);
@@ -188,8 +188,12 @@ function page() {
         }
       },
     };
-    const sdkModule = { load: async () => ({ open: { web: { open: () => returned(machine) } } }) };
-    const app = await mountHirselApp({ canvas, imeInput, a11yRoot, sdkModule, ...options });
+    const wasmDigest = '9a'.repeat(32);
+    const sdkModule = { async load(source, { digest }) {
+      assert.equal(digest, wasmDigest);
+      return { open: { modules: { web: { entries: { open: () => returned(machine) } } } } };
+    } };
+    const app = await mountHirselApp({ canvas, imeInput, a11yRoot, sdkModule, wasmDigest, ...options });
     return { ...app, canvas, batches, output };
   }
   return { win, imeInput, a11yRoot, media, pending, flush, mount };

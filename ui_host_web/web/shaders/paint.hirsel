@@ -1,0 +1,150 @@
+pub fn scaled(c: gpu.F4, coverage: f32) -> gpu.F4 {
+    gpu.vec4(c.x * coverage, c.y * coverage, c.z * coverage, c.w * coverage)
+}
+
+fn channel(t: f32, size: u32) -> f32 {
+    let n = gpu.to_float(size)
+    gpu.max(0.0f32, gpu.min(t * n - 0.5f32, n - 1.0f32))
+}
+
+pub fn image(pixels: gpu.Read, base: u32, size: u32, u: f32, v: f32) -> gpu.F4 {
+    let width = gpu.field(size, 0u32, 16u32)
+    let height = gpu.field(size, 16u32, 16u32)
+    if width == 0u32 || height == 0u32 {
+        return gpu.vec4(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    }
+    let x = channel(u, width)
+    let y = channel(v, height)
+    let x0 = gpu.bounded_index(x, int.wrapping_sub(width, 1u32))
+    let y0 = gpu.bounded_index(y, int.wrapping_sub(height, 1u32))
+    let right = int.wrapping_add(x0, 1u32)
+    let below = int.wrapping_add(y0, 1u32)
+    let x1 = if right < width {
+        right
+    } else {
+        x0
+    }
+    let y1 = if below < height {
+        below
+    } else {
+        y0
+    }
+    let upper = int.wrapping_add(base, int.wrapping_mul(width, y0))
+    let lower = int.wrapping_add(base, int.wrapping_mul(width, y1))
+    let a = gpu.unpack_rgba8(gpu.load(pixels, int.wrapping_add(upper, x0)))
+    let b = gpu.unpack_rgba8(gpu.load(pixels, int.wrapping_add(upper, x1)))
+    let c = gpu.unpack_rgba8(gpu.load(pixels, int.wrapping_add(lower, x0)))
+    let d = gpu.unpack_rgba8(gpu.load(pixels, int.wrapping_add(lower, x1)))
+    let fx = gpu.fract(x)
+    gpu.mix4(gpu.mix4(a, b, fx), gpu.mix4(c, d, fx), gpu.fract(y))
+}
+
+pub fn arc(x: f32, y: f32, radius: f32, start: f32, sweep: f32, half_width: f32) -> f32 {
+    if sweep >= 1.0f32 {
+        return gpu.abs(gpu.length(gpu.vec2(x, y)) - radius) - half_width
+    }
+    let middle = (start + sweep * 0.5f32) * 6.2831853f32
+    let dx = gpu.sin(middle)
+    let dy = -gpu.cos(middle)
+    let u = gpu.abs(dy * x - dx * y)
+    let v = gpu.dot2(gpu.vec2(x, y), gpu.vec2(dx, dy))
+    let angle = sweep * 3.14159265f32
+    let a = gpu.sin(angle)
+    let b = gpu.cos(angle)
+    let distance = if b * u > a * v {
+        gpu.length(gpu.vec2(u - a * radius, v - b * radius))
+    } else {
+        gpu.abs(gpu.length(gpu.vec2(u, v)) - radius)
+    }
+    distance - half_width
+}
+
+pub fn segment(x: f32, y: f32, ends: gpu.F4, thickness: f32) -> f32 {
+    let v = gpu.vec2(x - ends.x, y - ends.y)
+    let span = gpu.vec2(ends.z - ends.x, ends.w - ends.y)
+    let t = gpu.saturate(gpu.dot2(v, span) / gpu.max(gpu.dot2(span, span), 0.000001f32))
+    gpu.length(gpu.vec2(v.x - span.x * t, v.y - span.y * t)) - thickness
+}
+
+pub fn dashed(
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    dash_length: f32,
+    spacing: f32,
+    scale: f32,
+) -> f32 {
+    let hw = width * 0.5f32
+    let hh = height * 0.5f32
+    let horizontal = gpu.abs(hh - gpu.abs(y)) <= gpu.abs(hw - gpu.abs(x))
+    let distance = if horizontal {
+        if y < 0.0f32 {
+            x + hw
+        } else {
+            hw - x + width + height
+        }
+    } else {
+        if x >= 0.0f32 {
+            y + hh + width
+        } else {
+            hh - y + width * 2.0f32 + height
+        }
+    }
+    let dash = gpu.max(dash_length, 1.0f32)
+    let period = dash + gpu.max(spacing, 1.0f32)
+    let phase = distance - float.floor(distance / period) * period
+    gpu.min(gpu.saturate(phase * scale), gpu.saturate((dash - phase) * scale))
+}
+
+fn erf(x: f32) -> f32 {
+    let ax = gpu.abs(x)
+    let t = 1.0f32 / (1.0f32 + 0.3275911f32 * ax)
+    let t1 = (1.061405429f32 * t - 1.453152027f32) * t + 1.421413741f32
+    let t2 = (t1 * t - 0.284496736f32) * t + 0.254829592f32
+    gpu.sign(x) * (1.0f32 - t2 * t * gpu.exp(-ax * ax))
+}
+
+pub fn shadow(x: f32, y: f32, bounds: gpu.F4, sigma: f32, radii: gpu.F4) -> f32 {
+    let s = gpu.max(sigma, 0.5f32)
+    let inv = 1.0f32 / (s * 1.41421356f32)
+    let hw = (bounds.z - bounds.x) * 0.5f32
+    let hh = (bounds.w - bounds.y) * 0.5f32
+    let qx = x - (bounds.x + hw)
+    let qy = y - (bounds.y + hh)
+    let raw = if qx < 0.0f32 {
+        if qy < 0.0f32 {
+            radii.x
+        } else {
+            radii.w
+        }
+    } else {
+        if qy < 0.0f32 {
+            radii.y
+        } else {
+            radii.z
+        }
+    }
+    let r = gpu.min(gpu.abs(raw), gpu.min(hw, hh))
+    if r <= 0.0f32 {
+        let gx = 0.5f32 * (erf((bounds.z - x) * inv) - erf((bounds.x - x) * inv))
+        let gy = 0.5f32 * (erf((bounds.w - y) * inv) - erf((bounds.y - y) * inv))
+        return gpu.saturate(gx * gy)
+    }
+    let y0 = gpu.max(qy - hh, gpu.min(-3.0f32 * s, qy + hh))
+    let y1 = gpu.max(qy - hh, gpu.min(3.0f32 * s, qy + hh))
+    let step = (y1 - y0) * 0.25f32
+    let norm = step / (s * 2.50662827f32)
+    let mut at = y0 + step * 0.5f32
+    let mut sum = 0.0f32
+    let mut i = 0u32
+    while i < 4u32 {
+        let delta = gpu.min(hh - r - gpu.abs(qy - at), 0.0f32)
+        let curved = hw - r + float.sqrt(gpu.max(0.0f32, r * r - delta * delta))
+        let across = 0.5f32 * (erf((qx + curved) * inv) - erf((qx - curved) * inv))
+        sum = sum + across * gpu.exp(-(at * at) / (2.0f32 * s * s)) * norm
+        at = at + step
+        i = int.wrapping_add(i, 1u32)
+    }
+    gpu.saturate(sum)
+}

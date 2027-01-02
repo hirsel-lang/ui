@@ -13,34 +13,6 @@ pub fn vs_main(vertex_id: u32) -> gpu.F4 {
     gpu.vec4(x * 2.0f32 - 1.0f32, 1.0f32 - y * 2.0f32, 0.0f32, 1.0f32)
 }
 
-fn rounded_box(x: f32, y: f32, half_w: f32, half_h: f32, radii: gpu.F4) -> f32 {
-    let top = float.lt(y, 0.0f32)
-    let raw = if float.lt(x, 0.0f32) {
-        if top {
-            radii.x
-        } else {
-            radii.w
-        }
-    } else {
-        if top {
-            radii.y
-        } else {
-            radii.z
-        }
-    }
-    let r = gpu.min(gpu.abs(raw), gpu.min(half_w, half_h))
-    let qx = gpu.abs(x) - half_w + r
-    let qy = gpu.abs(y) - half_h + r
-    let dx = gpu.max(qx, 0.0f32)
-    let dy = gpu.max(qy, 0.0f32)
-    let outside = if float.lt(raw, 0.0f32) && float.gt(r, 0.0f32) {
-        gpu.pow(dx * dx * dx + dy * dy * dy, 1.0f32 / 3.0f32)
-    } else {
-        gpu.length(gpu.vec2(dx, dy))
-    }
-    outside + gpu.min(gpu.max(qx, qy), 0.0f32) - r
-}
-
 fn panel_coverage(
     pos: gpu.F4,
     scale: f32,
@@ -53,21 +25,9 @@ fn panel_coverage(
     let y = pos.y / scale
     let hw = rect.z * 0.5f32
     let hh = rect.w * 0.5f32
-    let distance = rounded_box(x - (rect.x + hw), y - (rect.y + hh), hw, hh, radii)
-    let mut coverage = gpu.saturate(0.5f32 - distance * gpu.max(scale, 0.25f32))
-    if clip_flags != 0u32 {
-        let corners = gpu.vec4(
-            gpu.to_float(gpu.field(clip_flags, 4u32, 7u32)) * 0.5f32,
-            gpu.to_float(gpu.field(clip_flags, 11u32, 7u32)) * 0.5f32,
-            gpu.to_float(gpu.field(clip_flags, 18u32, 7u32)) * 0.5f32,
-            gpu.to_float(gpu.field(clip_flags, 25u32, 7u32)) * 0.5f32,
-        )
-        let cw = (clip.z - clip.x) * 0.5f32
-        let ch = (clip.w - clip.y) * 0.5f32
-        let d = rounded_box(x - clip.x - cw, y - clip.y - ch, cw, ch, corners)
-        coverage = coverage * gpu.saturate(0.5f32 - d * scale)
-    }
-    coverage
+    let distance = geometry.rounded_box(x - (rect.x + hw), y - (rect.y + hh), hw, hh, radii)
+    let coverage = gpu.saturate(0.5f32 - distance * gpu.max(scale, 0.25f32))
+    coverage * geometry.clip_coverage(clip, clip_flags, x, y, scale)
 }
 
 fn blur(

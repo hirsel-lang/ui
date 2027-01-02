@@ -1,0 +1,334 @@
+// ui_core.scene_push_card_field stores the clock in two exact integer pieces.
+// The whole cell origin wraps independently of the small camera-relative offset.
+const MARGIN: f32 = 0.07
+
+const RADIUS: f32 = 0.11
+
+const SEED: u32 = 0x9e3779b9
+
+fn hash(x: u32) -> u32 {
+    let a = int.wrapping_mul(x ^ gpu.field(x, 16u32, 16u32), 0x7feb352du32)
+    let b = int.wrapping_mul(a ^ gpu.field(a, 15u32, 17u32), 0x846ca68bu32)
+    b ^ gpu.field(b, 16u32, 16u32)
+}
+
+fn unit(h: u32) -> f32 {
+    gpu.to_float(gpu.field(h, 8u32, 24u32)) * (1.0f32 / 16777216.0f32)
+}
+
+fn spring(t: f32, decay: f32, frequency: f32, ratio: f32) -> f32 {
+    1.0f32 - gpu.exp(-decay * t) * (gpu.cos(frequency * t) + ratio * gpu.sin(frequency * t))
+}
+
+fn movement(ticks: u32, fraction: f32, h: u32, slider: bool) -> f32 {
+    let period = if slider {
+        int.wrapping_add(8u32, gpu.remainder(h & 0xffffu32, 13u32))
+    } else {
+        int.wrapping_add(10u32, gpu.remainder(h & 0xffffu32, 27u32))
+    }
+    let s = fraction + unit(hash(h ^ 0x68bc21ebu32))
+    let whole = gpu.bounded_index(s, 2u32)
+    let offset = gpu.remainder(gpu.field(h, 16u32, 16u32), period)
+    let i = int.wrapping_add(int.wrapping_add(ticks, offset), int.wrapping_add(period, whole))
+    let epoch = gpu.quotient(i, period)
+    // The period is positive. Reuse the exact epoch division for its remainder.
+    let within = int.wrapping_sub(i, int.wrapping_mul(epoch, period))
+    let t = (gpu.to_float(within) + (s - gpu.to_float(whole))) * 0.25f32
+    let key = int.wrapping_mul(epoch, SEED)
+    let a = hash(h ^ int.wrapping_sub(key, SEED))
+    let b = hash(h ^ key)
+    if slider {
+        let start = 0.06f32 + 0.9f32 * unit(a)
+        let end = 0.06f32 + 0.9f32 * unit(b)
+        start + (end - start) * spring(t, 3.8f32, 9.25f32, 0.4108f32)
+    } else {
+        let start = gpu.to_float(gpu.field(a, 31u32, 1u32))
+        let end = gpu.to_float(gpu.field(b, 31u32, 1u32))
+        if float.eq(start, end) {
+            end
+        } else {
+            start + (end - start) * spring(t, 7.14f32, 15.43f32, 0.4628f32)
+        }
+    }
+}
+
+fn sdf(x: f32, y: f32, hw: f32, hh: f32, r: f32) -> f32 {
+    let qx = gpu.abs(x) - hw + r
+    let qy = gpu.abs(y) - hh + r
+    let d = gpu.length(gpu.vec2(gpu.max(qx, 0.0f32), gpu.max(qy, 0.0f32)))
+    d + gpu.min(gpu.max(qx, qy), 0.0f32) - r
+}
+
+fn cover(distance: f32, px: f32) -> f32 {
+    gpu.saturate(0.5f32 - distance / px)
+}
+
+fn overlap(t: f32, px: f32) -> f32 {
+    let hw = px * 0.5f32
+    gpu.saturate((gpu.min(t + hw, 1.0f32 - MARGIN) - gpu.max(t - hw, MARGIN)) / px)
+}
+
+fn signed_cell(value: f32) -> u32 {
+    let negative = value < 0.0f32
+    let limit = if negative {
+        0x80000000u32
+    } else {
+        0x7fffffffu32
+    }
+    let magnitude = gpu.bounded_index(gpu.abs(value), limit)
+    if negative {
+        int.wrapping_sub(0u32, magnitude)
+    } else {
+        magnitude
+    }
+}
+
+fn digit_coverage(
+    instances: gpu.Read,
+    outlines: gpu.Read,
+    base: u32,
+    waves: u32,
+    advance: f32,
+    x: f32,
+    y: f32,
+    px: f32,
+    value: f32,
+) -> f32 {
+    let u = (x - 0.125f32) / 0.30f32
+    let v = (0.865f32 - y) / 0.30f32
+    let em = px / 0.30f32
+    if u <= -em || u >= 3.0f32 * advance + em || v <= -0.3f32 || v >= 1.1f32 {
+        return 0.0f32
+    }
+    let number = gpu.bounded_index(float.round_even(value * 999.0f32), 999u32)
+    let slot = gpu.bounded_index(gpu.max(u, 0.0f32) / advance, 2u32)
+    let digit = if slot == 0u32 {
+        gpu.quotient(number, 100u32)
+    } else if slot == 1u32 {
+        gpu.remainder(gpu.quotient(number, 10u32), 10u32)
+    } else {
+        gpu.remainder(number, 10u32)
+    }
+    let index = int.wrapping_add(int.wrapping_add(waves, 1u32), digit)
+    let at = int.wrapping_add(base, int.wrapping_mul(index, 32u32))
+    let bounds = gpu.load4(instances, int.wrapping_add(at, 4u32))
+    let dx = gpu.bits_float(gpu.load(instances, int.wrapping_add(at, 12u32)))
+    let point = u - gpu.to_float(slot) * advance - 0.5f32 * (advance - dx)
+    if point <= bounds.x - em
+        || point >= bounds.z + em
+        || v <= bounds.y - em
+        || v >= bounds.w + em {
+        return 0.0f32
+    }
+    let band = gpu.load(instances, int.wrapping_add(at, 28u32))
+    let count = gpu.load(instances, int.wrapping_add(at, 29u32))
+    glyph.coverage(outlines, band, count, bounds.y, bounds.w, point, v, em)
+}
+
+fn tile(
+    base: u32,
+    instances: gpu.Read,
+    outlines: gpu.Read,
+    clock: gpu.F4,
+    counts: u32,
+    ticks: u32,
+    origin_x: u32,
+    origin_y: u32,
+    cell_x: f32,
+    cell_y: f32,
+    x: f32,
+    y: f32,
+    px: f32,
+) -> gpu.F4 {
+    let mut coverage = overlap(x, px) * overlap(y, px)
+    let zero = gpu.vec4(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    if coverage <= 0.0f32 {
+        return zero
+    }
+    let half = 0.5f32 - MARGIN
+    let distance = sdf(x - 0.5f32, y - 0.5f32, half, half, RADIUS)
+    if gpu.abs(x - 0.5f32) - half + RADIUS > 0.0f32
+        && gpu.abs(y - 0.5f32) - half + RADIUS > 0.0f32 {
+        let weight = 1.0f32 - gpu.smoothstep(0.4f32 * RADIUS, 0.9f32 * RADIUS, px)
+        coverage = gpu.mix_f(coverage, cover(distance, px), weight)
+        if coverage <= 0.0f32 {
+            return zero
+        }
+    }
+
+    let gx = int.wrapping_add(origin_x, signed_cell(cell_x))
+    let gy = int.wrapping_add(origin_y, signed_cell(cell_y))
+    let h = hash(int.wrapping_add(gx, hash(int.wrapping_add(gy, SEED))))
+    let slider = movement(ticks, clock.z, hash(int.wrapping_add(h, 1u32)), true)
+    let toggle = movement(ticks, clock.z, hash(int.wrapping_add(h, 2u32)), false)
+    let on = gpu.saturate(toggle)
+
+    let waves = counts & 0xffu32
+    let mut glow = 0.0f32
+    let mut stain = 0.0f32
+    let mut tint = gpu.vec3(0.0f32, 0.0f32, 0.0f32)
+    let mut kick = 0.0f32
+    let mut i = 0u32
+    while i < waves {
+        i = int.wrapping_add(i, 1u32)
+        let at = int.wrapping_add(base, int.wrapping_mul(i, 32u32))
+        let wave = gpu.load4(instances, int.wrapping_add(at, 4u32))
+        let radius = gpu.bits_float(gpu.load(instances, int.wrapping_add(at, 12u32)))
+        let strength = gpu.bits_float(gpu.load(instances, int.wrapping_add(at, 13u32)))
+        let d = gpu.length(gpu.vec2(cell_x + 0.5f32 - wave.x, cell_y + 0.5f32 - wave.y))
+        let since = wave.z - d / wave.w
+        if since <= 0.0f32 || d >= radius {
+            continue
+        }
+        let fall = 1.0f32 - d / radius * (d / radius)
+        let amplitude = fall * fall * strength * (1.0f32 - gpu.exp(-16.0f32 * since))
+        glow = glow + amplitude * gpu.exp(-2.6f32 * since)
+        let st = amplitude * gpu.exp(-0.45f32 * since)
+        stain = stain + st
+        let color = gpu.load3(instances, int.wrapping_add(at, 8u32))
+        tint = gpu.vec3(tint.x + color.x * st, tint.y + color.y * st, tint.z + color.z * st)
+        kick = kick + amplitude * gpu.exp(-3.5f32 * since) * gpu.sin(12.0f32 * since)
+    }
+    glow = gpu.saturate(glow)
+    let value = gpu.saturate(slider + 0.22f32 * kick)
+    let surface = gpu.vec3(0.110f32, 0.118f32, 0.180f32)
+    let raised = gpu.vec3(0.200f32, 0.212f32, 0.300f32)
+    let ink = gpu.vec3(0.835f32, 0.867f32, 0.965f32)
+    let dim = gpu.vec3(0.470f32, 0.498f32, 0.620f32)
+    let plain = gpu.mix(
+        gpu.vec3(0.380f32, 0.520f32, 1.0f32),
+        gpu.vec3(0.300f32, 0.760f32, 0.900f32),
+        0.6f32 * unit(hash(int.wrapping_add(h, 3u32))),
+    )
+    let weight = gpu.max(stain, 0.0001f32)
+    let accent = gpu.mix(
+        plain,
+        gpu.vec3(tint.x / weight, tint.y / weight, tint.z / weight),
+        gpu.saturate(stain),
+    )
+    let bg = gpu.mix(surface, accent, 0.09f32 + 0.17f32 * on + 0.5f32 * glow)
+    let shade = gpu.mix(gpu.mix(raised, accent, 0.35f32), accent, on)
+    let fill = gpu.mix(shade, gpu.vec3(1.0f32, 1.0f32, 1.0f32), 0.3f32 * glow)
+    let groove = gpu.mix(bg, gpu.vec3(0.035f32, 0.039f32, 0.070f32), 0.55f32)
+    let track = gpu.mix(gpu.vec3(0.275f32, 0.290f32, 0.380f32), accent, on)
+    let knob = gpu.vec3(0.965f32, 0.970f32, 0.985f32)
+    let digit_color = gpu.mix(dim, ink, on)
+
+    let span = 1.0f32 - 2.0f32 * MARGIN
+    let u = (x - MARGIN) / span
+    let v = (y - MARGIN) / span
+    let upx = px / span
+    let card_px = span / px
+    let f_slider = gpu.smoothstep(5.0f32, 14.0f32, card_px)
+    let f_switch = gpu.smoothstep(16.0f32, 40.0f32, card_px)
+    let f_digits = gpu.smoothstep(26.0f32, 64.0f32, card_px)
+    let f_edge = gpu.smoothstep(24.0f32, 60.0f32, card_px)
+    let fill_h = 0.13f32 + 0.65f32 * value
+    let mut col = gpu.mix(
+        bg,
+        gpu.mix(groove, fill, fill_h / 0.78f32),
+        (1.0f32 - f_slider) * 0.098f32,
+    )
+    if f_slider > 0.0f32 {
+        let groove_d = sdf(u - 0.80f32, v - 0.50f32, 0.065f32, 0.39f32, 0.065f32)
+        col = gpu.mix(col, groove, cover(groove_d, upx) * f_slider)
+        let bottom = 0.50f32 + 0.39f32
+        let fd = sdf(
+            u - 0.80f32,
+            v - (bottom - 0.5f32 * fill_h),
+            0.065f32,
+            0.5f32 * fill_h,
+            0.065f32,
+        )
+        col = gpu.mix(col, fill, cover(fd, upx) * f_slider)
+        let knob_d = gpu.length(gpu.vec2(u - 0.80f32, v - (bottom - fill_h + 0.065f32))) - 0.036f32
+        col = gpu.mix(col, knob, cover(knob_d, upx) * f_slider * f_switch)
+    }
+    col = gpu.mix(col, track, (1.0f32 - f_switch) * 0.057f32)
+    col = gpu.mix(col, knob, (1.0f32 - f_switch) * 0.0154f32)
+    if f_switch > 0.0f32 {
+        let track_d = sdf(u - 0.30f32, v - 0.235f32, 0.17f32, 0.095f32, 0.095f32)
+        col = gpu.mix(col, track, cover(track_d, upx) * f_switch)
+        let kx = 0.30f32 - 0.075f32 + 0.15f32 * toggle
+        let knob_d = gpu.length(gpu.vec2(u - kx, v - 0.235f32)) - 0.07f32
+        col = gpu.mix(col, knob, cover(knob_d, upx) * f_switch)
+    }
+    col = gpu.mix(col, digit_color, (1.0f32 - f_digits) * 0.035f32)
+    if f_digits > 0.0f32 && gpu.field(counts, 8u32, 8u32) >= 10u32 {
+        let alpha = digit_coverage(instances, outlines, base, waves, clock.w, u, v, upx, value)
+        col = gpu.mix(col, digit_color, alpha * f_digits)
+    }
+    if f_edge > 0.0f32 {
+        let ring = cover(distance, px) - cover(distance + 0.012f32, px)
+        let edge = gpu.vec3(bg.x + 0.07f32, bg.y + 0.07f32, bg.z + 0.07f32)
+        col = gpu.mix(col, edge, gpu.max(ring, 0.0f32) * f_edge)
+    }
+    gpu.with_w(gpu.scale(col, coverage), coverage)
+}
+
+pub fn evaluate(
+    base: u32,
+    p: gpu.F2,
+    scale: f32,
+    instances: gpu.Read,
+    outlines: gpu.Read,
+    rect: gpu.F4,
+    clock: gpu.F4,
+    alpha: f32,
+) -> gpu.F4 {
+    let ticks = int.wrapping_add(
+        int.wrapping_mul(gpu.bounded_index(clock.x, 0xfffffu32), 4096u32),
+        gpu.bounded_index(clock.y, 4095u32),
+    )
+    let dims = gpu.load4(instances, int.wrapping_add(base, 4u32))
+    let origin_x = gpu.load(instances, int.wrapping_add(base, 28u32))
+    let origin_y = gpu.load(instances, int.wrapping_add(base, 29u32))
+    let counts = gpu.load(instances, int.wrapping_add(base, 31u32))
+    let pitch = gpu.max(dims.z, 0.001f32)
+    let px = gpu.min(1.0f32 / (pitch * gpu.max(scale, 0.25f32)), 1.0f32)
+    let x = (p.x - rect.x) / pitch + dims.x
+    let y = (p.y - rect.y) / pitch + dims.y
+    let left = float.floor(x - 0.5f32 * px)
+    let top = float.floor(y - 0.5f32 * px)
+    let cols = if float.eq(left, float.floor(x + 0.5f32 * px)) {
+        1u32
+    } else {
+        2u32
+    }
+    let rows = if float.eq(top, float.floor(y + 0.5f32 * px)) {
+        1u32
+    } else {
+        2u32
+    }
+    let mut sum = gpu.vec4(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    // Visit the one, two or four touched cells in row order. Both dimensions are 1 or 2.
+    let cells = int.wrapping_mul(cols, rows)
+    let column_mask = int.wrapping_sub(cols, 1u32)
+    let mut i = 0u32
+    while i < cells {
+        let cx = left + gpu.to_float(i & column_mask)
+        let cy = if i < cols {
+            top
+        } else {
+            top + 1.0f32
+        }
+        let c = tile(
+            base,
+            instances,
+            outlines,
+            clock,
+            counts,
+            ticks,
+            origin_x,
+            origin_y,
+            cx,
+            cy,
+            x - cx,
+            y - cy,
+            px,
+        )
+        sum = gpu.vec4(sum.x + c.x, sum.y + c.y, sum.z + c.z, sum.w + c.w)
+        i = int.wrapping_add(i, 1u32)
+    }
+    paint.scaled(sum, alpha)
+}

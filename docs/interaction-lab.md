@@ -44,7 +44,7 @@ renderer, record every frame of a fixed workload instead. On Linux
 measures without a window, 16 by 36 cells of real widgets.
 
 ```sh
-hirsel build --release examples/grid_linux -o out/grid_linux
+hirsel build examples/grid_linux -o out/grid_linux
 out/grid_linux mixed changing > /tmp/run.json
 out/grid_linux mixed changing 2880 alone > /tmp/alone.json
 node tools/studio/lab.mjs trace --trace /tmp/run.json
@@ -227,15 +227,63 @@ the user presses a shortcut and hands it to the app, as
 `examples/workbench_web` does. Time 0 is given as microseconds since 1970, so
 captures of two tabs line up in Perfetto as well as their clocks agree.
 
-The fourth argument to `onCapture(web, capture, hitch, posts)` lists first
-submissions of WebGPU post shaders in that capture. Each entry has the same
-`window` and `frame` as its row and the compiler's `edition` and `interface`
-digests when available. `requestedUs`, `compilingUs`, `readyUs` and `submittedUs`
-are microseconds since 1970 on the page clock. They mark fetch start, pipeline
-creation start, readiness of both pipelines and the first submission using the
-pair. The last equals the capture's origin plus column 10. A shader reload can
-redraw the retained scene without a machine paint. See
+The fourth argument to `onCapture(web, capture, hitch, shaders)` lists first
+submissions of WebGPU shader editions within the capture. Each entry has the
+same `window` and `frame` as its row. Use `generation` and `submission` to
+group the scene and post passes that first drew together on the same device.
+An unused pass only appears once a frame actually submits a draw with it.
+
+Each entry names the `pass`, source `edition`, `interface` digest, `changed`
+input paths and `rebuilt` stages. A comment can change the edition without
+rebuilding a stage. When the page receives a `hirsel dev` event, `build`
+also carries the artifact digest, compiler pin, origin and elapsed nanoseconds.
+The entries in `build.phasesNs` sum to `build.elapsedNs`. Cache hits have no
+backend phases. Local builds split the backend into decode, check, lower,
+link, emission and process time, omitting unused steps. Compilation starts
+after the watcher notices a save and finishes before browser delivery.
+The page clock supplies `requestedUs`, `compilingUs`, `readyUs` and
+`submittedUs` in microseconds since 1970. They mark fetch start, pipeline
+creation start, readiness and the first submission using the edition.
+The last equals the capture's origin plus column 10. A shader reload can
+redraw a retained scene without a machine paint. See
 [editing a running page](../ui_host_web/README.md#edit-a-running-page).
+
+The first shader notice on a submission includes `traffic` for the whole
+frame. If both passes change, count it once. In Perfetto, inspect **First use**
+for the number of buffer writes and the bytes requested by each kind.
+Scene uploads distinguish changed ranges, full writes into existing buffers
+and uploads after growth. The two view blocks and each post draw's parameters
+are separate. The texture copy count and logical bytes cover cached panels
+and the final copy to the canvas. These numbers describe API calls. They
+exclude internal driver traffic and shader accesses. The v5 frame's
+`uploaded_bytes` still measures the payload delivered by the application.
+
+A failed save leaves the current image visible. The Workbench shows the
+failure over the canvas, with the original source excerpt and any related
+locations provided by the compiler. Editing a shared helper can invalidate
+both passes. The overlay clears when the full set recovers, including when
+you undo the edit back to the version already on screen.
+
+To export the joined trace, start the shader preview after building
+the Workbench. Pick a file to overwrite on each capture.
+
+```sh
+node tools/studio/lab.mjs shaders --output /tmp/workbench.perfetto.json
+```
+
+Press **Ctrl+Alt+Shift+T** within five seconds of an edit, or
+**Ctrl+Alt+Shift+H** for the last hitch. Wait for the terminal to report
+the file and frame count. Open the file in Perfetto and select a slice
+on **WebGPU scene** or **WebGPU post**. The first two slices show fetch
+and validation, then pipeline build or reuse. **First use** runs from
+readiness to the frame that submitted a draw. A pass in an unopened panel
+can spend that time waiting for the panel to appear.
+
+The slice details give the frame, submission, device generation, source
+edition, changed files, rebuilt stages and available compiler costs in
+nanoseconds. The compiler uses a separate clock. Only the page intervals
+appear on the timeline. The numeric v5 capture sent to the app stays the
+same. The extra data goes to the selected Perfetto file.
 
 Input times are `Event.timeStamp`, and moves that the browser merged into one
 event all count. The poll ends when the animation frame's callback starts. The

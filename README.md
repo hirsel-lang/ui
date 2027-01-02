@@ -40,14 +40,14 @@ hirsel build examples/workbench_darwin -o target/workbench_darwin
 ./target/workbench_darwin
 
 # Linux: opens a window, or writes PNGs to out/ when there is no compositor
-hirsel build --release -o out/workbench examples/workbench
+hirsel build -o out/workbench examples/workbench
 ./out/workbench
 
 # Web: writes a static site to examples/workbench_web/dist
 ./examples/workbench_web/build.sh
 ```
 
-Serve `dist/` with [`serve`](https://github.com/hirsel-lang/testing/tree/main/tools/serve), then open `http://127.0.0.1:8787/`.
+Use [Studio’s shader preview](ui_host_web/README.md#edit-a-running-page) to edit the WebGPU renderer live. To view the static app, serve `dist/` with [`serve`](https://github.com/hirsel-lang/testing/tree/main/tools/serve).
 
 ## More examples
 

@@ -163,7 +163,7 @@ export function summary(frames) {
   return stats;
 }
 
-export function perfetto(frames) {
+export function perfetto(frames, shaders = []) {
   // Perfetto requires non-overlapping complete events on a single thread.
   // A new frame can be in flight while an earlier drawable awaits display.
   // With a known origin the times are uptimes, so captures of two windows line up.
@@ -172,7 +172,7 @@ export function perfetto(frames) {
     args:{name:'Hirsel · Frame trace'} }];
   const tracks = new Map();
   let nextTid = 1;
-  function interval(group, name, start, duration, frame) {
+  function interval(group, name, start, duration, frame, extra) {
     if (!tracks.has(group)) tracks.set(group, []);
     const lanes = tracks.get(group);
     let lane = lanes.find(l => l.free <= start);
@@ -194,6 +194,7 @@ export function perfetto(frames) {
         shaped_glyphs:frame.glyphs, uploaded_bytes:frame.uploaded, wakeups:frame.wakeups, peak_kib:frame.peakKib});
       if (name === 'Dispatch') detailKeys.forEach(key => args[key+'_us'] = frame[key]);
     }
+    if (extra) Object.assign(args, extra);
     traceEvents.push({name, cat:'hirsel', pid, tid:lane.tid,
       ph:'X', ts:origin + start, dur:duration, args});
   }
@@ -221,6 +222,49 @@ export function perfetto(frames) {
       const end = f.trigger === 2 ? f.display : f.commit || f.acquire || f.acquireStart;
       if (start && end >= start)
         interval('Hitches', f.trigger === 1 ? 'CPU hitch' : 'Display hitch', start, end-start, f);
+    }
+  }
+  if (shaders.length) {
+    const byId = new Map(frames.map(f => [f.id, f]));
+    const seen = new Set();
+    for (const edit of shaders) {
+      const f = byId.get(edit.frame);
+      const { pass, generation, submission, edition, build, changed, rebuilt } = edit;
+      const submit = generation + '/' + submission;
+      const key = pass + '/' + submit;
+      const stamps = [edit.requestedUs, edit.compilingUs, edit.readyUs, edit.submittedUs];
+      if (!f?.commit || f.window !== edit.window || f.origin + f.commit !== edit.submittedUs ||
+          !['scene', 'post'].includes(pass) || !Number.isSafeInteger(generation) || generation < 1 ||
+          !Number.isSafeInteger(submission) || submission < 1 || seen.has(key) ||
+          stamps.some((t, i) => !Number.isSafeInteger(t) || t < 0 || (i && t < stamps[i - 1]))) {
+        throw Error('Shader submission does not match the captured frame');
+      }
+      seen.add(key);
+      const args = { pass, generation, submission, edition, interface: edit.interface,
+        changed: changed.join(', '), rebuilt: rebuilt.join(', ') };
+      // The compiler reports durations on another clock. Only browser times are slices.
+      if (build) {
+        Object.assign(args, { artifact: build.artifact, compiler: build.compiler,
+          compiler_origin: build.origin, compiler_ns: build.elapsedNs });
+        for (const [phase, ns] of Object.entries(build.phasesNs)) args[phase + '_ns'] = ns;
+      }
+      const labels = ['Fetch and validate', rebuilt.length ? 'Build pipelines' : 'Reuse pipelines', 'First use'];
+      labels.forEach((name, i) => {
+        if (i === 2 && edit.traffic) {
+          const t = edit.traffic;
+          const traffic = {
+            gpu_buffer_writes: t.writes, gpu_scene_changed_bytes: t.changedBytes,
+            gpu_scene_full_bytes: t.fullBytes, gpu_scene_growth_bytes: t.growthBytes,
+            gpu_scene_uniform_bytes: t.sceneUniformBytes, gpu_post_uniform_bytes: t.postUniformBytes,
+            gpu_texture_copies: t.copies, gpu_panel_copy_bytes: t.panelCopyBytes, gpu_canvas_copy_bytes: t.canvasCopyBytes,
+          };
+          if (seen.has(submit) || Object.values(traffic).some(n => !Number.isSafeInteger(n) || n < 0))
+            throw Error('Invalid or duplicate WebGPU submission traffic');
+          seen.add(submit);
+          Object.assign(args, traffic);
+        }
+        interval('WebGPU ' + pass, name, stamps[i] - origin, stamps[i + 1] - stamps[i], f, args);
+      });
     }
   }
   return {displayTimeUnit:'ms', traceEvents};
