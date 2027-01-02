@@ -45,6 +45,20 @@ done
 node tools/studio/check-examples.mjs
 ```
 
+## Canvas ownership
+
+The host tries WebGPU before WebGL2. A canvas that already gave out a
+WebGPU context cannot give out a WebGL2 context, even after a failed
+configuration. If the original canvas cannot open WebGL2, the host tries
+a copy with the same attributes and children. It swaps in the copy only
+after the renderer opens. Use `app.presenter.canvas` after
+`mountHirselApp` resolves to attach any page-specific event handlers.
+The host binds input, sizing and context restoration to the selected canvas.
+
+On device loss the presenter keeps applying changes to its copy of the scene.
+It reopens WebGPU when the page is visible and redraws that scene immediately.
+Closing the mount cancels outstanding retries.
+
 ## Edit a running page
 
 From the repository root, use a Hirsel build with GPU edit profiles, Node

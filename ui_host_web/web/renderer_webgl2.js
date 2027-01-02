@@ -736,9 +736,7 @@ function link(gl, vsSrc, fsSrc) {
 
 export function createWebGl2Renderer(canvas) {
   const gl = canvas.getContext('webgl2', { alpha: false, depth: false, antialias: false, preserveDrawingBuffer: false });
-  if (!gl) {
-    throw new Error('WebGL2 is not available');
-  }
+  if (!gl) return null;
   const prog = link(gl, VS_SRC, FS_SRC);
   const postProg = link(gl, POST_VS_SRC, POST_FS_SRC);
 

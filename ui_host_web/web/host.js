@@ -117,9 +117,11 @@ async function start({
   const presenter = await createPresenter({
     canvas, signal,
     webGpu: forceGl ? null : () => createWebGpuRenderer(canvas, shaderBaseUrl, signal),
-    webGl2: () => createWebGl2Renderer(canvas),
+    webGl2: createWebGl2Renderer,
     size: () => [canvas.width, canvas.height],
+    onRestored: reportFrame,
   });
+  canvas = presenter.canvas;
 
   onStatus(`Loading WASM (${presenter.backend})...`);
   const response = await fetch(wasmUrl);
@@ -203,6 +205,16 @@ async function start({
     let el = document.activeElement;
     while (el?.shadowRoot?.activeElement) el = el.shadowRoot.activeElement;
     return el;
+  }
+
+  function reportFrame(nowMs = performance.now()) {
+    if (clipboardNotice && nowMs < clipboardNoticeUntil) {
+      onStatus(clipboardNotice);
+      return;
+    }
+    clipboardNotice = null;
+    const heldMb = (Number(machine.held) / (1024 * 1024)).toFixed(1);
+    onStatus(`${presenter.backend} | ${presenter.scene.count} quads | ${lastStepMs.toFixed(1)} ms | ${heldMb} MB WASM`);
   }
 
   function schedule() {
@@ -379,13 +391,7 @@ async function start({
     if (signal.aborted) return;
 
     wantsFrames = frame.wants_frames;
-    const heldMb = (Number(machine.held) / (1024 * 1024)).toFixed(1);
-    if (clipboardNotice && nowMs < clipboardNoticeUntil) {
-      onStatus(clipboardNotice);
-    } else {
-      clipboardNotice = null;
-      onStatus(`${presenter.backend} | ${presenter.scene.count} quads | ${lastStepMs.toFixed(1)} ms | ${heldMb} MB WASM`);
-    }
+    reportFrame(nowMs);
 
     if (wantsFrames || queue.length > 0) {
       schedule();

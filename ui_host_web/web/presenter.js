@@ -92,9 +92,10 @@ export class Scene {
 
 // `webGpu` and `webGl2` make a renderer on the canvas; `webGpu` may be null. `size` gives the
 // canvas's size in pixels.
-export async function createPresenter({ canvas, webGpu, webGl2, size, sleep = wait, signal }) {
+export async function createPresenter({ canvas, webGpu, webGl2, size, sleep = wait, signal, onRestored }) {
   const scene = new Scene();
   let renderer = null;
+  let recovering = false;
 
   function draw(trace) {
     if (!renderer || !scene.view) {
@@ -102,7 +103,14 @@ export async function createPresenter({ canvas, webGpu, webGl2, size, sleep = wa
       return false;
     }
     const [w, h] = size();
-    const notices = renderer.render(scene, w, h);
+    const current = renderer;
+    const notices = current.render(scene, w, h);
+    // A successful submission without shader notices returns undefined.
+    if (notices === false) {
+      lost(current);
+      trace?.submitted(false);
+      return false;
+    }
     trace?.submitted(true, notices);
     return true;
   }
@@ -114,34 +122,45 @@ export async function createPresenter({ canvas, webGpu, webGl2, size, sleep = wa
     }
     renderer = next;
     scene.resend();
-    if (next.lost) {
-      next.lost.then(() => {
-        if (signal?.aborted || renderer !== next) return;
-        renderer = null;
-        reopen();
-      });
-    }
-    draw();
+    next.lost?.then(() => lost(next));
+    if (draw()) onRestored?.();
+  }
+
+  // Canvas acquisition can fail before device.lost resolves. Retire only the
+  // current device and let the existing retry loop handle a failed first redraw.
+  function lost(current) {
+    if (renderer !== current || signal?.aborted) return;
+    renderer = null;
+    current.dispose?.();
+    if (!recovering) reopen();
   }
 
   async function reopen() {
-    for (let attempt = 0; !renderer && !signal?.aborted; attempt++) {
-      await sleep(RETRY_MS[Math.min(attempt, RETRY_MS.length - 1)]);
-      if (signal?.aborted) return;
-      try {
-        adopt(await webGpu());
-      } catch (err) {
-        if (!signal?.aborted) console.warn('WebGPU is not back yet:', err);
+    recovering = true;
+    const page = canvas.ownerDocument ?? globalThis.document;
+    try {
+      let attempt = 0;
+      while (!renderer && !signal?.aborted) {
+        if (page?.hidden) await wait(null, signal, page);
+        else await sleep(RETRY_MS[Math.min(attempt, RETRY_MS.length - 1)], signal, page);
+        if (signal?.aborted || renderer) return;
+        if (page?.hidden) continue;
+        attempt++;
+        let next;
+        try {
+          next = await webGpu();
+        } catch (err) {
+          if (!signal?.aborted) console.warn('WebGPU is not back yet:', err);
+          continue;
+        }
+        if (renderer || page?.hidden) next.dispose?.();
+        else adopt(next);
       }
+    } finally {
+      recovering = false;
     }
   }
 
-  canvas.addEventListener('webglcontextlost', (e) => {
-    // Without this the browser never gives the context back.
-    e.preventDefault();
-    renderer = null;
-  }, { signal });
-  canvas.addEventListener('webglcontextrestored', () => adopt(webGl2()), { signal });
   signal?.addEventListener('abort', () => {
     renderer?.dispose?.();
     renderer = null;
@@ -154,9 +173,33 @@ export async function createPresenter({ canvas, webGpu, webGl2, size, sleep = wa
       console.warn('WebGPU unavailable, falling back to WebGL2:', err);
     }
   }
-  if (!renderer) adopt(webGl2());
+  signal?.throwIfAborted();
+  if (!renderer) {
+    let fallback = webGl2(canvas);
+    if (!fallback && canvas.cloneNode) {
+      // An acquired WebGPU context fixes the canvas mode even if configuration failed.
+      const replacement = canvas.cloneNode(true);
+      fallback = webGl2(replacement);
+      if (fallback) {
+        canvas.replaceWith(replacement);
+        canvas = replacement;
+      }
+    }
+    if (!fallback) throw Error('WebGL2 is not available');
+    adopt(fallback);
+  }
+  canvas.addEventListener('webglcontextlost', (e) => {
+    // Without this the browser never gives the context back.
+    e.preventDefault();
+    renderer = null;
+  }, { signal });
+  canvas.addEventListener('webglcontextrestored', () => {
+    const restored = webGl2(canvas);
+    if (restored) adopt(restored);
+  }, { signal });
 
   return {
+    canvas,
     scene,
     get backend() {
       return renderer ? renderer.backend : 'Restoring the GPU';
@@ -177,8 +220,20 @@ export async function createPresenter({ canvas, webGpu, webGl2, size, sleep = wa
   };
 }
 
-function wait(ms) {
-  return new Promise((done) => setTimeout(done, ms));
+// A visibility change interrupts backoff. While hidden only visibility or
+// teardown can wake the presenter, so no retry timer runs in the background.
+function wait(ms, signal, page) {
+  return new Promise(resolve => {
+    const timer = ms === null ? null : setTimeout(done, ms);
+    function done() {
+      if (timer !== null) clearTimeout(timer);
+      page?.removeEventListener?.('visibilitychange', done);
+      signal?.removeEventListener('abort', done);
+      resolve();
+    }
+    page?.addEventListener?.('visibilitychange', done);
+    signal?.addEventListener('abort', done);
+  });
 }
 
 // Device pixels, top left origin, half-open rectangles. Keep every covered

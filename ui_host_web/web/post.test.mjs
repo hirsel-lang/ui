@@ -5,6 +5,8 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { postShader } from './post.js';
 import { createFrameTrace } from './frame_trace.js';
+import { createWebGpuRenderer } from './renderer_webgpu.js';
+import { createPresenter } from './presenter.js';
 
 const asset = JSON.parse(readFileSync(new URL('./shaders/post.json', import.meta.url), 'utf8'));
 globalThis.GPUShaderStage = { FRAGMENT: 2 };
@@ -44,7 +46,7 @@ function host(t) {
   };
   const server = { pair: edit(0), scene: edit(0) };
   t.mock.method(globalThis, 'fetch', async url => {
-    const pair = url.endsWith('/scene.json') ? server.scene : server.pair;
+    const pair = url.endsWith('/scene.json') ? server.scene : url.endsWith('/opaque.json') ? server.opaque : server.pair;
     return { ok: true, json: async () => structuredClone(pair), arrayBuffer: async () => Buffer.from(JSON.stringify(pair)) };
   });
   return { gpu, server, lost, completions, panels, open: (both = false) => {
@@ -599,4 +601,105 @@ test('each pass holds one previous program per device and never restores a super
   assert.notEqual(replacement.beginFrame(panels).post.pipelines, second.pipelines);
   assert.equal(pipe.mock.callCount(), 12);
   for (const done of completions) done.resolve();
+});
+
+test('getCurrentTexture loss withdraws pending edits and survives a replacement lost before adoption', async t => {
+  const { gpu, server, lost } = host(t);
+  for (const pass of ['scene', 'opaque']) {
+    server[pass] = JSON.parse(readFileSync(new URL('./shaders/' + pass + '.json', import.meta.url)));
+  }
+  const noop = () => {};
+  const resource = spec => ({ ...spec, createView: noop, destroy: noop });
+  let destroyed = 0, unconfigured = 0, submitted = 0, opened = 0;
+  let acquireError, submitError;
+  Object.assign(gpu, {
+    limits: { minStorageBufferOffsetAlignment: 256 },
+    destroy() { destroyed++; },
+    createBuffer: resource, createBindGroup: resource, createSampler: resource, createTexture: resource,
+    createCommandEncoder: () => ({
+      beginRenderPass: () => ({ setPipeline: noop, setBindGroup: noop, draw: noop, end: noop }),
+      copyTextureToTexture: noop, finish: noop,
+    }),
+  });
+  gpu.queue.writeBuffer = noop;
+  gpu.queue.submit = () => {
+    if (submitError) throw submitError;
+    submitted++;
+  };
+  const ctx = {
+    configure: noop, unconfigure() { unconfigured++; },
+    getCurrentTexture() {
+      if (acquireError) throw acquireError;
+      return { width: 16, height: 8 };
+    },
+  };
+  globalThis.GPUShaderStage.VERTEX = 1;
+  globalThis.GPUTextureUsage = { RENDER_ATTACHMENT: 1, COPY_DST: 2, TEXTURE_BINDING: 4, COPY_SRC: 8 };
+  globalThis.GPUBufferUsage = { STORAGE: 1, COPY_DST: 2 };
+  let device = gpu;
+  navigator.gpu = { getPreferredCanvasFormat: () => 'rgba8unorm', requestAdapter: () => ({ requestDevice: () => device }) };
+  t.after(() => {
+    delete globalThis.GPUShaderStage.VERTEX;
+    delete globalThis.GPUTextureUsage;
+    delete globalThis.GPUBufferUsage;
+    delete navigator.gpu;
+  });
+  const canvas = Object.assign(new EventTarget(), { getContext: () => ctx });
+  const controller = new AbortController();
+  t.after(() => controller.abort());
+  const retry = Promise.withResolvers();
+  let replacement, redrawn = 0;
+  const presenter = await createPresenter({
+    canvas, signal: controller.signal, size: () => [16, 8], sleep: () => retry.promise,
+    webGpu() {
+      if (++opened === 1) return createWebGpuRenderer(canvas, '', controller.signal);
+      if (opened === 2) return replacement;
+      return { backend: 'WebGPU', render() { redrawn++; } };
+    },
+    webGl2: () => assert.fail('Unexpected fallback'),
+  });
+  const frame = {
+    rendered: true, width: 16, height: 8, scale: 1, bg_r: 0, bg_g: 0, bg_b: 0,
+    instance_count: 1, instance_runs_le: new Uint32Array([0, 1]), instances_le: new Uint8Array(128),
+    outlines_offset_words: 0, outlines_le: new Uint8Array(), images_runs_le: new Uint8Array(), images_le: new Uint8Array(),
+  };
+  const calls = [];
+  const trace = { submitted: (...args) => calls.push(args) };
+  assert.equal(presenter.present(frame, trace), true);
+  assert.deepEqual(calls[0][1].map(m => m.pass), ['scene', 'opaque']);
+  acquireError = new TypeError('unexpected canvas bug');
+  assert.throws(() => presenter.present(frame, trace), e => e === acquireError);
+  acquireError = null;
+  submitError = new DOMException('unrelated queue error', 'InvalidStateError');
+  assert.throws(() => presenter.present(frame, trace), e => e === submitError);
+  submitError = null;
+  const selected = [];
+  server.scene.edition = 'f'.repeat(64);
+  await presenter.reloadShaders(undefined, undefined, active => selected.push(active));
+  acquireError = new DOMException('canvas unconfigured', 'InvalidStateError');
+  assert.equal(presenter.present({ rendered: false }, trace), false);
+  assert.deepEqual(calls.slice(1), [[false]]);
+  assert.deepEqual(selected, [false]);
+  assert.equal(submitted, 1);
+  assert.equal(destroyed, 1);
+  assert.equal(unconfigured, 1);
+  await assert.rejects(presenter.reloadShaders(), /requires an active WebGPU renderer/);
+  // The replacement's shader manager can observe loss before the presenter
+  // has even attached its own lost callback. Canvas acquisition still succeeds.
+  const early = Promise.withResolvers();
+  device = { ...gpu, lost: early.promise };
+  acquireError = null;
+  replacement = await createWebGpuRenderer(canvas, '', controller.signal);
+  early.resolve({ reason: 'unknown' });
+  await early.promise;
+  retry.resolve();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(redrawn, 1);
+  lost.resolve({ reason: 'destroyed' });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(opened, 3);
+  assert.equal(destroyed, 2);
+  assert.equal(unconfigured, 2);
+  assert.equal(submitted, 1);
+  assert.equal(presenter.backend, 'WebGPU');
 });

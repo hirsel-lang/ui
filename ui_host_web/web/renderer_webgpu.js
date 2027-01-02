@@ -249,7 +249,18 @@ async function configure(canvas, shaderBaseUrl, device, signal) {
     },
 
     render(scene, physW, physH) {
+      // Acquire before selecting an edit or consuming the retained scene's changes.
+      // An unconfigured canvas can fail synchronously before device.lost settles.
+      let swapTex;
+      try {
+        swapTex = context.getCurrentTexture();
+      } catch (error) {
+        if (error?.name === 'InvalidStateError') return false;
+        throw error;
+      }
       const passes = shaders.beginFrame(panels);
+      // A replacement may have lost its device before its first draw.
+      if (!passes) return false;
       let drewScene = false;
       ensureTargets(physW, physH);
       const frame = scene.view;
@@ -431,7 +442,6 @@ async function configure(canvas, shaderBaseUrl, device, signal) {
       }
 
       panels.end();
-      const swapTex = context.getCurrentTexture();
       const size = [Math.min(texW, swapTex.width), Math.min(texH, swapTex.height), 1];
       encoder.copyTextureToTexture({ texture: mainTex }, { texture: swapTex }, size);
       device.queue.submit([encoder.finish()]);

@@ -42,6 +42,7 @@ export async function createCapture({ backend = 'webgl2' } = {}) {
       const renderer = backend === 'webgpu'
         ? await (await import('/renderer_webgpu.js')).createWebGpuRenderer(canvas, '/shaders')
         : (await import('/renderer_webgl2.js')).createWebGl2Renderer(canvas);
+      if (!renderer) throw Error('WebGL2 is not available');
       const bytes = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
       window.render = ({ view, words }) => {
         canvas.width = Math.round(view.width * view.scale);

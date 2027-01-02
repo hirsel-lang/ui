@@ -68,8 +68,82 @@ async function check(browser, example, backend) {
   }
 }
 
+async function recovery(browser, failAt) {
+  const page = await browser.newPage({ viewport: { width: 900, height: 640 } });
+  try {
+    const errors = [];
+    page.on('pageerror', e => errors.push(e.message));
+    await page.addInitScript(point => {
+      const probe = window.probe = { opens: 0, presented: 0 };
+      addEventListener('error', e => { probe.error = e.message; });
+      const gpu = GPUCanvasContext.prototype;
+      const configure = gpu.configure;
+      gpu.configure = function (options) {
+        configure.call(this, options);
+        if (++probe.opens !== 1) return;
+        probe.original = this.canvas;
+        probe.device = options.device;
+        if (point === 'configure') {
+          probe.locked = this.canvas.getContext('webgl2') === null;
+          throw new DOMException('Failed after acquiring the canvas', 'InvalidStateError');
+        }
+      };
+      const acquire = gpu.getCurrentTexture;
+      gpu.getCurrentTexture = function () {
+        if (point === 'acquire' && !probe.fault) {
+          this.unconfigure();
+          try { return acquire.call(this); }
+          catch (e) { probe.fault = e.name; throw e; }
+        }
+        const texture = acquire.call(this);
+        if (probe.opens === 2) probe.presented++;
+        return texture;
+      };
+    }, failAt);
+    const origin = await routeBundle(page, join(root, 'examples/workbench_web/dist'));
+    await page.goto(origin);
+    await page.waitForFunction(point => {
+      const status = document.querySelector('#status')?.textContent ?? '';
+      if (window.probe.error || /^(Stopped|Boot failed|Could not start)/.test(status)) return true;
+      return point === 'configure' ? /^WebGL2 \| [1-9]\d* quads/.test(status) : window.probe.presented > 0;
+    }, failAt);
+    assert.deepEqual(errors, []);
+    assert(await colors(page) > 8, 'Recovery left the Workbench blank before any further input');
+    const result = await page.evaluate(() => {
+      const p = window.probe;
+      const canvas = document.querySelector('#canvas');
+      const wheel = new WheelEvent('wheel', { deltaY: 1, cancelable: true });
+      return {
+        status: document.querySelector('#status').textContent,
+        opens: p.opens, locked: p.locked, fault: p.fault,
+        replacement: canvas !== p.original, connected: canvas.isConnected,
+        label: canvas.getAttribute('aria-label'), ownsInput: !canvas.dispatchEvent(wheel),
+        replacedDevice: p.opens === 2 && canvas.getContext('webgpu').getConfiguration().device !== p.device,
+      };
+    });
+    console.log('Workbench', failAt, JSON.stringify(result));
+    assert(result.connected && result.ownsInput);
+    assert.equal(result.label, 'Hirsel Studio');
+    if (failAt === 'configure') {
+      assert(result.locked && result.replacement);
+      assert.equal(result.opens, 1);
+      assert.match(result.status, /^WebGL2 \| [1-9]\d* quads/);
+    } else {
+      assert.equal(result.fault, 'InvalidStateError');
+      assert.match(result.status, /^WebGPU \| [1-9]\d* quads/);
+      assert(!result.replacement && result.replacedDevice);
+      assert.equal(result.opens, 2);
+    }
+    assert.deepEqual(errors, []);
+  } finally {
+    await page.close();
+  }
+}
+
 const browser = await launchWebGpu();
 try {
+  await recovery(browser, 'configure');
+  await recovery(browser, 'acquire');
   for (const example of ['workbench_web', 'chat_web', 'card_field_web']) {
     await check(browser, example, 'WebGPU');
     await check(browser, example, 'WebGL2');
