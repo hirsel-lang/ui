@@ -10,7 +10,7 @@ import { check } from './check.mjs';
 const read = file => JSON.parse(readFileSync(new URL(file, import.meta.url)));
 
 test('all packaged maps refer to actual UTF-8 input spans, declarations and caller coordinates', async () => {
-  for (const [product, names] of [['web', ['scene', 'post']], ['metal', ['opaque', 'frames', 'scene', 'post']],
+  for (const [product, names] of [['web', ['scene', 'opaque', 'post']], ['metal', ['opaque', 'frames', 'scene', 'post']],
     ['vulkan', ['opaque', 'ui', 'paint', 'scene', 'post']]]) {
     for (const name of names) {
       const file = product === 'web' ? '../ui_host_web/web/shaders/' + name + '.json' : name + '.' + product + '.json';
@@ -147,10 +147,10 @@ test('an offline Metal error in the combined file points back to the helper and 
 });
 
 test('a scene helper edit invalidates every packaged scene including the opaque passes', async () => {
-  for (const [product, names] of [['web', ['scene']], ['metal', ['opaque', 'frames', 'scene']],
+  for (const [product, names] of [['web', ['scene', 'opaque']], ['metal', ['opaque', 'frames', 'scene']],
     ['vulkan', ['opaque', 'ui', 'paint', 'scene']]]) {
     for (const name of names) {
-      const pair = read(product === 'web' ? '../ui_host_web/web/shaders/scene.json' : name + '.' + product + '.json');
+      const pair = read(product === 'web' ? '../ui_host_web/web/shaders/' + name + '.json' : name + '.' + product + '.json');
       pair.inputs.find(([path]) => path === 'web/shaders/geometry.hirsel')[2] = 'f'.repeat(64);
       await assert.rejects(check(name, product, pair), /Stale/);
     }

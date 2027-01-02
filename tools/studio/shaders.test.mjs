@@ -25,8 +25,7 @@ test('returning to the active bytes clears a failure only after all passes recov
   const files = shaderFiles(undefined, () => cleared++);
   const a = edit('g');
   const error = { payload: { state: 'failed' } };
-  files.accept('scene', ...a);
-  files.finish(files.accept('post', ...a), true);
+  activate(files, a);
   files.accept('scene', error);
   files.accept('post', error);
   files.accept('scene', ...a);
@@ -35,47 +34,71 @@ test('returning to the active bytes clears a failure only after all passes recov
   assert.equal(cleared, 1);
 });
 
-function edit(shared, local = shared) {
+function edit(shared, local = shared, vertex) {
   const edition = shared + '/' + local;
-  const data = Buffer.from(JSON.stringify({ edition, inputs: [['geometry', 'geometry', shared]] }));
+  const inputs = [['geometry', 'geometry', shared]];
+  if (vertex) inputs.push(['quad', 'scene', vertex]);
+  const data = Buffer.from(JSON.stringify({ edition, inputs }));
   const sha256 = createHash('sha256').update(data).digest('hex');
   return [{ payload: { state: 'published', edition, sha256 } }, data];
 }
 
-for (const [first, second] of [['post', 'scene'], ['scene', 'post']]) {
-  test('shared helper waits for ' + second + ' and never publishes split editions', () => {
+function activate(files, a) {
+  files.accept('opaque', ...a);
+  files.accept('scene', ...a);
+  assert(files.finish(files.accept('post', ...a), true));
+}
+
+for (const [first, second, last] of [
+  ['post', 'scene', 'opaque'], ['scene', 'opaque', 'post'], ['opaque', 'post', 'scene'],
+]) {
+  test('shared helper waits for ' + last + ' and never publishes split editions', () => {
     const files = shaderFiles();
     const a = edit('a'), b = edit('b'), c = edit('c');
     assert.equal(files.accept(first, ...a), undefined);
+    assert.equal(files.accept(second, ...a), undefined);
     assert.equal(files.read(first), undefined);
-    const original = files.accept(second, ...a);
-    files.finish(original, true);
+    assert(files.finish(files.accept(last, ...a), true));
     assert.equal(files.accept(first, ...b), undefined);
     assert.equal(files.accept(second, ...c), undefined);
-    assert.equal(files.read(first), a[1]);
-    assert.equal(files.read(second), a[1]);
-    const both = files.accept(first, ...c);
-    assert.equal(both[first], c[0]);
-    assert.equal(both[second], c[0]);
-    assert.equal(files.read(first), c[1]);
-    assert.equal(files.read(second), c[1]);
-    files.finish(both, true);
+    assert.equal(files.accept(last, ...b), undefined);
+    assert.equal(files.accept(first, ...c), undefined);
+    for (const name of [first, second, last]) assert.equal(files.read(name), a[1]);
+    const shared = files.accept(last, ...c);
+    for (const name of [first, second, last]) {
+      assert.equal(shared[name], c[0]);
+      assert.equal(files.read(name), c[1]);
+    }
+    assert(files.finish(shared, true));
     assert.equal(files.accept(second, ...c), undefined);
   });
 }
 
+test('a shared vertex edit waits for opaque and scene and reuses post', () => {
+  const files = shaderFiles();
+  const post = edit('a'), head = edit('a', 'initial', 'v1'), changed = edit('a', 'updated', 'v2');
+  files.accept('post', ...post);
+  files.accept('scene', ...head);
+  assert(files.finish(files.accept('opaque', ...head), true));
+  assert.equal(files.accept('opaque', ...changed), undefined);
+  assert.equal(files.read('opaque'), head[1]);
+  const next = files.accept('scene', ...changed);
+  assert.deepEqual(next, { scene: changed[0], opaque: changed[0], post: post[0] });
+  assert(files.finish(next, true));
+  assert.equal(files.read('post'), post[1]);
+});
+
 test('failed edits and replaced files invalidate the staged pass until it recovers', () => {
   const files = shaderFiles();
   const a = edit('g', 'a'), b = edit('g', 'b'), c = edit('g', 'c');
-  files.accept('scene', ...a);
-  files.finish(files.accept('post', ...a), true);
+  activate(files, a);
   assert.equal(files.accept('post', b[0], c[1]), undefined);
   assert.equal(files.accept('scene', ...b), undefined);
   files.accept('scene', { payload: { state: 'failed' } });
   assert.equal(files.accept('post', ...c), undefined);
   assert.equal(files.read('post'), a[1]);
   assert.equal(files.read('scene'), a[1]);
-  assert.deepEqual(files.accept('scene', ...b), { post: c[0], scene: b[0] });
+  assert.deepEqual(files.accept('scene', ...b), { post: c[0], scene: b[0], opaque: a[0] });
   assert.equal(files.read('post'), c[1]);
   assert.equal(files.read('scene'), b[1]);
 });
@@ -85,8 +108,7 @@ test('a newer failure, partial helper or replaced file withdraws the outstanding
     let count = 0;
     const files = shaderFiles(() => count++);
     const a = edit('g', 'a'), b = edit('g', 'b'), c = edit('h', 'c');
-    files.accept('scene', ...a);
-    assert(files.finish(files.accept('post', ...a), true));
+    activate(files, a);
     const old = files.accept('post', ...b);
     if (reason === 'failed') files.accept('post', { payload: { state: 'failed' } });
     if (reason === 'shared') files.accept('scene', ...c);
@@ -96,7 +118,8 @@ test('a newer failure, partial helper or replaced file withdraws the outstanding
     assert.equal(files.read('post'), a[1]);
     assert.equal(files.read('scene'), a[1]);
     if (reason !== 'shared') files.accept('scene', ...c);
-    assert(files.finish(files.accept('post', ...c), true));
+    assert.equal(files.accept('post', ...c), undefined);
+    assert(files.finish(files.accept('opaque', ...c), true));
     assert.equal(files.read('post'), c[1]);
     assert.equal(count, 1);
   }
@@ -107,20 +130,21 @@ test('byte-identical edits keep their compiler identity', () => {
   const a = edit('g'), b = edit('g');
   a[0].payload.compiler = 'a';
   b[0].payload.compiler = 'b';
-  files.accept('scene', ...a);
-  files.finish(files.accept('post', ...a), true);
+  activate(files, a);
   const mixed = files.accept('post', ...b);
   assert(mixed);
   files.finish(mixed, false);
-  assert(files.finish(files.accept('scene', ...b), true));
+  const stillMixed = files.accept('scene', ...b);
+  assert(stillMixed);
+  files.finish(stillMixed, false);
+  assert(files.finish(files.accept('opaque', ...b), true));
   assert.equal(files.accept('post', ...b), undefined);
 });
 
 test('older completions cannot replace a newer candidate or restore its failed bytes', () => {
   const files = shaderFiles();
   const a = edit('g', 'a'), b = edit('g', 'b'), c = edit('g', 'c');
-  files.accept('scene', ...a);
-  files.finish(files.accept('post', ...a), true);
+  activate(files, a);
   const old = files.accept('post', ...b);
   const last = files.accept('post', ...c);
   files.finish(old, true);

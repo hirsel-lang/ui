@@ -16,7 +16,7 @@ const shader = name => join(member, 'web/shaders', name + '.hirsel');
 
 async function stage() {
   await mkdir(join(member, 'web/shaders'), { recursive: true });
-  for (const pass of ['scene', 'post']) {
+  for (const pass of ['scene', 'opaque', 'post']) {
     const plan = pass + '.gpu.json';
     await copyFile(join(root, plan), join(member, plan));
     const { sources } = JSON.parse(await readFile(join(member, plan)));
@@ -105,12 +105,12 @@ async function check(page) {
     await submitted(initial);
     const before = await magenta(page);
     const source = await readFile(shader('scene'), 'utf8');
-    const colored = source.replace('if opaque_pass != 0u32 {\n        fill',
-      'if opaque_pass != 0u32 {\n        gpu.vec4(1.0f32, 0.0f32, 1.0f32, 1.0f32)');
+    const fill = '            fill,\n            scale,';
+    const colored = source.replace(fill, fill.replace('fill', 'gpu.vec4(1.0f32, 0.0f32, 1.0f32, 1.0f32)'));
     assert.notEqual(colored, source);
     const fetches = [];
     page.on('request', request => {
-      const match = /\/web\/shaders\/(post|scene)\.json$/.exec(request.url());
+      const match = /\/web\/shaders\/(post|scene|opaque)\.json$/.exec(request.url());
       if (match) fetches.push(match[1]);
     });
     await save('scene', colored);
@@ -149,9 +149,11 @@ async function check(page) {
       const create = device.createRenderPipelineAsync.bind(device);
       const gate = Promise.withResolvers();
       window.delayedPipelines = [];
+      window.delayedLabels = [];
       device.createRenderPipelineAsync = async spec => {
         const created = create(spec);
         window.delayedPipelines.push(created);
+        window.delayedLabels.push(spec.label);
         await gate.promise;
         return created;
       };
@@ -178,6 +180,7 @@ async function check(page) {
     assert.match(await pane.textContent(), /scene\.hirsel/);
     assert.equal(await pane.locator('mark').textContent(), 'missing_shader_name');
     await page.evaluate(() => window.finishDelayed());
+    assert.deepEqual(await page.evaluate(() => window.delayedLabels), ['scene-blend']);
     assert(!events.some(e => e.kind === 'ready'));
     const retained = await magenta(page);
     assert(retained > before + 1000, 'The failed edit displaced the good frame');
@@ -231,15 +234,16 @@ async function check(page) {
     console.log('magenta pixels', JSON.stringify({ before, changed, retained, restored }));
 
     const helper = await readFile(shader('geometry'), 'utf8');
-    await save('geometry', '// Move both source maps\n' + helper);
+    await save('geometry', '// Move all source maps\n' + helper);
     const pair = await next('ready');
-    assert.deepEqual(fetches.splice(0).sort(), ['post', 'scene']);
-    for (const pass of ['scene', 'post']) {
+    assert.deepEqual(fetches.splice(0).sort(), ['opaque', 'post', 'scene']);
+    for (const pass of ['scene', 'opaque', 'post']) {
       assert.notEqual(pair[pass].edition, initial[pass].edition);
       assert.deepEqual(pair[pass].changed, ['web/shaders/geometry.hirsel']);
       assert.deepEqual(pair[pass].rebuilt, []);
     }
     assert.equal(pair.scene.build.compiler, pair.post.build.compiler);
+    assert.equal(pair.scene.build.compiler, pair.opaque.build.compiler);
     let last = await submitted(pair);
     assert(last.submission > recovered.submission);
 

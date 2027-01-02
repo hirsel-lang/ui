@@ -39,7 +39,7 @@ async function check(browser, example, backend) {
     // The Card Field fallback runs without its Store.
     await page.routeWebSocket('**/*', socket => socket.close());
     const dist = join(root, 'examples', example, 'dist');
-    for (const name of ['scene.json', 'post.json']) {
+    for (const name of ['scene.json', 'opaque.json', 'post.json']) {
       const file = join('web/shaders', name);
       assert.deepEqual(await readFile(join(dist, file)), await readFile(join(root, 'ui_host_web', file)));
     }
@@ -53,7 +53,8 @@ async function check(browser, example, backend) {
     await mounted.dispose();
     assert.match(text, new RegExp('^' + backend + ' \\| [1-9]\\d* quads'), example + ' ' + text);
     assert.equal(await page.evaluate(() => 'reloadShaders' in window), false);
-    assert.deepEqual(shaders.sort(), backend === 'WebGPU' ? ['/web/shaders/post.json', '/web/shaders/scene.json'] : []);
+    assert.deepEqual(shaders.sort(), backend === 'WebGPU' ?
+      ['/web/shaders/opaque.json', '/web/shaders/post.json', '/web/shaders/scene.json'] : []);
     if (backend === 'WebGPU') {
       const handle = await page.evaluateHandle(() => ({ canvas: document.querySelector('#canvas') }));
       console.log('adapter', JSON.stringify(await rendererInfo(handle)));

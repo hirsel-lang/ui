@@ -11,7 +11,7 @@ mkdir -p ui_host_web/target
 tmp=$(mktemp -d ui_host_web/target/shaders.XXXXXXXX)
 trap 'rm -rf "$tmp"' EXIT
 
-for pass in scene post; do
+for pass in scene opaque post; do
     "${HIRSEL:-hirsel}" build ui_host_web --gpu "$pass.gpu.json" -o "$tmp/$pass.json"
 done
 for pass in scene ui paint opaque post; do
@@ -23,4 +23,4 @@ done
 "${HIRSEL:-hirsel}" build ui_host_web --gpu post.gpu.json --emit metal -o "$tmp/post.metal.json"
 node shaders/check.mjs "$tmp"
 mv "$tmp"/*.{vulkan,metal}.json shaders/
-mv "$tmp"/{scene,post}.json ui_host_web/web/shaders/
+mv "$tmp"/{scene,opaque,post}.json ui_host_web/web/shaders/

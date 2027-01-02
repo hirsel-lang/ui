@@ -246,8 +246,8 @@ export function mixedSource(inputs) {
 
 let nextDevice = 0;
 
-// The two passes share helpers. A reload is one transaction even when the edited file
-// is used by both passes. A failed or superseded request cannot publish a partial set.
+// Shared helper edits are one transaction across every affected pass.
+// A failed or superseded request cannot publish a partial set.
 export async function createShaders(device, base, specs, lifetime) {
   const generation = ++nextDevice;
   const retiring = new Set();
@@ -298,7 +298,7 @@ export async function createShaders(device, base, specs, lifetime) {
       const compilers = Object.keys(specs).map(name => receipts.has(name) ?
         receipts.get(name)?.build.compiler : active[name].compiler);
       if (new Set(compilers.filter(Boolean)).size > 1) {
-        throw Error('Mixed GPU compiler versions. Restart both watchers together.');
+        throw Error('Mixed GPU compiler versions. Restart all watchers together.');
       }
       // Studio sends a complete candidate on every save. An unchanged sibling
       // already on this device needs no network round trip, JSON decode or GPU
@@ -397,11 +397,11 @@ export async function createShaders(device, base, specs, lifetime) {
       return active;
     },
     // Called after queue.submit. A frame without a post draw must not consume its notice.
-    submitted(scene, post) {
+    submitted(scene, opaque, post) {
       submission++;
-      if (!scene?.first && !post?.first) return;
+      if (!scene?.first && !opaque?.first && !post?.first) return;
       const notices = [];
-      for (const state of [scene, post]) {
+      for (const state of [scene, opaque, post]) {
         if (!state?.first) continue;
         notices.push({ ...state.first, submission });
         state.first = null;

@@ -234,7 +234,7 @@ export function perfetto(frames, shaders = []) {
       const key = pass + '/' + submit;
       const stamps = [edit.requestedUs, edit.compilingUs, edit.readyUs, edit.submittedUs];
       if (!f?.commit || f.window !== edit.window || f.origin + f.commit !== edit.submittedUs ||
-          !['scene', 'post'].includes(pass) || !Number.isSafeInteger(generation) || generation < 1 ||
+          !['scene', 'opaque', 'post'].includes(pass) || !Number.isSafeInteger(generation) || generation < 1 ||
           !Number.isSafeInteger(submission) || submission < 1 || seen.has(key) ||
           stamps.some((t, i) => !Number.isSafeInteger(t) || t < 0 || (i && t < stamps[i - 1]))) {
         throw Error('Shader submission does not match the captured frame');

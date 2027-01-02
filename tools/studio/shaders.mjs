@@ -7,13 +7,13 @@ import { watchShader } from '../../ui_host_web/watch-shaders.mjs';
 import { mixedSource } from '../../ui_host_web/web/shader.js';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
-const passes = ['scene', 'post'];
+const passes = ['scene', 'opaque', 'post'];
 const origin = 'https://workbench.test.invalid/';
 const types = { '.js': 'text/javascript', '.html': 'text/html', '.json': 'application/json',
   '.ttf': 'font/ttf', '.wasm': 'application/wasm' };
 
-// A shared helper can arrive in either order. Never expose half a change, even to
-// a canvas being recreated after device loss. Only the two latest products are staged.
+// Shared helper results can arrive in any order. Never expose half a change, even to
+// a canvas being recreated after device loss. Stage one product per pass.
 export function shaderFiles(cancel, unchanged) {
   const staged = {};
   let active, candidate;
@@ -99,7 +99,7 @@ export async function routeBundle(page, dist, files) {
     if (url.origin + '/' !== origin || !contentType || !/^[\w./-]+$/.test(path) || path.includes('..')) {
       return route.abort();
     }
-    const pass = /^web\/shaders\/(scene|post)\.json$/.exec(path)?.[1];
+    const pass = /^web\/shaders\/(scene|opaque|post)\.json$/.exec(path)?.[1];
     try {
       const body = (pass && files?.read(pass)) ?? await readFile(join(dist, path));
       return route.fulfill({ contentType, body });

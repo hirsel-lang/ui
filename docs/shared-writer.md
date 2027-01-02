@@ -96,6 +96,7 @@ cp examples/shared_writer_web/index.html "$dist/"
 mkdir -p "$dist/web/shaders"
 cp ui_host_web/web/*.js "$dist/web/"
 "$HIRSEL" build ui_host_web --gpu scene.gpu.json -o "$dist/web/shaders/scene.json"
+"$HIRSEL" build ui_host_web --gpu opaque.gpu.json -o "$dist/web/shaders/opaque.json"
 "$HIRSEL" build ui_host_web --gpu post.gpu.json -o "$dist/web/shaders/post.json"
 mkdir "$dist/fonts"
 fonts=/usr/share/fonts/truetype/liberation

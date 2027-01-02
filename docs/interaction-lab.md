@@ -230,7 +230,7 @@ captures of two tabs line up in Perfetto as well as their clocks agree.
 The fourth argument to `onCapture(web, capture, hitch, shaders)` lists first
 submissions of WebGPU shader editions within the capture. Each entry has the
 same `window` and `frame` as its row. Use `generation` and `submission` to
-group the scene and post passes that first drew together on the same device.
+group the scene, opaque and post passes that first drew together on the same device.
 An unused pass only appears once a frame actually submits a draw with it.
 
 Each entry names the `pass`, source `edition`, `interface` digest, `changed`
@@ -249,7 +249,7 @@ redraw a retained scene without a machine paint. See
 [editing a running page](../ui_host_web/README.md#edit-a-running-page).
 
 The first shader notice on a submission includes `traffic` for the whole
-frame. If both passes change, count it once. In Perfetto, inspect **First use**
+frame. If several passes change, count it once. In Perfetto, inspect **First use**
 for the number of buffer writes and the bytes requested by each kind.
 Scene uploads distinguish changed ranges, full writes into existing buffers
 and uploads after growth. The two view blocks and each post draw's parameters
@@ -261,7 +261,7 @@ exclude internal driver traffic and shader accesses. The v5 frame's
 A failed save leaves the current image visible. The Workbench shows the
 failure over the canvas, with the original source excerpt and any related
 locations provided by the compiler. Editing a shared helper can invalidate
-both passes. The overlay clears when the full set recovers, including when
+several passes. The overlay clears when the full set recovers, including when
 you undo the edit back to the version already on screen.
 
 To export the joined trace, start the shader preview after building
@@ -274,7 +274,7 @@ node tools/studio/lab.mjs shaders --output /tmp/workbench.perfetto.json
 Press **Ctrl+Alt+Shift+T** within five seconds of an edit, or
 **Ctrl+Alt+Shift+H** for the last hitch. Wait for the terminal to report
 the file and frame count. Open the file in Perfetto and select a slice
-on **WebGPU scene** or **WebGPU post**. The first two slices show fetch
+on **WebGPU scene**, **WebGPU opaque** or **WebGPU post**. The first two slices show fetch
 and validation, then pipeline build or reuse. **First use** runs from
 readiness to the frame that submitted a draw. A pass in an unopened panel
 can spend that time waiting for the panel to appear.

@@ -8,18 +8,36 @@ import { perfetto, readTrace } from './timing.mjs';
 
 async function renderer(t) {
   const pair = name => JSON.parse(readFileSync(new URL('../../ui_host_web/web/shaders/' + name + '.json', import.meta.url)));
-  const scene = pair('scene'), post = pair('post');
-  t.mock.method(globalThis, 'fetch', async url => ({ ok: true, json: () => structuredClone(url.endsWith('/scene.json') ? scene : post) }));
-  const writes = [], copies = [], submits = [];
+  const files = { scene: pair('scene'), opaque: pair('opaque'), post: pair('post') };
+  t.mock.method(globalThis, 'fetch', async url => ({ ok: true, json: () => structuredClone(files[url.slice(1, -5)]) }));
+  const writes = [], copies = [], submits = [], built = [], draws = [];
   const noop = () => {};
   const resource = spec => ({ ...spec, destroy: noop, createView: noop });
   const gpu = {
     lost: new Promise(() => {}), destroy: noop, limits: { minStorageBufferOffsetAlignment: 256 },
-    pushErrorScope: noop, popErrorScope: noop, createRenderPipelineAsync: resource, createShaderModule: resource,
+    pushErrorScope: noop, popErrorScope: noop,
+    createRenderPipelineAsync(spec) {
+      const pipeline = resource(spec);
+      built.push(pipeline);
+      return pipeline;
+    },
+    createShaderModule: spec => ({ ...spec, getCompilationInfo: async () => ({ messages: [] }) }),
     createBuffer: resource, createBindGroupLayout: resource, createPipelineLayout: resource, createSampler: resource,
     createBindGroup: resource, createTexture: resource,
     createCommandEncoder: () => ({
-      beginRenderPass: () => ({ setScissorRect: noop, setPipeline: noop, setBindGroup: noop, draw: noop, end: noop }),
+      beginRenderPass() {
+        let pipeline;
+        const groups = [];
+        return {
+          setScissorRect: noop, end: noop,
+          setPipeline(next) { pipeline = next; },
+          setBindGroup(i, group) { groups[i] = group; },
+          draw() {
+            for (const [i, layout] of pipeline.layout.bindGroupLayouts.entries()) assert.equal(groups[i].layout, layout);
+            draws.push({ pipeline, buffers: groups[0] });
+          },
+        };
+      },
       copyTextureToTexture(src, dst, [w, h, depth]) { copies.push(w * h * depth * 4); },
       finish: noop,
     }),
@@ -39,7 +57,7 @@ async function renderer(t) {
   const canvas = { getContext: () => ({ configure: noop, unconfigure: noop, getCurrentTexture: () => ({ width: 10, height: 7 }) }) };
   const host = await createWebGpuRenderer(canvas, '');
   t.after(() => host.dispose());
-  return { host, scene, post, submits };
+  return { host, ...files, submits, built, draws, gpu };
 }
 
 test('first-use traffic matches submitted writes and clipped texture copies once per frame', async t => {
@@ -76,9 +94,9 @@ test('first-use traffic matches submitted writes and clipped texture copies once
     return marks;
   }
 
-  const both = draw();
-  assert.deepEqual(both.map(m => m.pass), ['scene', 'post']);
-  assert.deepEqual(both[0].traffic, {
+  const first = draw();
+  assert.deepEqual(first.map(m => m.pass), ['scene', 'opaque', 'post']);
+  assert.deepEqual(first[0].traffic, {
     writes: 8, changedBytes: 12, fullBytes: 16, growthBytes: 384, sceneUniformBytes: 64,
     postUniformBytes: 184, copies: 2, panelCopyBytes: 192, canvasCopyBytes: 280,
   });
@@ -124,4 +142,69 @@ test('first-use traffic matches submitted writes and clipped texture copies once
   assert.equal(events[2].args.gpu_scene_changed_bytes, 4);
   assert.throws(() => perfetto(frames, [marks[0], { ...marks[1], traffic: marks[0].traffic }]), /duplicate/);
   assert.throws(() => perfetto(frames, [{ ...marks[0], traffic: { ...marks[0].traffic, writes: -1 } }]), /Invalid/);
+});
+
+test('independent draws keep the other pipeline on edit, failure and undo', async t => {
+  const { host, scene, opaque, built, draws, gpu } = await renderer(t);
+  assert.equal(opaque.vertex.source, scene.vertex.source);
+  assert(!opaque.inputs.some(([path]) => /\/(scene|paint|glyph|card)\.hirsel$/.test(path)));
+  const model = new Scene();
+  model.view = { width: 16, height: 12, scale: 1, bg: [0, 0, 0] };
+  const submit = () => host.render(model, 16, 12);
+  const labels = () => built.splice(0).map(p => p.label).sort();
+  assert.deepEqual(labels(), ['post-blend', 'post-replace', 'scene-blend', 'scene-opaque']);
+  assert.equal(submit(), undefined);
+  model.instances.write(0, new Uint8Array(32 * 4));
+  assert.deepEqual(submit().map(m => m.pass), ['scene', 'opaque']);
+  const [depth, blend] = draws;
+  assert.equal(depth.pipeline.depthStencil.depthWriteEnabled, true);
+  assert.equal(blend.pipeline.depthStencil.depthWriteEnabled, false);
+  assert.equal(depth.buffers.entries.length, 1);
+  assert.equal(blend.buffers.entries.length, 3);
+  assert.equal(depth.buffers.entries[0].resource.buffer, blend.buffers.entries[0].resource.buffer);
+
+  const source = scene.fragment.source;
+  scene.fragment.source += '\n';
+  await host.reloadShaders();
+  assert.deepEqual(labels(), ['scene-blend']);
+  model.instances.write(0, new Uint8Array(3 * 32 * 4));
+  const [edit] = submit();
+  assert.equal(edit.pass, 'scene');
+  assert.deepEqual(edit.rebuilt, ['fragment']);
+  assert.equal(draws.at(-2).pipeline, depth.pipeline);
+  assert.notEqual(draws.at(-1).pipeline, blend.pipeline);
+  assert.notEqual(draws.at(-2).buffers, depth.buffers);
+  assert.equal(draws.at(-2).buffers.entries[0].resource.buffer, draws.at(-1).buffers.entries[0].resource.buffer);
+  const selected = draws.at(-1).pipeline;
+
+  const quad = scene.inputs.find(([path]) => path.endsWith('quad.hirsel'));
+  const hash = quad[2];
+  quad[2] = 'f'.repeat(64);
+  await assert.rejects(host.reloadShaders(), /Mixed shader sources.*quad/);
+  quad[2] = hash;
+  const create = gpu.createRenderPipelineAsync;
+  gpu.createRenderPipelineAsync = async () => { throw Error('rejected pipeline'); };
+  opaque.fragment.source += '\n';
+  await assert.rejects(host.reloadShaders(), /opaque .*rejected pipeline/);
+  gpu.createRenderPipelineAsync = create;
+  assert.equal(submit(), undefined);
+  assert.equal(draws.at(-2).pipeline, depth.pipeline);
+  assert.equal(draws.at(-1).pipeline, selected);
+
+  await host.reloadShaders();
+  assert.deepEqual(labels(), ['scene-opaque']);
+  const notices = submit();
+  assert.deepEqual(notices.map(m => m.pass), ['opaque']);
+  assert.equal(notices[0].traffic.sceneUniformBytes, 64);
+  assert.equal(draws.at(-1).pipeline, selected);
+  const nextDepth = draws.at(-2).pipeline;
+  assert.notEqual(nextDepth, depth.pipeline);
+  scene.fragment.source = source;
+  await host.reloadShaders();
+  assert.deepEqual(labels(), []);
+  const [undo] = submit();
+  assert.equal(undo.restored, true);
+  assert.equal(undo.pass, 'scene');
+  assert.equal(draws.at(-2).pipeline, nextDepth);
+  assert.equal(draws.at(-1).pipeline, blend.pipeline);
 });

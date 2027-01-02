@@ -56,14 +56,40 @@ fn field(data: Bytes, at: u64) -> u64 {
     int.widen((list.word_le(data, at) : u32))
 }
 
-fn verify_range(commands: Bytes, first: u32, count: u32, out: Stdout) {
+fn verify_range(
+    commands: Bytes,
+    first: u32,
+    count: u32,
+    r: Renderer,
+    args: DrawParams,
+    out: Stdout,
+) {
     if count == 0 {
         return
     }
     let mut draws = 0u32
+    let mut pipeline = 0u32
+    let mut packed = false
     for packet in result.unwrap(gpu.gfx_core_cmd.decode_all(commands)) {
+        if let BindGraphics(pso_id: id) = packet {
+            pipeline = id
+            packed = false
+        }
+        if let PushConst(offset: 0, data: payload, ..) = packet {
+            packed = if pipeline == gpu.pipeline_id(r.opaque) {
+                payload == args.solid
+            } else {
+                payload == args.blend
+            }
+        }
         if let DrawIndexed(index_count: 6, instance_count: n, first_instance: start, ..) = packet {
             if n == count && start == first {
+                let expected = if draws == 0 {
+                    gpu.pipeline_id(r.opaque)
+                } else {
+                    gpu.pipeline_id(r.blend)
+                }
+                assert(packed && pipeline == expected)
                 draws += 1
             }
         }
@@ -83,22 +109,19 @@ fn run_case(mut ctx: gpu.Context, r: Renderer, id: u64, data: Bytes, out: Stdout
     let outlines = storage(mut ctx, list.slice(data, outline, image))?
     let images = storage(mut ctx, list.slice(data, image, expected))?
     let total: f64 = float.from_int(order.max(count + 2, 16u64))
-    let args = scene.Args_fs_main(
-        width: 64.0f32 / scale,
-        height: 48.0f32 / scale,
-        scale: scale,
-        depth_scale: float.narrow(0.9 / total),
-        opaque_pass: 0,
-        instances: scene.ReadBuffer_fs_main(slot: gpu.buffer_id(instances)),
-        outlines: scene.ReadBuffer_fs_main(slot: gpu.buffer_id(outlines)),
-        images: scene.ReadBuffer_fs_main(slot: gpu.buffer_id(images)),
+    let args = draw_params(
+        scale,
+        float.narrow(0.9 / total),
+        gpu.buffer_id(instances),
+        gpu.buffer_id(outlines),
+        gpu.buffer_id(images),
     )
     let Ready(_) = gpu.frame_begin(mut ctx)? else {
         fail("headless acquire")
     }
     let mut enc = gpu.gfx_core_cmd.new_encoder(2048)
     encode(mut enc, r, args, records)
-    verify_range(enc.buf, list.word_le(data, 20), list.word_le(data, 24), out)
+    verify_range(enc.buf, list.word_le(data, 20), list.word_le(data, 24), r, args, out)
     gpu.frame_encode(mut ctx, enc.buf)?
     gpu.frame_latch_and_submit(mut ctx, r.readback, 0, [])?
     let mut got: Bytes = list.filled(8 * PIXELS, 0xcd)

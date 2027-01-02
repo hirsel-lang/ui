@@ -22,7 +22,7 @@ echo "== Building the chat examples WASM + TypeScript SDK =="
 
 echo "== Staging browser host runtime and shaders =="
 cp "$ROOT"/ui_host_web/web/*.js "$DIST/web/"
-for pass in scene post; do
+for pass in scene opaque post; do
     (cd "$ROOT" && "$HIRSEL" build ui_host_web --gpu "$pass.gpu.json" -o "$DIST/web/shaders/$pass.json")
 done
 cp "$ROOT/examples/chat_web/index.html" "$DIST/"

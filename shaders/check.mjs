@@ -215,8 +215,8 @@ if (import.meta.url === pathToFileURL(process.argv[1]).href) {
       new URL(name + (web ? '' : '.' + product) + '.json', folder))));
     const scene = await verify('scene');
     await verify('post');
-    if (web) continue;
     await verify('opaque');
+    if (web) continue;
     if (product === 'vulkan') assert.equal(await verify('paint'), scene, 'Mismatched paint vertex program');
     assert.equal(await verify(product === 'metal' ? 'frames' : 'ui'), scene, 'Mismatched scene vertex program');
   }

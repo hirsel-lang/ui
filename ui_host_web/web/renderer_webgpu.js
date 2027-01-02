@@ -1,4 +1,4 @@
-// WebGPU renderer for the linked Hirsel scene and post pairs.
+// WebGPU renderer for the linked Hirsel opaque, scene and post pairs.
 // Implements early-Z opaque pre-pass, translucent painter's pass, Windfoil GPU glyph curves,
 // bilinear images, multi-pass BackdropBlur frosted glass, and offscreen KIND_LAYER group opacity.
 
@@ -15,12 +15,13 @@ function align16(n) {
   return Math.max(16, (n + 15) & ~15);
 }
 
-function sceneBindings(device, { vertex, fragment }) {
+function sceneBindings(device, { vertex, fragment }, opaque) {
   const { VERTEX, FRAGMENT } = GPUShaderStage;
   const both = VERTEX | FRAGMENT;
+  const resources = opaque ? ['instances'] : ['instances', 'outlines', 'images'];
   const required = new Map([
     ['width', 'f32'], ['height', 'f32'], ['scale', 'f32'], ['depth_scale', 'f32'],
-    ['opaque_pass', 'u32'], ['instances', 'ReadBuffer'], ['outlines', 'ReadBuffer'], ['images', 'ReadBuffer'],
+    ['opaque_pass', 'u32'], ...resources.map(name => [name, 'ReadBuffer']),
   ]);
   const word = Object.create(null);
   for (const [i, [name, type]] of fragment.fields.entries()) {
@@ -40,7 +41,7 @@ function sceneBindings(device, { vertex, fragment }) {
       uses.set(i, (uses.get(i) ?? 0) | visibility);
     }
   }
-  if (uses.get(word.instances) !== both || !uses.has(word.images) || !uses.has(word.outlines)) {
+  if (uses.get(word.instances) !== both || resources.some(name => !uses.has(word[name]))) {
     throw Error('Missing scene buffer access');
   }
   const buffers = device.createBindGroupLayout({
@@ -55,16 +56,17 @@ function sceneBindings(device, { vertex, fragment }) {
 }
 
 function sceneShader(format, blend) {
+  const opaque = blend === undefined;
   return {
-    bindings: sceneBindings,
+    bindings: (device, pair) => sceneBindings(device, pair, opaque),
     pipelines(layout, vertex, fragment) {
-      const plan = opaque => ({
+      const draw = {
         label: opaque ? 'scene-opaque' : 'scene-blend', layout, vertex,
-        fragment: { ...fragment, targets: [{ format, blend: opaque ? undefined : blend }] },
+        fragment: { ...fragment, targets: [{ format, blend }] },
         primitive: { topology: 'triangle-strip' },
         depthStencil: { format: 'depth32float', depthWriteEnabled: opaque, depthCompare: 'less-equal' },
-      });
-      return { opaque: plan(true), translucent: plan(false) };
+      };
+      return { draw };
     },
   };
 }
@@ -98,11 +100,16 @@ async function configure(canvas, shaderBaseUrl, device, signal) {
 
   const shaders = await createShaders(device, shaderBaseUrl, {
     scene: sceneShader(format, premulBlend),
+    opaque: sceneShader(format),
     post: postShader(format, premulBlend),
   }, signal);
-  const { scene: scenePass, post: postPass } = shaders.bindings;
+  const { scene: scenePass, opaque: opaquePass, post: postPass } = shaders.bindings;
   const { word: POST, bytes: POST_BYTES } = postPass;
   const { word: SCENE, bytes: SCENE_BYTES } = scenePass;
+  // Both draws use the same scratch view. The opaque layout is its reflected prefix.
+  if (Object.entries(opaquePass.word).some(([name, i]) => SCENE[name] !== i)) {
+    throw Error('Opaque and scene passes disagree on shared parameters');
+  }
 
   // A canvas that has given out a WebGPU context gives out no WebGL2 one.
   signal?.throwIfAborted();
@@ -138,11 +145,16 @@ async function configure(canvas, shaderBaseUrl, device, signal) {
   let imageBuf = createStorage(64);
   const globalsOpaqueBuf = createStorage(SCENE_BYTES);
   const globalsBlendBuf = createStorage(SCENE_BYTES);
-  const globals = buffer => device.createBindGroup({
-    layout: scenePass.params, entries: [{ binding: 0, resource: { buffer } }],
+  const globals = (layout, buffer) => device.createBindGroup({
+    layout, entries: [{ binding: 0, resource: { buffer } }],
   });
-  const bgOpaque = globals(globalsOpaqueBuf);
-  const bgBlend = globals(globalsBlendBuf);
+  const bgOpaque = globals(opaquePass.params, globalsOpaqueBuf);
+  const bgBlend = globals(scenePass.params, globalsBlendBuf);
+  const opaqueGroup = () => device.createBindGroup({
+    layout: opaquePass.buffers,
+    entries: [{ binding: opaquePass.word.instances, resource: { buffer: instBuf } }],
+  });
+  let opaqueBuffers = opaqueGroup();
 
   function sceneGroup() {
     return device.createBindGroup({
@@ -210,7 +222,9 @@ async function configure(canvas, shaderBaseUrl, device, signal) {
     const next = [sync(instBuf, scene.instances, traffic), sync(outlineBuf, scene.outlines, traffic),
       sync(imageBuf, scene.images, traffic)];
     if (next[0] === instBuf && next[1] === outlineBuf && next[2] === imageBuf) return;
+    const movedInstances = next[0] !== instBuf;
     [instBuf, outlineBuf, imageBuf] = next;
+    if (movedInstances) opaqueBuffers = opaqueGroup();
     sceneBuffers = sceneGroup();
   }
 
@@ -247,7 +261,7 @@ async function configure(canvas, shaderBaseUrl, device, signal) {
         if (words[i] === KIND_LAYER_END) slots++;
       }
       let traffic;
-      if ((count && passes.scene.first) || (slots && passes.post.first)) {
+      if ((count && (passes.scene.first || passes.opaque.first)) || (slots && passes.post.first)) {
         traffic = counters;
         traffic.writes = traffic.changedBytes = traffic.fullBytes = traffic.growthBytes = 0;
         traffic.copies = traffic.panelCopyBytes = 0;
@@ -354,12 +368,13 @@ async function configure(canvas, shaderBaseUrl, device, signal) {
         const span = end - start;
         if (span > 0) {
           drewScene = true;
-          pass.setPipeline(passes.scene.pipelines.opaque);
-          pass.setBindGroup(0, sceneBuffers);
+          pass.setPipeline(passes.opaque.pipelines.draw);
+          pass.setBindGroup(0, opaqueBuffers);
           pass.setBindGroup(1, bgOpaque);
           pass.draw(4, span, 0, start);
 
-          pass.setPipeline(passes.scene.pipelines.translucent);
+          pass.setPipeline(passes.scene.pipelines.draw);
+          pass.setBindGroup(0, sceneBuffers);
           pass.setBindGroup(1, bgBlend);
           pass.draw(4, span, 0, start);
         }
@@ -420,7 +435,9 @@ async function configure(canvas, shaderBaseUrl, device, signal) {
       const size = [Math.min(texW, swapTex.width), Math.min(texH, swapTex.height), 1];
       encoder.copyTextureToTexture({ texture: mainTex }, { texture: swapTex }, size);
       device.queue.submit([encoder.finish()]);
-      const notices = shaders.submitted(drewScene && passes.scene, postSlot && passes.post);
+      const notices = shaders.submitted(
+        drewScene && passes.scene, drewScene && passes.opaque, postSlot && passes.post,
+      );
       if (notices) {
         notices[0].traffic = Object.freeze({
           ...traffic, writes: traffic.writes + 2 + postSlot, copies: traffic.copies + 1,

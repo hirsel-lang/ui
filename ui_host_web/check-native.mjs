@@ -11,6 +11,7 @@ const root = fileURLToPath(new URL('.', import.meta.url));
 const gfx = resolve(process.env.GFX_ROOT ?? join(root, '..', 'gfx'));
 const hirsel = process.env.HIRSEL ?? 'hirsel';
 const law = 'local/ui_headless_law@0/native/scene_and_post';
+const passes = ['opaque', 'scene', 'post'];
 
 function panel(fixture) {
   const { words, scale } = scene(fixture);
@@ -56,7 +57,7 @@ async function prepare(dir) {
   await mkdir(data);
   await copyFile(join(root, 'native/fixture.hdata'), join(pkg, 'hirsel.hdata'));
   for (const file of ['test.hirsel', 'render.hirsel']) await copyFile(join(root, 'native', file), join(pkg, file));
-  for (const pass of ['scene', 'post']) build(pkg, pass);
+  for (const pass of passes) build(pkg, pass);
   const tests = [...fixtures, ...cases.map(panel)];
   assert.equal(width, 64);
   assert.equal(height, 48);
@@ -93,7 +94,7 @@ try {
     env: { ...process.env, GFX_HEADLESS_CONSUMER: pkg, GFX_HEADLESS_LAW: law },
     stdio: ['ignore', 'pipe', 'inherit'], encoding: 'utf8',
   });
-  const stages = new Set(['scene.vert', 'scene.frag', 'post.vert', 'post.frag']);
+  const stages = new Set(passes.flatMap(pass => [pass + '.vert', pass + '.frag']));
   let next = 0;
   for (const line of receipt.trim().split('\n')) {
     if (line.startsWith('spirv ')) {

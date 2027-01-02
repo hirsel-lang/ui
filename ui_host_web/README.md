@@ -1,8 +1,12 @@
 # WebGPU renderer
 
-Edit [scene.hirsel](web/shaders/scene.hirsel) for scene geometry and painting
-or [post.hirsel](web/shaders/post.hirsel) for group opacity and backdrop blur.
-Both passes use [geometry.hirsel](web/shaders/geometry.hirsel) for clipping.
+Edit [scene.hirsel](web/shaders/scene.hirsel) for translucent painting,
+[opaque.hirsel](web/shaders/opaque.hirsel) for the depth pass or
+[post.hirsel](web/shaders/post.hirsel) for group opacity and backdrop blur.
+All three use [geometry.hirsel](web/shaders/geometry.hirsel) for clipping.
+The opaque and scene passes share [quad.hirsel](web/shaders/quad.hirsel)
+for vertex placement. Editing the scene or opaque fragment rebuilds only
+the corresponding pipeline.
 The [scene plan](scene.gpu.json) also imports the glyph, paint and card helpers.
 Each plan links vertex and fragment stages into one `web` product.
 The [native entries](scene_native.hirsel) place and clip the same quads on
@@ -12,14 +16,14 @@ cropped textures. [Metal](scene_metal.hirsel) flips clip-space Y and
 shares its scene vertex program with [live video](video.hirsel). Its post
 pass uses `post.gpu.json --emit metal` directly.
 
-Run `shaders/build.sh` at the repository root to regenerate both browser
+Run `shaders/build.sh` at the repository root to regenerate three browser
 assets, five Vulkan pairs and four Metal pairs. See the
 [native build instructions](../README.md) to refresh embedded copies.
 
 The renderer takes entry names, resource slots and parameter word offsets
 from the compiler. It verifies the interface digest and every named host
-input. Opaque depth and translucent paint share the scene stages. The
-WebGL2 renderer uses its own shaders.
+input. The depth pass reads only the instance buffer. The translucent
+pass can also read outlines and images. WebGL2 uses its own shaders.
 
 ## Browser bundles
 
@@ -56,8 +60,8 @@ node tools/studio/lab.mjs shaders
 Studio opens a Workbench window and starts one `hirsel dev` process per
 plan. Edit `ui_host_web/web/shaders/*.hirsel`. The terminal reports the
 compiler and its phases, the stages that changed and the first frame that
-used them. A shared helper waits for both products. Fixing an error resumes
-the preview. Closing the window stops both watchers. Playwright serves
+used them. A shared helper waits for all affected products. Fixing an error
+resumes the preview. Closing the window stops all watchers. Playwright serves
 the built files inside that browser session without a listening port.
 
 Add `--output /tmp/workbench.perfetto.json` and press **Ctrl+Alt+Shift+T**
@@ -91,6 +95,7 @@ in its own terminal from the repository root while editing the source files.
 
 ```sh
 hirsel dev ui_host_web --gpu scene.gpu.json -o examples/workbench_web/dist/web/shaders/scene.json --json
+hirsel dev ui_host_web --gpu opaque.gpu.json -o examples/workbench_web/dist/web/shaders/opaque.json --json
 hirsel dev ui_host_web --gpu post.gpu.json -o examples/workbench_web/dist/web/shaders/post.json --json
 ```
 
@@ -98,16 +103,16 @@ Press **Ctrl+Alt+Shift+P** after the affected products publish. The console
 reports the first submission that draws with each new edition. An embedding
 page can call `await app.reloadShaders()` on the handle from `mountHirselApp`.
 To track exact builds, pass the published JSON events keyed by pass, such as
-`await app.reloadShaders({ scene: sceneEvent, post: postEvent })`. A post-only
+`await app.reloadShaders({ scene: sceneEvent, opaque: opaqueEvent, post: postEvent })`. A post-only
 edit needs just `{ post: postEvent }`. The page verifies each event against
-the downloaded bytes. A shared file must have identical bytes in both plans.
-Once both passes have compiler receipts, a partial edit must match the
-retained compiler. Submit both events together to change toolchains.
+the downloaded bytes. A shared file must have identical bytes in every
+plan that uses it. A partial edit must match the retained compiler when
+its identity is known. Submit all three events together to change toolchains.
 
 The promise resolves after the replacements are ready and a redraw has
 been scheduled. Its result lists the passes fetched for this edit. Given
-both events, a change to one pass can reuse the other's active compiler,
-edition and artifact match without downloading it. An explicit refresh of
+all three events, a change to one pass can reuse other active passes with
+matching compiler, edition and artifact digests. An explicit refresh of
 an unchanged set still checks the files. A newer request supersedes outstanding edits.
 Pass an optional `AbortSignal` as the second argument to withdraw a pending
 edit before the next frame. Studio does this if a newer save fails or changes
@@ -156,9 +161,10 @@ Run `node check-native.mjs` from `ui_host_web` with `HIRSEL` pointing to Hirsel,
 `VK_DRIVER_FILES` to the Vulkan driver's ICD manifest to select the adapter.
 The law requires a physical GPU and uses the headless Gfx harness.
 
-The check builds both committed web plans with `--emit native`, for example
+The check builds the scene, opaque and post plans with `--emit native`, for example
 `hirsel build . --gpu scene.gpu.json --emit native -o target/scene_gpu.hirsel`.
-It validates the four submitted SPIR-V modules for Vulkan 1.3
+It uses the same opaque and translucent fragments as the browser.
+The native harness validates each submitted SPIR-V module for Vulkan 1.3
 and compares every RGBA8 and D32 pixel against the same CPU fixtures as the
 browser checks. It also checks the encoded draw range for the clipped pair.
 The post fixtures use a full-size intermediate. Browser compositing,
@@ -175,9 +181,9 @@ With the Darwin arm64 target installed, run from that workspace
   --set build.root_limit=67108864
 ```
 
-Run `./ui-metal` beside `cases/` on the Mac. This entry requires Metal and
-loads separate scene and post libraries because both use the same entry
-names. Check the adapter line to distinguish a virtualized Metal device.
+Run `./ui-metal` beside `cases/` on the Mac. This entry requires Metal.
+Each plan uses its own shader library because all three export `vs_main`.
+Check the adapter line to distinguish a virtualized Metal device.
 The `msl` lines contain the exact source sent to Metal in base64.
 
 ## Browser checks
@@ -201,7 +207,7 @@ adds a comparison with that renderer. Set `SCENE_BENCH=100` to measure
 completed frames and `SCENE_TIMESTAMPS=1` for render-pass time on supported
 devices.
 
-The post check starts both development sessions in a temporary directory.
+The post check starts all three development sessions in a temporary directory.
 It compares initial products byte for byte with the packaged JSON, saves
 edits, checks refused changes and matches the first submitted frames to the
 compiler events. Set `GPU_EDIT_ROUNDS=31` to time a series of opacity edits.

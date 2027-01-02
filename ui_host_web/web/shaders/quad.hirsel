@@ -1,0 +1,136 @@
+// The 32-word instance layout and kinds are defined in ui_core/scene.hirsel.
+const RECT: u32 = 0
+
+const SHADOW: u32 = 1
+
+const GLYPH: u32 = 2
+
+const INSET_SHADOW: u32 = 3
+
+const GRADIENT: u32 = 4
+
+const SEGMENT: u32 = 5
+
+const IMAGE: u32 = 7
+
+const LAYER: u32 = 8
+
+const LAYER_END: u32 = 9
+
+const DASHED: u32 = 10
+
+const BACKDROP_BLUR: u32 = 11
+
+const CARD_FIELD: u32 = 12
+
+const FIELD_DATA: u32 = 13
+
+const ARC: u32 = 14
+
+const EDGE_SLACK: f32 = 0.001953125
+
+fn aligned(x: f32) -> bool {
+    gpu.abs(x - float.round_even(x)) < EDGE_SLACK
+}
+
+pub fn solid(rect: gpu.F4, scale: f32, flags: u32) -> bool {
+    flags & 1u32 != 0u32
+        && aligned(rect.x * scale)
+        && aligned(rect.y * scale)
+        && aligned((rect.x + rect.z) * scale)
+        && aligned((rect.y + rect.w) * scale)
+}
+
+fn extent(start: f32, size: f32, last: bool, scale: f32) -> f32 {
+    if last {
+        float.ceil((start + size) * scale - EDGE_SLACK) / scale
+    } else {
+        float.floor(start * scale + EDGE_SLACK) / scale
+    }
+}
+
+pub fn placement(instances: gpu.Read, space: u32) -> gpu.F2 {
+    if space == 0u32 {
+        gpu.vec2(0.0f32, 0.0f32)
+    } else {
+        let base = int.wrapping_mul(int.wrapping_sub(space, 1u32), 32u32)
+        gpu.vec2(
+            gpu.bits_float(gpu.load(instances, base)),
+            gpu.bits_float(gpu.load(instances, int.wrapping_add(base, 1u32))),
+        )
+    }
+}
+
+pub fn placed(rect: gpu.F4, offset: gpu.F2) -> gpu.F4 {
+    gpu.vec4(rect.x + offset.x, rect.y + offset.y, rect.z, rect.w)
+}
+
+pub fn shifted(bounds: gpu.F4, offset: gpu.F2) -> gpu.F4 {
+    gpu.vec4(bounds.x + offset.x, bounds.y + offset.y, bounds.z + offset.x, bounds.w + offset.y)
+}
+
+pub fn vs_main(
+    vertex_id: u32,
+    width: f32,
+    height: f32,
+    scale: f32,
+    depth_scale: f32,
+    opaque_pass: u32,
+    instances: gpu.Read,
+) -> gpu.F4 {
+    let id = gpu.instance_id()
+    let base = int.wrapping_mul(id, 32u32)
+    let space = gpu.load(instances, int.wrapping_add(base, 19u32))
+    let kind = gpu.load(instances, int.wrapping_add(base, 17u32))
+    let offset = placement(instances, space)
+    let rect = placed(gpu.load4(instances, base), offset)
+    let flags = gpu.load(instances, int.wrapping_add(base, 30u32))
+    // Two rectangular clips are exactly their intersection. Rounded masks still need
+    // both original bounds and their separate coverage in the fragment stage.
+    let mut clip = shifted(gpu.load4(instances, int.wrapping_add(base, 24u32)), offset)
+    let mut outer = space
+    if space != 0u32 && geometry.square_clip(flags) {
+        let slot = int.wrapping_mul(int.wrapping_sub(space, 1u32), 32u32)
+        let outer_flags = gpu.load(instances, int.wrapping_add(slot, 30u32))
+        if geometry.square_clip(outer_flags) {
+            let shown = gpu.load4(instances, int.wrapping_add(slot, 24u32))
+            clip = gpu.vec4(
+                gpu.max(clip.x, shown.x),
+                gpu.max(clip.y, shown.y),
+                gpu.min(clip.z, shown.z),
+                gpu.min(clip.w, shown.w),
+            )
+            outer = 0u32
+        }
+    }
+    // Only shadows and line segments store positions in their UV words.
+    let local_uv = gpu.load4(instances, int.wrapping_add(base, 20u32))
+    let uv = if kind == SHADOW || kind == INSET_SHADOW || kind == SEGMENT {
+        shifted(local_uv, offset)
+    } else {
+        local_uv
+    }
+    let draw = (opaque_pass != 0u32) == solid(rect, scale, flags)
+    let x = extent(rect.x, rect.z, vertex_id & 1u32 != 0u32, scale)
+    let y = extent(rect.y, rect.w, vertex_id & 2u32 != 0u32, scale)
+    gpu.uv_out(gpu.vec2(x, y))
+    // These are constant across each quad. Fetch them once per vertex.
+    gpu.flat_u_out(1u32, id)
+    gpu.flat_u_out(2u32, kind)
+    gpu.flat_u_out(3u32, outer)
+    gpu.flat4_out(4u32, clip)
+    gpu.flat4_out(5u32, gpu.load4(instances, int.wrapping_add(base, 8u32)))
+    gpu.flat_u_out(6u32, flags)
+    gpu.flat4_out(7u32, rect)
+    gpu.flat4_out(8u32, uv)
+    if draw {
+        let depth = 1.0f32 - gpu.to_float(int.wrapping_add(id, 1u32)) * depth_scale
+        gpu.vec4(x / width * 2.0f32 - 1.0f32, 1.0f32 - y / height * 2.0f32, depth, 1.0f32)
+    } else {
+        gpu.vec4(-2.0f32, -2.0f32, 0.0f32, 1.0f32)
+    }
+}
+
+fn outside(clip: gpu.F4, p: gpu.F2) -> bool {
+    p.x < clip.x || p.y < clip.y || p.x > clip.z || p.y > clip.w
+}

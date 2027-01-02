@@ -64,37 +64,66 @@ fn pipeline(
     )
 }
 
+// Each plan names its vertex vs_main. Build its pipelines before loading the next library.
+fn library(
+    mut ctx: gpu.Context,
+    out: Stdout,
+    name: String,
+    vs: String,
+    fs: String,
+) -> Result[(), gpu.GfxError] {
+    let source = "\(vs)\n\(fs)"
+    module_bytes(out, "msl \(name)", string.as_bytes(source))
+    gpu.load_shader_library(mut ctx, string.as_bytes(source))
+}
+
 fn renderer(mut ctx: gpu.Context, out: Stdout, metal: bool) -> Result[Renderer, gpu.GfxError] {
-    let vs = scene.shader_vs_main(metal)
-    let fs = scene.shader_fs_main(metal)
+    let solid_vs = depth_pass.shader_vs_main(metal)
+    let solid_fs = depth_pass.shader_fs_opaque(metal)
+    if metal {
+        library(mut ctx, out, "opaque", depth_pass.msl_vs_main(), depth_pass.msl_fs_opaque())?
+    } else {
+        module_bytes(out, "spirv opaque.vert", solid_vs)
+        module_bytes(out, "spirv opaque.frag", solid_fs)
+    }
+    let solid = pipeline(
+        mut ctx,
+        solid_vs,
+        solid_fs,
+        depth_pass.push_bytes_fs_opaque(),
+        gpu.PSO_DEPTH_TEST | gpu.PSO_DEPTH_WRITE,
+    )?
+    let scene_vs = scene.shader_vs_main(metal)
+    let scene_fs = scene.shader_fs_main(metal)
+    if metal {
+        library(mut ctx, out, "scene", scene.msl_vs_main(), scene.msl_fs_main())?
+    } else {
+        module_bytes(out, "spirv scene.vert", scene_vs)
+        module_bytes(out, "spirv scene.frag", scene_fs)
+    }
+    let blend = gpu.PSO_BLEND_ENABLE | gpu.PSO_PREMULTIPLIED_ALPHA
+    let alpha = pipeline(
+        mut ctx,
+        scene_vs,
+        scene_fs,
+        scene.push_bytes_fs_main(),
+        gpu.PSO_DEPTH_TEST | blend,
+    )?
     let post_vs = post.shader_vs_main(metal)
     let post_fs = post.shader_fs_main(metal)
     if metal {
-        let source = "\(scene.msl_vs_main())\n\(scene.msl_fs_main())"
-        module_bytes(out, "msl scene", string.as_bytes(source))
-        gpu.load_shader_library(mut ctx, string.as_bytes(source))?
+        library(mut ctx, out, "post", post.msl_vs_main(), post.msl_fs_main())?
     } else {
-        module_bytes(out, "spirv scene.vert", vs)
-        module_bytes(out, "spirv scene.frag", fs)
         module_bytes(out, "spirv post.vert", post_vs)
         module_bytes(out, "spirv post.frag", post_fs)
     }
-    let size = scene.push_bytes_fs_main()
     let post_size = post.push_bytes_fs_main()
     assert(post.push_bytes_vs_main() == 0)
-    let blend = gpu.PSO_BLEND_ENABLE | gpu.PSO_PREMULTIPLIED_ALPHA
     let indices = gpu.create_buffer(mut ctx, 24, gpu.USAGE_INDEX)?
     gpu.upload_u32(mut ctx, indices, 0, [0, 1, 2, 2, 1, 3])?
     let mut targets: List[gpu.Texture] = []
     for _i in 0u32 .. 3 {
         list.push(mut targets, texture(mut ctx, false)?)
-    }
-    let solid = pipeline(mut ctx, vs, fs, size, gpu.PSO_DEPTH_TEST | gpu.PSO_DEPTH_WRITE)?
-    let alpha = pipeline(mut ctx, vs, fs, size, gpu.PSO_DEPTH_TEST | blend)?
-    if metal {
-        let source = "\(post.msl_vs_main())\n\(post.msl_fs_main())"
-        module_bytes(out, "msl post", string.as_bytes(source))
-        gpu.load_shader_library(mut ctx, string.as_bytes(source))?
     }
     Ok(Renderer(
         opaque: take solid,
@@ -150,10 +179,83 @@ fn begin(
     gpu.gfx_core_cmd.bind_index(mut enc, gpu.buffer_id(r.indices), 0, gpu.gfx_core_cmd.INDEX_U32)
 }
 
+type DrawParams {
+    scale: f32,
+    solid: Bytes,
+    blend: Bytes
+}
+
+// Check the vertex prefix against the independently generated fragment block for each draw.
+fn draw_params(
+    scale: f32,
+    depth_scale: f32,
+    instances: u32,
+    outlines: u32,
+    images: u32,
+) -> DrawParams {
+    let width = 64.0f32 / scale
+    let height = 48.0f32 / scale
+    let mut solid: Bytes = list.with_capacity(int.widen(depth_pass.push_bytes_fs_opaque()))
+    assert(depth_pass.pack_fs_opaque(
+        mut solid,
+        depth_pass.Args_fs_opaque(
+            width: width,
+            height: height,
+            scale: scale,
+            depth_scale: depth_scale,
+            opaque_pass: 1,
+            instances: depth_pass.ReadBuffer_fs_opaque(slot: instances),
+        ),
+    ))
+    let mut solid_vertex: Bytes = list.with_capacity(int.widen(depth_pass.push_bytes_vs_main()))
+    assert(depth_pass.pack_vs_main(
+        mut solid_vertex,
+        depth_pass.Args_vs_main(
+            width: width,
+            height: height,
+            scale: scale,
+            depth_scale: depth_scale,
+            opaque_pass: 1,
+            instances: depth_pass.ReadBuffer_vs_main(slot: instances),
+        ),
+    ))
+    assert(solid == solid_vertex)
+    assert(list.len(solid) == int.widen(depth_pass.push_bytes_fs_opaque()))
+    let mut blend: Bytes = list.with_capacity(int.widen(scene.push_bytes_fs_main()))
+    assert(scene.pack_fs_main(
+        mut blend,
+        scene.Args_fs_main(
+            width: width,
+            height: height,
+            scale: scale,
+            depth_scale: depth_scale,
+            opaque_pass: 0,
+            instances: scene.ReadBuffer_fs_main(slot: instances),
+            outlines: scene.ReadBuffer_fs_main(slot: outlines),
+            images: scene.ReadBuffer_fs_main(slot: images),
+        ),
+    ))
+    let mut blend_vertex: Bytes = list.with_capacity(int.widen(scene.push_bytes_vs_main()))
+    assert(scene.pack_vs_main(
+        mut blend_vertex,
+        scene.Args_vs_main(
+            width: width,
+            height: height,
+            scale: scale,
+            depth_scale: depth_scale,
+            opaque_pass: 0,
+            instances: scene.ReadBuffer_vs_main(slot: instances),
+        ),
+    ))
+    assert(list.slice(blend, 0, list.len(blend_vertex)) == blend_vertex)
+    assert(list.len(blend) == int.widen(scene.push_bytes_fs_main()))
+    DrawParams(scale: scale, solid: take solid, blend: take blend)
+}
+
 fn draw(
     mut enc: gpu.gfx_core_cmd.Encoder,
     r: Renderer,
-    args: scene.Args_fs_main,
+    args: DrawParams,
     layer: u64,
     clear: bool,
     first: u32,
@@ -166,33 +268,12 @@ fn draw(
     }
     begin(mut enc, r, r.targets[layer], gpu.texture_id(r.depth), clear, alpha)
     if first < end {
-        for pass in [1u32, 0u32] {
-            let pipeline_id = if pass == 1 {
-                gpu.pipeline_id(r.opaque)
-            } else {
-                gpu.pipeline_id(r.blend)
-            }
-            gpu.gfx_core_cmd.bind_graphics(mut enc, pipeline_id)
-            let mut params = args
-            params.opaque_pass = pass
-            let mut data: Bytes = list.with_capacity(int.widen(scene.push_bytes_fs_main()))
-            assert(scene.pack_fs_main(mut data, params))
-            let mut vertex: Bytes = list.with_capacity(int.widen(scene.push_bytes_vs_main()))
-            assert(scene.pack_vs_main(
-                mut vertex,
-                scene.Args_vs_main(
-                    width: params.width,
-                    height: params.height,
-                    scale: params.scale,
-                    depth_scale: params.depth_scale,
-                    opaque_pass: pass,
-                    instances: scene.ReadBuffer_vs_main(slot: params.instances.slot),
-                ),
-            ))
-            assert(list.slice(data, 0, list.len(vertex)) == vertex)
-            push(mut enc, data)
-            gpu.gfx_core_cmd.draw_indexed(mut enc, 6, end - first, 0, 0, first)
-        }
+        gpu.gfx_core_cmd.bind_graphics(mut enc, gpu.pipeline_id(r.opaque))
+        push(mut enc, args.solid)
+        gpu.gfx_core_cmd.draw_indexed(mut enc, 6, end - first, 0, 0, first)
+        gpu.gfx_core_cmd.bind_graphics(mut enc, gpu.pipeline_id(r.blend))
+        push(mut enc, args.blend)
+        gpu.gfx_core_cmd.draw_indexed(mut enc, 6, end - first, 0, 0, first)
     }
     gpu.gfx_core_cmd.end_render(mut enc)
 }
@@ -259,6 +340,7 @@ fn composite(
             clip_flags: list.word_le(record, 120),
         ),
     ))
+    assert(list.len(data) == int.widen(post.push_bytes_fs_main()))
     push(mut enc, data)
     gpu.gfx_core_cmd.draw_indexed(mut enc, 3, 1, 0, 0, 0)
     gpu.gfx_core_cmd.end_render(mut enc)
@@ -267,7 +349,7 @@ fn composite(
 fn encode(
     mut enc: gpu.gfx_core_cmd.Encoder,
     r: Renderer,
-    args: scene.Args_fs_main,
+    args: DrawParams,
     records: Bytes,
 ) {
     let count = list.len(records) / 128

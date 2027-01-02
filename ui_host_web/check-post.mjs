@@ -9,7 +9,7 @@ import { W, H, cases, scene, reference } from './post-cases.mjs';
 const web = new URL('./web/', import.meta.url);
 const digest = data => createHash('sha256').update(data).digest('hex');
 const source = name => `web/shaders/${name}.hirsel`;
-const plans = ['post', 'scene'];
+const plans = ['post', 'scene', 'opaque'];
 const artifacts = {};
 const watchers = {};
 const target = new URL('../target/', web);
@@ -257,30 +257,31 @@ try {
   assert.equal(capture.shaders.at(-2).edition, disabled.payload.edition);
   console.log('First submissions', JSON.stringify(capture.shaders));
 
-  // Both jobs finish, but loading just one must still reject the mixed helper.
+  // Every pass sees the new geometry digest, even if its emitted code did not change.
   await save('geometry', geometry.replace('0.5f32 - d * scale', '-10000.0f32 - d * scale'));
-  const [panel, ink] = await Promise.all(plans.map(name => watchers[name].read()));
+  const [panel, ink, depth] = await Promise.all(plans.map(name => watchers[name].read()));
   await assert.rejects(reload({ post: panel }), /Mixed shader sources.*geometry/);
-  check({ ...blur, name: 'shared source refused until both passes match' }, await draw(blur));
-  const both = await reload({ post: panel, scene: ink });
-  for (const pass of Object.values(both)) {
-    assert.deepEqual(pass.rebuilt, ['fragment']);
+  await assert.rejects(reload({ post: panel, scene: ink }), /Mixed shader sources.*geometry/);
+  check({ ...blur, name: 'shared source refused until all passes match' }, await draw(blur));
+  const shared = await reload({ post: panel, scene: ink, opaque: depth });
+  for (const pass of Object.values(shared)) {
+    assert.deepEqual(pass.rebuilt, pass.pass === 'opaque' ? [] : ['fragment']);
     assert.deepEqual(pass.changed, [source('geometry')]);
   }
   check({ ...clear, name: 'shared clip helper disabled blur' }, await draw());
-  const firsts = (await page.evaluate(() => window.capture())).shaders.slice(-2);
-  assert.deepEqual(firsts.map(s => s.pass), ['scene', 'post']);
-  assert.equal(firsts[0].submission, firsts[1].submission);
+  const firsts = (await page.evaluate(() => window.capture())).shaders.slice(-3);
+  assert.deepEqual(firsts.map(s => s.pass), ['scene', 'opaque', 'post']);
+  assert(firsts.every(s => s.submission === firsts[0].submission));
   assert.equal(firsts.filter(m => m.traffic).length, 1);
   assert.equal(firsts[0].traffic.postUniformBytes, 184);
   assert(firsts[0].traffic.panelCopyBytes > 0);
-  assert.equal(firsts[0].generation, firsts[1].generation);
-  assert.deepEqual(firsts.map(s => s.edition), [ink.payload.edition, panel.payload.edition]);
+  assert(firsts.every(s => s.generation === firsts[0].generation));
+  assert.deepEqual(firsts.map(s => s.edition), [ink.payload.edition, depth.payload.edition, panel.payload.edition]);
   console.log('Shared first submission', JSON.stringify(firsts));
 
   await save('geometry', geometry);
-  const [postBack, sceneBack] = await Promise.all(plans.map(name => watchers[name].read()));
-  await reload({ scene: sceneBack, post: postBack });
+  const [postBack, sceneBack, opaqueBack] = await Promise.all(plans.map(name => watchers[name].read()));
+  await reload({ scene: sceneBack, post: postBack, opaque: opaqueBack });
   check({ ...blur, name: 'restored shared helper' }, await draw());
 
   const layer = cases[0];
