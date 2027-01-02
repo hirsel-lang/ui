@@ -155,11 +155,15 @@ function page() {
   const pending = new Map();
   let next = 0;
   const media = new Element();
+  const mediaQueries = new Map([['(prefers-reduced-motion: reduce)', media]]);
   const imeInput = new Element();
   const a11yRoot = new Element();
   const win = Object.assign(new Element(), {
     location: { search: '?renderer=webgl2' },
-    matchMedia: () => media,
+    matchMedia: (query) => {
+      if (!mediaQueries.has(query)) mediaQueries.set(query, new Element());
+      return mediaQueries.get(query);
+    },
     focus() {},
   });
   Object.assign(globalThis, {
@@ -197,9 +201,10 @@ function page() {
         if (canvas.observer) assert.ok(canvas.observer.disconnected);
         assert.equal(pending.size, 0);
         for (const [target, names] of [
-          [win, 'keydown keyup paste beforeunload'], [media, 'change'],
+          [win, 'keydown keyup copy cut paste pagehide pageshow beforeunload'],
+          ...[...mediaQueries.values()].map((m) => [m, 'change']),
           [imeInput, 'compositionstart compositionupdate compositionend beforeinput input'],
-          [canvas, 'pointerdown pointermove pointerup pointercancel pointerleave lostpointercapture wheel contextmenu webglcontextlost webglcontextrestored'],
+          [canvas, 'pointerdown pointermove pointerup pointercancel pointerleave lostpointercapture wheel contextmenu click webglcontextlost webglcontextrestored'],
         ]) {
           for (const name of names.split(' ')) assert.deepEqual(getEventListeners(target, name), [], name);
         }
@@ -213,7 +218,7 @@ function page() {
     const app = await mountHirselApp({ canvas, imeInput, a11yRoot, sdkModule, wasmDigest, ...options });
     return { ...app, canvas, batches, output };
   }
-  return { win, imeInput, a11yRoot, media, pending, flush, mount };
+  return { win, imeInput, a11yRoot, media, mediaQueries, pending, flush, mount };
 }
 
 test('a missing or invalid UI font stops the mount with a diagnostic', async () => {
@@ -281,7 +286,7 @@ test('dispose, replace the canvas and reuse the window, IME and accessibility ro
     { tag: 'EvReduceMotion', value: { on: true } },
   ]);
   live.schedule();
-  win.emit('beforeunload');
+  win.emit('pagehide', { persisted: false });
   live.dispose();
   assert.equal(live.machine.closes, 1);
   assert.equal(first.machine.closes, 1);
@@ -348,7 +353,7 @@ test('dispose before the first frame cancels request ID zero and skips an alread
   assert.equal(pending.size, 0);
   assert.ok(app.canvas.observer.disconnected);
   late(100);
-  win.emit('beforeunload');
+  win.emit('pagehide', { persisted: false });
   assert.equal(app.machine.closes, 0);
   assert.deepEqual(app.batches, []);
 });
@@ -654,4 +659,107 @@ test('cancelled IME composition emits an empty commit and soft keyboard edits ma
     { tag: 'EvKeyUp', value: { key_code: 75, mods: 0 } },
   ]);
   app.dispose();
+});
+
+test('beforeunload and persisted pagehide keep the app live, while unpersisted pagehide disposes', async () => {
+  const { win, pending, flush, mount } = page();
+  const app = await mount();
+  flush();
+
+  win.emit('beforeunload');
+  win.emit('pagehide', { persisted: true });
+  assert.equal(app.machine.closes, 0);
+
+  // Returning from bfcache schedules a repaint and keeps input active.
+  win.emit('pageshow', { persisted: true });
+  assert.equal(pending.size, 1);
+  win.emit('keydown', { key: 'z' });
+  flush();
+  assert.deepEqual(app.batches[1], [
+    { tag: 'EvKeyDown', value: { codepoint: 122, key_code: 90, mods: 0 } },
+  ]);
+
+  win.emit('pagehide', { persisted: false });
+  assert.equal(app.machine.closes, 1);
+});
+
+test('display DPR changes update canvas scale and EvResize without ResizeObserver firing', async () => {
+  const { win, mediaQueries, flush, mount } = page();
+  win.devicePixelRatio = 1;
+  const app = await mount();
+  flush();
+  assert.deepEqual([app.canvas.width, app.canvas.height], [640, 480]);
+
+  win.devicePixelRatio = 2;
+  mediaQueries.get('(resolution: 1dppx)').emit('change');
+  assert.deepEqual([app.canvas.width, app.canvas.height], [1280, 960]);
+  flush();
+  assert.deepEqual(app.batches[1], [
+    { tag: 'EvResize', value: { width: 640, height: 480, scale: 2 } },
+  ]);
+
+  // Self-renewed listener tracks subsequent monitor moves too.
+  win.devicePixelRatio = 1.5;
+  mediaQueries.get('(resolution: 2dppx)').emit('change');
+  assert.deepEqual([app.canvas.width, app.canvas.height], [960, 720]);
+  flush();
+  assert.deepEqual(app.batches[2], [
+    { tag: 'EvResize', value: { width: 640, height: 480, scale: 1.5 } },
+  ]);
+  app.dispose();
+});
+
+test('clipboard writes run synchronously inside user gestures and surface failures through onStatus', async () => {
+  const { win, pending, flush, mount } = page();
+  const statuses = [];
+  const written = [];
+  const origDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  let nextWrite = (text) => { written.push(text); return Promise.resolve(); };
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    value: { clipboard: { writeText: (text) => nextWrite(text) } },
+  });
+  try {
+    const app = await mount({ onStatus: (s) => statuses.push(s) });
+    flush();
+
+    // Ctrl+C flushes synchronously before any rAF tick.
+    app.output.clipboard_write = { tag: 'Some', value: 'selected text' };
+    win.emit('keydown', { key: 'c', ctrlKey: true });
+    assert.deepEqual(written, ['selected text']);
+    assert.equal(pending.size, 0);
+
+    // Clicking a copy button on the canvas flushes pointerup synchronously inside click.
+    app.output.clipboard_write = { tag: 'Some', value: 'button copy' };
+    app.canvas.emit('pointerdown', { pointerId: 1, button: 0, clientX: 20, clientY: 30 });
+    app.canvas.emit('pointerup', { pointerId: 1, button: 0, clientX: 20, clientY: 30 });
+    assert.equal(written.length, 1);
+    app.canvas.emit('click');
+    assert.deepEqual(written, ['selected text', 'button copy']);
+
+    // Browser copy event writes straight to clipboardData without requiring navigator.clipboard.
+    app.output.clipboard_write = { tag: 'Some', value: 'menu copy' };
+    const copied = {};
+    const prevented = win.emit('copy', {
+      clipboardData: { setData: (mime, text) => { copied[mime] = text; } },
+    });
+    assert.equal(prevented, true);
+    assert.equal(copied['text/plain'], 'menu copy');
+
+    // Rejected writeText surfaces through onStatus instead of being swallowed.
+    app.output.clipboard_write = { tag: 'Some', value: 'denied text' };
+    nextWrite = () => Promise.reject(new Error('NotAllowedError'));
+    win.emit('keydown', { key: 'c', ctrlKey: true });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.match(statuses.at(-1), /Clipboard copy failed: NotAllowedError/);
+
+    // Missing Clipboard API also surfaces through onStatus.
+    Object.defineProperty(globalThis, 'navigator', { configurable: true, value: {} });
+    app.output.clipboard_write = { tag: 'Some', value: 'no api' };
+    win.emit('keydown', { key: 'x', ctrlKey: true });
+    assert.match(statuses.at(-1), /Clipboard copy failed: Clipboard API is unavailable/);
+    app.dispose();
+  } finally {
+    if (origDescriptor) Object.defineProperty(globalThis, 'navigator', origDescriptor);
+  }
 });

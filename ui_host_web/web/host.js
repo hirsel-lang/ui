@@ -189,11 +189,60 @@ async function start({
   let consecutive = false;
   let wantsFrames = true;
   let lastStepMs = 0;
+  let activeClipboardEvent = null;
+  let clipboardNotice = null;
+  let clipboardNoticeUntil = 0;
 
   function schedule() {
     if (rafId === null && !signal.aborted) {
       consecutive = ticking;
       rafId = requestAnimationFrame(tick);
+    }
+  }
+
+  function flushNow(nowMs) {
+    if (signal.aborted || ticking) return;
+    if (rafId !== null) {
+      cancelAnimationFrame(rafId);
+      rafId = null;
+    }
+    consecutive = false;
+    tick(nowMs || performance.now());
+  }
+
+  function reportClipboardError(error, nowMs) {
+    if (signal.aborted) return;
+    const detail = error && error.message ? error.message : String(error);
+    clipboardNotice = `Clipboard copy failed: ${detail}`;
+    clipboardNoticeUntil = (nowMs || performance.now()) + 4000;
+    onStatus(clipboardNotice);
+  }
+
+  function writeClipboard(text, nowMs) {
+    if (activeClipboardEvent?.clipboardData) {
+      try {
+        activeClipboardEvent.clipboardData.setData('text/plain', text);
+        activeClipboardEvent.preventDefault();
+        clipboardNotice = null;
+        return;
+      } catch {
+        // Fall through to async Clipboard API if clipboardData is restricted.
+      }
+    }
+    const api = globalThis.navigator?.clipboard;
+    if (!api || typeof api.writeText !== 'function') {
+      reportClipboardError(new Error('Clipboard API is unavailable'), nowMs);
+      return;
+    }
+    try {
+      const result = api.writeText(text);
+      clipboardNotice = null;
+      Promise.resolve(result).then(
+        () => { clipboardNotice = null; },
+        (error) => reportClipboardError(error, performance.now()),
+      );
+    } catch (error) {
+      reportClipboardError(error, nowMs);
     }
   }
 
@@ -310,16 +359,20 @@ async function start({
     if (frame.title && document.title !== frame.title) {
       document.title = frame.title;
     }
-    if (frame.clipboard_write && frame.clipboard_write.tag === 'Some' && navigator.clipboard) {
-      navigator.clipboard.writeText(frame.clipboard_write.value).catch(() => {});
+    if (frame.clipboard_write && frame.clipboard_write.tag === 'Some') {
+      writeClipboard(frame.clipboard_write.value, nowMs);
     }
     notifier.apply(frame);
     if (signal.aborted) return;
 
-    if (signal.aborted) return;
     wantsFrames = frame.wants_frames;
     const heldMb = (Number(machine.held) / (1024 * 1024)).toFixed(1);
-    onStatus(`${presenter.backend} | ${presenter.scene.count} quads | ${lastStepMs.toFixed(1)} ms | ${heldMb} MB WASM`);
+    if (clipboardNotice && nowMs < clipboardNoticeUntil) {
+      onStatus(clipboardNotice);
+    } else {
+      clipboardNotice = null;
+      onStatus(`${presenter.backend} | ${presenter.scene.count} quads | ${lastStepMs.toFixed(1)} ms | ${heldMb} MB WASM`);
+    }
 
     if (wantsFrames || queue.length > 0) {
       schedule();
@@ -406,6 +459,10 @@ async function start({
 
   canvas.addEventListener('contextmenu', (e) => {
     e.preventDefault();
+  }, { signal });
+
+  canvas.addEventListener('click', (e) => {
+    if (queue.length > 0) flushNow(e.timeStamp || performance.now());
   }, { signal });
 
   canvas.addEventListener('wheel', (e) => {
@@ -519,15 +576,16 @@ async function start({
       return;
     }
     const cmd = e.ctrlKey || e.metaKey;
+    const keyLower = e.key.toLowerCase();
     // Allow browser native paste event to fire so we receive clipboard text cleanly.
-    if (cmd && e.key.toLowerCase() === 'v') return;
+    if (cmd && keyLower === 'v') return;
     const mapped = mapKey(e);
     if (!mapped) return;
     // What a page would scroll, move the focus or edit with is the app's.
     if (
       mapped.kc === 8 || mapped.kc === 9 || mapped.kc === 13 || mapped.kc === 27 || mapped.kc === 32 ||
       (mapped.kc >= 0x121 && mapped.kc <= 0x128) || mapped.kc === 127 ||
-      (cmd && taken.has(e.key.toLowerCase()))
+      (cmd && taken.has(keyLower))
     ) {
       e.preventDefault();
     }
@@ -536,6 +594,9 @@ async function start({
       tag: 'EvKeyDown',
       value: { codepoint: mapped.cp, key_code: mapped.kc, mods: mapped.mods },
     }, e.timeStamp);
+    if (cmd && !e.altKey && (keyLower === 'c' || keyLower === 'x')) {
+      flushNow(e.timeStamp || performance.now());
+    }
   }, { signal });
 
   window.addEventListener('keyup', (e) => {
@@ -548,6 +609,20 @@ async function start({
       value: { key_code: mapped.kc, mods: mapped.mods },
     });
   }, { signal });
+
+  function handleClipboardAction(e, keyCode) {
+    if (signal.aborted) return;
+    activeClipboardEvent = e;
+    try {
+      pushEvent({ tag: 'EvKeyDown', value: { codepoint: 0, key_code: keyCode, mods: 2 } }, e.timeStamp);
+      pushEvent({ tag: 'EvKeyUp', value: { key_code: keyCode, mods: 2 } }, e.timeStamp);
+      flushNow(e.timeStamp || performance.now());
+    } finally {
+      activeClipboardEvent = null;
+    }
+  }
+  window.addEventListener('copy', (e) => handleClipboardAction(e, 67), { signal });
+  window.addEventListener('cut', (e) => handleClipboardAction(e, 88), { signal });
 
   window.addEventListener('paste', (e) => {
     const text = e.clipboardData ? e.clipboardData.getData('text/plain') : '';
@@ -565,24 +640,63 @@ async function start({
       pushEvent({ tag: 'EvTextScale', value: { scale: next } });
     }
   }
-  reportTextScale();
-  ro = new ResizeObserver(() => {
+  let dprController = null;
+  let dprMedia = null;
+  function watchDpr() {
+    dprController?.abort();
+    dprController = null;
+    dprMedia = null;
+    if (signal.aborted || typeof window.matchMedia !== 'function') return;
+    const raw = window.devicePixelRatio || 1;
+    const mq = window.matchMedia(`(resolution: ${raw}dppx)`);
+    if (!mq || typeof mq.addEventListener !== 'function') return;
+    dprMedia = mq;
+    dprController = new AbortController();
+    mq.addEventListener('change', () => {
+      if (signal.aborted) return;
+      watchDpr();
+      syncMetrics();
+    }, { once: true, signal: dprController.signal });
+  }
+  function syncMetrics() {
     if (signal.aborted) return;
     reportTextScale();
     const next = readSize();
     if (next.cssW !== dims.cssW || next.cssH !== dims.cssH || next.dpr !== dims.dpr) {
+      const dprChanged = next.dpr !== dims.dpr;
       dims = next;
+      if (dprChanged) watchDpr();
       pushEvent({ tag: 'EvResize', value: { width: dims.cssW, height: dims.cssH, scale: dims.dpr } });
     }
-  });
-  ro.observe(canvas);
+  }
+  reportTextScale();
+  ro = new ResizeObserver(syncMetrics);
+  try {
+    ro.observe(canvas, { box: 'device-pixel-content-box' });
+  } catch {
+    ro.observe(canvas);
+  }
+  signal.addEventListener('abort', () => {
+    dprController?.abort();
+    dprController = null;
+    dprMedia = null;
+  }, { once: true });
+  watchDpr();
 
   const calm = window.matchMedia('(prefers-reduced-motion: reduce)');
   const reportMotion = () => pushEvent({ tag: 'EvReduceMotion', value: { on: Boolean(calm.matches) } });
   calm.addEventListener('change', reportMotion, { signal });
   reportMotion();
 
-  window.addEventListener('beforeunload', dispose, { signal });
+  window.addEventListener('pagehide', (e) => {
+    if (!e.persisted) dispose();
+  }, { signal });
+  window.addEventListener('pageshow', (e) => {
+    if (!e.persisted || signal.aborted) return;
+    watchDpr();
+    syncMetrics();
+    schedule();
+  }, { signal });
 
   schedule();
   return { presenter, machine, web, schedule, reloadShaders, dispose };
