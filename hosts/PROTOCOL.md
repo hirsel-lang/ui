@@ -5,7 +5,7 @@ The native hosts (`ui_host_darwin`, `ui_host_linux`) separate window and GPU ope
 1. **`window` module (`thread: Some(Initial)`)**
    - Owns the OS main-thread event loop, window handles, IME mirror, clipboard, cursors, and native compositor layers (`CALayer` on macOS and `wl_subsurface` on Linux).
    - All native OS callbacks stay strictly inside the static `.a` archive and push POD records into an internal ring buffer. Zero callbacks ever enter Hirsel (`FFI-1` / `R5`).
-   - Exposes a bounded-timeout `poll_events(cap, win, timeout_ms, mut ring_out) -> u32` call that waits for OS events, display ticks or a wake, then returns the number of fixed 8-word records copied. macOS reads IME strings with `event_payload`. Linux uses `ime_take_text`.
+   - Exposes a bounded-timeout `poll_events(cap, win, timeout_ms, mut ring_out) -> u32` call that waits for OS events, display ticks or a wake, then returns the number of fixed 8-word records copied. Both macOS and Linux read per-event UTF-8 payloads (IME strings and Linux async clipboard pastes) with `event_payload(cap, win, index, mut out) -> u32`, which returns the byte length when `out` is short and expires payloads on the next poll of that window.
    - Takes window operations through `window_command(cap, win, command)` and `set_min_size(cap, win, width, height)` (Linux and macOS).
 
 2. **`gpu` module (`thread: Some(Any)`)**
@@ -55,6 +55,8 @@ Word `0` is the tag, words `1`..`4` are `a0`..`a3`, word `5` carries wheel modif
 | `34` | AccessibilityStep | semantic node id | 1 increment, 2 decrement | tree version low bits | tree version high bits |
 | `35` | AccessibilityEdit | semantic node id | 1 select, 2 replace selection, 3 set value | tree version low bits | tree version high bits |
 | `36` | NativeTab | channel | 0 forward, 1 reverse | layout key low bits | layout key high bits |
+| `37` | ClipboardPaste (Linux) | status (`0` ok + payload, `1` empty, `2` too large, `3` failed) | byte limit when status is `2` | | |
+| `38` | ImeDelete (Linux) | UTF-8 bytes before cursor | UTF-8 bytes after cursor | | |
 
 - **Buttons**: `0` primary, `1` secondary, `2` middle. Other buttons are not reported.
 - **Modifiers**: `1` Shift, `2` Control, `4` Alt/Option, `8` Super/Command.

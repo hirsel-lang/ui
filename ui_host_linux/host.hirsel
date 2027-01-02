@@ -51,6 +51,26 @@ pub const EV_WAKE_SOURCE: u32 = 16
 // Fingers left the touchpad they scrolled with.
 pub const EV_POINTER_LIFT: u32 = 17
 
+// Async reply to `clipboard_request`: a0 is CLIP_PASTE_*; payload carries UTF-8 bytes when ok.
+pub const EV_CLIPBOARD_PASTE: u32 = 37
+
+// Delete UTF-8 bytes around the cursor before an IME commit/preedit: a0 before, a1 after.
+pub const EV_IME_DELETE: u32 = 38
+
+pub const CLIPBOARD_LIMIT: u64 = 67108864
+
+pub const CLIP_PASTE_OK: u32 = 0
+
+pub const CLIP_PASTE_EMPTY: u32 = 1
+
+pub const CLIP_PASTE_TOO_LARGE: u32 = 2
+
+pub const CLIP_PASTE_FAILED: u32 = 3
+
+pub type ClipboardError =
+    TooLarge(limit: u64)
+    | TransferFailed
+
 pub const EVENT_WORDS: u64 = 8
 
 const WAKE_NOTIFY: u32 = 0
@@ -92,7 +112,7 @@ pub opaque resource type LinuxWindow {
     // How fast the fingers on the touchpad scroll.
     pace: ui_core.motion.Pace,
     sublayer_buf: List[u32],
-    io_buf: Bytes,
+    last_clipboard_error: Option[ClipboardError],
     // The compositor says when a frame was on screen.
     hears: bool,
     shown_buf: List[u64],
@@ -211,8 +231,6 @@ pub fn open_window(
     let mut ring_buf: List[u32] = list.with_capacity(RING_CAP_EVENTS * EVENT_WORDS)
     list.fill(mut ring_buf, RING_CAP_EVENTS * EVENT_WORDS, 0u32)
     let sublayer_buf: List[u32] = list.new()
-    let mut io_buf: Bytes = list.with_capacity(4096)
-    list.fill(mut io_buf, 4096, 0u8)
     let mut shown_buf: List[u64] = list.with_capacity(SHOWN_WORDS)
     list.fill(mut shown_buf, SHOWN_WORDS, 0u64)
 
@@ -230,7 +248,7 @@ pub fn open_window(
         ring_buf: take ring_buf,
         pace: ui_core.motion.pace_new(),
         sublayer_buf: take sublayer_buf,
-        io_buf: take io_buf,
+        last_clipboard_error: None,
         hears: meta[4] != 0,
         shown_buf: take shown_buf,
         unshown: false,
@@ -366,8 +384,31 @@ pub fn set_ime_active(w: LinuxWindow, active: bool) {
     )
 }
 
-pub fn clipboard_set(w: LinuxWindow, text: String) {
-    let _ = win_native.clipboard_set(w.win_cap, w.win, string.as_bytes(text))
+pub fn clipboard_set(mut w: LinuxWindow, text: String) -> Result[(), ClipboardError] {
+    let raw = string.as_bytes(text)
+    let rc = win_native.clipboard_set(w.win_cap, w.win, raw)
+    if rc == 0 {
+        return Ok(())
+    }
+    let err = if rc == -3 {
+        TooLarge(limit: CLIPBOARD_LIMIT)
+    } else {
+        TransferFailed
+    }
+    w.last_clipboard_error = Some(err)
+    Error(err)
+}
+
+// Starts an asynchronous clipboard read; the answer arrives on `poll` as `EV_CLIPBOARD_PASTE`
+// and is dispatched into `ui_core.root.handle_paste`.
+pub fn clipboard_request(w: LinuxWindow) -> bool {
+    win_native.clipboard_request(w.win_cap, w.win) == 0
+}
+
+// Returns and clears the latest clipboard copy or paste refusal, if any.
+// hirsel-lint: allow DEAD-1 -- host window API over native code; no app in this repo calls it
+pub fn take_clipboard_error(mut w: LinuxWindow) -> Option[ClipboardError] noalloc {
+    replace(mut w.last_clipboard_error, None)
 }
 
 fn bytes_prefix_to_string(buf: Bytes, n_u32: u32) -> String {
@@ -387,9 +428,28 @@ fn bytes_prefix_to_string(buf: Bytes, n_u32: u32) -> String {
     }
 }
 
-pub fn clipboard_get(mut w: LinuxWindow) -> String {
-    let n = win_native.clipboard_get(w.win_cap, w.win, mut w.io_buf)
-    bytes_prefix_to_string(w.io_buf, n)
+fn event_payload_string(w: LinuxWindow, i: u64) -> String {
+    let idx: u32 = int.narrow(i)
+    let mut empty: Bytes = list.new()
+    let need = win_native.event_payload(w.win_cap, w.win, idx, mut empty)
+    if need == 0 {
+        return string.new()
+    }
+    let cap: u64 = int.widen(need)
+    let mut buf: Bytes = list.with_capacity(cap)
+    list.fill(mut buf, cap, 0u8)
+    let got = win_native.event_payload(w.win_cap, w.win, idx, mut buf)
+    if got == 0 {
+        return string.new()
+    }
+    let lim: u64 = int.widen(got)
+    if lim == list.len(buf) {
+        return match string.from_utf8(take buf) {
+            Ok(take s) => take s,
+            Error(_) => string.new(),
+        }
+    }
+    bytes_prefix_to_string(buf, got)
 }
 
 // The session bus socket for a process in or out of a Flatpak sandbox.
@@ -778,13 +838,10 @@ pub fn perform_command[Msg](
             win_native.activate(w.win_cap, w.win, string.as_bytes(token))
         },
         CmdClipboardStore(text) => {
-            clipboard_set(w, text)
+            let _ = clipboard_set(mut w, text)
         },
         CmdClipboardRequest => {
-            let clip = clipboard_get(mut w)
-            if string.byte_len(clip) > 0 {
-                ui_core.root.handle_paste(mut rr, clip)
-            }
+            let _ = clipboard_request(w)
         },
         CmdSyncCompositorLayer(..) => {},
     }
@@ -1017,17 +1074,58 @@ pub fn dispatch[Msg: shareable](mut w: LinuxWindow, mut rr: ui_core.root.RenderR
         }
     } else if kind == EV_FRAME_TICK {
         rr.needs_redraw = true
+    } else if kind == EV_IME_DELETE {
+        let before: u64 = int.widen(a0)
+        let after: u64 = int.widen(a1)
+        let del_range: Option[(u64, u64)] = match ui_core.root.ime_context(rr) {
+            Some((text_view, _, sel_lo, sel_hi)) => {
+                let total = string.byte_len(text_view)
+                let start = if before < sel_lo {
+                    sel_lo - before
+                } else {
+                    0u64
+                }
+                let end = if after <= total - sel_hi {
+                    sel_hi + after
+                } else {
+                    total
+                }
+                if start < end {
+                    Some((start, end))
+                } else {
+                    None
+                }
+            },
+            None => None,
+        }
+        if let Some((start, end)) = del_range {
+            ui_core.root.handle_ime_replacement(mut rr, start, end, ImeCommit(text: string.new()))
+        }
     } else if kind == EV_IME_PREEDIT {
-        let n_bytes = win_native.ime_take_text(w.win_cap, w.win, mut w.io_buf)
-        let preedit = bytes_prefix_to_string(w.io_buf, n_bytes)
+        let preedit = event_payload_string(w, i)
         ui_core.root.handle_ime_event(
             mut rr,
             ImePreedit(text: take preedit, cursor_start: int.widen(a1), cursor_end: int.widen(a2)),
         )
     } else if kind == EV_IME_COMMIT {
-        let n_bytes = win_native.ime_take_text(w.win_cap, w.win, mut w.io_buf)
-        let committed = bytes_prefix_to_string(w.io_buf, n_bytes)
+        let committed = event_payload_string(w, i)
         ui_core.root.handle_ime_event(mut rr, ImeCommit(text: take committed))
+    } else if kind == EV_CLIPBOARD_PASTE {
+        if a0 == CLIP_PASTE_OK {
+            let pasted = event_payload_string(w, i)
+            if string.byte_len(pasted) > 0 {
+                ui_core.root.handle_paste(mut rr, pasted)
+            }
+        } else if a0 == CLIP_PASTE_TOO_LARGE {
+            let lim: u64 = if a1 > 0 {
+                int.widen(a1)
+            } else {
+                CLIPBOARD_LIMIT
+            }
+            w.last_clipboard_error = Some(TooLarge(limit: lim))
+        } else if a0 == CLIP_PASTE_FAILED {
+            w.last_clipboard_error = Some(TransferFailed)
+        }
     } else if kind == EV_FOCUS {
         w.focused = a0 != 0
         ui_core.root.handle_window_focus(mut rr, w.focused)

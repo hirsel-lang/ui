@@ -12,6 +12,7 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <signal.h>
 #include <sys/mman.h>
 #include <sys/eventfd.h>
 #include <sys/syscall.h>
@@ -88,6 +89,16 @@ extern uint32_t wl_proxy_get_version(struct wl_proxy *proxy);
 
 #define WL_MARSHAL_FLAG_DESTROY (1u << 0)
 
+static void destroy_proxy_req(struct wl_proxy *p, uint32_t opcode, uint32_t min_ver) {
+    if (!p) return;
+    uint32_t ver = wl_proxy_get_version(p);
+    if (ver >= min_ver) {
+        wl_proxy_marshal_flags(p, opcode, NULL, ver, WL_MARSHAL_FLAG_DESTROY);
+    } else {
+        wl_proxy_destroy(p);
+    }
+}
+
 // ============================================================================
 // Frozen XKBCommon C ABI declarations (libxkbcommon.so.0)
 // ============================================================================
@@ -116,6 +127,7 @@ extern void xkb_compose_table_unref(struct xkb_compose_table *t);
 extern struct xkb_compose_state *xkb_compose_state_new(struct xkb_compose_table *t, uint32_t flags);
 extern void xkb_compose_state_unref(struct xkb_compose_state *s);
 extern int xkb_compose_state_feed(struct xkb_compose_state *s, uint32_t sym);
+extern void xkb_compose_state_reset(struct xkb_compose_state *s);
 extern int xkb_compose_state_get_status(struct xkb_compose_state *s);
 extern uint32_t xkb_compose_state_get_one_sym(struct xkb_compose_state *s);
 extern uint32_t xkb_keysym_to_utf32(uint32_t keysym);
@@ -388,26 +400,36 @@ static void bind_wayland_types(void) {
 #define XDG_ACTIVATION_ACTIVATE 2u
 
 // ============================================================================
-// Event ring & Linux window state
+// Event ring, shared Wayland connection & Linux window state
 // ============================================================================
 
 enum {
-    EV_POINTER_MOVE  = 1,
-    EV_POINTER_DOWN  = 2,
-    EV_POINTER_UP    = 3,
-    EV_POINTER_WHEEL = 4,
-    EV_POINTER_LEAVE = 5,
-    EV_KEY_DOWN      = 6,
-    EV_KEY_UP        = 7,
-    EV_RESIZE        = 8,
-    EV_SCALE         = 9,
-    EV_FRAME_TICK    = 10,
-    EV_CLOSE_REQ     = 11,
-    EV_FOCUS         = 12,
-    EV_IME_PREEDIT   = 13,
-    EV_IME_COMMIT    = 14,
-    EV_WINDOW_STATE  = 15,
-    EV_POINTER_LIFT  = 17,
+    EV_POINTER_MOVE    = 1,
+    EV_POINTER_DOWN    = 2,
+    EV_POINTER_UP      = 3,
+    EV_POINTER_WHEEL   = 4,
+    EV_POINTER_LEAVE   = 5,
+    EV_KEY_DOWN        = 6,
+    EV_KEY_UP          = 7,
+    EV_RESIZE          = 8,
+    EV_SCALE           = 9,
+    EV_FRAME_TICK      = 10,
+    EV_CLOSE_REQ       = 11,
+    EV_FOCUS           = 12,
+    EV_IME_PREEDIT     = 13,
+    EV_IME_COMMIT      = 14,
+    EV_WINDOW_STATE    = 15,
+    EV_WAKE_SOURCE     = 16,
+    EV_POINTER_LIFT    = 17,
+    EV_CLIPBOARD_PASTE = 37,
+    EV_IME_DELETE      = 38,
+};
+
+enum {
+    CLIP_PASTE_OK        = 0,
+    CLIP_PASTE_EMPTY     = 1,
+    CLIP_PASTE_TOO_LARGE = 2,
+    CLIP_PASTE_FAILED    = 3,
 };
 
 // EV_WINDOW_STATE a0 bits (ui_core.window).
@@ -435,6 +457,11 @@ enum {
 #define MOD_META  8u
 #define XKB_MOD_INVALID 0xffffffffu
 
+#define XKB_COMPOSE_NOTHING   0
+#define XKB_COMPOSE_COMPOSING 1
+#define XKB_COMPOSE_COMPOSED  2
+#define XKB_COMPOSE_CANCELLED 3
+
 // Presses within this time and distance of the previous one count as a double or triple click.
 #define MULTI_CLICK_MS 400u
 #define MULTI_CLICK_SLOP 4.0f
@@ -445,11 +472,9 @@ enum {
 #define WHEEL_NOTCH_PX 48.0f
 
 #define RING_CAP 256u
-#define EV_WAKE_SOURCE 16u
 #define EV_WORDS 8u
 #define MAX_SUBLAYERS 32u
-#define CLIP_MAX 65536u
-#define IME_BUF_MAX 4096u
+#define CLIPBOARD_LIMIT (64u * 1024u * 1024u)
 
 #define EXTRA_FDS 3u
 
@@ -457,11 +482,15 @@ enum {
 #define MAX_FEEDBACK 16u
 #define SHOWN_WORDS 5u
 
+#define AXIS_SOURCE_NONE 0xffffffffu
+
+typedef struct LinuxWinState LinuxWinState;
+
 // A frame the compositor was asked to tell about. No proxy: a free slot.
 typedef struct {
     struct wl_proxy *proxy;
     uint64_t frame;
-    void *win;
+    LinuxWinState *win;
 } Feedback;
 
 typedef struct {
@@ -470,7 +499,38 @@ typedef struct {
     struct wl_proxy *subsurface;
 } SublayerSlot;
 
-typedef struct {
+typedef struct ClipBlob {
+    uint32_t refs;
+    uint64_t len;
+    uint8_t data[];
+} ClipBlob;
+
+typedef struct DataOffer {
+    struct wl_proxy *proxy;
+    int best_rank; // 0 = none, 1 = text/plain, 2 = UTF8_STRING, 3 = text/plain;charset=utf-8
+    int is_selection;
+    int is_dnd;
+    struct DataOffer *next;
+} DataOffer;
+
+typedef struct ClipSend {
+    int fd;
+    ClipBlob *blob;
+    uint64_t offset;
+    struct ClipSend *next;
+} ClipSend;
+
+typedef struct ClipRecv {
+    int fd;
+    LinuxWinState *win;
+    uint8_t *buf;
+    uint64_t len;
+    uint64_t cap;
+    uint64_t limit;
+    struct ClipRecv *next;
+} ClipRecv;
+
+typedef struct LinuxWaylandConn {
     struct wl_display *display;
     struct wl_proxy *registry;
     struct wl_proxy *compositor;
@@ -480,24 +540,18 @@ typedef struct {
     struct wl_proxy *keyboard;
     struct wl_proxy *xdg_wm_base;
     struct wl_proxy *frac_mgr;
-    struct wl_proxy *frac_scale;
     struct wl_proxy *viewporter;
-    struct wl_proxy *viewport;
     struct wl_proxy *cursor_mgr;
     struct wl_proxy *cursor_dev;
     struct wl_proxy *data_mgr;
     struct wl_proxy *data_dev;
     struct wl_proxy *data_src;
-    struct wl_proxy *data_offer;
+    struct wl_proxy *deco_mgr;
+    struct wl_proxy *activation;
+    struct wl_proxy *presentation;
     struct wl_proxy *ti_mgr;
     struct wl_proxy *text_input;
-    struct wl_proxy *surface;
-    struct wl_proxy *xdg_surface;
-    struct wl_proxy *xdg_toplevel;
-    struct wl_proxy *frame_cb;
-    struct wl_proxy *deco_mgr;
-    struct wl_proxy *deco;
-    struct wl_proxy *presentation;
+    uint32_t presentation_clock;
 
     struct xkb_context *xkb_ctx;
     struct xkb_keymap *xkb_keymap;
@@ -505,9 +559,62 @@ typedef struct {
     int compose_tried;
     struct xkb_compose_state *compose_st;
 
+    uint32_t mods; // ui_core.root MOD_* bits
+    uint32_t mod_shift, mod_ctrl, mod_alt, mod_meta; // xkb modifier indices of the keymap
+    uint32_t last_serial;
+    uint32_t ptr_enter_serial;
+    uint32_t press_serial;
+
+    // Key repeat (wl_keyboard.repeat_info); the pump synthesizes the repeats.
+    int32_t repeat_rate;     // repeats per second, 0 disables
+    int32_t repeat_delay_ms;
+    uint32_t repeat_key;     // evdev code of the held key, 0 when none
+    uint64_t repeat_next_ms;
+
+    // Process-wide clipboard & data offers.
+    DataOffer *offers;
+    DataOffer *selection_offer;
+    DataOffer *dnd_offer;
+    ClipBlob *clip_blob;
+    int clip_self_owned;
+    ClipSend *sends;
+    ClipRecv *recvs;
+
+    // Process-wide zwp_text_input_v3 double-buffered state.
+    LinuxWinState *ime_win;
+    int ime_preedit_active;
+    char *ime_pending_preedit;
+    uint32_t ime_pending_preedit_len;
+    int32_t ime_preedit_c0;
+    int32_t ime_preedit_c1;
+    int ime_has_preedit;
+    char *ime_pending_commit;
+    uint32_t ime_pending_commit_len;
+    int ime_has_commit;
+    uint32_t ime_delete_before;
+    uint32_t ime_delete_after;
+    int ime_has_delete;
+
+    // Live windows sharing this display connection.
+    LinuxWinState *windows;
+    uint32_t window_count;
+    LinuxWinState *pointer_win;
+    LinuxWinState *keyboard_win;
+} LinuxWaylandConn;
+
+struct LinuxWinState {
+    LinuxWinState *next;
+
+    struct wl_proxy *surface;
+    struct wl_proxy *xdg_surface;
+    struct wl_proxy *xdg_toplevel;
+    struct wl_proxy *frame_cb;
+    struct wl_proxy *deco;
+    struct wl_proxy *frac_scale;
+    struct wl_proxy *viewport;
+
     int wake_fd;
     int extra_fds[EXTRA_FDS]; // more descriptors to wake on (the buses), each -1 for none
-    struct wl_proxy *activation;
     uint32_t width;
     uint32_t height;
     uint32_t pending_w;
@@ -515,11 +622,6 @@ typedef struct {
     uint32_t scale_x120;
     float pointer_x;
     float pointer_y;
-    uint32_t mods; // ui_core.root MOD_* bits
-    uint32_t mod_shift, mod_ctrl, mod_alt, mod_meta; // xkb modifier indices of the keymap
-    uint32_t last_serial;
-    uint32_t ptr_enter_serial;
-    uint32_t press_serial; // serial of the latest pointer press, for move and resize requests
     int configured;
 
     // Window state reported by the compositor, and what was last sent as EV_WINDOW_STATE.
@@ -550,35 +652,18 @@ typedef struct {
     int axis_stopped;
     uint32_t axis_time_ms;
 
-    // Key repeat (wl_keyboard.repeat_info); the pump synthesizes the repeats.
-    int32_t repeat_rate;     // repeats per second, 0 disables
-    int32_t repeat_delay_ms;
-    uint32_t repeat_key;     // evdev code of the held key, 0 when none
-    uint64_t repeat_next_ms;
-
-    char clip_buf[CLIP_MAX];
-    uint32_t clip_len;
-    int clip_self_owned;
-    int offer_has_utf8;
-
-    char ime_pending_preedit[IME_BUF_MAX];
-    uint32_t ime_pending_preedit_len;
-    int32_t ime_preedit_c0;
-    int32_t ime_preedit_c1;
-    int ime_has_preedit;
-    char ime_pending_commit[IME_BUF_MAX];
-    uint32_t ime_pending_commit_len;
-    int ime_has_commit;
-    char ime_ready_buf[IME_BUF_MAX];
-    uint32_t ime_ready_len;
-
     uint32_t ring[RING_CAP * EV_WORDS];
+    uint8_t *ring_payload[RING_CAP];
+    uint32_t ring_payload_len[RING_CAP];
     uint32_t ring_head;
     uint32_t ring_count;
 
+    uint8_t *delivered_payload[RING_CAP];
+    uint32_t delivered_payload_len[RING_CAP];
+    uint32_t delivered_count;
+
     Feedback feedback[MAX_FEEDBACK];
     uint64_t expected; // the frame last asked about
-    uint32_t presentation_clock;
     uint64_t shown[MAX_FEEDBACK * SHOWN_WORDS];
     uint32_t shown_count;
     // The last frame that the display timed: when, and at which refresh.
@@ -586,8 +671,9 @@ typedef struct {
 
     SublayerSlot sublayers[MAX_SUBLAYERS];
     uint32_t sublayer_count;
+};
 
-} LinuxWinState;
+static LinuxWaylandConn g_wl;
 
 static inline uint32_t f32_bits(float v) {
     uint32_t b = 0;
@@ -595,8 +681,35 @@ static inline uint32_t f32_bits(float v) {
     return b;
 }
 
-static void push_event(LinuxWinState *st, uint32_t kind, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3) {
+static LinuxWinState *find_window_by_surface(struct wl_proxy *surf) {
+    if (!surf) return NULL;
+    for (LinuxWinState *w = g_wl.windows; w; w = w->next) {
+        if (w->surface == surf) return w;
+    }
+    return NULL;
+}
+
+static void clear_delivered_payloads(LinuxWinState *st) {
+    for (uint32_t i = 0u; i < st->delivered_count; i++) {
+        free(st->delivered_payload[i]);
+        st->delivered_payload[i] = NULL;
+        st->delivered_payload_len[i] = 0u;
+    }
+    st->delivered_count = 0u;
+}
+
+static void push_event_owned_payload(
+    LinuxWinState *st, uint32_t kind, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint8_t *payload, uint32_t payload_len)
+{
+    if (!st) {
+        free(payload);
+        return;
+    }
     if (st->ring_count >= RING_CAP) {
+        free(st->ring_payload[st->ring_head]);
+        st->ring_payload[st->ring_head] = NULL;
+        st->ring_payload_len[st->ring_head] = 0u;
         st->ring_head = (st->ring_head + 1u) % RING_CAP;
         st->ring_count -= 1u;
     }
@@ -610,12 +723,89 @@ static void push_event(LinuxWinState *st, uint32_t kind, uint32_t a0, uint32_t a
     dst[5] = 0;
     dst[6] = 0;
     dst[7] = 0;
+    st->ring_payload[slot] = payload;
+    st->ring_payload_len[slot] = payload ? payload_len : 0u;
     st->ring_count += 1u;
+}
+
+static void push_event(LinuxWinState *st, uint32_t kind, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3) {
+    push_event_owned_payload(st, kind, a0, a1, a2, a3, NULL, 0u);
+}
+
+static void push_event_payload(
+    LinuxWinState *st, uint32_t kind, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    const uint8_t *data, uint32_t len)
+{
+    uint8_t *copy = NULL;
+    if (data && len > 0u) {
+        copy = (uint8_t *)malloc(len);
+        if (!copy) {
+            push_event_owned_payload(st, kind, a0, a1, a2, a3, NULL, 0u);
+            return;
+        }
+        memcpy(copy, data, len);
+    }
+    push_event_owned_payload(st, kind, a0, a1, a2, a3, copy, len);
 }
 
 // Gives the record last pushed the compositor's time of the event.
 static void note_time(LinuxWinState *st, uint32_t ms) {
+    if (!st || st->ring_count == 0u) return;
     st->ring[((st->ring_head + st->ring_count - 1u) % RING_CAP) * EV_WORDS + 6u] = ms;
+}
+
+// ============================================================================
+// SIGPIPE-safe write (uses pthread_sigmask/sigtimedwait without mutating
+// process-global signal disposition; all symbols admitted by FFI-3).
+// ============================================================================
+
+static ssize_t write_nosigpipe(int fd, const void *buf, size_t len) {
+    sigset_t pipe_set, old_set, pend_before;
+    sigemptyset(&pipe_set);
+    sigaddset(&pipe_set, SIGPIPE);
+    int masked = (pthread_sigmask(SIG_BLOCK, &pipe_set, &old_set) == 0);
+    int was_pending = 0;
+    if (masked && sigpending(&pend_before) == 0 && sigismember(&pend_before, SIGPIPE) == 1) {
+        was_pending = 1;
+    }
+    ssize_t r;
+    do {
+        r = write(fd, buf, len);
+    } while (r < 0 && errno == EINTR);
+    int saved = errno;
+    if (masked) {
+        if (r < 0 && saved == EPIPE && !was_pending) {
+            struct timespec zero = { 0, 0 };
+            (void)sigtimedwait(&pipe_set, NULL, &zero);
+        }
+        (void)pthread_sigmask(SIG_SETMASK, &old_set, NULL);
+    }
+    errno = saved;
+    return r;
+}
+
+static ClipBlob *clip_blob_new(const uint8_t *data, uint64_t len) {
+    ClipBlob *b = (ClipBlob *)malloc(sizeof(ClipBlob) + (size_t)len + 1u);
+    if (!b) return NULL;
+    b->refs = 1u;
+    b->len = len;
+    if (len > 0u && data) memcpy(b->data, data, (size_t)len);
+    b->data[len] = 0;
+    return b;
+}
+
+static ClipBlob *clip_blob_ref(ClipBlob *b) {
+    if (b) b->refs += 1u;
+    return b;
+}
+
+static void clip_blob_unref(ClipBlob *b) {
+    if (!b) return;
+    if (b->refs <= 1u) {
+        free(b);
+    } else {
+        b->refs -= 1u;
+    }
 }
 
 // --- Wayland listeners ---
@@ -764,10 +954,11 @@ static uint32_t edge_cursor_shape(uint32_t edge) {
 }
 
 static void apply_cursor(LinuxWinState *st) {
-    if (!st->cursor_dev) return;
+    if (!g_wl.cursor_dev || !st) return;
+    if (g_wl.pointer_win && g_wl.pointer_win != st) return;
     uint32_t shape = st->resize_edge ? edge_cursor_shape(st->resize_edge) : app_cursor_shape(st->app_cursor);
     // wp_cursor_shape_device_v1.set_shape (opcode 1)
-    wl_proxy_marshal_flags(st->cursor_dev, 1u, NULL, 1u, 0u, st->ptr_enter_serial, shape);
+    wl_proxy_marshal_flags(g_wl.cursor_dev, 1u, NULL, 1u, 0u, g_wl.ptr_enter_serial, shape);
 }
 
 // The compositor resizes a window it decorates. One the app decorates is resized from its
@@ -795,10 +986,12 @@ static void update_resize_edge(LinuxWinState *st) {
 }
 
 static void on_ptr_enter(void *data, struct wl_proxy *p, uint32_t serial, struct wl_proxy *s, int32_t sx, int32_t sy) {
-    (void)p; (void)s;
-    LinuxWinState *st = (LinuxWinState *)data;
-    st->last_serial = serial;
-    st->ptr_enter_serial = serial;
+    (void)data; (void)p;
+    g_wl.last_serial = serial;
+    g_wl.ptr_enter_serial = serial;
+    LinuxWinState *st = find_window_by_surface(s);
+    g_wl.pointer_win = st;
+    if (!st) return;
     st->pointer_x = (float)sx / 256.0f;
     st->pointer_y = (float)sy / 256.0f;
     // The cursor is undefined on entry until the client sets one.
@@ -808,13 +1001,16 @@ static void on_ptr_enter(void *data, struct wl_proxy *p, uint32_t serial, struct
     push_event(st, EV_POINTER_MOVE, f32_bits(st->pointer_x), f32_bits(st->pointer_y), 0, 0);
 }
 static void on_ptr_leave(void *data, struct wl_proxy *p, uint32_t serial, struct wl_proxy *s) {
-    (void)p; (void)serial; (void)s;
-    LinuxWinState *st = (LinuxWinState *)data;
-    push_event(st, EV_POINTER_LEAVE, 0, 0, 0, 0);
+    (void)data; (void)p; (void)serial;
+    LinuxWinState *st = find_window_by_surface(s);
+    if (!st) st = g_wl.pointer_win;
+    if (st) push_event(st, EV_POINTER_LEAVE, 0, 0, 0, 0);
+    if (g_wl.pointer_win == st) g_wl.pointer_win = NULL;
 }
 static void on_ptr_motion(void *data, struct wl_proxy *p, uint32_t t, int32_t sx, int32_t sy) {
-    (void)p;
-    LinuxWinState *st = (LinuxWinState *)data;
+    (void)data; (void)p;
+    LinuxWinState *st = g_wl.pointer_win;
+    if (!st) return;
     st->pointer_x = (float)sx / 256.0f;
     st->pointer_y = (float)sy / 256.0f;
     update_resize_edge(st);
@@ -822,9 +1018,10 @@ static void on_ptr_motion(void *data, struct wl_proxy *p, uint32_t t, int32_t sx
     note_time(st, t);
 }
 static void on_ptr_button(void *data, struct wl_proxy *p, uint32_t serial, uint32_t t, uint32_t btn, uint32_t state) {
-    (void)p;
-    LinuxWinState *st = (LinuxWinState *)data;
-    st->last_serial = serial;
+    (void)data; (void)p;
+    g_wl.last_serial = serial;
+    LinuxWinState *st = g_wl.pointer_win;
+    if (!st) return;
     // evdev BTN_LEFT / BTN_RIGHT / BTN_MIDDLE -> ui_core buttons 0 / 1 / 2; others are not forwarded.
     uint32_t mapped;
     if (btn == 0x110u) mapped = 0u;
@@ -832,11 +1029,11 @@ static void on_ptr_button(void *data, struct wl_proxy *p, uint32_t serial, uint3
     else if (btn == 0x112u) mapped = 2u;
     else return;
     if (state) {
-        st->press_serial = serial;
-        if (mapped == 0u && st->resize_edge && st->xdg_toplevel && st->seat) {
+        g_wl.press_serial = serial;
+        if (mapped == 0u && st->resize_edge && st->xdg_toplevel && g_wl.seat) {
             // The compositor takes the pointer for the resize; the app never sees this press.
             wl_proxy_marshal_flags(st->xdg_toplevel, TL_RESIZE, NULL, wl_proxy_get_version(st->xdg_toplevel), 0u,
-                                   st->seat, serial, st->resize_edge);
+                                   g_wl.seat, serial, st->resize_edge);
             return;
         }
         float dx = st->pointer_x - st->click_x, dy = st->pointer_y - st->click_y;
@@ -848,21 +1045,20 @@ static void on_ptr_button(void *data, struct wl_proxy *p, uint32_t serial, uint3
         st->click_x = st->pointer_x;
         st->click_y = st->pointer_y;
         // Pointer events carry the held modifiers in the low byte of a3 and, for a press, the click count above it.
-        push_event(st, EV_POINTER_DOWN, f32_bits(st->pointer_x), f32_bits(st->pointer_y), mapped, st->mods | (st->click_count << 8));
+        push_event(st, EV_POINTER_DOWN, f32_bits(st->pointer_x), f32_bits(st->pointer_y), mapped, g_wl.mods | (st->click_count << 8));
         note_time(st, t);
         return;
     }
-    push_event(st, EV_POINTER_UP, f32_bits(st->pointer_x), f32_bits(st->pointer_y), mapped, st->mods);
+    push_event(st, EV_POINTER_UP, f32_bits(st->pointer_x), f32_bits(st->pointer_y), mapped, g_wl.mods);
     note_time(st, t);
 }
-
-#define AXIS_SOURCE_NONE 0xffffffffu
 
 // The record last pushed has the modifiers held in its sixth word, the event's time in its
 // seventh and whether fingers made it in its last.
 static void note_axis(LinuxWinState *st, int finger) {
+    if (!st || st->ring_count == 0u) return;
     uint32_t *ev = &st->ring[((st->ring_head + st->ring_count - 1u) % RING_CAP) * EV_WORDS];
-    ev[5] = st->mods;
+    ev[5] = g_wl.mods;
     ev[6] = st->axis_time_ms;
     ev[7] = finger ? 1u : 0u;
 }
@@ -870,7 +1066,7 @@ static void note_axis(LinuxWinState *st, int finger) {
 // Emits the scroll of one wl_pointer frame. ui_core moves content by the delta (positive dy
 // shows what is above), the opposite sign of a Wayland axis value.
 static void flush_axis(LinuxWinState *st) {
-    if (!st->axis_pending && !st->axis_stopped) return;
+    if (!st || (!st->axis_pending && !st->axis_stopped)) return;
     int stopped = st->axis_stopped, finger = st->axis_source == 1u;
     float d[2];
     // wl_pointer.axis_source: 0 wheel, 1 finger, 2 continuous, 3 wheel_tilt.
@@ -903,8 +1099,9 @@ static void flush_axis(LinuxWinState *st) {
     }
 }
 static void on_ptr_axis(void *data, struct wl_proxy *p, uint32_t t, uint32_t axis, int32_t val) {
-    LinuxWinState *st = (LinuxWinState *)data;
-    if (axis > 1u) return;
+    (void)data;
+    LinuxWinState *st = g_wl.pointer_win;
+    if (!st || axis > 1u) return;
     st->axis_time_ms = t;
     st->axis_px[axis] += (float)val / 256.0f;
     st->axis_pending = 1;
@@ -912,31 +1109,31 @@ static void on_ptr_axis(void *data, struct wl_proxy *p, uint32_t t, uint32_t axi
     if (wl_proxy_get_version(p) < 5u) flush_axis(st);
 }
 static void on_ptr_frame(void *data, struct wl_proxy *p) {
-    (void)p;
-    flush_axis((LinuxWinState *)data);
+    (void)data; (void)p;
+    flush_axis(g_wl.pointer_win);
 }
 static void on_ptr_axis_source(void *data, struct wl_proxy *p, uint32_t s) {
-    (void)p;
-    ((LinuxWinState *)data)->axis_source = s;
+    (void)data; (void)p;
+    if (g_wl.pointer_win) g_wl.pointer_win->axis_source = s;
 }
 static void on_ptr_axis_stop(void *data, struct wl_proxy *p, uint32_t t, uint32_t a) {
-    (void)p;
-    (void)a;
-    LinuxWinState *st = (LinuxWinState *)data;
+    (void)data; (void)p; (void)a;
+    LinuxWinState *st = g_wl.pointer_win;
+    if (!st) return;
     st->axis_stopped = 1;
     st->axis_time_ms = t;
 }
 static void on_ptr_axis_discrete(void *data, struct wl_proxy *p, uint32_t a, int32_t d) {
-    (void)p;
-    LinuxWinState *st = (LinuxWinState *)data;
-    if (a > 1u) return;
+    (void)data; (void)p;
+    LinuxWinState *st = g_wl.pointer_win;
+    if (!st || a > 1u) return;
     st->axis_discrete[a] += d;
     st->axis_pending = 1;
 }
 static void on_ptr_axis_value120(void *data, struct wl_proxy *p, uint32_t a, int32_t d) {
-    (void)p;
-    LinuxWinState *st = (LinuxWinState *)data;
-    if (a > 1u) return;
+    (void)data; (void)p;
+    LinuxWinState *st = g_wl.pointer_win;
+    if (!st || a > 1u) return;
     st->axis_v120[a] += d;
     st->axis_pending = 1;
 }
@@ -962,40 +1159,47 @@ static uint64_t now_ms(void) {
 }
 
 static void on_kbd_keymap(void *data, struct wl_proxy *k, uint32_t fmt, int fd, uint32_t size) {
-    (void)k;
-    LinuxWinState *st = (LinuxWinState *)data;
+    (void)data; (void)k;
+    g_wl.repeat_key = 0u;
+    if (g_wl.compose_st) xkb_compose_state_reset(g_wl.compose_st);
     if (fmt != 1u || !size) {
         close(fd);
         return;
     }
-    if (!st->xkb_ctx) st->xkb_ctx = xkb_context_new(0u);
-    if (st->xkb_ctx) {
+    if (!g_wl.xkb_ctx) g_wl.xkb_ctx = xkb_context_new(0u);
+    if (g_wl.xkb_ctx) {
         char *map = (char *)mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0);
         if (map != MAP_FAILED) {
-            if (st->xkb_state) xkb_state_unref(st->xkb_state);
-            if (st->xkb_keymap) xkb_keymap_unref(st->xkb_keymap);
-            st->xkb_keymap = xkb_keymap_new_from_string(st->xkb_ctx, map, 1u, 0u);
-            st->xkb_state = st->xkb_keymap ? xkb_state_new(st->xkb_keymap) : NULL;
+            if (g_wl.xkb_state) xkb_state_unref(g_wl.xkb_state);
+            if (g_wl.xkb_keymap) xkb_keymap_unref(g_wl.xkb_keymap);
+            g_wl.xkb_keymap = xkb_keymap_new_from_string(g_wl.xkb_ctx, map, 1u, 0u);
+            g_wl.xkb_state = g_wl.xkb_keymap ? xkb_state_new(g_wl.xkb_keymap) : NULL;
             munmap(map, size);
-            if (st->xkb_keymap) {
-                st->mod_shift = xkb_keymap_mod_get_index(st->xkb_keymap, "Shift");
-                st->mod_ctrl = xkb_keymap_mod_get_index(st->xkb_keymap, "Control");
-                st->mod_alt = xkb_keymap_mod_get_index(st->xkb_keymap, "Mod1");
-                st->mod_meta = xkb_keymap_mod_get_index(st->xkb_keymap, "Mod4");
+            if (g_wl.xkb_keymap) {
+                g_wl.mod_shift = xkb_keymap_mod_get_index(g_wl.xkb_keymap, "Shift");
+                g_wl.mod_ctrl = xkb_keymap_mod_get_index(g_wl.xkb_keymap, "Control");
+                g_wl.mod_alt = xkb_keymap_mod_get_index(g_wl.xkb_keymap, "Mod1");
+                g_wl.mod_meta = xkb_keymap_mod_get_index(g_wl.xkb_keymap, "Mod4");
             }
         }
     }
     close(fd);
 }
 static void on_kbd_enter(void *data, struct wl_proxy *k, uint32_t s, struct wl_proxy *surf, void *keys) {
-    (void)k; (void)s; (void)surf; (void)keys;
-    push_event((LinuxWinState *)data, EV_FOCUS, 1, 0, 0, 0);
+    (void)data; (void)k; (void)keys;
+    g_wl.last_serial = s;
+    LinuxWinState *st = find_window_by_surface(surf);
+    g_wl.keyboard_win = st;
+    if (st) push_event(st, EV_FOCUS, 1, 0, 0, 0);
 }
 static void on_kbd_leave(void *data, struct wl_proxy *k, uint32_t s, struct wl_proxy *surf) {
-    (void)k; (void)s; (void)surf;
-    LinuxWinState *st = (LinuxWinState *)data;
-    st->repeat_key = 0u;
-    push_event(st, EV_FOCUS, 0, 0, 0, 0);
+    (void)data; (void)k; (void)s;
+    g_wl.repeat_key = 0u;
+    if (g_wl.compose_st) xkb_compose_state_reset(g_wl.compose_st);
+    LinuxWinState *st = find_window_by_surface(surf);
+    if (!st) st = g_wl.keyboard_win;
+    if (st) push_event(st, EV_FOCUS, 0, 0, 0, 0);
+    if (g_wl.keyboard_win == st) g_wl.keyboard_win = NULL;
 }
 
 // A printable ASCII keysym as a ui_core.root key code (letters upper-case), or 0.
@@ -1006,7 +1210,7 @@ static uint32_t ascii_key(uint32_t sym) {
 }
 
 // The ui_core.root key code (KEY_TAB = 9, KEY_LEFT = 0x125, KEY_A = 65, ...) of a key.
-static uint32_t core_key_code(LinuxWinState *st, uint32_t xkb_key, uint32_t sym) {
+static uint32_t core_key_code(uint32_t xkb_key, uint32_t sym) {
     switch (sym) {
         case 0xff08u: return 8u;                    // BackSpace
         case 0xff09u: case 0xfe20u: return 9u;      // Tab, ISO_Left_Tab
@@ -1026,11 +1230,11 @@ static uint32_t core_key_code(LinuxWinState *st, uint32_t xkb_key, uint32_t sym)
     uint32_t code = ascii_key(sym);
     if (code) return code;
     // A non-Latin layout: shortcuts follow the Latin letter another layout has on this key.
-    if (st->xkb_keymap) {
-        uint32_t layouts = xkb_keymap_num_layouts(st->xkb_keymap);
+    if (g_wl.xkb_keymap) {
+        uint32_t layouts = xkb_keymap_num_layouts(g_wl.xkb_keymap);
         for (uint32_t l = 0; l < layouts; l++) {
             const uint32_t *syms = NULL;
-            if (xkb_keymap_key_get_syms_by_level(st->xkb_keymap, xkb_key, l, 0u, &syms) > 0 && syms) {
+            if (xkb_keymap_key_get_syms_by_level(g_wl.xkb_keymap, xkb_key, l, 0u, &syms) > 0 && syms) {
                 code = ascii_key(syms[0]);
                 if (code) return code;
             }
@@ -1040,102 +1244,132 @@ static uint32_t core_key_code(LinuxWinState *st, uint32_t xkb_key, uint32_t sym)
 }
 
 // Text comes from printable characters typed without Control, Alt or Super.
-static uint32_t text_codepoint(LinuxWinState *st, uint32_t cp) {
-    if (cp < 0x20u || cp == 0x7fu || (st->mods & (MOD_CTRL | MOD_ALT | MOD_META))) return 0u;
+static uint32_t text_codepoint(uint32_t cp) {
+    if (cp < 0x20u || cp == 0x7fu || (g_wl.mods & (MOD_CTRL | MOD_ALT | MOD_META))) return 0u;
     return cp;
 }
 
-static void start_compose(LinuxWinState *st) {
-    st->compose_tried = 1;
-    struct xkb_compose_table *table = xkb_compose_table_new_from_locale(st->xkb_ctx, "en_US.UTF-8", 0u);
-    if (!table) table = xkb_compose_table_new_from_locale(st->xkb_ctx, "C.UTF-8", 0u);
-    if (!table) table = xkb_compose_table_new_from_locale(st->xkb_ctx, "C", 0u);
+static const char *resolve_compose_locale(void) {
+    static const char *const vars[3] = { "LC_ALL", "LC_CTYPE", "LANG" };
+    for (int i = 0; i < 3; i++) {
+        const char *v = getenv(vars[i]);
+        if (v && v[0] != '\0') return v;
+    }
+    return NULL;
+}
+
+static void start_compose(void) {
+    g_wl.compose_tried = 1;
+    struct xkb_compose_table *table = NULL;
+    const char *env_loc = resolve_compose_locale();
+    if (env_loc) table = xkb_compose_table_new_from_locale(g_wl.xkb_ctx, env_loc, 0u);
+    if (!table) table = xkb_compose_table_new_from_locale(g_wl.xkb_ctx, "en_US.UTF-8", 0u);
+    if (!table) table = xkb_compose_table_new_from_locale(g_wl.xkb_ctx, "C.UTF-8", 0u);
+    if (!table) table = xkb_compose_table_new_from_locale(g_wl.xkb_ctx, "C", 0u);
     if (table) {
-        st->compose_st = xkb_compose_state_new(table, 0u);
+        g_wl.compose_st = xkb_compose_state_new(table, 0u);
         xkb_compose_table_unref(table);
     }
 }
 
 static void on_kbd_key(void *data, struct wl_proxy *k, uint32_t s, uint32_t t, uint32_t key, uint32_t state) {
-    (void)k;
-    LinuxWinState *st = (LinuxWinState *)data;
-    st->last_serial = s;
+    (void)data; (void)k;
+    g_wl.last_serial = s;
+    LinuxWinState *st = g_wl.keyboard_win ? g_wl.keyboard_win
+        : (g_wl.window_count == 1u ? g_wl.windows : NULL);
     uint32_t cp = 0;
     uint32_t sym = 0;
     uint32_t xkb_key = key + 8u;
-    if (st->xkb_state) {
-        sym = xkb_state_key_get_one_sym(st->xkb_state, xkb_key);
-        if (state && !st->compose_tried) start_compose(st);
+    int allow_repeat = 1;
+    if (g_wl.xkb_state) {
+        sym = xkb_state_key_get_one_sym(g_wl.xkb_state, xkb_key);
+        if (state && !g_wl.compose_tried) start_compose();
         // A modifier key is not part of a sequence: the compose state ignores it (feed
         // returns 0) and keeps the status of the key before, which is not this key's.
-        if (state && st->compose_st && xkb_compose_state_feed(st->compose_st, sym) == 1) {
-            int cst = xkb_compose_state_get_status(st->compose_st);
-            if (cst == 2) { // XKB_COMPOSE_COMPOSED
-                uint32_t csym = xkb_compose_state_get_one_sym(st->compose_st);
+        if (state && g_wl.compose_st && xkb_compose_state_feed(g_wl.compose_st, sym) == 1) {
+            int cst = xkb_compose_state_get_status(g_wl.compose_st);
+            if (cst == XKB_COMPOSE_COMPOSED) {
+                uint32_t csym = xkb_compose_state_get_one_sym(g_wl.compose_st);
                 cp = xkb_keysym_to_utf32(csym);
-            } else if (cst == 0) { // XKB_COMPOSE_NOTHING
-                cp = xkb_state_key_get_utf32(st->xkb_state, xkb_key);
+                allow_repeat = 0;
+            } else if (cst == XKB_COMPOSE_NOTHING) {
+                cp = xkb_state_key_get_utf32(g_wl.xkb_state, xkb_key);
+            } else {
+                // XKB_COMPOSE_COMPOSING or XKB_COMPOSE_CANCELLED: emit no raw text and do not repeat.
+                cp = 0u;
+                allow_repeat = 0;
             }
         } else {
-            cp = xkb_state_key_get_utf32(st->xkb_state, xkb_key);
+            cp = xkb_state_key_get_utf32(g_wl.xkb_state, xkb_key);
         }
     }
     if (state) {
-        if (st->repeat_rate > 0 && st->xkb_keymap && xkb_keymap_key_repeats(st->xkb_keymap, xkb_key)) {
-            st->repeat_key = key;
-            st->repeat_next_ms = now_ms() + (uint64_t)st->repeat_delay_ms;
+        if (allow_repeat && g_wl.repeat_rate > 0 && g_wl.xkb_keymap && xkb_keymap_key_repeats(g_wl.xkb_keymap, xkb_key)) {
+            g_wl.repeat_key = key;
+            g_wl.repeat_next_ms = now_ms() + (uint64_t)g_wl.repeat_delay_ms;
+        } else if (!allow_repeat) {
+            g_wl.repeat_key = 0u;
         }
-    } else if (key == st->repeat_key) {
-        st->repeat_key = 0u;
+    } else if (key == g_wl.repeat_key) {
+        g_wl.repeat_key = 0u;
     }
-    push_event(st, state ? EV_KEY_DOWN : EV_KEY_UP, text_codepoint(st, cp), core_key_code(st, xkb_key, sym), st->mods, 0);
-    note_time(st, t);
+    if (st) {
+        push_event(st, state ? EV_KEY_DOWN : EV_KEY_UP, text_codepoint(cp), core_key_code(xkb_key, sym), g_wl.mods, 0);
+        note_time(st, t);
+    }
 }
 
 // The milliseconds until the held key repeats, or -1 when none does.
-static int key_repeat_in_ms(const LinuxWinState *st) {
-    if (st->repeat_key == 0u || st->repeat_rate <= 0 || !st->xkb_state) return -1;
+static int key_repeat_in_ms(void) {
+    if (g_wl.repeat_key == 0u || g_wl.repeat_rate <= 0 || !g_wl.xkb_state || !g_wl.keyboard_win) return -1;
     uint64_t now = now_ms();
-    return now >= st->repeat_next_ms ? 0 : (int)(st->repeat_next_ms - now);
+    return now >= g_wl.repeat_next_ms ? 0 : (int)(g_wl.repeat_next_ms - now);
 }
 
 // Synthesizes the key press of a held key that is due. Only after reading what the compositor
 // sent: after a long frame the key's release may be waiting there.
-static void pump_key_repeat(LinuxWinState *st) {
-    if (key_repeat_in_ms(st) != 0) return;
+static void pump_key_repeat(void) {
+    if (key_repeat_in_ms() != 0) return;
+    if (g_wl.compose_st && xkb_compose_state_get_status(g_wl.compose_st) == XKB_COMPOSE_COMPOSING) {
+        g_wl.repeat_key = 0u;
+        return;
+    }
+    LinuxWinState *st = g_wl.keyboard_win;
+    if (!st) {
+        g_wl.repeat_key = 0u;
+        return;
+    }
     uint64_t now = now_ms();
-    uint64_t interval = 1000u / (uint64_t)st->repeat_rate;
+    uint64_t interval = 1000u / (uint64_t)g_wl.repeat_rate;
     if (interval == 0u) interval = 1u;
-    uint32_t xkb_key = st->repeat_key + 8u;
-    uint32_t sym = xkb_state_key_get_one_sym(st->xkb_state, xkb_key);
-    uint32_t cp = xkb_state_key_get_utf32(st->xkb_state, xkb_key);
-    push_event(st, EV_KEY_DOWN, text_codepoint(st, cp), core_key_code(st, xkb_key, sym), st->mods, 1);
-    note_time(st, (uint32_t)st->repeat_next_ms);
+    uint32_t xkb_key = g_wl.repeat_key + 8u;
+    uint32_t sym = xkb_state_key_get_one_sym(g_wl.xkb_state, xkb_key);
+    uint32_t cp = xkb_state_key_get_utf32(g_wl.xkb_state, xkb_key);
+    push_event(st, EV_KEY_DOWN, text_codepoint(cp), core_key_code(xkb_key, sym), g_wl.mods, 1);
+    note_time(st, (uint32_t)g_wl.repeat_next_ms);
     // A pump that fell behind does not replay the repeats it missed.
-    st->repeat_next_ms += interval;
-    if (st->repeat_next_ms <= now) st->repeat_next_ms = now + interval;
+    g_wl.repeat_next_ms += interval;
+    if (g_wl.repeat_next_ms <= now) g_wl.repeat_next_ms = now + interval;
 }
 
 static void on_kbd_mods(void *data, struct wl_proxy *k, uint32_t s, uint32_t dep, uint32_t lat, uint32_t lock, uint32_t grp) {
-    (void)k; (void)s;
-    LinuxWinState *st = (LinuxWinState *)data;
+    (void)data; (void)k; (void)s;
     uint32_t active = dep | lat;
     uint32_t mods = 0u;
-    if (st->mod_shift < 32u && (active & (1u << st->mod_shift))) mods |= MOD_SHIFT;
-    if (st->mod_ctrl < 32u && (active & (1u << st->mod_ctrl))) mods |= MOD_CTRL;
-    if (st->mod_alt < 32u && (active & (1u << st->mod_alt))) mods |= MOD_ALT;
-    if (st->mod_meta < 32u && (active & (1u << st->mod_meta))) mods |= MOD_META;
-    st->mods = mods;
-    if (st->xkb_state) {
-        xkb_state_update_mask(st->xkb_state, dep, lat, lock, 0, 0, grp);
+    if (g_wl.mod_shift < 32u && (active & (1u << g_wl.mod_shift))) mods |= MOD_SHIFT;
+    if (g_wl.mod_ctrl < 32u && (active & (1u << g_wl.mod_ctrl))) mods |= MOD_CTRL;
+    if (g_wl.mod_alt < 32u && (active & (1u << g_wl.mod_alt))) mods |= MOD_ALT;
+    if (g_wl.mod_meta < 32u && (active & (1u << g_wl.mod_meta))) mods |= MOD_META;
+    g_wl.mods = mods;
+    if (g_wl.xkb_state) {
+        xkb_state_update_mask(g_wl.xkb_state, dep, lat, lock, 0, 0, grp);
     }
 }
 static void on_kbd_repeat(void *data, struct wl_proxy *k, int32_t rate, int32_t delay) {
-    (void)k;
-    LinuxWinState *st = (LinuxWinState *)data;
-    st->repeat_rate = rate;
-    st->repeat_delay_ms = delay;
-    if (rate <= 0) st->repeat_key = 0u;
+    (void)data; (void)k;
+    g_wl.repeat_rate = rate;
+    g_wl.repeat_delay_ms = delay;
+    if (rate <= 0) g_wl.repeat_key = 0u;
 }
 static void (*keyboard_listener[])(void) = {
     (void (*)(void))on_kbd_keymap,
@@ -1148,12 +1382,54 @@ static void (*keyboard_listener[])(void) = {
 
 // --- Wayland Clipboard (wl_data_device / wl_data_source / wl_data_offer) ---
 
-static void on_data_offer_offer(void *data, struct wl_proxy *offer, const char *mime) {
-    (void)offer;
-    LinuxWinState *st = (LinuxWinState *)data;
-    if (mime && (strcmp(mime, "text/plain;charset=utf-8") == 0 || strcmp(mime, "UTF8_STRING") == 0 || strcmp(mime, "text/plain") == 0)) {
-        st->offer_has_utf8 = 1;
+static int mime_rank(const char *mime) {
+    if (!mime) return 0;
+    if (strcmp(mime, "text/plain;charset=utf-8") == 0) return 3;
+    if (strcmp(mime, "UTF8_STRING") == 0) return 2;
+    if (strcmp(mime, "text/plain") == 0) return 1;
+    return 0;
+}
+
+static const char *offer_mime(int rank) {
+    switch (rank) {
+        case 3: return "text/plain;charset=utf-8";
+        case 2: return "UTF8_STRING";
+        case 1: return "text/plain";
+        default: return NULL;
     }
+}
+
+static DataOffer *find_offer(struct wl_proxy *proxy) {
+    if (!proxy) return NULL;
+    for (DataOffer *o = g_wl.offers; o; o = o->next) {
+        if (o->proxy == proxy) return o;
+    }
+    return NULL;
+}
+
+static void destroy_offer(DataOffer *offer) {
+    if (!offer) return;
+    DataOffer **pp = &g_wl.offers;
+    while (*pp) {
+        if (*pp == offer) {
+            *pp = offer->next;
+            break;
+        }
+        pp = &(*pp)->next;
+    }
+    if (g_wl.selection_offer == offer) g_wl.selection_offer = NULL;
+    if (g_wl.dnd_offer == offer) g_wl.dnd_offer = NULL;
+    // wl_data_offer.destroy (opcode 2)
+    destroy_proxy_req(offer->proxy, 2u, 1u);
+    free(offer);
+}
+
+static void on_data_offer_offer(void *data, struct wl_proxy *proxy, const char *mime) {
+    (void)proxy;
+    DataOffer *offer = (DataOffer *)data;
+    if (!offer) return;
+    int r = mime_rank(mime);
+    if (r > offer->best_rank) offer->best_rank = r;
 }
 static void on_data_offer_src_actions(void *data, struct wl_proxy *offer, uint32_t actions) { (void)data; (void)offer; (void)actions; }
 static void on_data_offer_action(void *data, struct wl_proxy *offer, uint32_t action) { (void)data; (void)offer; (void)action; }
@@ -1163,29 +1439,69 @@ static void (*data_offer_listener[])(void) = {
     (void (*)(void))on_data_offer_action,
 };
 
-static void on_data_dev_offer(void *data, struct wl_proxy *dev, struct wl_proxy *offer) {
-    (void)dev;
-    LinuxWinState *st = (LinuxWinState *)data;
-    if (offer) {
-        st->offer_has_utf8 = 0;
-        wl_proxy_add_listener(offer, data_offer_listener, st);
+static void on_data_dev_offer(void *data, struct wl_proxy *dev, struct wl_proxy *proxy) {
+    (void)data; (void)dev;
+    if (!proxy) return;
+    DataOffer *offer = (DataOffer *)calloc(1, sizeof(DataOffer));
+    if (!offer) {
+        destroy_proxy_req(proxy, 2u, 1u);
+        return;
+    }
+    offer->proxy = proxy;
+    offer->next = g_wl.offers;
+    g_wl.offers = offer;
+    wl_proxy_add_listener(proxy, data_offer_listener, offer);
+}
+static void on_data_dev_enter(void *data, struct wl_proxy *d, uint32_t serial, struct wl_proxy *sf, int32_t x, int32_t y, struct wl_proxy *proxy) {
+    (void)data; (void)d; (void)sf; (void)x; (void)y;
+    DataOffer *next_dnd = find_offer(proxy);
+    if (g_wl.dnd_offer && g_wl.dnd_offer != next_dnd) {
+        DataOffer *prev = g_wl.dnd_offer;
+        prev->is_dnd = 0;
+        g_wl.dnd_offer = NULL;
+        if (!prev->is_selection) destroy_offer(prev);
+    }
+    g_wl.dnd_offer = next_dnd;
+    if (next_dnd) {
+        next_dnd->is_dnd = 1;
+        // wl_data_offer.accept (opcode 0) with NULL mime declines DnD cleanly.
+        wl_proxy_marshal_flags(next_dnd->proxy, 0u, NULL, wl_proxy_get_version(next_dnd->proxy), 0u, serial, NULL);
     }
 }
-static void on_data_dev_enter(void *data, struct wl_proxy *d, uint32_t s, struct wl_proxy *sf, int32_t x, int32_t y, struct wl_proxy *o) {
-    (void)data; (void)d; (void)s; (void)sf; (void)x; (void)y; (void)o;
+static void on_data_dev_leave(void *data, struct wl_proxy *d) {
+    (void)data; (void)d;
+    if (g_wl.dnd_offer) {
+        DataOffer *prev = g_wl.dnd_offer;
+        prev->is_dnd = 0;
+        g_wl.dnd_offer = NULL;
+        if (!prev->is_selection) destroy_offer(prev);
+    }
 }
-static void on_data_dev_leave(void *data, struct wl_proxy *d) { (void)data; (void)d; }
 static void on_data_dev_motion(void *data, struct wl_proxy *d, uint32_t t, int32_t x, int32_t y) { (void)data; (void)d; (void)t; (void)x; (void)y; }
-static void on_data_dev_drop(void *data, struct wl_proxy *d) { (void)data; (void)d; }
-static void on_data_dev_selection(void *data, struct wl_proxy *dev, struct wl_proxy *offer) {
-    (void)dev;
-    LinuxWinState *st = (LinuxWinState *)data;
-    if (st->data_offer && st->data_offer != offer) {
-        wl_proxy_destroy(st->data_offer);
+static void on_data_dev_drop(void *data, struct wl_proxy *d) {
+    (void)data; (void)d;
+    if (g_wl.dnd_offer) {
+        DataOffer *prev = g_wl.dnd_offer;
+        prev->is_dnd = 0;
+        g_wl.dnd_offer = NULL;
+        if (!prev->is_selection) destroy_offer(prev);
     }
-    st->data_offer = offer;
-    if (offer) {
-        st->clip_self_owned = 0;
+}
+static void on_data_dev_selection(void *data, struct wl_proxy *dev, struct wl_proxy *proxy) {
+    (void)data; (void)dev;
+    DataOffer *next_sel = find_offer(proxy);
+    if (g_wl.selection_offer && g_wl.selection_offer != next_sel) {
+        DataOffer *prev = g_wl.selection_offer;
+        prev->is_selection = 0;
+        g_wl.selection_offer = NULL;
+        if (!prev->is_dnd) destroy_offer(prev);
+    }
+    g_wl.selection_offer = next_sel;
+    if (next_sel) {
+        next_sel->is_selection = 1;
+        if (!g_wl.data_src) g_wl.clip_self_owned = 0;
+    } else if (!g_wl.data_src) {
+        g_wl.clip_self_owned = 0;
     }
 }
 static void (*data_device_listener[])(void) = {
@@ -1197,24 +1513,147 @@ static void (*data_device_listener[])(void) = {
     (void (*)(void))on_data_dev_selection,
 };
 
-static void on_data_src_target(void *data, struct wl_proxy *src, const char *mime) { (void)data; (void)src; (void)mime; }
-static void on_data_src_send(void *data, struct wl_proxy *src, const char *mime, int fd) {
-    (void)src; (void)mime;
-    LinuxWinState *st = (LinuxWinState *)data;
-    if (fd >= 0) {
-        if (st->clip_len > 0u) {
-            ssize_t _w = write(fd, st->clip_buf, st->clip_len);
-            (void)_w;
+static int step_clip_send(ClipSend *s) {
+    while (s->offset < s->blob->len) {
+        uint64_t rem = s->blob->len - s->offset;
+        size_t chunk = rem > 65536u ? 65536u : (size_t)rem;
+        ssize_t w = write_nosigpipe(s->fd, s->blob->data + s->offset, chunk);
+        if (w > 0) {
+            s->offset += (uint64_t)w;
+        } else if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            return 0; // wait for POLLOUT
+        } else {
+            return 1; // error (EPIPE, etc.) — done
         }
-        close(fd);
+    }
+    return 1; // complete
+}
+
+static void finish_clip_send(ClipSend **pp) {
+    ClipSend *s = *pp;
+    *pp = s->next;
+    if (s->fd >= 0) close(s->fd);
+    clip_blob_unref(s->blob);
+    free(s);
+}
+
+static void pump_clip_sends(void) {
+    ClipSend **pp = &g_wl.sends;
+    while (*pp) {
+        if (step_clip_send(*pp)) {
+            finish_clip_send(pp);
+        } else {
+            pp = &(*pp)->next;
+        }
     }
 }
+
+static int step_clip_recv(ClipRecv *r) {
+    uint8_t tmp[16384];
+    for (;;) {
+        ssize_t got = fd_read_bytes(r->fd, tmp, sizeof(tmp));
+        if (got > 0) {
+            uint64_t add = (uint64_t)got;
+            if (r->len + add > r->limit) {
+                fprintf(stderr, "ui_host_linux: clipboard paste refused: payload exceeds %llu-byte limit\n",
+                        (unsigned long long)r->limit);
+                free(r->buf);
+                r->buf = NULL;
+                push_event(r->win, EV_CLIPBOARD_PASTE, CLIP_PASTE_TOO_LARGE, (uint32_t)r->limit, 0u, 0u);
+                return 1;
+            }
+            if (r->len + add > r->cap) {
+                uint64_t next_cap = r->cap ? r->cap * 2u : 4096u;
+                while (next_cap < r->len + add) next_cap *= 2u;
+                if (next_cap > r->limit) next_cap = r->limit;
+                uint8_t *nb = (uint8_t *)realloc(r->buf, (size_t)next_cap);
+                if (!nb) {
+                    free(r->buf);
+                    r->buf = NULL;
+                    push_event(r->win, EV_CLIPBOARD_PASTE, CLIP_PASTE_FAILED, 0u, 0u, 0u);
+                    return 1;
+                }
+                r->buf = nb;
+                r->cap = next_cap;
+            }
+            memcpy(r->buf + r->len, tmp, (size_t)add);
+            r->len += add;
+        } else if (got == 0) {
+            if (r->len == 0u) {
+                free(r->buf);
+                r->buf = NULL;
+                push_event(r->win, EV_CLIPBOARD_PASTE, CLIP_PASTE_EMPTY, 0u, 0u, 0u);
+            } else {
+                push_event_owned_payload(r->win, EV_CLIPBOARD_PASTE, CLIP_PASTE_OK, 0u, 0u, 0u, r->buf, (uint32_t)r->len);
+                r->buf = NULL;
+            }
+            return 1;
+        } else {
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) return 0;
+            free(r->buf);
+            r->buf = NULL;
+            push_event(r->win, EV_CLIPBOARD_PASTE, CLIP_PASTE_FAILED, 0u, 0u, 0u);
+            return 1;
+        }
+    }
+}
+
+static void finish_clip_recv(ClipRecv **pp) {
+    ClipRecv *r = *pp;
+    *pp = r->next;
+    if (r->fd >= 0) close(r->fd);
+    free(r->buf);
+    free(r);
+}
+
+static void pump_clip_recvs(void) {
+    ClipRecv **pp = &g_wl.recvs;
+    while (*pp) {
+        if (step_clip_recv(*pp)) {
+            finish_clip_recv(pp);
+        } else {
+            pp = &(*pp)->next;
+        }
+    }
+}
+
+static void on_data_src_target(void *data, struct wl_proxy *src, const char *mime) { (void)data; (void)src; (void)mime; }
+static void on_data_src_send(void *data, struct wl_proxy *src, const char *mime, int fd) {
+    (void)data; (void)src;
+    if (fd < 0) return;
+    if (mime_rank(mime) == 0 || !g_wl.clip_blob || g_wl.clip_blob->len == 0u) {
+        close(fd);
+        return;
+    }
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+        close(fd);
+        return;
+    }
+    ClipSend *s = (ClipSend *)calloc(1, sizeof(ClipSend));
+    if (!s) {
+        close(fd);
+        return;
+    }
+    s->fd = fd;
+    s->blob = clip_blob_ref(g_wl.clip_blob);
+    s->offset = 0u;
+    if (step_clip_send(s)) {
+        close(s->fd);
+        clip_blob_unref(s->blob);
+        free(s);
+        return;
+    }
+    s->next = g_wl.sends;
+    g_wl.sends = s;
+}
 static void on_data_src_cancelled(void *data, struct wl_proxy *src) {
-    LinuxWinState *st = (LinuxWinState *)data;
-    if (st->data_src == src) {
-        wl_proxy_destroy(src);
-        st->data_src = NULL;
-        st->clip_self_owned = 0;
+    (void)data;
+    if (g_wl.data_src == src) {
+        destroy_proxy_req(src, 1u, 1u);
+        g_wl.data_src = NULL;
+        g_wl.clip_self_owned = 0;
     }
 }
 static void on_data_src_dnd_drop(void *data, struct wl_proxy *s) { (void)data; (void)s; }
@@ -1231,53 +1670,120 @@ static void (*data_source_listener[])(void) = {
 
 // --- Wayland IME (zwp_text_input_v3) ---
 
-static void on_ti_enter(void *data, struct wl_proxy *ti, struct wl_proxy *surf) { (void)data; (void)ti; (void)surf; }
-static void on_ti_leave(void *data, struct wl_proxy *ti, struct wl_proxy *surf) { (void)data; (void)ti; (void)surf; }
-static void on_ti_preedit(void *data, struct wl_proxy *ti, const char *text, int32_t c0, int32_t c1) {
-    (void)ti;
-    LinuxWinState *st = (LinuxWinState *)data;
-    st->ime_has_preedit = 1;
-    st->ime_preedit_c0 = c0 < 0 ? 0 : c0;
-    st->ime_preedit_c1 = c1 < 0 ? 0 : c1;
-    if (text) {
-        size_t n = strlen(text);
-        if (n >= IME_BUF_MAX) n = IME_BUF_MAX - 1u;
-        memcpy(st->ime_pending_preedit, text, n);
-        st->ime_pending_preedit_len = (uint32_t)n;
-    } else {
-        st->ime_pending_preedit_len = 0u;
+static void ime_set_buf(char **buf, uint32_t *len, const char *text) {
+    free(*buf);
+    *buf = NULL;
+    *len = 0u;
+    if (!text) return;
+    size_t n = strlen(text);
+    if (n == 0u) return;
+    if (n > CLIPBOARD_LIMIT) n = CLIPBOARD_LIMIT;
+    char *copy = (char *)malloc(n + 1u);
+    if (!copy) return;
+    memcpy(copy, text, n);
+    copy[n] = '\0';
+    *buf = copy;
+    *len = (uint32_t)n;
+}
+
+static void ime_reset_pending(void) {
+    free(g_wl.ime_pending_preedit);
+    g_wl.ime_pending_preedit = NULL;
+    g_wl.ime_pending_preedit_len = 0u;
+    g_wl.ime_preedit_c0 = 0;
+    g_wl.ime_preedit_c1 = 0;
+    g_wl.ime_has_preedit = 0;
+    free(g_wl.ime_pending_commit);
+    g_wl.ime_pending_commit = NULL;
+    g_wl.ime_pending_commit_len = 0u;
+    g_wl.ime_has_commit = 0;
+    g_wl.ime_delete_before = 0u;
+    g_wl.ime_delete_after = 0u;
+    g_wl.ime_has_delete = 0;
+}
+
+static void on_ti_enter(void *data, struct wl_proxy *ti, struct wl_proxy *surf) {
+    (void)data; (void)ti;
+    g_wl.ime_win = find_window_by_surface(surf);
+    ime_reset_pending();
+}
+static void on_ti_leave(void *data, struct wl_proxy *ti, struct wl_proxy *surf) {
+    (void)data; (void)ti;
+    LinuxWinState *w = find_window_by_surface(surf);
+    if (!w) w = g_wl.ime_win;
+    if (w && g_wl.ime_preedit_active) {
+        push_event(w, EV_IME_PREEDIT, 0u, 0u, 0u, 0u);
+        g_wl.ime_preedit_active = 0;
     }
+    ime_reset_pending();
+    if (g_wl.ime_win == w) g_wl.ime_win = NULL;
+}
+static void on_ti_preedit(void *data, struct wl_proxy *ti, const char *text, int32_t c0, int32_t c1) {
+    (void)data; (void)ti;
+    g_wl.ime_has_preedit = 1;
+    ime_set_buf(&g_wl.ime_pending_preedit, &g_wl.ime_pending_preedit_len, text);
+    int32_t lim = (int32_t)g_wl.ime_pending_preedit_len;
+    if (c0 < 0) c0 = 0;
+    if (c1 < 0) c1 = 0;
+    if (c0 > lim) c0 = lim;
+    if (c1 > lim) c1 = lim;
+    if (c1 < c0) c1 = c0;
+    g_wl.ime_preedit_c0 = c0;
+    g_wl.ime_preedit_c1 = c1;
 }
 static void on_ti_commit(void *data, struct wl_proxy *ti, const char *text) {
-    (void)ti;
-    LinuxWinState *st = (LinuxWinState *)data;
+    (void)data; (void)ti;
     if (text && *text) {
-        st->ime_has_commit = 1;
-        size_t n = strlen(text);
-        if (n >= IME_BUF_MAX) n = IME_BUF_MAX - 1u;
-        memcpy(st->ime_pending_commit, text, n);
-        st->ime_pending_commit_len = (uint32_t)n;
+        g_wl.ime_has_commit = 1;
+        ime_set_buf(&g_wl.ime_pending_commit, &g_wl.ime_pending_commit_len, text);
+    } else {
+        g_wl.ime_has_commit = 0;
+        ime_set_buf(&g_wl.ime_pending_commit, &g_wl.ime_pending_commit_len, NULL);
     }
 }
 static void on_ti_delete_surrounding(void *data, struct wl_proxy *ti, uint32_t before, uint32_t after) {
-    (void)data; (void)ti; (void)before; (void)after;
+    (void)data; (void)ti;
+    g_wl.ime_has_delete = (before > 0u || after > 0u);
+    g_wl.ime_delete_before = before;
+    g_wl.ime_delete_after = after;
 }
 static void on_ti_done(void *data, struct wl_proxy *ti, uint32_t serial) {
-    (void)ti; (void)serial;
-    LinuxWinState *st = (LinuxWinState *)data;
-    if (st->ime_has_commit) {
-        memcpy(st->ime_ready_buf, st->ime_pending_commit, st->ime_pending_commit_len);
-        st->ime_ready_len = st->ime_pending_commit_len;
-        push_event(st, EV_IME_COMMIT, st->ime_ready_len, 0u, 0u, 0u);
-        st->ime_has_commit = 0;
-        st->ime_pending_commit_len = 0u;
-    } else if (st->ime_has_preedit) {
-        memcpy(st->ime_ready_buf, st->ime_pending_preedit, st->ime_pending_preedit_len);
-        st->ime_ready_len = st->ime_pending_preedit_len;
-        push_event(st, EV_IME_PREEDIT, st->ime_ready_len, (uint32_t)st->ime_preedit_c0, (uint32_t)st->ime_preedit_c1, 0u);
-        st->ime_has_preedit = 0;
-        st->ime_pending_preedit_len = 0u;
+    (void)data; (void)ti; (void)serial;
+    LinuxWinState *w = g_wl.ime_win ? g_wl.ime_win
+        : (g_wl.keyboard_win ? g_wl.keyboard_win
+        : (g_wl.window_count == 1u ? g_wl.windows : NULL));
+    if (w) {
+        int had_preedit = g_wl.ime_preedit_active;
+        // zwp_text_input_v3.done order:
+        // 1. Replace existing preedit with cursor (when deleting surrounding text).
+        // 2. Delete requested surrounding text.
+        // 3. Insert commit string.
+        // 4. Insert new preedit text (or clear existing preedit when omitted).
+        if (g_wl.ime_has_delete) {
+            if (had_preedit) {
+                push_event(w, EV_IME_PREEDIT, 0u, 0u, 0u, 0u);
+                had_preedit = 0;
+                g_wl.ime_preedit_active = 0;
+            }
+            push_event(w, EV_IME_DELETE, g_wl.ime_delete_before, g_wl.ime_delete_after, 0u, 0u);
+        }
+        if (g_wl.ime_has_commit && g_wl.ime_pending_commit_len > 0u) {
+            push_event_payload(w, EV_IME_COMMIT, 0u, 0u, 0u, 0u,
+                               (const uint8_t *)g_wl.ime_pending_commit, g_wl.ime_pending_commit_len);
+            had_preedit = 0;
+            g_wl.ime_preedit_active = 0;
+        }
+        if (g_wl.ime_has_preedit && g_wl.ime_pending_preedit_len > 0u) {
+            push_event_payload(w, EV_IME_PREEDIT, 0u,
+                               (uint32_t)g_wl.ime_preedit_c0, (uint32_t)g_wl.ime_preedit_c1, 0u,
+                               (const uint8_t *)g_wl.ime_pending_preedit, g_wl.ime_pending_preedit_len);
+            g_wl.ime_preedit_active = 1;
+        } else if (had_preedit) {
+            push_event(w, EV_IME_PREEDIT, 0u, 0u, 0u, 0u);
+            g_wl.ime_preedit_active = 0;
+        }
     }
+    ime_reset_pending();
 }
 static void (*text_input_listener[])(void) = {
     (void (*)(void))on_ti_enter,
@@ -1289,20 +1795,32 @@ static void (*text_input_listener[])(void) = {
 };
 
 static void on_seat_caps(void *data, struct wl_proxy *seat, uint32_t caps) {
-    LinuxWinState *st = (LinuxWinState *)data;
-    if ((caps & 1u) && !st->pointer) {
-        st->pointer = wl_proxy_marshal_flags(seat, 0u, &wl_pointer_interface, wl_proxy_get_version(seat), 0u, NULL);
-        if (st->pointer) {
-            wl_proxy_add_listener(st->pointer, pointer_listener, st);
-            if (st->cursor_mgr && !st->cursor_dev) {
-                st->cursor_dev = wl_proxy_marshal_flags(
-                    st->cursor_mgr, 1u, &wp_cursor_shape_device_v1_iface, 1u, 0u, NULL, st->pointer);
+    (void)data;
+    if ((caps & 1u) && !g_wl.pointer) {
+        g_wl.pointer = wl_proxy_marshal_flags(seat, 0u, &wl_pointer_interface, wl_proxy_get_version(seat), 0u, NULL);
+        if (g_wl.pointer) {
+            wl_proxy_add_listener(g_wl.pointer, pointer_listener, &g_wl);
+            if (g_wl.cursor_mgr && !g_wl.cursor_dev) {
+                g_wl.cursor_dev = wl_proxy_marshal_flags(
+                    g_wl.cursor_mgr, 1u, &wp_cursor_shape_device_v1_iface, 1u, 0u, NULL, g_wl.pointer);
             }
         }
+    } else if (!(caps & 1u) && g_wl.pointer) {
+        destroy_proxy_req(g_wl.cursor_dev, 0u, 1u);
+        g_wl.cursor_dev = NULL;
+        destroy_proxy_req(g_wl.pointer, 1u, 3u);
+        g_wl.pointer = NULL;
+        g_wl.pointer_win = NULL;
     }
-    if ((caps & 2u) && !st->keyboard) {
-        st->keyboard = wl_proxy_marshal_flags(seat, 1u, &wl_keyboard_interface, wl_proxy_get_version(seat), 0u, NULL);
-        if (st->keyboard) wl_proxy_add_listener(st->keyboard, keyboard_listener, st);
+    if ((caps & 2u) && !g_wl.keyboard) {
+        g_wl.keyboard = wl_proxy_marshal_flags(seat, 1u, &wl_keyboard_interface, wl_proxy_get_version(seat), 0u, NULL);
+        if (g_wl.keyboard) wl_proxy_add_listener(g_wl.keyboard, keyboard_listener, &g_wl);
+    } else if (!(caps & 2u) && g_wl.keyboard) {
+        destroy_proxy_req(g_wl.keyboard, 0u, 3u);
+        g_wl.keyboard = NULL;
+        g_wl.keyboard_win = NULL;
+        g_wl.repeat_key = 0u;
+        if (g_wl.compose_st) xkb_compose_state_reset(g_wl.compose_st);
     }
 }
 static void on_seat_name(void *data, struct wl_proxy *seat, const char *name) {
@@ -1314,15 +1832,15 @@ static void (*seat_listener[])(void) = {
 };
 
 static void on_presentation_clock(void *data, struct wl_proxy *p, uint32_t clock) {
-    (void)p;
-    ((LinuxWinState *)data)->presentation_clock = clock;
+    (void)data; (void)p;
+    g_wl.presentation_clock = clock;
 }
 static void (*presentation_listener[])(void) = { (void (*)(void))on_presentation_clock };
 
 // Keeps what became of the frame for hlinw_presented. `display_us` is 0 when nobody can say when
 // it was on screen, or it never was.
 static void feedback_done(Feedback *asked, uint64_t display_us, uint32_t refresh_ns) {
-    LinuxWinState *st = (LinuxWinState *)asked->win;
+    LinuxWinState *st = asked->win;
     wl_proxy_destroy(asked->proxy);
     asked->proxy = NULL;
     if (st->shown_count == MAX_FEEDBACK) {
@@ -1346,12 +1864,12 @@ static void on_feedback_presented(
 {
     (void)f;
     Feedback *asked = (Feedback *)data;
-    LinuxWinState *st = (LinuxWinState *)asked->win;
+    LinuxWinState *st = asked->win;
     uint64_t ns = (((uint64_t)sec_hi << 32) | sec_lo) * 1000000000u + nsec;
     uint64_t seq = ((uint64_t)seq_hi << 32) | seq_lo;
     // A compositor that shows its picture in a window, or to nobody, says when it drew. That is
     // not when the frame was seen.
-    int timed = st->presentation_clock == (uint32_t)CLOCK_MONOTONIC && (flags & WP_FEEDBACK_HW_COMPLETION);
+    int timed = g_wl.presentation_clock == (uint32_t)CLOCK_MONOTONIC && (flags & WP_FEEDBACK_HW_COMPLETION);
     if (!timed) {
         st->vblank_seq = st->period_us = 0u;
     } else {
@@ -1373,38 +1891,38 @@ static void (*feedback_listener[])(void) = {
 };
 
 static void on_registry_global(void *data, struct wl_proxy *reg, uint32_t name, const char *iface, uint32_t ver) {
-    LinuxWinState *st = (LinuxWinState *)data;
-    if (strcmp(iface, "wl_compositor") == 0 && !st->compositor) {
+    (void)data;
+    if (strcmp(iface, "wl_compositor") == 0 && !g_wl.compositor) {
         uint32_t v = ver < 6u ? ver : 6u;
-        st->compositor = wl_proxy_marshal_flags(reg, 0u, &wl_compositor_interface, v, 0u, name, "wl_compositor", v, NULL);
-    } else if (strcmp(iface, "wl_subcompositor") == 0 && !st->subcompositor) {
-        st->subcompositor = wl_proxy_marshal_flags(reg, 0u, &wl_subcompositor_interface, 1u, 0u, name, "wl_subcompositor", 1u, NULL);
-    } else if (strcmp(iface, "wl_seat") == 0 && !st->seat) {
+        g_wl.compositor = wl_proxy_marshal_flags(reg, 0u, &wl_compositor_interface, v, 0u, name, "wl_compositor", v, NULL);
+    } else if (strcmp(iface, "wl_subcompositor") == 0 && !g_wl.subcompositor) {
+        g_wl.subcompositor = wl_proxy_marshal_flags(reg, 0u, &wl_subcompositor_interface, 1u, 0u, name, "wl_subcompositor", 1u, NULL);
+    } else if (strcmp(iface, "wl_seat") == 0 && !g_wl.seat) {
         uint32_t v = ver < 8u ? ver : 8u; // 8: wl_pointer.axis_value120
-        st->seat = wl_proxy_marshal_flags(reg, 0u, &wl_seat_interface, v, 0u, name, "wl_seat", v, NULL);
-        if (st->seat) wl_proxy_add_listener(st->seat, seat_listener, st);
-    } else if (strcmp(iface, "xdg_wm_base") == 0 && !st->xdg_wm_base) {
+        g_wl.seat = wl_proxy_marshal_flags(reg, 0u, &wl_seat_interface, v, 0u, name, "wl_seat", v, NULL);
+        if (g_wl.seat) wl_proxy_add_listener(g_wl.seat, seat_listener, &g_wl);
+    } else if (strcmp(iface, "xdg_wm_base") == 0 && !g_wl.xdg_wm_base) {
         uint32_t v = ver < 6u ? ver : 6u;
-        st->xdg_wm_base = wl_proxy_marshal_flags(reg, 0u, &xdg_wm_base_iface, v, 0u, name, "xdg_wm_base", v, NULL);
-        if (st->xdg_wm_base) wl_proxy_add_listener(st->xdg_wm_base, wm_base_listener, st);
-    } else if (strcmp(iface, "wp_fractional_scale_manager_v1") == 0 && !st->frac_mgr) {
-        st->frac_mgr = wl_proxy_marshal_flags(reg, 0u, &wp_fractional_scale_manager_v1_iface, 1u, 0u, name, "wp_fractional_scale_manager_v1", 1u, NULL);
-    } else if (strcmp(iface, "wp_viewporter") == 0 && !st->viewporter) {
-        st->viewporter = wl_proxy_marshal_flags(reg, 0u, &wp_viewporter_iface, 1u, 0u, name, "wp_viewporter", 1u, NULL);
-    } else if (strcmp(iface, "wp_cursor_shape_manager_v1") == 0 && !st->cursor_mgr) {
-        st->cursor_mgr = wl_proxy_marshal_flags(reg, 0u, &wp_cursor_shape_manager_v1_iface, 1u, 0u, name, "wp_cursor_shape_manager_v1", 1u, NULL);
-    } else if (strcmp(iface, "wl_data_device_manager") == 0 && !st->data_mgr) {
+        g_wl.xdg_wm_base = wl_proxy_marshal_flags(reg, 0u, &xdg_wm_base_iface, v, 0u, name, "xdg_wm_base", v, NULL);
+        if (g_wl.xdg_wm_base) wl_proxy_add_listener(g_wl.xdg_wm_base, wm_base_listener, &g_wl);
+    } else if (strcmp(iface, "wp_fractional_scale_manager_v1") == 0 && !g_wl.frac_mgr) {
+        g_wl.frac_mgr = wl_proxy_marshal_flags(reg, 0u, &wp_fractional_scale_manager_v1_iface, 1u, 0u, name, "wp_fractional_scale_manager_v1", 1u, NULL);
+    } else if (strcmp(iface, "wp_viewporter") == 0 && !g_wl.viewporter) {
+        g_wl.viewporter = wl_proxy_marshal_flags(reg, 0u, &wp_viewporter_iface, 1u, 0u, name, "wp_viewporter", 1u, NULL);
+    } else if (strcmp(iface, "wp_cursor_shape_manager_v1") == 0 && !g_wl.cursor_mgr) {
+        g_wl.cursor_mgr = wl_proxy_marshal_flags(reg, 0u, &wp_cursor_shape_manager_v1_iface, 1u, 0u, name, "wp_cursor_shape_manager_v1", 1u, NULL);
+    } else if (strcmp(iface, "wl_data_device_manager") == 0 && !g_wl.data_mgr) {
         uint32_t v = ver < 3u ? ver : 3u;
-        st->data_mgr = wl_proxy_marshal_flags(reg, 0u, &wl_data_device_manager_interface, v, 0u, name, "wl_data_device_manager", v, NULL);
-    } else if (strcmp(iface, "zxdg_decoration_manager_v1") == 0 && !st->deco_mgr) {
-        st->deco_mgr = wl_proxy_marshal_flags(reg, 0u, &zxdg_decoration_manager_v1_iface, 1u, 0u, name, "zxdg_decoration_manager_v1", 1u, NULL);
-    } else if (strcmp(iface, "xdg_activation_v1") == 0 && !st->activation) {
-        st->activation = wl_proxy_marshal_flags(reg, 0u, &xdg_activation_v1_iface, 1u, 0u, name, "xdg_activation_v1", 1u, NULL);
-    } else if (strcmp(iface, "wp_presentation") == 0 && !st->presentation) {
-        st->presentation = wl_proxy_marshal_flags(reg, 0u, &wp_presentation_iface, 1u, 0u, name, "wp_presentation", 1u, NULL);
-        if (st->presentation) wl_proxy_add_listener(st->presentation, presentation_listener, st);
-    } else if (strcmp(iface, "zwp_text_input_manager_v3") == 0 && !st->ti_mgr) {
-        st->ti_mgr = wl_proxy_marshal_flags(reg, 0u, &zwp_text_input_manager_v3_iface, 1u, 0u, name, "zwp_text_input_manager_v3", 1u, NULL);
+        g_wl.data_mgr = wl_proxy_marshal_flags(reg, 0u, &wl_data_device_manager_interface, v, 0u, name, "wl_data_device_manager", v, NULL);
+    } else if (strcmp(iface, "zxdg_decoration_manager_v1") == 0 && !g_wl.deco_mgr) {
+        g_wl.deco_mgr = wl_proxy_marshal_flags(reg, 0u, &zxdg_decoration_manager_v1_iface, 1u, 0u, name, "zxdg_decoration_manager_v1", 1u, NULL);
+    } else if (strcmp(iface, "xdg_activation_v1") == 0 && !g_wl.activation) {
+        g_wl.activation = wl_proxy_marshal_flags(reg, 0u, &xdg_activation_v1_iface, 1u, 0u, name, "xdg_activation_v1", 1u, NULL);
+    } else if (strcmp(iface, "wp_presentation") == 0 && !g_wl.presentation) {
+        g_wl.presentation = wl_proxy_marshal_flags(reg, 0u, &wp_presentation_iface, 1u, 0u, name, "wp_presentation", 1u, NULL);
+        if (g_wl.presentation) wl_proxy_add_listener(g_wl.presentation, presentation_listener, &g_wl);
+    } else if (strcmp(iface, "zwp_text_input_manager_v3") == 0 && !g_wl.ti_mgr) {
+        g_wl.ti_mgr = wl_proxy_marshal_flags(reg, 0u, &zwp_text_input_manager_v3_iface, 1u, 0u, name, "zwp_text_input_manager_v3", 1u, NULL);
     }
 }
 static void on_registry_remove(void *data, struct wl_proxy *reg, uint32_t name) {
@@ -1434,6 +1952,90 @@ static void arm_frame_callback(LinuxWinState *st) {
     }
 }
 
+static void conn_teardown(void) {
+    while (g_wl.sends) finish_clip_send(&g_wl.sends);
+    while (g_wl.recvs) finish_clip_recv(&g_wl.recvs);
+    while (g_wl.offers) destroy_offer(g_wl.offers);
+    g_wl.selection_offer = NULL;
+    g_wl.dnd_offer = NULL;
+    clip_blob_unref(g_wl.clip_blob);
+    g_wl.clip_blob = NULL;
+    ime_reset_pending();
+
+    destroy_proxy_req(g_wl.data_src, 1u, 1u);
+    destroy_proxy_req(g_wl.data_dev, 2u, 2u);
+    if (g_wl.data_mgr) wl_proxy_destroy(g_wl.data_mgr);
+    destroy_proxy_req(g_wl.text_input, 0u, 1u);
+    destroy_proxy_req(g_wl.ti_mgr, 0u, 1u);
+    destroy_proxy_req(g_wl.cursor_dev, 0u, 1u);
+    destroy_proxy_req(g_wl.cursor_mgr, 0u, 1u);
+    destroy_proxy_req(g_wl.activation, 0u, 1u);
+    destroy_proxy_req(g_wl.presentation, 0u, 1u);
+    destroy_proxy_req(g_wl.deco_mgr, 0u, 1u);
+    destroy_proxy_req(g_wl.frac_mgr, 0u, 1u);
+    destroy_proxy_req(g_wl.viewporter, 0u, 1u);
+    destroy_proxy_req(g_wl.keyboard, 0u, 3u);
+    destroy_proxy_req(g_wl.pointer, 1u, 3u);
+    destroy_proxy_req(g_wl.seat, 3u, 5u);
+    destroy_proxy_req(g_wl.xdg_wm_base, 0u, 1u);
+    if (g_wl.subcompositor) wl_proxy_destroy(g_wl.subcompositor);
+    if (g_wl.compositor) wl_proxy_destroy(g_wl.compositor);
+    if (g_wl.registry) wl_proxy_destroy(g_wl.registry);
+    if (g_wl.display) {
+        if (!wl_display_get_error(g_wl.display)) {
+            wl_display_roundtrip(g_wl.display);
+        }
+        wl_display_disconnect(g_wl.display);
+    }
+    if (g_wl.compose_st) xkb_compose_state_unref(g_wl.compose_st);
+    if (g_wl.xkb_state) xkb_state_unref(g_wl.xkb_state);
+    if (g_wl.xkb_keymap) xkb_keymap_unref(g_wl.xkb_keymap);
+    if (g_wl.xkb_ctx) xkb_context_unref(g_wl.xkb_ctx);
+    memset(&g_wl, 0, sizeof(g_wl));
+}
+
+static int conn_acquire(void) {
+    if (g_wl.display) return 0;
+    bind_wayland_types();
+    g_wl.mod_shift = g_wl.mod_ctrl = g_wl.mod_alt = g_wl.mod_meta = XKB_MOD_INVALID;
+    // wl_keyboard.repeat_info replaces these on seats that send it (version 4 and later).
+    g_wl.repeat_rate = 25;
+    g_wl.repeat_delay_ms = 600;
+    g_wl.display = wl_display_connect(NULL);
+    if (!g_wl.display) {
+        memset(&g_wl, 0, sizeof(g_wl));
+        return -1;
+    }
+
+    g_wl.registry = wl_proxy_marshal_flags(
+        (struct wl_proxy *)g_wl.display, 1u, &wl_registry_interface, 1u, 0u, NULL);
+    wl_proxy_add_listener(g_wl.registry, registry_listener, &g_wl);
+    wl_display_roundtrip(g_wl.display);
+    wl_display_roundtrip(g_wl.display);
+
+    if (!g_wl.compositor || !g_wl.xdg_wm_base) {
+        conn_teardown();
+        return -2;
+    }
+    if (g_wl.cursor_mgr && g_wl.pointer && !g_wl.cursor_dev) {
+        g_wl.cursor_dev = wl_proxy_marshal_flags(
+            g_wl.cursor_mgr, 1u, &wp_cursor_shape_device_v1_iface, 1u, 0u, NULL, g_wl.pointer);
+    }
+    if (g_wl.data_mgr && g_wl.seat && !g_wl.data_dev) {
+        // wl_data_device_manager.get_data_device (opcode 1)
+        g_wl.data_dev = wl_proxy_marshal_flags(
+            g_wl.data_mgr, 1u, &wl_data_device_interface, wl_proxy_get_version(g_wl.data_mgr), 0u, NULL, g_wl.seat);
+        if (g_wl.data_dev) wl_proxy_add_listener(g_wl.data_dev, data_device_listener, &g_wl);
+    }
+    if (g_wl.ti_mgr && g_wl.seat && !g_wl.text_input) {
+        // zwp_text_input_manager_v3.get_text_input (opcode 1)
+        g_wl.text_input = wl_proxy_marshal_flags(
+            g_wl.ti_mgr, 1u, &zwp_text_input_v3_iface, 1u, 0u, NULL, g_wl.seat);
+        if (g_wl.text_input) wl_proxy_add_listener(g_wl.text_input, text_input_listener, &g_wl);
+    }
+    return 0;
+}
+
 // ============================================================================
 // Exported FFI functions (`hlinw_` prefix)
 // ============================================================================
@@ -1449,10 +2051,6 @@ void *hlinw_open(
     st->height = height ? height : 600u;
     st->scale_x120 = 120u;
     st->axis_source = AXIS_SOURCE_NONE;
-    st->mod_shift = st->mod_ctrl = st->mod_alt = st->mod_meta = XKB_MOD_INVALID;
-    // wl_keyboard.repeat_info replaces these on seats that send it (version 4 and later).
-    st->repeat_rate = 25;
-    st->repeat_delay_ms = 600;
     st->wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     for (uint32_t i = 0u; i < EXTRA_FDS; i++) st->extra_fds[i] = -1;
     if (st->wake_fd < 0) {
@@ -1460,39 +2058,34 @@ void *hlinw_open(
         return NULL;
     }
 
-    bind_wayland_types();
-    st->display = wl_display_connect(NULL);
-    if (!st->display) {
+    if (conn_acquire() != 0) {
         close(st->wake_fd);
         free(st);
         return NULL;
     }
 
-    st->registry = wl_proxy_marshal_flags(
-        (struct wl_proxy *)st->display, 1u, &wl_registry_interface, 1u, 0u, NULL);
-    wl_proxy_add_listener(st->registry, registry_listener, st);
-    wl_display_roundtrip(st->display);
-    wl_display_roundtrip(st->display);
+    st->surface = wl_proxy_marshal_flags(
+        g_wl.compositor, 0u, &wl_surface_interface, wl_proxy_get_version(g_wl.compositor), 0u, NULL);
+    st->xdg_surface = st->surface ? wl_proxy_marshal_flags(
+        g_wl.xdg_wm_base, 2u, &xdg_surface_iface, wl_proxy_get_version(g_wl.xdg_wm_base), 0u, NULL, st->surface) : NULL;
+    if (st->xdg_surface) wl_proxy_add_listener(st->xdg_surface, xdg_surface_listener, st);
 
-    if (!st->compositor || !st->xdg_wm_base) {
+    st->xdg_toplevel = st->xdg_surface ? wl_proxy_marshal_flags(
+        st->xdg_surface, 1u, &xdg_toplevel_iface, wl_proxy_get_version(st->xdg_surface), 0u, NULL) : NULL;
+    if (st->xdg_toplevel) wl_proxy_add_listener(st->xdg_toplevel, xdg_toplevel_listener, st);
+
+    if (!st->surface || !st->xdg_surface || !st->xdg_toplevel) {
+        st->next = g_wl.windows;
+        g_wl.windows = st;
+        g_wl.window_count += 1u;
         hlinw_close(st);
         return NULL;
     }
 
-    st->surface = wl_proxy_marshal_flags(
-        st->compositor, 0u, &wl_surface_interface, wl_proxy_get_version(st->compositor), 0u, NULL);
-    st->xdg_surface = wl_proxy_marshal_flags(
-        st->xdg_wm_base, 2u, &xdg_surface_iface, wl_proxy_get_version(st->xdg_wm_base), 0u, NULL, st->surface);
-    wl_proxy_add_listener(st->xdg_surface, xdg_surface_listener, st);
-
-    st->xdg_toplevel = wl_proxy_marshal_flags(
-        st->xdg_surface, 1u, &xdg_toplevel_iface, wl_proxy_get_version(st->xdg_surface), 0u, NULL);
-    wl_proxy_add_listener(st->xdg_toplevel, xdg_toplevel_listener, st);
-
-    if (st->deco_mgr) {
+    if (g_wl.deco_mgr) {
         // zxdg_decoration_manager_v1.get_toplevel_decoration (opcode 1)
         st->deco = wl_proxy_marshal_flags(
-            st->deco_mgr, 1u, &zxdg_toplevel_decoration_v1_iface, 1u, 0u, NULL, st->xdg_toplevel);
+            g_wl.deco_mgr, 1u, &zxdg_toplevel_decoration_v1_iface, 1u, 0u, NULL, st->xdg_toplevel);
         if (st->deco) {
             wl_proxy_add_listener(st->deco, deco_listener, st);
             request_decoration_mode(st);
@@ -1500,44 +2093,32 @@ void *hlinw_open(
     }
 
     // Without a viewport a scaled buffer would make the window larger, so the scale stays 1.
-    if (st->frac_mgr && st->viewporter) {
+    if (g_wl.frac_mgr && g_wl.viewporter) {
         // wp_viewporter.get_viewport (opcode 1)
         st->viewport = wl_proxy_marshal_flags(
-            st->viewporter, 1u, &wp_viewport_iface, 1u, 0u, NULL, st->surface);
+            g_wl.viewporter, 1u, &wp_viewport_iface, 1u, 0u, NULL, st->surface);
         fit_viewport(st);
         st->frac_scale = wl_proxy_marshal_flags(
-            st->frac_mgr, 1u, &wp_fractional_scale_v1_iface, 1u, 0u, NULL, st->surface);
+            g_wl.frac_mgr, 1u, &wp_fractional_scale_v1_iface, 1u, 0u, NULL, st->surface);
         if (st->frac_scale) wl_proxy_add_listener(st->frac_scale, frac_scale_listener, st);
     }
-    if (st->cursor_mgr && st->pointer && !st->cursor_dev) {
-        st->cursor_dev = wl_proxy_marshal_flags(
-            st->cursor_mgr, 1u, &wp_cursor_shape_device_v1_iface, 1u, 0u, NULL, st->pointer);
-    }
-    if (st->data_mgr && st->seat) {
-        // wl_data_device_manager.get_data_device (opcode 1)
-        st->data_dev = wl_proxy_marshal_flags(
-            st->data_mgr, 1u, &wl_data_device_interface, wl_proxy_get_version(st->data_mgr), 0u, NULL, st->seat);
-        if (st->data_dev) wl_proxy_add_listener(st->data_dev, data_device_listener, st);
-    }
-    if (st->ti_mgr && st->seat) {
-        // zwp_text_input_manager_v3.get_text_input (opcode 1)
-        st->text_input = wl_proxy_marshal_flags(
-            st->ti_mgr, 1u, &zwp_text_input_v3_iface, 1u, 0u, NULL, st->seat);
-        if (st->text_input) wl_proxy_add_listener(st->text_input, text_input_listener, st);
-    }
+
+    st->next = g_wl.windows;
+    g_wl.windows = st;
+    g_wl.window_count += 1u;
 
     hlinw_set_title(st, title_ptr, title_len);
     arm_frame_callback(st);
     // wl_surface.commit (opcode 6)
     wl_proxy_marshal_flags(st->surface, 6u, NULL, wl_proxy_get_version(st->surface), 0u);
-    wl_display_roundtrip(st->display);
+    wl_display_roundtrip(g_wl.display);
 
     if (out_meta_ptr && out_meta_len >= 5u) {
-        out_meta_ptr[0] = (uint64_t)(uintptr_t)st->display;
+        out_meta_ptr[0] = (uint64_t)(uintptr_t)g_wl.display;
         out_meta_ptr[1] = (uint64_t)(uintptr_t)st->surface;
         out_meta_ptr[2] = (uint64_t)(uint32_t)st->wake_fd;
         out_meta_ptr[3] = (uint64_t)st->scale_x120;
-        out_meta_ptr[4] = st->presentation ? 1u : 0u;
+        out_meta_ptr[4] = g_wl.presentation ? 1u : 0u;
     }
     return st;
 }
@@ -1545,70 +2126,106 @@ void *hlinw_open(
 void hlinw_close(void *win) {
     LinuxWinState *st = (LinuxWinState *)win;
     if (!st) return;
+
+    LinuxWinState **wp = &g_wl.windows;
+    while (*wp) {
+        if (*wp == st) {
+            *wp = st->next;
+            if (g_wl.window_count > 0u) g_wl.window_count -= 1u;
+            break;
+        }
+        wp = &(*wp)->next;
+    }
+    if (g_wl.pointer_win == st) g_wl.pointer_win = NULL;
+    if (g_wl.keyboard_win == st) {
+        g_wl.keyboard_win = NULL;
+        g_wl.repeat_key = 0u;
+        if (g_wl.compose_st) xkb_compose_state_reset(g_wl.compose_st);
+    }
+    if (g_wl.ime_win == st) {
+        g_wl.ime_win = NULL;
+        g_wl.ime_preedit_active = 0;
+        ime_reset_pending();
+    }
+
+    ClipRecv **rp = &g_wl.recvs;
+    while (*rp) {
+        if ((*rp)->win == st) {
+            finish_clip_recv(rp);
+        } else {
+            rp = &(*rp)->next;
+        }
+    }
+
+    clear_delivered_payloads(st);
+    for (uint32_t i = 0u; i < RING_CAP; i++) {
+        free(st->ring_payload[i]);
+        st->ring_payload[i] = NULL;
+        st->ring_payload_len[i] = 0u;
+    }
+
     for (uint32_t i = 0; i < st->sublayer_count; i++) {
-        if (st->sublayers[i].subsurface) wl_proxy_destroy(st->sublayers[i].subsurface);
-        if (st->sublayers[i].surface) wl_proxy_destroy(st->sublayers[i].surface);
+        destroy_proxy_req(st->sublayers[i].subsurface, 0u, 1u);
+        destroy_proxy_req(st->sublayers[i].surface, 0u, 1u);
     }
     for (uint32_t i = 0; i < MAX_FEEDBACK; i++) {
         if (st->feedback[i].proxy) wl_proxy_destroy(st->feedback[i].proxy);
     }
-    if (st->presentation) wl_proxy_destroy(st->presentation);
     if (st->frame_cb) wl_proxy_destroy(st->frame_cb);
-    if (st->deco) wl_proxy_destroy(st->deco);
-    if (st->deco_mgr) wl_proxy_destroy(st->deco_mgr);
-    if (st->frac_scale) wl_proxy_destroy(st->frac_scale);
-    if (st->viewport) wl_proxy_destroy(st->viewport);
-    if (st->viewporter) wl_proxy_destroy(st->viewporter);
-    if (st->text_input) wl_proxy_destroy(st->text_input);
-    if (st->ti_mgr) wl_proxy_destroy(st->ti_mgr);
-    if (st->data_offer) wl_proxy_destroy(st->data_offer);
-    if (st->data_src) wl_proxy_destroy(st->data_src);
-    if (st->data_dev) wl_proxy_destroy(st->data_dev);
-    if (st->data_mgr) wl_proxy_destroy(st->data_mgr);
-    if (st->cursor_dev) wl_proxy_destroy(st->cursor_dev);
-    if (st->cursor_mgr) wl_proxy_destroy(st->cursor_mgr);
-    if (st->xdg_toplevel) wl_proxy_destroy(st->xdg_toplevel);
-    if (st->xdg_surface) wl_proxy_destroy(st->xdg_surface);
-    if (st->surface) wl_proxy_destroy(st->surface);
-    if (st->keyboard) wl_proxy_destroy(st->keyboard);
-    if (st->pointer) wl_proxy_destroy(st->pointer);
-    if (st->seat) wl_proxy_destroy(st->seat);
-    if (st->frac_mgr) wl_proxy_destroy(st->frac_mgr);
-    if (st->xdg_wm_base) wl_proxy_destroy(st->xdg_wm_base);
-    if (st->subcompositor) wl_proxy_destroy(st->subcompositor);
-    if (st->compositor) wl_proxy_destroy(st->compositor);
-    if (st->registry) wl_proxy_destroy(st->registry);
-    if (st->display) wl_display_disconnect(st->display);
-    if (st->compose_st) xkb_compose_state_unref(st->compose_st);
-    if (st->xkb_state) xkb_state_unref(st->xkb_state);
-    if (st->xkb_keymap) xkb_keymap_unref(st->xkb_keymap);
-    if (st->xkb_ctx) xkb_context_unref(st->xkb_ctx);
+    destroy_proxy_req(st->deco, 0u, 1u);
+    destroy_proxy_req(st->frac_scale, 0u, 1u);
+    destroy_proxy_req(st->viewport, 0u, 1u);
+    destroy_proxy_req(st->xdg_toplevel, 0u, 1u);
+    destroy_proxy_req(st->xdg_surface, 0u, 1u);
+    destroy_proxy_req(st->surface, 0u, 1u);
+
+    if (g_wl.window_count == 0u) {
+        conn_teardown();
+    } else if (g_wl.display) {
+        wl_display_flush(g_wl.display);
+    }
+
     if (st->wake_fd >= 0) close(st->wake_fd);
     free(st);
 }
 
 uint32_t hlinw_poll_events(void *win, uint32_t timeout_ms, uint32_t *ring_out_ptr, uint64_t ring_out_len) {
     LinuxWinState *st = (LinuxWinState *)win;
-    if (!st || !st->display) return 0u;
+    if (!st || !g_wl.display) return 0u;
 
-    while (!wl_display_get_error(st->display) && wl_display_prepare_read(st->display) != 0) {
-        wl_display_dispatch_pending(st->display);
+    clear_delivered_payloads(st);
+
+    while (!wl_display_get_error(g_wl.display) && wl_display_prepare_read(g_wl.display) != 0) {
+        wl_display_dispatch_pending(g_wl.display);
     }
-    if (wl_display_get_error(st->display)) {
+    if (wl_display_get_error(g_wl.display)) {
         // The compositor is gone, and every window with it.
         if (ring_out_len < EV_WORDS) return 0u;
         memset(ring_out_ptr, 0, EV_WORDS * sizeof(uint32_t));
         ring_out_ptr[0] = EV_CLOSE_REQ;
         return 1u;
     }
-    wl_display_flush(st->display);
+    wl_display_flush(g_wl.display);
 
-    int repeat_in_ms = key_repeat_in_ms(st);
+    int repeat_in_ms = key_repeat_in_ms();
     if (repeat_in_ms >= 0 && (uint32_t)repeat_in_ms < timeout_ms) timeout_ms = (uint32_t)repeat_in_ms;
 
     if (st->ring_count == 0u) {
-        struct pollfd fds[2 + EXTRA_FDS];
-        fds[0].fd = wl_display_get_fd(st->display);
+        size_t n_extra = 0;
+        for (ClipRecv *r = g_wl.recvs; r; r = r->next) n_extra++;
+        for (ClipSend *s = g_wl.sends; s; s = s->next) n_extra++;
+        size_t base_nfds = 2u + EXTRA_FDS;
+        size_t total_nfds = base_nfds + n_extra;
+
+        struct pollfd stack_fds[64];
+        struct pollfd *fds = total_nfds <= 64u ? stack_fds
+            : (struct pollfd *)malloc(total_nfds * sizeof(struct pollfd));
+        if (!fds) {
+            fds = stack_fds;
+            total_nfds = base_nfds;
+        }
+
+        fds[0].fd = wl_display_get_fd(g_wl.display);
         fds[0].events = POLLIN;
         fds[0].revents = 0;
         fds[1].fd = st->wake_fd;
@@ -1620,8 +2237,21 @@ uint32_t hlinw_poll_events(void *win, uint32_t timeout_ms, uint32_t *ring_out_pt
             fds[2 + i].events = POLLIN;
             fds[2 + i].revents = 0;
         }
+        size_t idx = base_nfds;
+        for (ClipRecv *r = g_wl.recvs; r && idx < total_nfds; r = r->next) {
+            fds[idx].fd = r->fd;
+            fds[idx].events = POLLIN;
+            fds[idx].revents = 0;
+            idx++;
+        }
+        for (ClipSend *s = g_wl.sends; s && idx < total_nfds; s = s->next) {
+            fds[idx].fd = s->fd;
+            fds[idx].events = POLLOUT;
+            fds[idx].revents = 0;
+            idx++;
+        }
 
-        int rc = poll(fds, 2 + EXTRA_FDS, (int)timeout_ms);
+        int rc = poll(fds, (nfds_t)idx, (int)timeout_ms);
         // What is on the extra descriptor is its owner's to read: the event only says so.
         for (uint32_t i = 0u; rc > 0 && i < EXTRA_FDS; i++) {
             if (fds[2 + i].revents & (POLLIN | POLLHUP | POLLERR)) {
@@ -1629,10 +2259,10 @@ uint32_t hlinw_poll_events(void *win, uint32_t timeout_ms, uint32_t *ring_out_pt
             }
         }
         if (rc > 0 && (fds[0].revents & POLLIN)) {
-            wl_display_read_events(st->display);
-            wl_display_dispatch_pending(st->display);
+            wl_display_read_events(g_wl.display);
+            wl_display_dispatch_pending(g_wl.display);
         } else {
-            wl_display_cancel_read(st->display);
+            wl_display_cancel_read(g_wl.display);
         }
         if (rc > 0 && (fds[1].revents & POLLIN)) {
             uint64_t val = 0;
@@ -1640,9 +2270,14 @@ uint32_t hlinw_poll_events(void *win, uint32_t timeout_ms, uint32_t *ring_out_pt
             (void)_r;
             push_event(st, EV_FRAME_TICK, 0, 0, 0, 0);
         }
-        pump_key_repeat(st);
+        if (fds != stack_fds) free(fds);
+        if (g_wl.sends) pump_clip_sends();
+        if (g_wl.recvs) pump_clip_recvs();
+        pump_key_repeat();
     } else {
-        wl_display_cancel_read(st->display);
+        wl_display_cancel_read(g_wl.display);
+        if (g_wl.sends) pump_clip_sends();
+        if (g_wl.recvs) pump_clip_recvs();
     }
 
     arm_frame_callback(st);
@@ -1652,11 +2287,26 @@ uint32_t hlinw_poll_events(void *win, uint32_t timeout_ms, uint32_t *ring_out_pt
     while (st->ring_count > 0u && (uint64_t)emitted < max_ev) {
         uint32_t slot = st->ring_head;
         memcpy(&ring_out_ptr[(uint64_t)emitted * EV_WORDS], &st->ring[slot * EV_WORDS], EV_WORDS * sizeof(uint32_t));
+        st->delivered_payload[emitted] = st->ring_payload[slot];
+        st->delivered_payload_len[emitted] = st->ring_payload_len[slot];
+        st->ring_payload[slot] = NULL;
+        st->ring_payload_len[slot] = 0u;
         st->ring_head = (st->ring_head + 1u) % RING_CAP;
         st->ring_count -= 1u;
         emitted += 1u;
     }
+    st->delivered_count = emitted;
     return emitted;
+}
+
+uint32_t hlinw_event_payload(void *win, uint32_t index, uint8_t *out_ptr, uint64_t out_len) {
+    LinuxWinState *st = (LinuxWinState *)win;
+    if (!st || index >= st->delivered_count) return 0u;
+    uint32_t n = st->delivered_payload_len[index];
+    if (n == 0u || !st->delivered_payload[index]) return 0u;
+    if (!out_ptr || out_len < (uint64_t)n) return n;
+    memcpy(out_ptr, st->delivered_payload[index], n);
+    return n;
 }
 
 // Asks when the frame about to be committed is on screen. With `again` the frame asked about before
@@ -1664,7 +2314,7 @@ uint32_t hlinw_poll_events(void *win, uint32_t timeout_ms, uint32_t *ring_out_pt
 // loses the oldest question.
 void hlinw_expect_presented(void *win, uint64_t frame, uint32_t again) {
     LinuxWinState *st = (LinuxWinState *)win;
-    if (!st || !st->presentation) return;
+    if (!st || !g_wl.presentation) return;
     Feedback *slot = &st->feedback[0];
     for (uint32_t i = 0; i < MAX_FEEDBACK; i++) {
         Feedback *f = &st->feedback[i];
@@ -1676,7 +2326,7 @@ void hlinw_expect_presented(void *win, uint64_t frame, uint32_t again) {
     }
     if (slot->proxy) wl_proxy_destroy(slot->proxy);
     slot->proxy = wl_proxy_marshal_flags(
-        st->presentation, WP_PRESENTATION_FEEDBACK, &wp_presentation_feedback_iface, 1u, 0u, st->surface, NULL);
+        g_wl.presentation, WP_PRESENTATION_FEEDBACK, &wp_presentation_feedback_iface, 1u, 0u, st->surface, NULL);
     slot->frame = st->expected = frame;
     slot->win = st;
     if (slot->proxy) wl_proxy_add_listener(slot->proxy, feedback_listener, slot);
@@ -1706,7 +2356,7 @@ void hlinw_set_title(void *win, const uint8_t *title_ptr, uint64_t title_len) {
 
 void hlinw_window_command(void *win, uint32_t command) {
     LinuxWinState *st = (LinuxWinState *)win;
-    if (!st || !st->xdg_toplevel) return;
+    if (!st || !st->xdg_toplevel || !g_wl.display) return;
     struct wl_proxy *tl = st->xdg_toplevel;
     uint32_t v = wl_proxy_get_version(tl);
     int maximized = (st->win_state & WIN_MAXIMIZED) != 0u;
@@ -1727,11 +2377,11 @@ void hlinw_window_command(void *win, uint32_t command) {
         case CMD_BEGIN_MOVE:
             // Valid only in answer to a pointer press; the compositor then owns the pointer
             // until release, so the app sees a pointer leave and no release.
-            if (st->seat) wl_proxy_marshal_flags(tl, TL_MOVE, NULL, v, 0u, st->seat, st->press_serial);
+            if (g_wl.seat) wl_proxy_marshal_flags(tl, TL_MOVE, NULL, v, 0u, g_wl.seat, g_wl.press_serial);
             break;
         case CMD_WINDOW_MENU:
-            if (st->seat) {
-                wl_proxy_marshal_flags(tl, TL_SHOW_WINDOW_MENU, NULL, v, 0u, st->seat, st->press_serial,
+            if (g_wl.seat) {
+                wl_proxy_marshal_flags(tl, TL_SHOW_WINDOW_MENU, NULL, v, 0u, g_wl.seat, g_wl.press_serial,
                                        (int32_t)st->pointer_x, (int32_t)st->pointer_y);
             }
             break;
@@ -1743,7 +2393,7 @@ void hlinw_window_command(void *win, uint32_t command) {
         default:
             break;
     }
-    wl_display_flush(st->display);
+    wl_display_flush(g_wl.display);
 }
 
 void hlinw_set_min_size(void *win, uint32_t width, uint32_t height) {
@@ -1759,101 +2409,122 @@ void hlinw_set_cursor(void *win, uint32_t cursor_kind) {
     if (!st) return;
     st->app_cursor = cursor_kind;
     // Over a resize edge the edge's cursor stays; the app's returns when the pointer leaves it.
-    if (st->resize_edge == 0u && st->cursor_dev) {
+    if (st->resize_edge == 0u && g_wl.cursor_dev && g_wl.display) {
         apply_cursor(st);
-        wl_display_flush(st->display);
+        wl_display_flush(g_wl.display);
     }
 }
 
 void hlinw_set_ime_active(void *win, uint32_t active) {
     LinuxWinState *st = (LinuxWinState *)win;
-    if (!st || !st->text_input) return;
+    if (!st || !g_wl.text_input || !g_wl.display) return;
     // zwp_text_input_v3.enable (1) / disable (2), then commit (7)
-    wl_proxy_marshal_flags(st->text_input, active ? 1u : 2u, NULL, 1u, 0u);
-    wl_proxy_marshal_flags(st->text_input, 7u, NULL, 1u, 0u);
-    wl_display_flush(st->display);
+    wl_proxy_marshal_flags(g_wl.text_input, active ? 1u : 2u, NULL, 1u, 0u);
+    wl_proxy_marshal_flags(g_wl.text_input, 7u, NULL, 1u, 0u);
+    wl_display_flush(g_wl.display);
 }
 
 void hlinw_set_ime_rect(void *win, int32_t x, int32_t y, int32_t w, int32_t h) {
     LinuxWinState *st = (LinuxWinState *)win;
-    if (!st || !st->text_input) return;
+    if (!st || !g_wl.text_input || !g_wl.display) return;
     // zwp_text_input_v3.set_cursor_rectangle (opcode 6), then commit (7)
-    wl_proxy_marshal_flags(st->text_input, 6u, NULL, 1u, 0u, x, y, w > 0 ? w : 1, h > 0 ? h : 1);
-    wl_proxy_marshal_flags(st->text_input, 7u, NULL, 1u, 0u);
-    wl_display_flush(st->display);
-}
-
-uint32_t hlinw_ime_take_text(void *win, uint8_t *out_ptr, uint64_t out_len) {
-    LinuxWinState *st = (LinuxWinState *)win;
-    if (!st || !out_ptr || out_len == 0u || st->ime_ready_len == 0u) return 0u;
-    uint32_t n = st->ime_ready_len;
-    if ((uint64_t)n > out_len) n = (uint32_t)out_len;
-    memcpy(out_ptr, st->ime_ready_buf, n);
-    st->ime_ready_len = 0u;
-    return n;
+    wl_proxy_marshal_flags(g_wl.text_input, 6u, NULL, 1u, 0u, x, y, w > 0 ? w : 1, h > 0 ? h : 1);
+    wl_proxy_marshal_flags(g_wl.text_input, 7u, NULL, 1u, 0u);
+    wl_display_flush(g_wl.display);
 }
 
 int32_t hlinw_clipboard_set(void *win, const uint8_t *utf8_ptr, uint64_t utf8_len) {
     LinuxWinState *st = (LinuxWinState *)win;
     if (!st) return -1;
-    uint32_t n = utf8_len < CLIP_MAX ? (uint32_t)utf8_len : CLIP_MAX;
-    if (n > 0u && utf8_ptr) {
-        memcpy(st->clip_buf, utf8_ptr, n);
+    if (utf8_len > (uint64_t)CLIPBOARD_LIMIT) {
+        fprintf(stderr, "ui_host_linux: clipboard copy refused: %llu bytes exceeds %u-byte limit\n",
+                (unsigned long long)utf8_len, CLIPBOARD_LIMIT);
+        return -3;
     }
-    st->clip_len = n;
-    st->clip_self_owned = 1;
+    ClipBlob *blob = clip_blob_new(utf8_ptr, utf8_len);
+    if (!blob) return -4;
+    clip_blob_unref(g_wl.clip_blob);
+    g_wl.clip_blob = blob;
+    g_wl.clip_self_owned = 1;
 
-    if (!st->data_mgr || !st->data_dev) return 0;
-    if (st->data_src) {
-        wl_proxy_destroy(st->data_src);
-        st->data_src = NULL;
+    if (!g_wl.data_mgr || !g_wl.data_dev || !g_wl.display) return 0;
+    if (g_wl.data_src) {
+        destroy_proxy_req(g_wl.data_src, 1u, 1u);
+        g_wl.data_src = NULL;
     }
     // wl_data_device_manager.create_data_source (opcode 0)
-    st->data_src = wl_proxy_marshal_flags(
-        st->data_mgr, 0u, &wl_data_source_interface, wl_proxy_get_version(st->data_mgr), 0u, NULL);
-    if (!st->data_src) return -2;
-    wl_proxy_add_listener(st->data_src, data_source_listener, st);
+    g_wl.data_src = wl_proxy_marshal_flags(
+        g_wl.data_mgr, 0u, &wl_data_source_interface, wl_proxy_get_version(g_wl.data_mgr), 0u, NULL);
+    if (!g_wl.data_src) return -2;
+    wl_proxy_add_listener(g_wl.data_src, data_source_listener, &g_wl);
     // wl_data_source.offer (opcode 0)
-    wl_proxy_marshal_flags(st->data_src, 0u, NULL, wl_proxy_get_version(st->data_src), 0u, "text/plain;charset=utf-8");
-    wl_proxy_marshal_flags(st->data_src, 0u, NULL, wl_proxy_get_version(st->data_src), 0u, "UTF8_STRING");
+    uint32_t sv = wl_proxy_get_version(g_wl.data_src);
+    wl_proxy_marshal_flags(g_wl.data_src, 0u, NULL, sv, 0u, "text/plain;charset=utf-8");
+    wl_proxy_marshal_flags(g_wl.data_src, 0u, NULL, sv, 0u, "UTF8_STRING");
+    wl_proxy_marshal_flags(g_wl.data_src, 0u, NULL, sv, 0u, "text/plain");
     // wl_data_device.set_selection (opcode 1)
-    wl_proxy_marshal_flags(st->data_dev, 1u, NULL, wl_proxy_get_version(st->data_dev), 0u, st->data_src, st->last_serial);
-    wl_display_flush(st->display);
+    wl_proxy_marshal_flags(g_wl.data_dev, 1u, NULL, wl_proxy_get_version(g_wl.data_dev), 0u, g_wl.data_src, g_wl.last_serial);
+    wl_display_flush(g_wl.display);
     return 0;
 }
 
-uint32_t hlinw_clipboard_get(void *win, uint8_t *out_ptr, uint64_t out_len) {
+int32_t hlinw_clipboard_request(void *win) {
     LinuxWinState *st = (LinuxWinState *)win;
-    if (!st || !out_ptr || out_len == 0u) return 0u;
-    if (st->clip_self_owned || !st->data_offer) {
-        uint32_t n = st->clip_len;
-        if ((uint64_t)n > out_len) n = (uint32_t)out_len;
-        if (n > 0u) memcpy(out_ptr, st->clip_buf, n);
-        return n;
+    if (!st) return -1;
+    if (g_wl.clip_self_owned && g_wl.clip_blob) {
+        if (g_wl.clip_blob->len == 0u) {
+            push_event(st, EV_CLIPBOARD_PASTE, CLIP_PASTE_EMPTY, 0u, 0u, 0u);
+        } else {
+            push_event_payload(st, EV_CLIPBOARD_PASTE, CLIP_PASTE_OK, 0u, 0u, 0u,
+                               g_wl.clip_blob->data, (uint32_t)g_wl.clip_blob->len);
+        }
+        return 0;
+    }
+    if (!g_wl.selection_offer || !g_wl.display) {
+        push_event(st, EV_CLIPBOARD_PASTE, CLIP_PASTE_EMPTY, 0u, 0u, 0u);
+        return 0;
+    }
+    const char *mime = offer_mime(g_wl.selection_offer->best_rank);
+    if (!mime) {
+        push_event(st, EV_CLIPBOARD_PASTE, CLIP_PASTE_EMPTY, 0u, 0u, 0u);
+        return 0;
     }
     int fds[2] = { -1, -1 };
-    if (pipe2(fds, O_CLOEXEC) != 0) return 0u;
-    // wl_data_offer.receive (opcode 1)
-    wl_proxy_marshal_flags(st->data_offer, 1u, NULL, wl_proxy_get_version(st->data_offer), 0u, "text/plain;charset=utf-8", fds[1]);
-    close(fds[1]);
-    wl_display_flush(st->display);
-
-    uint32_t total = 0u;
-    struct pollfd pfd;
-    pfd.fd = fds[0];
-    pfd.events = POLLIN;
-    while ((uint64_t)total < out_len && poll(&pfd, 1, 150) > 0 && (pfd.revents & POLLIN)) {
-        ssize_t got = fd_read_bytes(fds[0], out_ptr + total, (size_t)(out_len - total));
-        if (got <= 0) break;
-        total += (uint32_t)got;
+    if (pipe2(fds, O_CLOEXEC) != 0) {
+        push_event(st, EV_CLIPBOARD_PASTE, CLIP_PASTE_FAILED, 0u, 0u, 0u);
+        return -2;
     }
-    close(fds[0]);
-    return total;
+    int flags = fcntl(fds[0], F_GETFL, 0);
+    if (flags < 0 || fcntl(fds[0], F_SETFL, flags | O_NONBLOCK) < 0) {
+        close(fds[0]);
+        close(fds[1]);
+        push_event(st, EV_CLIPBOARD_PASTE, CLIP_PASTE_FAILED, 0u, 0u, 0u);
+        return -2;
+    }
+    ClipRecv *r = (ClipRecv *)calloc(1, sizeof(ClipRecv));
+    if (!r) {
+        close(fds[0]);
+        close(fds[1]);
+        push_event(st, EV_CLIPBOARD_PASTE, CLIP_PASTE_FAILED, 0u, 0u, 0u);
+        return -2;
+    }
+    // wl_data_offer.receive (opcode 1)
+    wl_proxy_marshal_flags(g_wl.selection_offer->proxy, 1u, NULL,
+                           wl_proxy_get_version(g_wl.selection_offer->proxy), 0u, mime, fds[1]);
+    close(fds[1]);
+    wl_display_flush(g_wl.display);
+
+    r->fd = fds[0];
+    r->win = st;
+    r->limit = CLIPBOARD_LIMIT;
+    r->next = g_wl.recvs;
+    g_wl.recvs = r;
+    return 0;
 }
 
 uint32_t hlinw_sync_sublayers(void *win, const uint32_t *layers_ptr, uint64_t layers_len) {
     LinuxWinState *st = (LinuxWinState *)win;
-    if (!st || !st->compositor || !st->subcompositor || !st->surface) return 0u;
+    if (!st || !g_wl.compositor || !g_wl.subcompositor || !st->surface) return 0u;
 
     uint64_t want = layers_len / 8u;
     if (want > MAX_SUBLAYERS) want = MAX_SUBLAYERS;
@@ -1862,8 +2533,8 @@ uint32_t hlinw_sync_sublayers(void *win, const uint32_t *layers_ptr, uint64_t la
     while (st->sublayer_count > (uint32_t)want) {
         st->sublayer_count -= 1u;
         SublayerSlot *s = &st->sublayers[st->sublayer_count];
-        if (s->subsurface) wl_proxy_destroy(s->subsurface);
-        if (s->surface) wl_proxy_destroy(s->surface);
+        destroy_proxy_req(s->subsurface, 0u, 1u);
+        destroy_proxy_req(s->surface, 0u, 1u);
         s->subsurface = NULL;
         s->surface = NULL;
     }
@@ -1871,9 +2542,9 @@ uint32_t hlinw_sync_sublayers(void *win, const uint32_t *layers_ptr, uint64_t la
     while (st->sublayer_count < (uint32_t)want) {
         SublayerSlot *s = &st->sublayers[st->sublayer_count];
         s->surface = wl_proxy_marshal_flags(
-            st->compositor, 0u, &wl_surface_interface, wl_proxy_get_version(st->compositor), 0u, NULL);
+            g_wl.compositor, 0u, &wl_surface_interface, wl_proxy_get_version(g_wl.compositor), 0u, NULL);
         s->subsurface = s->surface ? wl_proxy_marshal_flags(
-            st->subcompositor, 1u, &wl_subsurface_interface, 1u, 0u, NULL, s->surface, st->surface) : NULL;
+            g_wl.subcompositor, 1u, &wl_subsurface_interface, 1u, 0u, NULL, s->surface, st->surface) : NULL;
         st->sublayer_count += 1u;
     }
     for (uint32_t i = 0; i < st->sublayer_count; i++) {
@@ -1901,12 +2572,12 @@ void hlinw_set_wake_source(void *win, uint32_t slot, int32_t fd) {
 // compositor without the protocol, or an empty token, leaves the window where it is.
 void hlinw_activate(void *win, const uint8_t *token_ptr, uint64_t token_len) {
     LinuxWinState *st = (LinuxWinState *)win;
-    if (!st || !st->activation || !st->surface || !token_ptr || token_len == 0u || token_len > 1023u) return;
+    if (!st || !g_wl.activation || !g_wl.display || !st->surface || !token_ptr || token_len == 0u || token_len > 1023u) return;
     char token[1024];
     memcpy(token, token_ptr, token_len);
     token[token_len] = 0;
-    wl_proxy_marshal_flags(st->activation, XDG_ACTIVATION_ACTIVATE, NULL, 1u, 0u, token, st->surface);
-    wl_display_flush(st->display);
+    wl_proxy_marshal_flags(g_wl.activation, XDG_ACTIVATION_ACTIVATE, NULL, 1u, 0u, token, st->surface);
+    wl_display_flush(g_wl.display);
 }
 
 // ============================================================================
