@@ -2370,6 +2370,11 @@ fn widgets() -> List[ui.Definition[WorkbenchMsg]] {
                 }
             },
         ),
+        ui.board.bind(
+            fn(_, take mv) {
+                PgLists(BoardMoved(mv))
+            },
+        ),
         ui.reorder.bind(
             fn(_, take movement) {
                 PgLists(FavouriteMoved(movement))
@@ -2821,7 +2826,7 @@ fn page_key(mut st: WorkbenchState, codepoint: u32, key_code: u32, mods: u32) ->
             mods,
             now,
         ),
-        ModLists => demo_lists.on_key(mut st.pg_lists, nav.part_of(st.page), key_code, mods),
+        ModLists => false,
         ModContainers => false,
         ModCharts => false,
         ModEditor => demo_editor.on_key(mut st.pg_editor, focus, codepoint, key_code, mods, now),
@@ -2855,7 +2860,7 @@ fn page_drag(mut st: WorkbenchState, d: ui_core.root.PointerDrag) -> bool {
         ModData => false,
         ModViews => false,
         ModFeedback => false,
-        ModLists => demo_lists.on_drag(mut st.pg_lists, d, now),
+        ModLists => false,
         ModContainers => false,
         ModCharts => false,
         ModEditor => demo_editor.on_drag(mut st.pg_editor, d, now),
@@ -2874,7 +2879,7 @@ fn page_drag_end(mut st: WorkbenchState, key: u64, cancelled: bool) -> bool {
         ModData => false,
         ModViews => false,
         ModFeedback => false,
-        ModLists => demo_lists.on_drag_end(mut st.pg_lists, key, cancelled),
+        ModLists => false,
         ModContainers => false,
         ModCharts => false,
         ModEditor => demo_editor.on_drag_end(mut st.pg_editor, key, cancelled),
@@ -2977,7 +2982,7 @@ fn page_sync(mut rr: ui_core.root.RenderRoot[WorkbenchMsg], mut st: WorkbenchSta
         ModData => false,
         ModViews => false,
         ModFeedback => demo_feedback.sync(mut st.pg_feedback, mut rr, now),
-        ModLists => demo_lists.sync(mut st.pg_lists, mut rr, now),
+        ModLists => false,
         ModContainers => false,
         ModCharts => false,
         ModEditor => demo_editor.sync(mut st.pg_editor, mut rr, now),
@@ -2997,7 +3002,7 @@ fn page_tick(mut st: WorkbenchState) -> bool {
         ModData => false,
         ModViews => false,
         ModFeedback => demo_feedback.tick(mut st.pg_feedback, now),
-        ModLists => demo_lists.tick(mut st.pg_lists, now),
+        ModLists => false,
         ModContainers => false,
         ModCharts => false,
         ModEditor => demo_editor.tick(mut st.pg_editor, now),
@@ -3016,7 +3021,7 @@ fn page_wants_frames(st: WorkbenchState) -> bool {
         ModData => false,
         ModViews => false,
         ModFeedback => demo_feedback.wants_frames(st.pg_feedback, st.now_s),
-        ModLists => demo_lists.wants_frames(st.pg_lists, st.now_s),
+        ModLists => false,
         ModContainers => false,
         ModCharts => false,
         ModEditor => demo_editor.wants_frames(st.pg_editor, st.now_s),
@@ -3119,7 +3124,7 @@ fn page_msg(mut st: WorkbenchState, msg: WorkbenchMsg) -> bool {
             true
         },
         PgLists(m) => {
-            demo_lists.update(mut st.pg_lists, m, now)
+            demo_lists.update(mut st.pg_lists, m)
             true
         },
         PgContainers(m) => {
@@ -4955,6 +4960,18 @@ fn reorder_page_rows_are_lifted_carried_and_dropped_by_the_keyboard() -> Result[
     Ok(())
 }
 
+fn board_item(rr: ui.Root[WorkbenchMsg], item: u32) -> u64 {
+    option.unwrap(ui.lookup(rr, ["board", "cards", "\(item)"]))
+}
+
+fn active_card(rr: ui.Root[WorkbenchMsg], item: u32) -> bool {
+    rr.tree.sems[int.widen(ui_core.root.node_of_key(rr, board_item(rr, item)))].selected == SemOn
+}
+
+fn moving_card(rr: ui.Root[WorkbenchMsg], item: u32) -> bool {
+    rr.tree.styles[int.widen(ui_core.root.node_of_key(rr, board_item(rr, item)))].raised
+}
+
 @test
 fn board_page_moves_cards_by_keyboard_and_by_pointer_between_groups() -> Result[(), ()] {
     let mut rr: ui_core.root.RenderRoot[
@@ -4968,15 +4985,15 @@ fn board_page_moves_cards_by_keyboard_and_by_pointer_between_groups() -> Result[
     settle(mut rr, mut st, fonts, live)
 
     // A click picks the first card; Space lifts it, Down twice carries it, Space drops it.
-    let first = rect_of(rr, demo_lists.board_item_key(0, 0))
+    let first = rect_of(rr, board_item(rr, 0))
     press(mut rr, mid_x(first), mid_y(first), 0)
     release(mut rr, mid_x(first), mid_y(first))
     route(mut rr, mut st, fonts, live, mut clip, "")
-    assert(st.pg_lists.board_focus)
-    assert(st.pg_lists.board_cursor == Some(ui_widgets.sortable.SortSlot(group: 0u64, index: 0u64)))
+    assert(ui_core.root.focused_key(rr) == option.unwrap(ui.lookup(rr, ["board", "list"])))
+    assert(active_card(rr, 0))
     key_down(mut rr, 32, ui_core.root.KEY_SPACE, 0)
     route(mut rr, mut st, fonts, live, mut clip, "")
-    assert(ui_widgets.sortable.lifted_by_keyboard(st.pg_lists.board_sort))
+    assert(moving_card(rr, 0))
     key_down(mut rr, 0, ui_core.root.KEY_DOWN, 0)
     route(mut rr, mut st, fonts, live, mut clip, "")
     key_down(mut rr, 0, ui_core.root.KEY_DOWN, 0)
@@ -4989,7 +5006,7 @@ fn board_page_moves_cards_by_keyboard_and_by_pointer_between_groups() -> Result[
             && st.pg_lists.board[0][2] == 0
             && st.pg_lists.board[0][3] == 3,
     )
-    assert(st.pg_lists.board_cursor == Some(ui_widgets.sortable.SortSlot(group: 0u64, index: 2u64)))
+    assert(active_card(rr, 0))
 
     // Lifted again and carried, Escape puts it back.
     key_down(mut rr, 32, ui_core.root.KEY_SPACE, 0)
@@ -4998,12 +5015,12 @@ fn board_page_moves_cards_by_keyboard_and_by_pointer_between_groups() -> Result[
     route(mut rr, mut st, fonts, live, mut clip, "")
     key_down(mut rr, 0, ui_core.root.KEY_ESCAPE, 0)
     route(mut rr, mut st, fonts, live, mut clip, "")
-    assert(!ui_widgets.sortable.is_active(st.pg_lists.board_sort))
+    assert(!moving_card(rr, 0))
     assert(st.pg_lists.board[0][2] == 0)
 
     // The pointer drags the top card of the first group onto the first card of the second.
-    let from = rect_of(rr, demo_lists.board_item_key(0, 0))
-    let to = rect_of(rr, demo_lists.board_item_key(1, 0))
+    let from = rect_of(rr, board_item(rr, 1))
+    let to = rect_of(rr, board_item(rr, 4))
     let x = mid_x(from)
     press(mut rr, x, mid_y(from), 0)
     route(mut rr, mut st, fonts, live, mut clip, "")
@@ -5023,9 +5040,10 @@ fn board_page_moves_cards_by_keyboard_and_by_pointer_between_groups() -> Result[
     assert(st.pg_lists.board[1][0] == 1)
 
     // A heading folds its group away.
-    apply_msg(mut st, PgLists(BoardToggle(0u64)))
+    let heading = option.unwrap(ui.lookup(rr, ["board", "groups", "Today", "heading"]))
+    click_key(mut rr, mut st, fonts, live, heading)
     settle(mut rr, mut st, fonts, live)
-    assert(float.lt(rect_of(rr, demo_lists.board_item_key(0, 0)).x, 0.0f32))
+    assert(float.lt(rect_of(rr, board_item(rr, 2)).x, 0.0f32))
     Ok(())
 }
 

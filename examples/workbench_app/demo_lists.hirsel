@@ -2,7 +2,7 @@
 // never hides, rows dragged into a new order, a board of cards sorted between groups, and a
 // file tree with a filter.
 
-// The page a call of `demo_view` draws, and the one `on_key` is for.
+// The page a call of `demo_view` draws.
 pub const PART_KEYS: u32 = 1
 
 pub const PART_REORDER: u32 = 2
@@ -11,55 +11,23 @@ pub const PART_BOARD: u32 = 3
 
 pub const PART_TREE: u32 = 4
 
-pub type DemoMsg: key + codec =
+pub type DemoMsg: codec + shareable =
     KeysPick(u64)
     | FavouriteMoved(ui.reorder.ReorderMove)
-    | BoardToggle(u64)
-    // A press on a card: its group times 1000 plus its place.
-    | BoardPick(u64)
+    | BoardMoved(ui.board.Move)
     | FileOpened(u64)
 
 const FAV_ROW_H: f32 = 34.0
 
 const FAV_GAP: f32 = 4.0
 
-const BOARD_GAP: f32 = 6.0
-
 const CARD_PAD: f32 = 14.0
 
-// The wells the lists sit in: their corner radius and border width, and how far rows sit
-// inside the well's outer edge. Rows round by what is left of the well's radius, so their
-// corners follow its curve.
-const WELL_R: f32 = 10.0
-
-const WELL_BORDER: f32 = 1.0
-
-const LIST_INSET: f32 = 6.0
-
-const ROW_R: f32 = WELL_R - LIST_INSET
-
-// The padding inside a well's border that puts the rows LIST_INSET in.
-const LIST_PAD: f32 = LIST_INSET - WELL_BORDER
-
-pub type Demo {
+pub type Demo: codec + shareable {
     keys_picked: Option[u64],
     fav: List[u32],
     // The board: groups of cards of mixed heights, moved by pointer or keyboard.
     board: List[List[u32]],
-    board_closed: List[bool],
-    board_sort: ui_widgets.sortable.Sortable,
-    board_cursor: Option[ui_widgets.sortable.SortSlot],
-    board_focus: bool,
-    board_scroll: f32,
-    board_scroll_want: Option[f32],
-    // When the board last scrolled on under a held card, or could have.
-    board_at: f64,
-    // A card to scroll into view once the layout that follows its move is in;
-    // `board_reveal_wait` holds it back for that one frame.
-    board_reveal: Option[ui_widgets.sortable.SortSlot],
-    board_reveal_wait: bool,
-    board_note: String,
-    board_moved: bool,
     files: ui.tree.Spec,
     files_opened: Option[u64],
 }
@@ -118,48 +86,13 @@ pub fn demo_new() -> Demo {
     let board: List[
         List[u32],
     ] = [[0u32, 1u32, 2u32, 3u32], [4u32, 5u32, 6u32, 10u32], [7u32, 8u32, 9u32, 11u32]]
-    let mut board_sort = ui_widgets.sortable.sortable_new(BOARD_GAP)
-    ui_widgets.sortable.set_cancel_x(mut board_sort, 260.0)
     Demo(
         keys_picked: None,
         fav: [0u32, 1u32, 2u32, 3u32, 4u32, 5u32],
         board: take board,
-        board_closed: [false, false, false],
-        board_sort: take board_sort,
-        board_cursor: None,
-        board_focus: false,
-        board_scroll: 0.0f32,
-        board_scroll_want: None,
-        board_at: 0.0f64,
-        board_reveal: None,
-        board_reveal_wait: false,
-        board_note: string.new(),
-        board_moved: false,
         files: take files,
         files_opened: None,
     )
-}
-
-// ---- keys of the nodes a test or the app finds -----------------------------------------
-
-pub fn board_scroll_key() -> u64 noalloc {
-    ui_core.vnode.key_str("board_scroll")
-}
-
-pub fn board_head_key(g: u64) -> u64 noalloc {
-    ui_core.vnode.key_indexed("board_head", g)
-}
-
-pub fn board_item_key(g: u64, i: u64) -> u64 noalloc {
-    ui_core.vnode.key_indexed("board_item", g * 1000 + i)
-}
-
-fn board_body_key(g: u64) -> u64 noalloc {
-    ui_core.vnode.key_indexed("board_body", g)
-}
-
-fn board_content_key() -> u64 noalloc {
-    ui_core.vnode.key_str("board_content")
 }
 
 // ---- what the lists hold ---------------------------------------------------------------
@@ -275,302 +208,18 @@ fn card_note(id: u32) -> String {
     }
 }
 
-// The keys of the board's nodes, for the sortable to measure. A closed group keeps its
-// items in the count though none of them is on screen.
-fn board_keys(d: Demo) -> List[ui_widgets.sortable.SortKeys] {
-    let mut out: List[ui_widgets.sortable.SortKeys] = list.new()
-    for g in 0u64 .. list.len(d.board) {
-        let mut items: List[u64] = list.new()
-        for i in 0u64 .. list.len(d.board[g]) {
-            list.push(mut items, board_item_key(g, i))
-        }
-        let shut = d.board_closed[g]
-        list.push(
-            mut out,
-            ui_widgets.sortable.SortKeys(
-                collapsed: shut,
-                header: board_head_key(g),
-                body: if shut {
-                    0u64
-                } else {
-                    board_body_key(g)
-                },
-                items: take items,
-            ),
-        )
-    }
-    out
-}
-
-// ============================================================================
-// Events
-// ============================================================================
-
-// Takes in what a step of the board's sortable asks for. True when the view must be rebuilt.
-fn board_effects(mut d: Demo, take fx: ui_widgets.sortable.SortEffects) -> bool {
-    let ui_widgets.sortable.SortEffects(
-        handled,
-        changed,
-        commit,
-        scroll_to,
-        reveal,
-        announce: take note,
-    ) = take fx
-    match commit {
-        Some(mv) => {
-            ui_widgets.sortable.apply(mut d.board, mv)
-            d
-                .board_cursor = Some(ui_widgets.sortable.SortSlot(
-                group: mv.to_group,
-                index: mv.to_index,
-            ))
-            d.board_moved = true
-        },
-        None => {},
-    }
-    match scroll_to {
-        Some(to) => {
-            d.board_scroll_want = Some(to)
-        },
-        None => {},
-    }
-    match reveal {
-        Some(slot) => {
-            d.board_reveal = Some(slot)
-            d.board_reveal_wait = true
-        },
-        None => {},
-    }
-    if string.byte_len(note) > 0 {
-        d.board_note = take note
-    }
-    handled || changed
-}
-
-pub fn update(mut d: Demo, msg: DemoMsg, now: f64) {
-    let _ = now
+pub fn update(mut d: Demo, msg: DemoMsg) {
     match msg {
         KeysPick(i) => {
             d.keys_picked = Some(i)
         },
         FavouriteMoved(movement) => ui.reorder.apply(mut d.fav, movement),
-        BoardToggle(g) => {
-            d.board_focus = true
-            if g < list.len(d.board_closed) {
-                d.board_closed[g] = !d.board_closed[g]
-                // The cursor does not stay on a card that folded away.
-                let gone = match d.board_cursor {
-                    Some(c) => c.group == g && d.board_closed[g],
-                    None => false,
-                }
-                if gone {
-                    d.board_cursor = None
-                }
-            }
-        },
-        BoardPick(code) => {
-            d.board_focus = true
-            if !d.board_moved {
-                d
-                    .board_cursor = Some(ui_widgets.sortable.SortSlot(
-                    group: code / 1000,
-                    index: code % 1000,
-                ))
-            }
-        },
+        BoardMoved(movement) => ui.board.apply(mut d.board, movement),
         FileOpened(node) => {
             d.files_opened = Some(node)
         },
     }
 }
-
-// Every card on show, top to bottom: where the board's cursor can go.
-fn board_slots(d: Demo) -> List[ui_widgets.sortable.SortSlot] {
-    let mut out: List[ui_widgets.sortable.SortSlot] = list.new()
-    for g in 0u64 .. list.len(d.board) {
-        if d.board_closed[g] {
-            continue
-        }
-        for i in 0u64 .. list.len(d.board[g]) {
-            list.push(mut out, ui_widgets.sortable.SortSlot(group: g, index: i))
-        }
-    }
-    out
-}
-
-// A key at the board: the sortable takes what moves a card, the rest moves the cursor.
-fn board_key(mut d: Demo, key_code: u32, mods: u32) -> bool {
-    let cursor = d.board_cursor
-    let fx = ui_widgets.sortable.key_pressed(mut d.board_sort, cursor, key_code, mods)
-    if board_effects(mut d, take fx) {
-        return true
-    }
-    if mods != 0 {
-        return false
-    }
-    let up = key_code == ui_core.root.KEY_UP
-    if !up && key_code != ui_core.root.KEY_DOWN {
-        return false
-    }
-    let slots = board_slots(d)
-    let n = list.len(slots)
-    if n == 0 {
-        return false
-    }
-    let mut at: Option[u64] = None
-    match cursor {
-        Some(c) => {
-            for i in 0 .. n {
-                if slots[i] == c {
-                    at = Some(i)
-                }
-            }
-        },
-        None => {},
-    }
-    let next = match at {
-        Some(i) => if up {
-            if i > 0 {
-                i - 1
-            } else {
-                0u64
-            }
-        } else if i + 1 < n {
-            i + 1
-        } else {
-            i
-        },
-        None => 0u64,
-    }
-    d.board_cursor = Some(slots[next])
-    d.board_reveal = Some(slots[next])
-    d.board_reveal_wait = false
-    true
-}
-
-pub fn on_key(mut d: Demo, part: u32, key_code: u32, mods: u32) -> bool {
-    let escape = key_code == ui_core.root.KEY_ESCAPE
-    if part == PART_BOARD {
-        if !d.board_focus || (escape && !ui_widgets.sortable.lifted_by_keyboard(d.board_sort)) {
-            return false
-        }
-        return board_key(mut d, key_code, mods)
-    }
-    false
-}
-
-pub fn on_drag(mut d: Demo, drag: ui_core.root.PointerDrag, now: f64) -> bool {
-    let key = drag.key
-    for g in 0u64 .. list.len(d.board) {
-        for i in 0u64 .. list.len(d.board[g]) {
-            if key == board_item_key(g, i) {
-                let refocus = !d.board_focus
-                d.board_focus = true
-                let fx = ui_widgets.sortable.dragged(
-                    mut d.board_sort,
-                    g,
-                    i,
-                    drag.dx,
-                    drag.dy,
-                    drag.y,
-                )
-                return board_effects(mut d, take fx) || refocus
-            }
-        }
-    }
-    false
-}
-
-// A cancelled drag puts back what it moved.
-pub fn on_drag_end(mut d: Demo, key: u64, cancelled: bool) -> bool {
-    let fx = ui_widgets.sortable.released(mut d.board_sort, cancelled)
-    board_effects(mut d, take fx)
-}
-
-fn differs(a: f32, b: f32) -> bool {
-    float.gt(float.abs(a - b), 0.01f32)
-}
-
-// After layout: scroll offsets and viewport heights read back, and the rows a move or a key
-// asked to have in view brought there.
-pub fn sync[Msg](mut d: Demo, mut rr: ui_core.root.RenderRoot[Msg], now: f64) -> bool {
-    let mut changed = false
-    d.board_moved = false
-
-    // The board: its scroll offset, where its cards rest, the card to bring into view.
-    let board_node = ui_core.root.node_of_key(rr, board_scroll_key())
-    if board_node != ui_core.arena.NONE_NODE {
-        let idx: u64 = int.widen(board_node)
-        match d.board_scroll_want {
-            Some(to) => {
-                ui_core.root.set_scroll(mut rr, board_node, 0.0f32, to)
-            },
-            None => {},
-        }
-        match d.board_reveal {
-            Some(slot) => {
-                // Not before the layout that follows the move: the card is not there yet.
-                if d.board_reveal_wait {
-                    d.board_reveal_wait = false
-                } else {
-                    d.board_reveal = None
-                    let _ = ui_core.root.scroll_into_view(
-                        mut rr,
-                        board_scroll_key(),
-                        board_item_key(slot.group, slot.index),
-                    )
-                }
-            },
-            None => {},
-        }
-        let off = rr.tree.scrolls[idx].offset_y
-        if differs(off, d.board_scroll) {
-            d.board_scroll = off;
-            changed = true
-        }
-        let view_h = rr.tree.local_rects[idx].h
-        let content = ui_core.root.node_of_key(rr, board_content_key())
-        let content_h = if content != ui_core.arena.NONE_NODE {
-            rr.tree.local_rects[int.widen(content)].h
-        } else {
-            0.0f32
-        }
-        let keys = board_keys(d)
-        ui_widgets.sortable.sync(
-            mut d.board_sort,
-            rr,
-            keys,
-            board_scroll_key(),
-            off,
-            std.float.max_f32(content_h - view_h, 0.0f32),
-        )
-    }
-    d.board_scroll_want = None
-
-    changed
-}
-
-// A card held at the board's edge keeps the board scrolling.
-pub fn tick(mut d: Demo, now: f64) -> bool {
-    let dt: f32 = float.narrow(now - replace(mut d.board_at, now))
-    if !ui_widgets.sortable.wants_ticks(d.board_sort) {
-        return false
-    }
-    let fx = ui_widgets.sortable.tick(mut d.board_sort, dt)
-    board_effects(mut d, take fx)
-}
-
-pub fn wants_frames(d: Demo, now: f64) -> bool {
-    let reveal_due = match d.board_reveal {
-        Some(_) => true,
-        None => false,
-    }
-    ui_widgets.sortable.wants_ticks(d.board_sort) || reveal_due
-}
-
-// ============================================================================
-// View
-// ============================================================================
 
 fn text(
     th: ui_widgets.theme.Theme,
@@ -653,35 +302,6 @@ fn card(
     ui_core.vnode.col(ops, take kids)
 }
 
-// The well a list sits in; lit while the list has the keys. `pad` counts the border, so the
-// list never lies under it, and the clip keeps rows out of the rounded corners.
-fn well(
-    th: ui_widgets.theme.Theme,
-    lit: bool,
-    pad: f32,
-    take kids: List[ui_core.vnode.Element[DemoMsg]],
-) -> ui_core.vnode.Element[DemoMsg] {
-    ui_core.vnode.col(
-        [
-            HGrow(1.0),
-            MinH(0.0),
-            Pad(pad),
-            Radius(WELL_R),
-            Bg(th.bg),
-            Border(
-                width: WELL_BORDER,
-                color: if lit {
-                    th.border_focus
-                } else {
-                    th.border
-                },
-            ),
-            Clip,
-        ],
-        take kids,
-    )
-}
-
 fn keys_card(
     mut cx: ui.Cx,
     th: ui_widgets.theme.Theme,
@@ -741,188 +361,29 @@ fn reorder_card(mut cx: ui.Cx, th: ui_widgets.theme.Theme, d: Demo, w: f32) -> u
     )
 }
 
-fn board_card(
-    th: ui_widgets.theme.Theme,
-    d: Demo,
-    g: u64,
-    i: u64,
-) -> ui_core.vnode.Element[DemoMsg] {
-    let id = d.board[g][i]
-    let moved = ui_widgets.sortable.is_moving(d.board_sort, g, i)
-    let at_cursor = match d.board_cursor {
-        Some(c) => d.board_focus && c.group == g && c.index == i,
-        None => false,
-    }
-    let mut ops = ui_widgets.sortable.item_ops(d.board_sort, g, i)
-    list.append(
-        mut ops,
-        [
-            Row,
-            AlignItems(AlignCenter),
-            Gap(10.0),
-            PadXY(x: 10.0, y: 8.0),
-            Radius(8.0),
-            Bg(
-                if moved {
-                    th.selected
-                } else {
-                    th.surface_alt
-                },
-            ),
-            Border(
-                width: if moved {
-                    1.5f32
-                } else {
-                    1.0f32
-                },
-                color: if moved {
-                    th.accent
-                } else if at_cursor {
-                    th.border_focus
-                } else {
-                    th.border
-                },
-            ),
-            Draggable,
-            SemRole(RoleOption),
-            SemSelected(at_cursor || moved),
-            SemPos(pos: int.narrow(i + 1), count: int.narrow(list.len(d.board[g]))),
-        ],
-    )
-    if moved {
-        list.push(mut ops, Shadow(blur: 14.0, dy: 6.0, color: th.shadow))
-    }
-    let hover: List[ui_core.style.StyleOp] = if moved {
-        list.new()
-    } else {
-        [Bg(th.hover)]
-    }
-    if at_cursor {
-        list.push(mut ops, SemActive)
-    }
-    let mut lines: List[ui_core.vnode.Element[DemoMsg]] = [text(th, card_title(id), 12.5, th.text)]
-    let mut spoken = card_title(id)
-    let note = card_note(id)
-    if string.byte_len(note) > 0 {
-        string.push(mut spoken, ", ")
-        string.push(mut spoken, note)
-        list.push(mut lines, text(th, take note, 11.0, th.text_muted))
-    }
-    ui_core.vnode.described(
-        ui_core.vnode.clickable(
-            board_item_key(g, i),
-            ops,
-            hover,
-            BoardPick(g * 1000 + i),
-            [ui.reorder.grip(th), ui_core.vnode.col([Gap(3.0)], take lines)],
-        ),
-        take spoken,
-        if moved {
-            "being moved"
-        } else {
-            string.new()
-        },
-    )
-}
-
-fn board_group(
-    th: ui_widgets.theme.Theme,
-    d: Demo,
-    g: u64,
-    mut out: List[ui_core.vnode.Element[DemoMsg]],
-) {
-    let shut = d.board_closed[g]
-    let n = list.len(d.board[g])
-    let mut head_ops = ui_widgets.sortable.header_ops(d.board_sort, g)
-    // A closed group takes a dropped card on its header.
-    let drop_here = ui_widgets.sortable.is_drop_header(d.board_sort, g)
-    list.append(
-        mut head_ops,
-        [
-            Row,
-            H(26.0),
-            AlignItems(AlignCenter),
-            Gap(7.0),
-            PadXY(x: 6.0, y: 0.0),
-            Radius(6.0),
-            Bg(
-                if drop_here {
-                    ui_core.geom.color_scale_alpha(th.accent, 0.22)
-                } else {
-                    ui_core.geom.transparent()
-                },
-            ),
-            SemExpanded(!shut),
-        ],
-    )
-    list.push(
-        mut out,
-        ui_core.vnode.clickable(
-            board_head_key(g),
-            head_ops,
-            [Bg(th.surface_raised)],
-            BoardToggle(g),
-            [
-                ui_core.vnode.icon(
-                    if shut {
-                        ui_text.outline.ICON_CHEVRON_RIGHT
-                    } else {
-                        ui_text.outline.ICON_CHEVRON_DOWN
-                    },
-                    10.0f32,
-                    th.text_muted,
-                ),
-                text(th, board_group_name(g), 11.5, th.text),
-                ui_core.vnode.text_v(
-                    "\(n)",
-                    [FontSize(11.0), FontId(th.font_mono), TextColor(th.text_muted)],
-                ),
-            ],
-        ),
-    )
-    if shut {
-        return
-    }
-    let mut cards: List[ui_core.vnode.Element[DemoMsg]] = list.new()
-    for i in 0 .. n {
-        list.push(mut cards, board_card(th, d, g, i))
-    }
-    if n == 0 {
-        list.push(
-            mut cards,
-            text(th, "Nothing here. Drop a card on the heading.", 11.0, th.text_muted),
-        )
-    }
-    list.push(
-        mut out,
-        ui_core.vnode.named(
-            ui_core.vnode.keyed_box(
-                board_body_key(g),
-                [Col, Gap(BOARD_GAP), SemRole(RoleListBox)],
-                take cards,
-            ),
-            board_group_name(g),
-        ),
-    )
-}
-
 fn board_panel(
+    mut cx: ui.Cx,
     th: ui_widgets.theme.Theme,
     d: Demo,
     w: f32,
     h: f32,
 ) -> ui_core.vnode.Element[DemoMsg] {
-    let mut groups: List[ui_core.vnode.Element[DemoMsg]] = list.new()
+    let mut groups: List[ui.board.Group] = list.new()
     for g in 0u64 .. list.len(d.board) {
-        board_group(th, d, g, mut groups)
+        let mut cards: List[ui.board.Card] = list.new()
+        for id in d.board[g] {
+            list.push(
+                mut cards,
+                ui.board.Card(name: "\(id)", title: card_title(id), note: card_note(id)),
+            )
+        }
+        let title = board_group_name(g)
+        list.push(
+            mut groups,
+            ui.board.Group(name: string.from(title), title: take title, cards: take cards),
+        )
     }
-    let scroller = ui_core.vnode.scroll(
-        board_scroll_key(),
-        [HGrow(1.0), MinH(0.0)],
-        0.0f32,
-        d.board_scroll,
-        ui_core.vnode.keyed_box(board_content_key(), [Col, Gap(8.0), Pad(LIST_PAD)], take groups),
-    )
+    let (note, take board): (String, ui.Element[DemoMsg]) = ui.board.show(mut cx, "board", groups)
     card(
         th,
         w,
@@ -930,14 +391,14 @@ fn board_panel(
         "Sortable board",
         "Drag a card within or between groups; near the top or bottom edge the list scrolls. With a card picked: Up and Down move to it, Space lifts it, arrows carry it, Space drops it, Escape cancels. Alt+Up or Alt+Down moves it one place at once. Headings fold their group.",
         [
-            well(th, d.board_focus, WELL_BORDER, [take scroller]),
+            take board,
             ui_core.vnode.box_v(
                 [SemRole(RoleStatus)],
                 [
                     text(
                         th,
-                        if string.byte_len(d.board_note) > 0 {
-                            string.from(d.board_note)
+                        if string.byte_len(note) > 0 {
+                            string.from(note)
                         } else {
                             "Click a card, then Space picks it up."
                         },
@@ -1048,7 +509,7 @@ pub fn demo_view(
     } else if part == PART_REORDER {
         reorder_card(mut cx, th, d, std.float.min_f32(w, 380.0f32))
     } else if part == PART_BOARD {
-        board_panel(th, d, std.float.min_f32(w, 520.0f32), h)
+        board_panel(mut cx, th, d, std.float.min_f32(w, 520.0f32), h)
     } else {
         tree_card(mut cx, th, d, std.float.min_f32(w, 460.0f32), h)
     }
