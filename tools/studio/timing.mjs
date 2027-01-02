@@ -248,7 +248,8 @@ export function perfetto(frames, shaders = []) {
           compiler_origin: build.origin, compiler_ns: build.elapsedNs });
         for (const [phase, ns] of Object.entries(build.phasesNs)) args[phase + '_ns'] = ns;
       }
-      const labels = ['Fetch and validate', rebuilt.length ? 'Build pipelines' : 'Reuse pipelines', 'First use'];
+      const use = edit.restored ? 'Restore pipelines' : rebuilt.length ? 'Build pipelines' : 'Reuse pipelines';
+      const labels = ['Fetch and validate', use, 'First use'];
       labels.forEach((name, i) => {
         if (i === 2 && edit.traffic) {
           const t = edit.traffic;

@@ -215,6 +215,8 @@ try {
   assert.equal(last.submittedUs, capture.origin + capture.frames.at(-1)[10]);
   assert.equal(capture.frames.at(-1)[11], 0);
   assert.equal(last.build.artifact, digest(original));
+  assert.equal(last.restored, true);
+  assert.deepEqual(last.rebuilt, []);
   assert.equal(capture.shaders.at(-2).edition, disabled.payload.edition);
   console.log('First submissions', JSON.stringify(capture.shaders));
 

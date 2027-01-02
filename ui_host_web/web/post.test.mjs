@@ -507,3 +507,78 @@ test('only changed modules rebuild, metadata edits reuse the pipelines and prese
   assert.equal(panels.trims, 1);
   completions[0].resolve();
 });
+
+test('undo restores the most recent activated pipelines while keeping the new edition and inputs', async t => {
+  const { open, server, gpu, panels, completions } = host(t);
+  const module = t.mock.method(gpu, 'createShaderModule');
+  const pipe = t.mock.method(gpu, 'createRenderPipelineAsync');
+  const shaders = await open();
+  const original = shaders.beginFrame(panels).post;
+  shaders.submitted(null, original);
+  server.pair = edit(1);
+  await shaders.reload();
+  const edited = shaders.beginFrame(panels).post;
+  const submitted = shaders.submitted(null, edited)[0];
+  completions[0].resolve();
+
+  server.pair.edition = edit(2).edition; // A metadata-only edit must not evict the earlier program.
+  await shaders.reload();
+  const mapped = shaders.beginFrame(panels).post;
+  assert.equal(edited.pipelines, mapped.pipelines);
+  shaders.submitted(null, mapped);
+  server.pair = edit(0);
+  server.pair.edition = edit(3).edition;
+  server.pair.inputs[0][2] = 'f'.repeat(64);
+  const receipt = cachedEdit(server, 'post', 'b');
+  const wrong = structuredClone(receipt);
+  wrong.payload.sha256 = 'a'.repeat(64);
+  await assert.rejects(shaders.reload({ post: wrong }), /artifact changed/);
+  assert(!shaders.ready);
+  const editSignal = new AbortController();
+  await shaders.reload({ post: receipt }, editSignal.signal);
+  editSignal.abort();
+  assert.equal(shaders.beginFrame(panels).post, mapped);
+  const { post } = await shaders.reload({ post: receipt });
+  assert.equal(post.restored, true);
+  assert.deepEqual(post.changed, [server.pair.inputs[0][0]]);
+  assert.deepEqual(post.rebuilt, []);
+  const restored = shaders.beginFrame(panels).post;
+  assert.equal(restored.pipelines, original.pipelines);
+  assert.equal(restored.modules, original.modules);
+  assert.equal(restored.inputs[0][2], 'f'.repeat(64));
+  const [notice] = shaders.submitted(null, restored);
+  assert.equal(notice.edition, edit(3).edition);
+  assert.equal(notice.build.artifact, receipt.payload.sha256);
+  assert.equal(notice.restored, true);
+  assert(notice.submission > submitted.submission);
+  assert.equal(module.mock.callCount(), 4);
+  assert.equal(pipe.mock.callCount(), 4);
+  assert.equal(panels.trims, 2);
+  assert.equal(completions.length, 2);
+  completions[1].resolve();
+});
+
+test('each pass holds one previous program per device and never restores a superseded candidate', async t => {
+  const { open, server, gpu, panels, completions } = host(t);
+  const pipe = t.mock.method(gpu, 'createRenderPipelineAsync');
+  const shaders = await open();
+  const original = shaders.beginFrame(panels).post;
+  async function activate(n) {
+    server.pair = edit(n);
+    const { post } = await shaders.reload();
+    assert.deepEqual(post.rebuilt, ['vertex', 'fragment']);
+    return shaders.beginFrame(panels).post;
+  }
+  server.pair = edit(3);
+  await shaders.reload();
+  await activate(1);
+  await activate(3); // Never activated the first candidate.
+  const second = await activate(0); // Evicted by the next real swap.
+  assert.notEqual(second.pipelines, original.pipelines);
+  assert.equal(pipe.mock.callCount(), 10);
+  shaders.close();
+  const replacement = await open();
+  assert.notEqual(replacement.beginFrame(panels).post.pipelines, second.pipelines);
+  assert.equal(pipe.mock.callCount(), 12);
+  for (const done of completions) done.resolve();
+});

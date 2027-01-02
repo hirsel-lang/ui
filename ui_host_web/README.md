@@ -77,6 +77,10 @@ median and p90. Save-to-notice includes delivery to the test process.
 Save-to-capture includes taking, decoding and checking a screenshot.
 Neither measurement establishes when a display showed the frame.
 
+Add `GPU_WORKBENCH_UNDO=1` to alternate between two versions after
+warming both. The check requires a compiler cache hit, a pipeline restore
+and the right color on every measured edit. Omit it to time distinct saves.
+
 ### Manual reload
 
 Open a separately served Workbench with `?shaders=dev`. Run each command
@@ -112,7 +116,13 @@ mapped range, and WGSL positions for compiler-generated code.
 
 Unchanged stages keep their modules. The presenter swaps the full set at
 a frame boundary, invalidates cached panels when pipelines change and keeps
-old pipelines alive until submitted work finishes. A retained scene can
+old pipelines alive until submitted work finishes. For undo, it also keeps
+one previously displayed program per pass on the same device. After checking
+the incoming product and interface, it can reuse the previous modules and
+pipelines when both stages match exactly. A restored pass reports
+`restored: true` and an empty `rebuilt` list. Failed or superseded edits
+never enter this slot. A source-map change alone leaves the slot intact.
+Closing the presenter or losing the device clears it. A retained scene can
 redraw without a new machine paint. See the [interaction lab](../docs/interaction-lab.md#what-a-page-can-and-cannot-time)
 for frame correlation. The production page starts no watcher or periodic fetch.
 

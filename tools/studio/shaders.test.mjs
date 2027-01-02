@@ -163,6 +163,8 @@ test('Perfetto joins the first submission of each pass to the page clock, even a
     assert.notEqual(slices[3].tid, slices[0].tid);
     assert(!out.traceEvents.some(e => e.name === 'GPU execution' || e.name === 'Presentation'));
     const [mark] = recorder.shaders;
+    const restored = perfetto(rows, [{ ...mark, rebuilt: [], restored: true }]);
+    assert.equal(restored.traceEvents.filter(e => e.name === 'Restore pipelines').length, 1);
     for (const patch of [{ frame: 2 }, { window: mark.window + 1 }, { generation: 0 },
       { submittedUs: mark.submittedUs - 1 }, { readyUs: mark.compilingUs - 1 }, { submission: 0 }]) {
       assert.throws(() => perfetto(rows, [{ ...mark, ...patch }]), /does not match/);

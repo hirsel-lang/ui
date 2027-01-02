@@ -7,6 +7,7 @@ import { connect } from './shaders.mjs';
 
 const root = fileURLToPath(new URL('../../ui_host_web/', import.meta.url));
 const rounds = Number(process.env.GPU_WORKBENCH_ROUNDS ?? 0);
+const undo = process.env.GPU_WORKBENCH_UNDO === '1';
 if (!Number.isInteger(rounds) || rounds < 0 || rounds > 1000) throw Error('Expected 0 to 1000 Workbench edits');
 const target = join(root, 'target');
 await mkdir(target, { recursive: true });
@@ -161,7 +162,9 @@ async function check(page) {
         await new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)));
       };
     });
-    await save('scene', source + '\n// Slow valid edit\n');
+    const delayed = colored.replace('1.0f32, 0.0f32, 1.0f32, 1.0f32)', '0.0f32, 1.0f32, 1.0f32, 1.0f32)');
+    assert.notEqual(delayed, colored);
+    await save('scene', delayed);
     await page.waitForFunction(() => window.delayedPipelines.length > 0);
     assert.deepEqual(fetches.splice(0), ['scene']);
     await save('scene', colored + '\npub fn incomplete(');
@@ -181,6 +184,8 @@ async function check(page) {
     assert.equal(recovered.edition, initial.scene.edition);
     assert.equal(recovered.build.artifact, initial.scene.build.artifact);
     assert.equal(recovered.build.origin, 'cache');
+    assert.equal(recovered.restored, true);
+    assert.deepEqual(recovered.rebuilt, []);
     assert(!Object.hasOwn(recovered.build.phasesNs, 'gpu_process'));
     assert(recovered.submission > mark.submission && recovered.generation === mark.generation);
     assert.deepEqual(fetches.splice(0), ['scene']);
@@ -202,23 +207,29 @@ async function check(page) {
     let last = await submitted(pair);
     assert(last.submission > recovered.submission);
 
-    // Time actual Workbench saves. Distinct constants require new fragment
-    // modules. Alternating colors make a stale first frame observable.
+    // Alternate colors so a stale submission fails the pixel check. The undo
+    // case warms both exact compiler products before timing repeated switches.
     const samples = [];
     const nonce = Date.now();
-    for (let i = 0; i < rounds; i++) {
+    function distinct(i) {
       const low = (0.01 * (i + 1) / rounds).toFixed(7) + 'f32';
       const tint = i % 2 ? low + ', 1.0f32' : '1.0f32, ' + low;
       const body = colored.replace('gpu.vec4(1.0f32, 0.0f32, 1.0f32, 1.0f32)',
         'gpu.vec4(' + tint + ', 1.0f32, 1.0f32)');
       assert.notEqual(body, colored);
-      const start = await save('scene', body + '\n// Workbench ' + nonce + ' edit ' + i + '\n');
+      return body + '\n// Workbench ' + nonce + ' edit ' + i + '\n';
+    }
+    for (let i = (undo && rounds) ? -2 : 0; i < rounds; i++) {
+      const start = await save('scene', undo ? (i % 2 ? source : colored) : distinct(i));
       const change = await next('ready');
       const row = await submitted(change);
       assert.equal(row.generation, last.generation);
       assert(row.submission > last.submission);
-      assert.equal(row.build.origin, 'local');
-      assert.deepEqual(row.rebuilt, ['fragment']);
+      if (i >= 0) {
+        assert.equal(row.build.origin, undo ? 'cache' : 'local');
+        assert.equal(!!row.restored, undo);
+        assert.deepEqual(row.rebuilt, undo ? [] : ['fragment']);
+      }
       assert.deepEqual(row.changed, ['web/shaders/scene.hirsel']);
       assert.deepEqual(fetches.splice(0), ['scene']);
       const matched = await magenta(page);
@@ -226,7 +237,7 @@ async function check(page) {
       assert.equal(matched > before + 1000, i % 2 === 0, 'Workbench did not show the current edit');
       const notice = received.get(row);
       assert(start <= notice && notice <= complete);
-      samples.push({
+      if (i >= 0) samples.push({
         compilerMs: row.build.elapsedNs / 1e6,
         fetchMs: (row.compilingUs - row.requestedUs) / 1000,
         createMs: (row.readyUs - row.compilingUs) / 1000,

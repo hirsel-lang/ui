@@ -165,9 +165,13 @@ async function readPair(url, pass, receipt, signal, initial) {
   return pair;
 }
 
-// Reuse only from this device's active, successfully linked generation. A different layout
-// requires new host buffers. An unchanged stage keeps its module and gets the new source map.
-async function compile(device, spec, pass, pair, previous) {
+// Only pipelines activated by this device can be reused. reload has already checked
+// the interface, the input cohort and any compiler receipts, including on undo.
+async function compile(device, spec, pass, pair, previous, prior) {
+  if (prior && prior.modules.vertex.source === pair.vertex.source &&
+      prior.modules.fragment.source === pair.fragment.source) {
+    return { host: previous.host, ...prior, rebuilt: Object.freeze([]), restored: true };
+  }
   const modules = {};
   const rebuilt = [];
   function stage(key) {
@@ -229,6 +233,7 @@ let nextDevice = 0;
 export async function createShaders(device, base, specs, lifetime) {
   const generation = ++nextDevice;
   const retiring = new Set();
+  const prior = new Map();
   let active, pending, request, closed = false, submission = 0;
 
   function close() {
@@ -237,6 +242,7 @@ export async function createShaders(device, base, specs, lifetime) {
     request?.abort();
     pending = active = null;
     retiring.clear();
+    prior.clear();
   }
   lifetime?.throwIfAborted();
   lifetime?.addEventListener('abort', close);
@@ -295,12 +301,13 @@ export async function createShaders(device, base, specs, lifetime) {
       await Promise.all(loaded.map(async ([name, pair]) => {
         const previous = active?.[name];
         const compiling = performance.now();
-        const built = await compile(device, specs[name], name, pair, previous);
+        const built = await compile(device, specs[name], name, pair, previous, prior.get(name));
         const first = {
           pass: name, generation, edition: pair.edition, interface: pair.interface,
           requested, compiling, ready: performance.now(), rebuilt: built.rebuilt,
         };
         const receipt = receipts.get(name);
+        if (built.restored) first.restored = true;
         if (receipt) first.build = receipt.build;
         const before = new Map(previous?.inputs.map(([path, , hash]) => [path, hash]));
         const changed = [];
@@ -342,7 +349,14 @@ export async function createShaders(device, base, specs, lifetime) {
         const previous = active;
         active = pending;
         pending = null;
-        if (Object.keys(active).some(key => active[key].pipelines !== previous[key].pipelines)) {
+        // Save one previous program per changed pass. Keep no input hashes, receipts,
+        // frame state or source maps. A map-only edit leaves the undo slot intact.
+        const swapped = Object.keys(active).filter(key => active[key].pipelines !== previous[key].pipelines);
+        for (const key of swapped) {
+          const { modules, pipelines } = previous[key];
+          prior.set(key, { modules, pipelines });
+        }
+        if (swapped.length) {
           const retire = () => retiring.delete(previous);
           retiring.add(previous);
           device.queue.onSubmittedWorkDone().then(retire, retire);
