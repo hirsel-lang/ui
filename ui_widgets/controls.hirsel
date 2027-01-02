@@ -258,7 +258,10 @@ pub fn checkbox[Msg](
         ui_core.vnode.Element[Msg],
     ] = [
         take check_box,
-        ui_core.vnode.text_v(take label, [FontSize(theme.size(th, Control)), FontId(th.font_ui), TextColor(th.text)]),
+        ui_core.vnode.text_v(
+            take label,
+            [FontSize(theme.size(th, Control)), FontId(th.font_ui), TextColor(th.text)],
+        ),
     ]
     ui_core.vnode.clickable_states(
         key,
@@ -293,60 +296,44 @@ pub fn slider_value_from_rel(rel_x: f32, min_v: f32, max_v: f32) -> f32 noalloc 
     min_v + t * (max_v - min_v)
 }
 
-// `label` is drawn above the track when it is not empty; `name` is what a screen reader calls
-// the slider (usually the same words).
-pub fn slider[Msg](
+// Visual and semantic tree for the adjustable track. Its mounted kind owns input.
+pub fn track[M](
     th: theme.Theme,
-    key: u64,
-    take label: String,
-    take name: String,
-    value: f32,
-    min_v: f32,
-    max_v: f32,
+    id: u64,
+    label: String,
+    now: f32,
+    low: f32,
+    high: f32,
     width: f32,
-    take on_dec: Msg,
-    take on_inc: Msg,
-) -> ui_core.vnode.Element[Msg] {
-    let span = std.float.max_f32(max_v - min_v, 1.0e-4f32)
-    let ratio = std.float.clamp((value - min_v) / span, 0.0f32, 1.0f32)
-    let track_w = std.float.max_f32(width - 56.0, 48.0f32)
-    // The thumb's centre sits at the value, kept a half track height from either end so the
-    // whole thumb stays inside the rounded track. The fill runs under it to that centre.
-    let thumb_x = std.float.clamp(track_w * ratio, 7.0f32, track_w - 7.0)
-    let empty_fill: List[ui_core.vnode.Element[Msg]] = list.new()
-    let empty_thumb: List[ui_core.vnode.Element[Msg]] = list.new()
-    let mut track_kids: List[ui_core.vnode.Element[Msg]] = list.new()
-    if float.gt(ratio, 0.0f32) {
-        list.push(
-            mut track_kids,
-            ui_core.vnode.box_v([W(thumb_x), H(6.0), Radius(3.0), Bg(th.accent)], take empty_fill),
-        )
-    }
-    list.push(
-        mut track_kids,
+) -> ui_core.vnode.Element[M] {
+    let ratio = (now - low) / (high - low)
+    let edge = std.float.clamp(width * ratio, 7.0f32, width - 7.0)
+    let kids: List[
+        ui_core.vnode.Element[M],
+    ] = [
+        ui_core.vnode.box_v([NoPointer, W(edge), H(6.0), Radius(3.0), Bg(th.accent)], []),
         ui_core.vnode.overlay(
-            ui_core.vnode.key_indexed("slider_thumb", key),
-            ui_core.vnode.spec_inline(AnchorCenterLeft, AnchorCenter, thumb_x, 0.0),
-            // The track takes the presses and drags.
+            0,
+            ui_core.vnode.spec_inline(AnchorCenterLeft, AnchorCenter, edge, 0.0),
             [SemHidden, NoPointer],
             ui_core.vnode.box_v(
                 [
                     W(12.0),
                     H(12.0),
                     Radius(6.0),
-                    Bg(ui_core.geom.hex(0xFFFFFF)),
+                    Bg(th.on_accent),
                     Border(width: 2.0, color: th.accent),
                 ],
-                take empty_thumb,
+                [],
             ),
         ),
-    )
-    let track = ui_core.vnode.named(
-        ui_core.vnode.keyed_box(
-            key,
+    ]
+    ui_core.vnode.named(
+        ui_core.vnode.pressable(
+            id,
             [
                 Row,
-                W(track_w),
+                W(width),
                 H(14.0),
                 Radius(7.0),
                 Bg(th.surface_raised),
@@ -354,80 +341,18 @@ pub fn slider[Msg](
                 Cursor(CursorPointer),
                 Draggable,
                 Clip,
+                HitSlop(x: 3.0, y: 9.0),
                 SemRole(RoleSlider),
-                SemRange(now: value, min: min_v, max: max_v),
-                SemAdjust(
-                    decrement: ui_core.vnode.key_indexed("slider_dec", key),
-                    increment: ui_core.vnode.key_indexed("slider_inc", key),
-                ),
+                SemRange(now, min: low, max: high),
+                SemAdjustable,
             ],
-            take track_kids,
+            [Bg(th.hover)],
+            [],
+            None,
+            take kids,
         ),
-        string.from(name),
+        string.from(label),
     )
-    let less = phrase("Decrease", name)
-    let more = phrase("Increase", name)
-
-    let mut bar_kids: List[
-        ui_core.vnode.Element[Msg],
-    ] = [
-        ui_core.vnode.named(
-            ui_core.vnode.button(
-                ui_core.vnode.key_indexed("slider_dec", key),
-                "−",
-                [
-                    W(22.0),
-                    H(22.0),
-                    Radius(5.0),
-                    Bg(th.surface_alt),
-                    Border(width: 1.0, color: th.border),
-                    TextColor(th.text),
-                    FontSize(theme.size(th, Control)),
-                    FontId(th.font_ui),
-                    AlignItems(AlignCenter),
-                    JustifyContent(JustifyCenter),
-                ],
-                [Bg(th.surface_raised)],
-                take on_dec,
-            ),
-            take less,
-        ),
-        take track,
-        ui_core.vnode.named(
-            ui_core.vnode.button(
-                ui_core.vnode.key_indexed("slider_inc", key),
-                "+",
-                [
-                    W(22.0),
-                    H(22.0),
-                    Radius(5.0),
-                    Bg(th.surface_alt),
-                    Border(width: 1.0, color: th.border),
-                    TextColor(th.text),
-                    FontSize(theme.size(th, Control)),
-                    FontId(th.font_ui),
-                    AlignItems(AlignCenter),
-                    JustifyContent(JustifyCenter),
-                ],
-                [Bg(th.surface_raised)],
-                take on_inc,
-            ),
-            take more,
-        ),
-    ]
-
-    let mut col_kids: List[ui_core.vnode.Element[Msg]] = list.new()
-    if string.byte_len(label) > 0 {
-        list.push(
-            mut col_kids,
-            ui_core.vnode.text_v(
-                take label,
-                [FontSize(theme.size(th, Footnote)), FontId(th.font_ui), TextColor(th.text_muted)],
-            ),
-        )
-    }
-    list.push(mut col_kids, ui_core.vnode.row([Gap(6.0), AlignItems(AlignCenter)], take bar_kids))
-    ui_core.vnode.col([Gap(4.0)], take col_kids)
 }
 
 // The side of a modal dialog's scrim: twice any window's width or height, so it reaches every
@@ -508,7 +433,13 @@ pub fn modal_dialog[Msg: shareable](
 
     let spec = ui_core.vnode.spec_popup(AnchorCenter, AnchorCenter, 0.0, 0.0, 100, DismissModal)
     ui_core.vnode.named(
-        ui_core.vnode.popup(key, spec, [SemRole(RoleDialog), SemModal], clone(on_close), take layer),
+        ui_core.vnode.popup(
+            key,
+            spec,
+            [SemRole(RoleDialog), SemModal],
+            clone(on_close),
+            take layer,
+        ),
         take dialog_name,
     )
 }

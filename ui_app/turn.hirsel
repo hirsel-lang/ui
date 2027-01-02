@@ -69,28 +69,29 @@ fn apply[S: codec, M: codec + shareable](mut s: Session[S, M], p: Program[S, M],
     s.changed = true
 }
 
-fn deliver[S: codec, M: codec + shareable](
-    mut s: Session[S, M],
-    p: Program[S, M],
+fn deliver[M, N](
+    mut rr: ui_core.root.RenderRoot[N],
+    defs: List[Definition[M]],
+    wrap: fn(take M) -> N nowait,
     key: u64,
     take ev: Event,
-) {
-    let Some(take node) = map.remove(mut s.cx.tree.nodes, key) else {
-        return
+) -> bool {
+    let Some(take node) = map.remove(mut rr.widgets.nodes, key) else {
+        return false
     }
     let mut entry = take node
     let Some(take part) = replace(mut entry.slot, None) else {
-        map.insert(mut s.cx.tree.nodes, key, take entry)
-        return
+        map.insert(mut rr.widgets.nodes, key, take entry)
+        return false
     }
     let mut slot = take part
     let old = clone(slot.state)
-    let out = run(p.widgets, mut slot, take ev)
+    let out = run(defs, mut slot, take ev)
     if old != slot.state {
         let mut up = entry.parent
         while up != 0 {
             up = option.unwrap(map.update(
-                mut s.cx.tree.nodes,
+                mut rr.widgets.nodes,
                 up,
                 fn(mut e: Entry) -> u64 {
                     e.dirty = true
@@ -98,106 +99,83 @@ fn deliver[S: codec, M: codec + shareable](
                 },
             ))
         }
-        s.changed = true
+        rr.view_due = true
     }
     entry.slot = Some(take slot)
-    map.insert(mut s.cx.tree.nodes, key, take entry)
+    map.insert(mut rr.widgets.nodes, key, take entry)
     if let Some(take msg) = take out {
-        apply(mut s, p, take msg)
+        list.push(mut rr.signals, SigAction(wrap(take msg)))
     }
+    true
+}
+
+fn start[N](mut rr: ui_core.root.RenderRoot[N], mut cx: Cx) {
+    cx.limits.width = rr.viewport.w
+    cx.limits.height = rr.viewport.h
+    cx.limits.scale = rr.scale_factor
+    cx.theme.text_scale = rr.text_scale
+    cx.tree = replace(mut rr.widgets, ui_core.widget.tree_new())
+    cx.tree.pass += 1
+    cx.regions = replace(mut rr.tree.regions, ui_core.reuse.regions_new())
+}
+
+pub fn begin[N](mut rr: ui_core.root.RenderRoot[N], theme: ui_widgets.theme.Theme) -> Cx {
+    let mut cx = context(rr.viewport.w, rr.viewport.h, rr.scale_factor)
+    cx.theme = theme
+    start(mut rr, mut cx)
+    take cx
+}
+
+pub fn finish[M, N: shareable](
+    mut rr: ui_core.root.RenderRoot[N],
+    mut cx: Cx,
+    defs: List[Definition[M]],
+    wrap: fn(take M) -> N nowait,
+) {
+    let old = replace(mut cx.tree.roots, replace(mut cx.children, list.new()))
+    sweep(mut cx, old)
+    rr.tree.regions = replace(mut cx.regions, ui_core.reuse.regions_new())
+    rr.widgets = replace(mut cx.tree, ui_core.widget.tree_new())
+    let gone = replace(mut cx.removed, list.new())
+    for take removed in take gone {
+        let (key, take saved) = take removed
+        let held = match rr.hold {
+            Some(h) => h.key == key,
+            None => false
+        }
+        let pinch = match rr.pinch {
+            Some(pair) => pair.key == key,
+            None => false
+        }
+        if held || pinch || key == rr.drag_key {
+            ui_core.root.handle_pointer_event(mut rr, PointerLeave)
+        }
+        let mut slot = take saved
+        if let Some(take msg) = run(defs, mut slot, Cancel) {
+            list.push(mut rr.signals, SigAction(wrap(take msg)))
+        }
+    }
+}
+
+pub fn direct[M](take m:M) -> M {take m}
+
+fn send[M](take m: M) -> Action[M] {
+    Send(take m)
 }
 
 fn draw[S: codec, M: codec + shareable](mut s: Session[S, M], p: Program[S, M]) {
     let build = p.view
     s.changed = false
-    s.cx.limits.width = s.root.viewport.w
-    s.cx.limits.height = s.root.viewport.h
-    s.cx.limits.scale = s.root.scale_factor
-    s.cx.theme.text_scale = s.root.text_scale
-    s.cx.tree.pass += 1
-    s.cx.regions = replace(mut s.root.tree.regions, ui_core.reuse.regions_new())
+    start(mut s.root, mut s.cx)
     let tree = build(mut s.cx, s.state)
-    let old = replace(mut s.cx.tree.roots, replace(mut s.cx.children, list.new()))
-    sweep(mut s.cx, old)
-    s.root.tree.regions = replace(mut s.cx.regions, ui_core.reuse.regions_new())
-    let gone = replace(mut s.cx.removed, list.new())
-    for take removed in take gone {
-        let (key, take saved) = take removed
-        let held = match s.root.hold {
-            Some(h) => h.key == key,
-            None => false
-        }
-        let pinch = match s.root.pinch {
-            Some(pair) => pair.key == key,
-            None => false
-        }
-        if held || pinch || key == s.root.drag_key {
-            ui_core.root.handle_pointer_event(mut s.root, PointerLeave)
-        }
-        let mut slot = take saved
-        if let Some(take msg) = run(p.widgets, mut slot, Cancel) {
-            apply(mut s, p, take msg)
-        }
-    }
+    finish(mut s.root, mut s.cx, p.widgets, send)
     ui_core.root.set_view(mut s.root, take tree)
 }
 
-fn drain[S: codec, M: codec + shareable](
-    mut s: Session[S, M],
-    p: Program[S, M],
-    mut out: Output[M],
-) {
-    let controls = replace(mut s.root.controls, list.new())
-    let signals = ui_core.root.drain_signals(mut s.root)
-    let mut at = 0u64
-    let mut index = 0u64
-    for take sig in take signals {
-        while at < list.len(controls) && controls[at].before <= index {
-            control(mut s, p, controls[at])
-            at += 1
-        }
-        index += 1
-        if let SigAction(action) = sig {
-            match action {
-                Send(m) => apply(mut s, p, clone(m)),
-                Select(key, n) => deliver(mut s, p, key, Choice(n)),
-                Dismiss(key) => deliver(mut s, p, key, Cancel),
-                Invoke(key) => deliver(mut s, p, key, Activate),
-            }
-        } else if let SigTextChanged(key, value, ..) = sig {
-            deliver(mut s, p, key, Edit(string.from(value)))
-        } else if let SigPointerDrag(d) = sig {
-            deliver(mut s, p, d.key, Drag(d))
-        } else if let SigPointerDragEnd(key, cancelled) = sig {
-            deliver(
-                mut s,
-                p,
-                key,
-                if cancelled {
-                    Cancel
-                } else {
-                    Release
-                },
-            )
-        } else if let SigKey(key_code: code, mods, ..) = sig {
-            let key = ui_core.root.focused_key(s.root)
-            deliver(mut s, p, key, Key(code, mods))
-        } else if let SigEscape = sig {
-            let key = ui_core.root.focused_key(s.root)
-            deliver(mut s, p, key, Cancel)
-        } else {
-            list.push(mut out.commands, take sig)
-        }
-    }
-    while at < list.len(controls) {
-        control(mut s, p, controls[at])
-        at += 1
-    }
-}
-
-fn control[S: codec, M: codec + shareable](
-    mut s: Session[S, M],
-    p: Program[S, M],
+fn control[M, N](
+    mut rr: ui_core.root.RenderRoot[N],
+    defs: List[Definition[M]],
+    wrap: fn(take M) -> N nowait,
     a: ui_core.root.ControlInput,
 ) {
     let event: Event = match a.event {
@@ -211,7 +189,90 @@ fn control[S: codec, M: codec + shareable](
             Release
         },
     }
-    deliver(mut s, p, a.key, take event)
+    let _ = deliver(mut rr, defs, wrap, a.key, take event)
+}
+
+// Resolve input against the mounted path before handing the typed output to the parent.
+// The delivery order matters when one gesture cancels another in the same turn.
+pub fn dispatch[M, N](
+    mut rr: ui_core.root.RenderRoot[N],
+    defs: List[Definition[M]],
+    wrap: fn(take M) -> N nowait,
+) {
+    let controls = replace(mut rr.controls, list.new())
+    let signals = ui_core.root.drain_signals(mut rr)
+    let mut at = 0u64
+    let mut index = 0u64
+    for take sig in take signals {
+        while at < list.len(controls) && controls[at].before <= index {
+            control(mut rr, defs, wrap, controls[at])
+            at += 1
+        }
+        index += 1
+        let mut used = false
+        if let SigTextChanged(key, value, ..) = sig {
+            used = deliver(mut rr, defs, wrap, key, Edit(string.from(value)))
+        } else if let SigPointerDrag(d) = sig {
+            used = deliver(mut rr, defs, wrap, d.key, Drag(d))
+        } else if let SigPointerDragEnd(key, cancelled) = sig {
+            used = deliver(
+                mut rr,
+                defs,
+                wrap,
+                key,
+                if cancelled {
+                    Cancel
+                } else {
+                    Release
+                },
+            )
+        } else if let SigKey(key_code: code, mods, ..) = sig {
+            let key = ui_core.root.focused_key(rr)
+            used = deliver(mut rr, defs, wrap, key, Key(code, mods))
+        } else if let SigEscape = sig {
+            let key = ui_core.root.focused_key(rr)
+            used = deliver(mut rr, defs, wrap, key, Cancel)
+        }
+        if !used {
+            list.push(mut rr.signals, take sig)
+        }
+    }
+    while at < list.len(controls) {
+        control(mut rr, defs, wrap, controls[at])
+        at += 1
+    }
+}
+
+fn drain[S: codec, M: codec + shareable](
+    mut s: Session[S, M],
+    p: Program[S, M],
+    mut out: Output[M],
+) {
+    dispatch(mut s.root, p.widgets, send)
+    for take sig in ui_core.root.drain_signals(mut s.root) {
+        if let SigAction(action) = sig {
+            match action {
+                Send(m) => apply(mut s, p, clone(m)),
+                Select(key, n) => {
+                    let _ = deliver(mut s.root, p.widgets, send, key, Choice(n))
+                },
+                Dismiss(key) => {
+                    let _ = deliver(mut s.root, p.widgets, send, key, Cancel)
+                },
+                Invoke(key) => {
+                    let _ = deliver(mut s.root, p.widgets, send, key, Activate)
+                },
+            }
+        } else if let SigPointerDrag(..)
+            | SigPointerDragEnd(..)
+            | SigTextChanged(..)
+            | SigKey(..)
+            | SigEscape = sig {
+            // A terminal input can outlive a removed control.
+        } else {
+            list.push(mut out.commands, take sig)
+        }
+    }
 }
 
 fn settle[S: codec, M: codec + shareable](
@@ -222,6 +283,9 @@ fn settle[S: codec, M: codec + shareable](
     loop {
         if !list.is_empty(s.root.signals) || !list.is_empty(s.root.controls) {
             drain(mut s, p, mut out)
+        }
+        if !list.is_empty(s.root.signals) {
+            continue
         }
         if !s.changed && !s.root.view_due {
             break
@@ -300,7 +364,7 @@ type Saved[S]: codec {
 pub fn save[S: codec + shareable, M](s: Session[S, M]) -> Bytes {
     pack(Saved(
         state: clone(s.state),
-        tree: clone(s.cx.tree),
+        tree: clone(s.root.widgets),
         limits: s.cx.limits,
         text_scale: s.root.text_scale,
         focus: ui_core.root.focused_key(s.root),
@@ -330,7 +394,7 @@ pub fn restore[S: codec, M: codec + shareable](p: Program[S, M], raw: Bytes) -> 
     ) = take saved
     let mut s = open(p, l.width, l.height, l.scale)
     s.state = take state
-    s.cx.tree = take tree
+    s.root.widgets = take tree
     s.cx.limits = l
     ui_core.root.set_text_scale(mut s.root, text_scale)
     draw(mut s, p)

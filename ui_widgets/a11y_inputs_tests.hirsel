@@ -139,17 +139,14 @@ fn basics_view(th: theme.Theme, b: Basics) -> ui_core.vnode.Element[AxMsg] {
     ] = [
         controls.checkbox(th, ui_core.vnode.key_str("ax_chk"), "Enable VSync", b.vsync, Flip(0u32)),
         controls.toggle_switch(th, ui_core.vnode.key_str("ax_sw"), "HDR output", b.hdr, Flip(1u32)),
-        controls.slider(
+        controls.track(
             th,
             ui_core.vnode.key_str("ax_sl"),
-            "Blur",
             "Blur",
             b.blur,
             0.0f32,
             16.0f32,
             180.0f32,
-            Less,
-            More,
         ),
         controls.progress_bar(th, "Upload", 180.0f32, 8.0f32, b.done, th.accent),
         controls.icon_button(
@@ -183,10 +180,10 @@ fn check_box_switch_slider_progress_and_icon_button_say_what_they_are_and_follow
     assert(!has(rr, RoleLabel, "Enable VSync"))
     let sw = at(rr, RoleSwitch, "HDR output")
     assert(rr.a11y.nodes[sw].sem.checked == SemOn)
-    // The slider carries its value and limits; its two buttons say which way they go.
+    // The slider itself advertises steps and carries its value and limits.
     let sl = at(rr, RoleSlider, "Blur")
     assert(range_is(rr, sl, 8.0, 0.0, 16.0))
-    assert(has(rr, RoleButton, "Decrease Blur") && has(rr, RoleButton, "Increase Blur"))
+    assert(rr.a11y.nodes[sl].sem.adjustable && !has(rr, RoleButton, "Increase Blur"))
     let bar = at(rr, RoleProgressBar, "Upload")
     assert(range_is(rr, bar, 0.25, 0.0, 1.0))
     assert(has(rr, RoleButton, "Refresh"))
@@ -204,12 +201,13 @@ fn check_box_switch_slider_progress_and_icon_button_say_what_they_are_and_follow
             b.hdr = !b.hdr
         }
     }
-    let more = at(rr, RoleButton, "Increase Blur")
-    for m in click(mut rr, more) {
-        if m == More {
-            b.blur += 1.0
-        }
+    let target = ui_core.a11y.target(rr.a11y.nodes[sl])
+    assert(ui_core.root.set_accessible_value(mut rr, target, 9.0) == ActionSent)
+    let Value(v) = rr.controls[0].event else {
+        return Error(())
     }
+    assert(rr.controls[0].key == ui_core.vnode.key_str("ax_sl"))
+    b.blur = v
     b.done = 1.0
     show(mut rr, 400.0, 300.0, basics_view(th, b))
     assert(rr.a11y.nodes[at(rr, RoleCheckbox, "Enable VSync")].sem.checked == SemOn)
@@ -713,12 +711,13 @@ fn accessible_steps_use_the_slider_actions_and_stop_at_the_limit() -> Result[(),
     )
     assert(ui_core.root.adjust_accessible(mut rr, node, true) == ActionSent)
     assert(ui_core.root.adjust_accessible(mut rr, node, false) == ActionSent)
-    let messages = ui_core.root.drain_signals(mut rr)
+    let messages = replace(mut rr.controls, list.new())
     assert(list.len(messages) == 2)
-    let SigAction(More) = messages[0] else {
+    assert(messages[0].key == ui_core.vnode.key_str("ax_sl") && messages[1].key == messages[0].key)
+    let Nudge(true) = messages[0].event else {
         return Error(())
     }
-    let SigAction(Less) = messages[1] else {
+    let Nudge(false) = messages[1].event else {
         return Error(())
     }
     let progress = ui_core.a11y.target(rr.a11y.nodes[at(rr, RoleProgressBar, "Upload")])

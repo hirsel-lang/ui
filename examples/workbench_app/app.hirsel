@@ -43,7 +43,7 @@ pub type FontSet: codec {
     italic: u32,
 }
 
-pub type WorkbenchMsg =
+pub type WorkbenchMsg: codec + shareable =
     SelectPackage(u32)
     | SelectPage(u32)
     // The sidebar's own (a category heading pressed), Enter in its filter field, and the
@@ -60,8 +60,7 @@ pub type WorkbenchMsg =
     | ConfirmRun
     | CloseModal
     | ToggleTheme
-    | RadiusDec
-    | RadiusInc
+    | Corner(ui.slider.Out)
     | ToggleDensityMenu
     | CloseDensityMenu
     | SelectDensity(u32)
@@ -1092,104 +1091,36 @@ fn filter_chip(
     )
 }
 
-// Corner-radius slider. The +/- buttons step it; the track also drags (see `handle_drag`).
 fn radius_slider(
+    mut cx: ui.Cx,
     st: WorkbenchState,
     p: Pal,
     fonts: FontSet,
 ) -> ui_core.vnode.Element[WorkbenchMsg] {
-    let ratio = std.float.clamp((st.corner - 2.0) / 22.0, 0.0f32, 1.0f32)
-    let mut track: List[ui_core.vnode.Element[WorkbenchMsg]] = list.new()
-    if float.gt(ratio, 0.01f32) {
-        list.push(
-            mut track,
-            ui_core.vnode.box_v([WGrow(ratio), H(6.0), Radius(3.0), Bg(p.th.accent)], no_kids()),
-        )
-    }
-    list.push(
-        mut track,
-        ui_core.vnode.box_v(
-            [
-                W(12.0),
-                H(12.0),
-                Radius(6.0),
-                Bg(ui_core.geom.hex(0xFFFFFF)),
-                Border(width: 2.0, color: p.th.accent),
-            ],
-            no_kids(),
-        ),
-    )
-    if float.lt(ratio, 0.99f32) {
-        list.push(mut track, ui_core.vnode.box_v([WGrow(1.0 - ratio), H(6.0)], no_kids()))
-    }
-    let track_view = ui_core.vnode.named(
-        ui_core.vnode.clickable(
-            ui_core.vnode.key_str("radius_track"),
-            [
-                Row,
-                WGrow(1.0),
-                H(16.0),
-                Radius(8.0),
-                PadXY(x: 2.0, y: 0.0),
-                Bg(p.th.surface_raised),
-                AlignItems(AlignCenter),
-                Cursor(CursorPointer),
-                Draggable,
-                SemRole(RoleSlider),
-                SemRange(now: st.corner, min: 2.0f32, max: 24.0f32),
-            ],
-            [],
-            Noop,
-            take track,
-        ),
+    let width = std.float.max_f32(48.0f32, split_shared(st) - split_first_px(st) - 176.0)
+    let track: ui_core.vnode.Element[
+        WorkbenchMsg,
+    ] = ui.slider.show(
+        mut cx,
+        "corner",
+        "corner",
         "Corner radius",
+        st.corner,
+        2.0,
+        24.0,
+        1.0,
+        width,
     )
-    let btn_ops: List[
-        ui_core.style.StyleOp,
-    ] = [
-        W(22.0),
-        H(22.0),
-        Radius(5.0),
-        Bg(p.th.surface_alt),
-        Border(width: 1.0, color: p.th.border),
-        TextColor(p.th.text),
-        FontSize(13.0),
-        FontId(fonts.bold),
-        AlignItems(AlignCenter),
-        JustifyContent(JustifyCenter),
-    ]
-    let mut text = "Corner radius "
-    string.push(mut text, "\(to_u64(st.corner))")
-    let mut kids: List[
-        ui_core.vnode.Element[WorkbenchMsg],
-    ] = [
-        ui_core.vnode.text_v(
-            take text,
-            [W(104.0), FontSize(12.5), FontId(fonts.regular), TextColor(p.th.text)],
-        ),
-        ui_core.vnode.named(
-            ui_core.vnode.button(
-                ui_core.vnode.key_str("radius_dec"),
-                "\u{2212}",
-                btn_ops,
-                [Bg(p.th.surface_raised)],
-                RadiusDec,
+    ui_core.vnode.row(
+        [Gap(8.0), AlignItems(AlignCenter), PadXY(x: 8.0, y: 4.0)],
+        [
+            ui_core.vnode.text_v(
+                "Corner radius \(to_u64(st.corner))",
+                [W(104.0), FontSize(12.5), FontId(fonts.regular), TextColor(p.th.text)],
             ),
-            "Smaller corner radius",
-        ),
-        take track_view,
-        ui_core.vnode.named(
-            ui_core.vnode.button(
-                ui_core.vnode.key_str("radius_inc"),
-                "+",
-                btn_ops,
-                [Bg(p.th.surface_raised)],
-                RadiusInc,
-            ),
-            "Larger corner radius",
-        ),
-    ]
-    ui_core.vnode.row([Gap(8.0), AlignItems(AlignCenter), PadXY(x: 8.0, y: 4.0)], take kids)
+            take track,
+        ],
+    )
 }
 
 fn stage_name(i: u64) -> String {
@@ -1328,7 +1259,7 @@ fn pipeline_rows(
 }
 
 fn pipeline_panel(
-    mut held: ui_core.reuse.Regions,
+    mut cx: ui.Cx,
     st: WorkbenchState,
     p: Pal,
     fonts: FontSet,
@@ -1396,19 +1327,19 @@ fn pipeline_panel(
             p,
             fonts,
         ),
-        radius_slider(st, p, fonts),
+        radius_slider(mut cx, st, p, fonts),
     ]
 
     let vr = ui_widgets.vlist.window(st.list)
     let rows_input = ui_core.reuse.of(
-        mut held,
+        mut cx.regions,
         (
             (st.filter_mode, st.density, st.light, fonts),
             (vr.start, vr.end, vr.top_spacer, vr.bottom_spacer),
         ),
     )
     let rows_col = kept_panel(
-        mut held,
+        mut cx.regions,
         st.reuse_enabled,
         ui_core.vnode.key_str("timeline_rows"),
         take rows_input,
@@ -1633,16 +1564,16 @@ fn packages_strip(
 }
 
 fn overview_tab(
-    mut held: ui_core.reuse.Regions,
+    mut cx: ui.Cx,
     st: WorkbenchState,
     p: Pal,
     fonts: FontSet,
     live: Live,
     anim: Anim,
 ) -> List[ui_core.vnode.Element[WorkbenchMsg]] {
-    let code_input = code_panel_input(mut held, st, fonts)
+    let code_input = code_panel_input(mut cx.regions, st, fonts)
     let code_v = kept_panel(
-        mut held,
+        mut cx.regions,
         st.reuse_enabled,
         ui_core.vnode.key_str("code_panel"),
         take code_input,
@@ -1668,7 +1599,7 @@ fn overview_tab(
             AlignItems(AlignStretch),
             PadEdges(ui_core.geom.Edges(top: 0.0, right: 0.0, bottom: 0.0, left: 6.0)),
         ],
-        one_kid(pipeline_panel(mut held, st, p, fonts, anim)),
+        one_kid(pipeline_panel(mut cx, st, p, fonts, anim)),
     )
     let divider_key = ui_core.vnode.key_str("split_divider")
     let lower = ui_widgets.split.split_view(
@@ -1682,9 +1613,9 @@ fn overview_tab(
         take first,
         take second,
     )
-    let kpi_in = kpi_input(mut held, st, fonts, live)
+    let kpi_in = kpi_input(mut cx.regions, st, fonts, live)
     let kpi_v = kept_panel(
-        mut held,
+        mut cx.regions,
         st.reuse_enabled,
         ui_core.vnode.key_str("kpi_row"),
         take kpi_in,
@@ -2583,14 +2514,33 @@ fn run_modal(st: WorkbenchState, p: Pal, fonts: FontSet) -> ui_core.vnode.Elemen
 // Root view
 // ============================================================================
 
+fn widgets() -> List[ui.Definition[WorkbenchMsg]] {
+    [
+        ui.slider.bind(
+            fn(owner: String, take result: ui.slider.Out) -> WorkbenchMsg {
+                if owner == "volume" {
+                    PgCharts(Volume(take result))
+                } else {
+                    Corner(take result)
+                }
+            },
+        ),
+    ]
+}
+
+pub fn dispatch(mut rr: ui_core.root.RenderRoot[WorkbenchMsg]) {
+    ui.dispatch(mut rr, widgets(), ui.direct)
+}
+
 pub fn render(
-    mut held: ui_core.reuse.Regions,
+    mut rr: ui_core.root.RenderRoot[WorkbenchMsg],
     st: WorkbenchState,
     fonts: FontSet,
     live: Live,
     anim: Anim,
 ) -> ui_core.vnode.Element[WorkbenchMsg] {
     let p = pal_of(st.light, fonts)
+    let mut cx = ui.begin(mut rr, p.th)
     let content = if st.page == nav.PAGE_TREE {
         tree_tab(st, p, fonts, live)
     } else if st.page == nav.PAGE_METRICS {
@@ -2598,10 +2548,11 @@ pub fn render(
     } else if st.page == nav.PAGE_LAB {
         lab_tab(st, p, fonts, live.capture)
     } else if is_demo_page(st) {
-        one_kid(page_view(mut held, st, p))
+        one_kid(page_view(mut cx, st, p))
     } else {
-        overview_tab(mut held, st, p, fonts, live, anim)
+        overview_tab(mut cx, st, p, fonts, live, anim)
     }
+    ui.finish(mut rr, mut cx, widgets(), ui.direct)
     let size = pane_size(st)
     let main_col = ui_core.vnode.named(
         ui_core.vnode.keyed_box(
@@ -2867,11 +2818,7 @@ fn wrap_shell(take m: demo_shell.DemoMsg) -> WorkbenchMsg {
     PgShell(m)
 }
 
-fn page_view(
-    mut held: ui_core.reuse.Regions,
-    st: WorkbenchState,
-    p: Pal,
-) -> ui_core.vnode.Element[WorkbenchMsg] {
+fn page_view(mut cx: ui.Cx, st: WorkbenchState, p: Pal) -> ui_core.vnode.Element[WorkbenchMsg] {
     let w = main_inner_w(st)
     let h = main_inner_h(st)
     let part = nav.part_of(st.page)
@@ -2910,7 +2857,7 @@ fn page_view(
             wrap_containers,
         ),
         ModCharts => ui_core.vnode.map_msg(
-            demo_charts.demo_view(p.th, st.pg_charts, part, w, h),
+            demo_charts.demo_view(mut cx, p.th, st.pg_charts, part, w, h),
             wrap_charts,
         ),
         ModEditor => ui_core.vnode.map_msg(
@@ -2922,7 +2869,7 @@ fn page_view(
             wrap_code_editor,
         ),
         ModMarkdown => ui_core.vnode.map_msg(
-            demo_markdown.demo_view(mut held, p.th, st.pg_markdown, w, h),
+            demo_markdown.demo_view(mut cx.regions, p.th, st.pg_markdown, w, h),
             wrap_markdown,
         ),
         ModShell => ui_core.vnode.map_msg(
@@ -3312,8 +3259,7 @@ fn page_msg(mut st: WorkbenchState, msg: WorkbenchMsg) -> bool {
             | ConfirmRun
             | CloseModal
             | ToggleTheme
-            | RadiusDec
-            | RadiusInc
+            | Corner(..)
             | ToggleDensityMenu
             | CloseDensityMenu
             | SelectDensity(..)
@@ -3431,8 +3377,7 @@ pub fn on_signal(
                 | ConfirmRun
                 | CloseModal
                 | ToggleTheme
-                | RadiusDec
-                | RadiusInc
+                | Corner(..)
                 | ToggleDensityMenu
                 | CloseDensityMenu
                 | SelectDensity(..)
@@ -3539,14 +3484,6 @@ pub fn handle_drag(
     if key == ui_core.vnode.key_str("split_divider") {
         let shared = split_shared(st)
         return ui_widgets.split.dragged(mut st.split, shared, d.dx)
-    }
-    if key == ui_core.vnode.key_str("radius_track") {
-        let corner = float.round(ui_widgets.controls.slider_value_from_rel(d.rel_x, 2.0, 24.0))
-        if !differs(corner, st.corner) {
-            return false
-        }
-        st.corner = corner
-        return true
     }
     if key == ui_core.vnode.key_str("list_track") {
         let at = pos_of(st.list)
@@ -4266,8 +4203,7 @@ pub fn apply_msg(mut st: WorkbenchState, msg: WorkbenchMsg) {
             | ConfirmRun
             | CloseModal
             | ToggleTheme
-            | RadiusDec
-            | RadiusInc
+            | Corner(..)
             | ToggleDensityMenu
             | CloseDensityMenu
             | SelectDensity(..)
@@ -4312,8 +4248,7 @@ pub fn apply_msg(mut st: WorkbenchState, msg: WorkbenchMsg) {
             | ConfirmRun
             | CloseModal
             | ToggleTheme
-            | RadiusDec
-            | RadiusInc
+            | Corner(..)
             | ToggleDensityMenu
             | CloseDensityMenu
             | SelectDensity(..)
@@ -4401,11 +4336,8 @@ pub fn apply_msg(mut st: WorkbenchState, msg: WorkbenchMsg) {
             let _ = ui_widgets.tooltip.tips_dismiss(mut st.tips)
             st.light = !st.light
         },
-        RadiusDec => {
-            st.corner = std.float.max_f32(st.corner - 2.0, 2.0f32)
-        },
-        RadiusInc => {
-            st.corner = std.float.min_f32(st.corner + 2.0, 24.0f32)
+        Corner(result) => if let Commit(v) = result {
+            st.corner = v
         },
         ToggleDensityMenu => {
             let none_off: List[bool] = list.new()
@@ -4642,7 +4574,7 @@ fn workbench_app_renders_purely_without_host_capabilities() -> Result[(), ()] {
     let fonts = FontSet(regular: 0u32, bold: 0u32, mono: 0u32, logo_img: emblem, italic: 0u32)
     let st = initial_state()
     let mut live = live_new()
-    let shown = render(mut rr.tree.regions, st, fonts, live, settled_anim(st))
+    let shown = render(mut rr, st, fonts, live, settled_anim(st))
     ui_core.root.set_view(mut rr, take shown)
     ui_core.root.redraw(mut rr)
     snapshot(rr, st, mut live)
@@ -4664,7 +4596,7 @@ fn toolbar_moves_the_window_and_the_shell_draws_buttons_when_the_system_draws_no
     // No system title bar and no system buttons inside the content: the app draws them.
     assert(set_chrome(mut st, ui_core.window.chrome_from_event(0, 0.0, 0.0, 0.0)))
     assert(!set_chrome(mut st, ui_core.window.chrome_from_event(0, 0.0, 0.0, 0.0)))
-    let shown = render(mut rr.tree.regions, st, fonts, live, settled_anim(st))
+    let shown = render(mut rr, st, fonts, live, settled_anim(st))
     ui_core.root.set_view(mut rr, take shown)
     ui_core.root.redraw(mut rr)
     let _ = ui_core.root.drain_signals(mut rr)
@@ -4787,7 +4719,7 @@ fn settle(
     live: Live,
 ) {
     for _ in 0u64 .. 2 {
-        let shown = render(mut rr.tree.regions, st, fonts, live, settled_anim(st))
+        let shown = render(mut rr, st, fonts, live, settled_anim(st))
         ui_core.root.set_view(mut rr, take shown)
         ui_core.root.redraw(mut rr)
         let _ = sync_from_root(mut rr, mut st, live)
@@ -4989,6 +4921,7 @@ fn route(
 ) {
     for _ in 0u64 .. 3 {
         let _ = tick(mut st)
+        dispatch(mut rr)
         let sigs = ui_core.root.drain_signals(mut rr)
         for take s in take sigs {
             match on_signal(mut rr, mut st, live, take s) {
@@ -6216,6 +6149,7 @@ fn route_notes(
 ) -> List[ui_core.notify.Notification] {
     let mut posted: List[ui_core.notify.Notification] = list.new()
     for _ in 0u64 .. 2 {
+        dispatch(mut rr)
         let sigs = ui_core.root.drain_signals(mut rr)
         for take s in take sigs {
             match on_signal(mut rr, mut st, live, take s) {
@@ -6824,6 +6758,37 @@ fn scene_tree_and_harness_follow_the_composed_hit_path() -> Result[(), ()] {
     snapshot(studio.root, st, mut live)
     for entry in live.tree_rows {
         assert(entry.node.key != outline)
+    }
+    Ok(())
+}
+
+@test
+fn radius_escape_repro() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[
+        WorkbenchMsg,
+    ] = ui_core.root.root_checked(1040.0, 640.0, 1.0)
+    let fonts = FontSet(regular: 0u32, bold: 0u32, mono: 0u32, logo_img: 0u32, italic: 0u32)
+    let mut st = initial_state()
+    let live = live_new()
+    let mut clip = string.new()
+    settle(mut rr, mut st, fonts, live)
+    let id = option.unwrap(ui.lookup(rr, ["corner"]))
+    let r = rect_of(rr, id)
+    let start = st.corner
+    for outside in [start, 17.0f32] {
+        let x = r.x + 0.1 * r.w
+        press(mut rr, x, mid_y(r), 0)
+        route(mut rr, mut st, fonts, live, mut clip, "")
+        let n: u64 = int.widen(ui_core.root.node_of_key(rr, id))
+        assert(rr.drag_key == id && float.eq(rr.tree.sems[n].val_now, 4.0f32))
+        assert(float.eq(st.corner, start))
+        st.corner = outside
+        settle(mut rr, mut st, fonts, live)
+        key_down(mut rr, 0, ui_core.root.KEY_ESCAPE, 0)
+        route(mut rr, mut st, fonts, live, mut clip, "")
+        release(mut rr, x, mid_y(r))
+        route(mut rr, mut st, fonts, live, mut clip, "")
+        assert(float.eq(st.corner, outside) && float.eq(rr.tree.sems[n].val_now, outside))
     }
     Ok(())
 }

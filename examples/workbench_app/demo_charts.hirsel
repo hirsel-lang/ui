@@ -22,13 +22,11 @@ pub const PART_LIVE: u32 = 5
 
 pub const PART_SCATTER: u32 = 6
 
-pub type DemoMsg: key =
+pub type DemoMsg: codec + shareable =
 // Bars side by side (false) or stacked (true).
     BarsStacked(bool)
     | RecorderPressed
-    // The volume slider's - and + buttons.
-    | VolumeDown
-    | VolumeUp
+    | Volume(ui.slider.Out)
 
 pub type Demo {
     // The band under the pointer in each chart.
@@ -237,10 +235,6 @@ pub fn range_key() -> u64 noalloc {
 
 pub fn recorder_key() -> u64 noalloc {
     ui_core.vnode.key_str("charts_recorder")
-}
-
-pub fn volume_key() -> u64 noalloc {
-    ui_core.vnode.key_str("charts_volume")
 }
 
 pub fn mode_key(stacked: bool) -> u64 noalloc {
@@ -568,7 +562,11 @@ fn range_text(d: Demo) -> String {
 }
 
 // The range slider and the shortcut recorder, side by side.
-fn range_views(th: ui_widgets.theme.Theme, d: Demo) -> List[ui_core.vnode.Element[DemoMsg]] {
+fn range_views(
+    mut cx: ui.Cx,
+    th: ui_widgets.theme.Theme,
+    d: Demo,
+) -> List[ui_core.vnode.Element[DemoMsg]] {
     let rail: ui_core.vnode.Element[
         DemoMsg,
     ] = ui_widgets.range_slider.range_slider_view(
@@ -582,23 +580,27 @@ fn range_views(th: ui_widgets.theme.Theme, d: Demo) -> List[ui_core.vnode.Elemen
     )
     let volume: ui_core.vnode.Element[
         DemoMsg,
-    ] = ui_widgets.controls.slider(
-        th,
-        volume_key(),
-        "Volume",
+    ] = ui.slider.show(
+        mut cx,
+        "volume",
+        "volume",
         "Volume",
         d.volume,
-        0.0f32,
+        0.0,
         VOLUME_MAX,
+        1.0,
         SLIDER_W,
-        VolumeDown,
-        VolumeUp,
     )
     let slider: ui_core.vnode.Element[
         DemoMsg,
     ] = ui_core.vnode.col(
         [Gap(4.0)],
-        [take rail, text(th, range_text(d), 11.5, th.text), take volume],
+        [
+            take rail,
+            text(th, range_text(d), 11.5, th.text),
+            text(th, "Volume", 11.5, th.text_muted),
+            take volume,
+        ],
     )
     let field: ui_core.vnode.Element[
         DemoMsg,
@@ -691,6 +693,7 @@ fn progress_views(th: ui_widgets.theme.Theme, d: Demo) -> ui_core.vnode.Element[
 }
 
 fn controls_card(
+    mut cx: ui.Cx,
     th: ui_widgets.theme.Theme,
     d: Demo,
     part: u32,
@@ -705,14 +708,14 @@ fn controls_card(
             None,
             "Range slider and shortcut recorder",
             list.new(),
-            [ui_core.vnode.row([Gap(28.0), Wrap], range_views(th, d))],
+            [ui_core.vnode.row([Gap(28.0), Wrap], range_views(mut cx, th, d))],
         )
     }
     if part == PART_PROGRESS {
         // As tall as its rows: a fixed height left a band of empty card under them.
         return card(th, w, None, "Progress indicators", list.new(), [progress_views(th, d)])
     }
-    let mut kids = range_views(th, d)
+    let mut kids = range_views(mut cx, th, d)
     list.push(mut kids, progress_views(th, d))
     card(
         th,
@@ -725,6 +728,7 @@ fn controls_card(
 }
 
 pub fn demo_view(
+    mut cx: ui.Cx,
     th: ui_widgets.theme.Theme,
     d: Demo,
     part: u32,
@@ -745,6 +749,7 @@ pub fn demo_view(
     }
     if part == PART_RANGE {
         return controls_card(
+            mut cx,
             th,
             d,
             part,
@@ -753,7 +758,7 @@ pub fn demo_view(
         )
     }
     if part == PART_PROGRESS {
-        return controls_card(th, d, part, std.float.min_f32(w, 360.0f32), h)
+        return controls_card(mut cx, th, d, part, std.float.min_f32(w, 360.0f32), h)
     }
     let left_w = std.float.max_f32((w - GAP) * 0.46, 200.0f32)
     let right_w = std.float.max_f32(w - left_w - GAP, 200.0f32)
@@ -768,7 +773,10 @@ pub fn demo_view(
             ),
             ui_core.vnode.col(
                 [W(right_w), H(h), Gap(GAP)],
-                [bars_card(th, d, right_w, top_h), controls_card(th, d, part, right_w, bottom_h)],
+                [
+                    bars_card(th, d, right_w, top_h),
+                    controls_card(mut cx, th, d, part, right_w, bottom_h),
+                ],
             ),
         ],
     )
@@ -786,11 +794,8 @@ pub fn update(mut d: Demo, msg: DemoMsg, now: f64) {
         RecorderPressed => {
             ui_widgets.shortcut_recorder.pressed(mut d.recorder)
         },
-        VolumeDown => {
-            d.volume = std.float.max_f32(d.volume - 1.0, 0.0f32)
-        },
-        VolumeUp => {
-            d.volume = std.float.min_f32(d.volume + 1.0, VOLUME_MAX)
+        Volume(result) => if let Commit(v) = result {
+            d.volume = v
         },
     }
 }
@@ -927,13 +932,23 @@ const TEST_W: f32 = 1000.0
 
 const TEST_H: f32 = 600.0
 
+fn definitions() -> List[ui.Definition[DemoMsg]] {
+    [
+        ui.slider.bind(
+            fn(_, take result) {
+                Volume(take result)
+            },
+        ),
+    ]
+}
+
 fn mount(mut rr: ui_core.root.RenderRoot[DemoMsg], mut d: Demo, w: f32, h: f32) {
     let th = ui_widgets.theme.theme_dark()
     for _ in 0u64 .. 3 {
-        ui_core.root.set_view(
-            mut rr,
-            ui_core.vnode.col([W(w), H(h)], [demo_view(th, d, PART_ALL, w, h)]),
-        )
+        let mut cx = ui.begin(mut rr, th)
+        let shown = demo_view(mut cx, th, d, PART_ALL, w, h)
+        ui.finish(mut rr, mut cx, definitions(), ui.direct)
+        ui_core.root.set_view(mut rr, ui_core.vnode.col([W(w), H(h)], [take shown]))
         ui_core.root.redraw(mut rr)
         let _ = sync(mut d, mut rr, 0.0f64)
     }
@@ -942,6 +957,7 @@ fn mount(mut rr: ui_core.root.RenderRoot[DemoMsg], mut d: Demo, w: f32, h: f32) 
 
 // Hands the root's signals to the demo as the app does, then lays the view out again.
 fn route(mut rr: ui_core.root.RenderRoot[DemoMsg], mut d: Demo, now: f64) {
+    ui.dispatch(mut rr, definitions(), ui.direct)
     let focus = ui_core.root.focused_key(rr)
     for take s in ui_core.root.drain_signals(mut rr) {
         match s {
@@ -1321,5 +1337,33 @@ fn charts_demo_holds_together_in_a_small_pane() -> Result[(), ()] {
     )
     assert(!on_text(mut d, 0, "") && !on_right_click(mut d, 0, 0.0, 0.0))
     assert(!wheel_wanted(d, turn) && !on_wheel(mut d, turn, 0.0))
+    Ok(())
+}
+
+@test
+fn volume_drag_repro() -> Result[(), ()] {
+    let mut rr: ui_core.root.RenderRoot[DemoMsg] = ui_core.root.root_checked(TEST_W, TEST_H, 1.0f32)
+    let mut d = demo_new()
+    mount(mut rr, mut d, TEST_W, TEST_H)
+    let id = option.unwrap(ui.lookup(rr, ["volume"]))
+    let r = rect_of(rr, id)
+    let y = r.y + r.h / 2.0
+    press(mut rr, r.x + 0.1 * r.w, y)
+    assert(rr.drag_key == id)
+    route(mut rr, mut d, 0.0)
+    let n: u64 = int.widen(ui_core.root.node_of_key(rr, id))
+    assert(float.eq(rr.tree.sems[n].val_now, 1.0f32) && float.eq(d.volume, 6.0f32))
+    let x = r.x + 0.3 * r.w
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x, y))
+    release(mut rr, x, y)
+    route(mut rr, mut d, 0.1)
+    assert(float.eq(d.volume, 3.0f32))
+    let target = ui_core.root.target_of(rr, ui_core.root.node_of_key(rr, id))
+    assert(ui_core.root.adjust_accessible(mut rr, target, true) == ActionSent)
+    route(mut rr, mut d, 0.2)
+    assert(float.eq(d.volume, 4.0f32))
+    assert(ui_core.root.set_accessible_value(mut rr, target, 9.0) == ActionSent)
+    route(mut rr, mut d, 0.3)
+    assert(float.eq(d.volume, 9.0f32))
     Ok(())
 }
