@@ -19,6 +19,10 @@ case "${1:-}" in
         flags+=(-O1 -g -fno-omit-frame-pointer "-fsanitize=address,undefined"
                 -fno-sanitize=function -fno-sanitize-recover=all)
         python3 "$root/native/embed-metal.py" "$root/../shaders" "$stage" >"$stage/uber_metal_src.h"
+        xcrun clang "${flags[@]}" -std=c11 -fblocks -Wno-unterminated-string-initialization \
+            "$repo/native/metal_renderer_test.c" -framework CoreVideo -framework CoreFoundation \
+            -framework Foundation -framework QuartzCore -framework Metal -lobjc -o "$stage/test-metal"
+        if [ "${HIRSEL_TEST_NO_METAL:-0}" != 1 ]; then "$stage/test-metal"; fi
         ;;
     "") ;;
     *) echo "usage: $0 [--sanitize]" >&2; exit 2 ;;

@@ -8,8 +8,11 @@
 #include <time.h>
 #include <stdatomic.h>
 #ifdef __APPLE__
+#include <TargetConditionals.h>
+#if TARGET_OS_OSX
 #include <libproc.h>
 #include <unistd.h>
+#endif
 #endif
 #include <sys/resource.h>
 
@@ -95,14 +98,19 @@ static FrameTrace *trace_new(uint64_t uploaded, uint64_t run) {
 }
 
 static uint64_t trace_peak_kib(void) {
-#ifdef __APPLE__
+#if defined(__APPLE__) && TARGET_OS_OSX
     // A foreign archive may not import getrusage on macOS.
     struct rusage_info_v4 used;
     if (proc_pid_rusage(getpid(), RUSAGE_INFO_V4, (rusage_info_t *)&used)) return 0;
     return used.ri_lifetime_max_phys_footprint / 1024u;
 #else
     struct rusage used;
-    return getrusage(RUSAGE_SELF, &used) ? 0 : (uint64_t)used.ru_maxrss;
+    if (getrusage(RUSAGE_SELF, &used)) return 0;
+#ifdef __APPLE__
+    return (uint64_t)used.ru_maxrss / 1024u;
+#else
+    return (uint64_t)used.ru_maxrss;
+#endif
 #endif
 }
 

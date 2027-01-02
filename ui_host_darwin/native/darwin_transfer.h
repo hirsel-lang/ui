@@ -176,11 +176,6 @@ uint32_t hdarw_clipboard_take(void *win, uint8_t *out, uint64_t cap) {
     return (uint32_t)n;
 }
 
-uint32_t hdarw_clipboard_get(void *win, uint8_t *out, uint64_t cap) {
-    if (!hdarw_clipboard_prepare(win, PB_TEXT)) return 0;
-    return hdarw_clipboard_take(win, out, cap);
-}
-
 static id pb_items(uint32_t format, const uint8_t *bytes, uint64_t n, const uint8_t *plain, uint64_t plain_len) {
     if (n > PAYLOAD_LIMIT || plain_len > PAYLOAD_LIMIT) return NULL;
     if (format == PB_FILES) {

@@ -172,6 +172,12 @@ static NSData *payload(Fixture *f, uint32_t *ev) {
     uint32_t i = (uint32_t)(ev - f->events) / Words;
     uint32_t len = hdarw_event_payload(f->host, i, NULL, 0);
     NSMutableData *data = [NSMutableData dataWithLength:len];
+    if (len) {
+        memset(data.mutableBytes, 0xa5, len);
+        NSData *guard = [data copy];
+        assert(hdarw_event_payload(f->host, i, data.mutableBytes, len - 1) == len);
+        assert([data isEqualToData:guard]);
+    }
     assert(hdarw_event_payload(f->host, i, data.mutableBytes, len) == len);
     return data;
 }
@@ -1666,12 +1672,23 @@ static void accessibleAttributeReset(void) {
     assert(NSEqualRanges(field.accessibilitySelectedTextRange, NSMakeRange(1, 3)));
     assert(field.accessibilityNumberOfCharacters == 5);
 
+    const uint8_t unicode[] = "aé🐏";
+    nodes[5 * 23 + 10] = sizeof(unicode) - 1;
+    nodes[5 * 23 + 18] = UINT32_MAX;
+    nodes[5 * 23 + 19] = 3;
+    assert(hdarw_sync_a11y(f.host, 1, 0, 2, nodes, 6 * 23, unicode, sizeof(unicode) - 1) == 5);
+    assert(NSEqualRanges(field.accessibilitySelectedTextRange, NSMakeRange(2, 2)));
+    assert(field.accessibilityNumberOfCharacters == 4);
+    nodes[5 * 23 + 10] = 5;
+    nodes[5 * 23 + 18] = 1;
+    nodes[5 * 23 + 19] = 4;
+
     // Clear positions/counts and repurpose the text input while keeping every node identity.
     nodes[2 * 23 + 16] = 0; nodes[2 * 23 + 17] = 0;
     nodes[3 * 23 + 16] = 0; nodes[3 * 23 + 17] = 0;
     nodes[4 * 23 + 16] = 0;
     nodes[5 * 23 + 1] = 3;
-    assert(hdarw_sync_a11y(f.host, 1, 0, 2, nodes, 6 * 23, text, 5) == 5);
+    assert(hdarw_sync_a11y(f.host, 1, 0, 3, nodes, 6 * 23, text, 5) == 5);
     roots = window.contentView.accessibilityChildren;
     assert(roots[0] == table && table.accessibilityChildren.firstObject == row);
     assert(row.accessibilityChildren.firstObject == cell && roots[1] == item && roots[2] == field);
@@ -1684,10 +1701,10 @@ static void accessibleAttributeReset(void) {
 
     // A cell with a column position under a row without a position clears only row range.
     nodes[2 * 23 + 16] = 3; nodes[3 * 23 + 16] = 2;
-    assert(hdarw_sync_a11y(f.host, 1, 0, 3, nodes, 6 * 23, text, 5) == 5);
+    assert(hdarw_sync_a11y(f.host, 1, 0, 4, nodes, 6 * 23, text, 5) == 5);
     assert(NSEqualRanges(cell.accessibilityRowIndexRange, NSMakeRange(2, 1)));
     nodes[2 * 23 + 16] = 0;
-    assert(hdarw_sync_a11y(f.host, 1, 0, 4, nodes, 6 * 23, text, 5) == 5);
+    assert(hdarw_sync_a11y(f.host, 1, 0, 5, nodes, 6 * 23, text, 5) == 5);
     assert(NSEqualRanges(cell.accessibilityColumnIndexRange, NSMakeRange(1, 1)));
     assert(NSEqualRanges(cell.accessibilityRowIndexRange, NSMakeRange(0, 0)));
     hdarw_close(f.host);

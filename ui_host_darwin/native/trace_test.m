@@ -53,9 +53,13 @@ int main(void) {
         int commits = 0;
         for (uint32_t i = 0; i < burst; ++i) {
             if (events[i*8] != 14) continue;
-            uint8_t input[32];
-            uint32_t size = hdarw_ime_take_text(window, input, sizeof(input));
             NSString *expected = [NSString stringWithFormat:@"é%d", commits++];
+            uint32_t size = hdarw_event_payload(window, i, NULL, 0);
+            assert(size == [expected lengthOfBytesUsingEncoding:NSUTF8StringEncoding]);
+            uint8_t input[32] = {0};
+            assert(size <= sizeof(input));
+            assert(hdarw_event_payload(window, i, input, size - 1) == size && input[0] == 0);
+            assert(hdarw_event_payload(window, i, input, size) == size);
             assert([[[NSString alloc] initWithBytes:input length:size encoding:NSUTF8StringEncoding] isEqualToString:expected]);
         }
         assert(commits == 32);

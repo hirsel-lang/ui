@@ -31,7 +31,7 @@ static id ui_attribute(id key, id value) {
 
 static uint32_t ui_font_smoothing(void) {
     id prefs = SEND0(id, objc_getClass("NSUserDefaults"), "standardUserDefaults");
-    id level = SEND1(id, prefs, "objectForKey:", id, str("AppleFontSmoothing"));
+    id level = SEND1(id, prefs, "objectForKey:", id, ns("AppleFontSmoothing"));
     if (!level || !SEND1(int8_t, level, "respondsToSelector:", SEL, sel_registerName("integerValue"))) return 1;
     return SEND0(int64_t, level, "integerValue") != 0;
 }
@@ -50,8 +50,8 @@ static void ui_outline(FontWords *out, id path, double size) {
     uint64_t n = SEND0(uint64_t, path, "elementCount");
     ui_word(out, (uint32_t)n);
     for (uint64_t i = 0; i < n; ++i) {
-        Point points[3] = {0};
-        uint64_t kind = SEND2(uint64_t, path, "elementAtIndex:associatedPoints:", uint64_t, i, Point *, points);
+        CGPoint points[3] = {0};
+        uint64_t kind = SEND2(uint64_t, path, "elementAtIndex:associatedPoints:", uint64_t, i, CGPoint *, points);
         unsigned count = kind == 2 ? 3 : kind == 3 ? 0 : kind == 4 ? 2 : 1;
         ui_word(out, (uint32_t)kind);
         for (unsigned j = 0; j < count; ++j) {
@@ -75,7 +75,7 @@ static void ui_spacing(FontWords *out, id font, double size, double *widths) {
             uint16_t chars[2] = {(uint16_t)a, (uint16_t)b};
             id pair = SEND2(id, objc_getClass("NSString"), "stringWithCharacters:length:",
                             const uint16_t *, chars, uint64_t, 2);
-            double diff = SEND1(Size, pair, "sizeWithAttributes:", id, attrs).width - widths[a] - widths[b];
+            double diff = SEND1(CGSize, pair, "sizeWithAttributes:", id, attrs).width - widths[a] - widths[b];
             if (diff > -0.001 && diff < 0.001) continue;
             ui_word(out, a);
             ui_word(out, b);
@@ -128,11 +128,11 @@ uint32_t hdart_system_face(uint32_t weight, float size, const uint32_t *chars, u
         int8_t valid = 0;
         uint16_t glyph = SEND2(uint16_t, layout, "CGGlyphAtIndex:isValidIndex:", uint64_t, at, int8_t *, &valid);
         if (!valid || glyph == 0 || glyph >= num_glyphs) continue;
-        double advance = SEND1(Size, font, "advancementForCGGlyph:", uint16_t, glyph).width;
+        double advance = SEND1(CGSize, font, "advancementForCGGlyph:", uint16_t, glyph).width;
         if (cp < 128) widths[cp] = advance;
         id path = SEND0(id, objc_getClass("NSBezierPath"), "bezierPath");
-        Point origin = {0, 0};
-        SEND1(void, path, "moveToPoint:", Point, origin);
+        CGPoint origin = {0, 0};
+        SEND1(void, path, "moveToPoint:", CGPoint, origin);
         SEND2(void, path, "appendBezierPathWithCGGlyph:inFont:", uint16_t, glyph, id, font);
         ui_word(&out, cp);
         ui_word(&out, float_word(advance / size));

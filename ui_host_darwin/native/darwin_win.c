@@ -492,19 +492,6 @@ uint32_t hdarw_event_payload(void *win, uint32_t index, uint8_t *out, uint64_t c
     return p->len;
 }
 
-// Compatibility for the original sequential IME and notification interfaces.
-static uint32_t take_payload(DarwinWinState *st, uint32_t kind, uint8_t *out, uint64_t cap) {
-    if (!st) return 0;
-    for (uint32_t i = 0; i < st->delivered_count; ++i) {
-        Payload *p = &st->delivered[i];
-        if (p->kind != kind && !(kind == EV_IME_COMMIT && p->kind == EV_IME_PREEDIT)) continue;
-        uint32_t n = hdarw_event_payload(st, i, out, cap);
-        if (n <= cap) free_payload(p);
-        return n;
-    }
-    return 0;
-}
-
 static BOOL view_accepts_first_responder(id self, SEL _cmd) {
     (void)self; (void)_cmd;
     return 1;
@@ -2119,27 +2106,10 @@ static id a11y_number(double v) {
     return MSG1(id, (id)objc_getClass("NSNumber"), sel_registerName("numberWithDouble:"), double, v);
 }
 
-// UTF-16 length of the first `bytes` bytes of UTF-8 text (text selections are sent as byte
-// offsets, NSAccessibility counts UTF-16 units).
-static uint64_t a11y_utf16_units(const uint8_t *utf8, uint32_t len, uint32_t bytes) {
-    uint64_t units = 0u;
-    if (bytes > len) bytes = len;
-    for (uint32_t i = 0; i < bytes; i++) {
-        uint8_t c = utf8[i];
-        if ((c & 0xC0u) == 0x80u) continue;
-        units += (c >= 0xF0u) ? 2u : 1u;
-    }
-    return units;
-}
-
 static id a11y_string(const uint8_t *utf8, uint64_t utf8_len, uint32_t off, uint32_t len) {
     if ((uint64_t)off + (uint64_t)len > utf8_len) return NULL;
     id s = make_nsstring(utf8 + off, len);
     return s ? MSG0(id, s, sel_registerName("autorelease")) : NULL;
-}
-
-static id a11y_cstring(const char *text) {
-    return MSG1(id, (id)objc_getClass("NSString"), sel_registerName("stringWithUTF8String:"), const char *, text);
 }
 
 // Screen frames follow the window: recomputed on every sync and whenever the window moves.
@@ -2342,8 +2312,8 @@ uint32_t hdarw_sync_a11y(
         id text = a11y_string(utf8_ptr, utf8_len, w[9], w[10]);
         const char *subrole = a11y_subrole_name(role, flags);
         MSG1(void, el, sel_registerName("setAccessibilityElement:"), BOOL, 1);
-        MSG1(void, el, sel_registerName("setAccessibilityRole:"), id, a11y_cstring(a11y_role_name(role, flags)));
-        MSG1(void, el, sel_registerName("setAccessibilitySubrole:"), id, subrole ? a11y_cstring(subrole) : NULL);
+        MSG1(void, el, sel_registerName("setAccessibilityRole:"), id, ns(a11y_role_name(role, flags)));
+        MSG1(void, el, sel_registerName("setAccessibilitySubrole:"), id, subrole ? ns(subrole) : NULL);
 
         // An element is reused for as long as its node lives: every attribute is set each
         // time, to its value or to nothing.
@@ -2372,7 +2342,7 @@ uint32_t hdarw_sync_a11y(
         } else if (role == AR_HEADING) {
             value = a11y_number((double)(w[15] > 0u ? w[15] : 1u));
         } else if (role == AR_TEXT_INPUT) {
-            value = text ? text : a11y_cstring("");
+            value = text ? text : ns("");
         } else if (static_text && w[10] == 0u) {
             value = label;
         }
@@ -2410,15 +2380,15 @@ uint32_t hdarw_sync_a11y(
         MSG1(void, el, sel_registerName("setAccessibilityIndex:"), long, row_index);
         if (role == AR_TEXT_INPUT && (uint64_t)w[9] + w[10] <= utf8_len) {
             const uint8_t *val = utf8_ptr + w[9];
-            uint64_t a = a11y_utf16_units(val, w[10], w[18]);
-            uint64_t f = a11y_utf16_units(val, w[10], w[19]);
+            uint64_t a = utf16_length(val, w[18] < w[10] ? w[18] : w[10]);
+            uint64_t f = utf16_length(val, w[19] < w[10] ? w[19] : w[10]);
             NSRange sel;
             sel.location = a < f ? a : f;
             sel.length = a < f ? f - a : a - f;
             NSRange old = SEND0(NSRange, el, "accessibilitySelectedTextRange");
             if (old_value && (old.location != sel.location || old.length != sel.length)) changed[idx] |= 2;
             ax_publish_range(el, sel);
-            MSG1(void, el, sel_registerName("setAccessibilityNumberOfCharacters:"), long, (long)a11y_utf16_units(val, w[10], w[10]));
+            MSG1(void, el, sel_registerName("setAccessibilityNumberOfCharacters:"), long, (long)utf16_length(val, w[10]));
         } else {
             ax_publish_range(el, zero_range);
             MSG1(void, el, sel_registerName("setAccessibilityNumberOfCharacters:"), long, 0);
@@ -2494,14 +2464,14 @@ uint32_t hdarw_sync_a11y(
     st->a11y_roots = SEND0(id, top_level, "copy");
     plugin_accessibility(st);
     for (uint32_t i = 0; i < count; ++i) {
-        if (changed[i] & 1) NSAccessibilityPostNotification(elems[i], a11y_cstring("AXValueChanged"));
-        if (changed[i] & 2) NSAccessibilityPostNotification(elems[i], a11y_cstring("AXSelectedTextChanged"));
+        if (changed[i] & 1) NSAccessibilityPostNotification(elems[i], ns("AXValueChanged"));
+        if (changed[i] & 2) NSAccessibilityPostNotification(elems[i], ns("AXSelectedTextChanged"));
     }
 
     if (focus_changed) {
         st->a11y_focused_id = focused_id;
         // NSAccessibilityFocusedUIElementChangedNotification
-        NSAccessibilityPostNotification(focused ? focused : st->view, a11y_cstring("AXFocusedUIElementChanged"));
+        NSAccessibilityPostNotification(focused ? focused : st->view, ns("AXFocusedUIElementChanged"));
     }
     objc_autoreleasePoolPop(pool);
     return count;
@@ -2526,11 +2496,6 @@ void hdarw_set_ime_active(void *win, uint32_t active) {
         st->ime_active = on;
     }
     objc_autoreleasePoolPop(pool);
-}
-
-// Copies the text of the oldest pending IME event into `out` and returns its length in bytes.
-uint32_t hdarw_ime_take_text(void *win, uint8_t *out_ptr, uint64_t out_len) {
-    return take_payload(win, EV_IME_COMMIT, out_ptr, out_len);
 }
 
 #include "darwin_transfer.h"
@@ -3041,12 +3006,6 @@ void hdarw_notify_permission(void *win, uint32_t ask) {
         MSG1(void, notify_center(), sel_registerName("getNotificationSettingsWithCompletionHandler:"), id, (id)done);
     }
     objc_autoreleasePoolPop(pool);
-}
-
-// Copies the oldest pending click (ui_core.notify.decode_click's wire form) into `out` and
-// returns its length in bytes; 0 when there is none or it does not fit.
-uint32_t hdarw_notify_take_click(void *win, uint8_t *out_ptr, uint64_t out_len) {
-    return take_payload(win, EV_NOTIFY_CLICK, out_ptr, out_len);
 }
 
 // Brings the window forward and focuses it, restoring it when it is miniaturized: what a
