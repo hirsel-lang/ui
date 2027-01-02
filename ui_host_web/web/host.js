@@ -278,20 +278,30 @@ async function start({
     presenter.present(frame, trace);
     afterStep(web);
     if (signal.aborted) return;
-    if (frame.a11y_dirty) {
-      syncA11yDom(a11yRoot, frame, (node, action = 0, value) => {
-        pushEvent({
-          tag: value === undefined ? 'EvAccessible' : 'EvSetValue',
-          value: {
-            node: node.id,
-            incarnation: node.incarnation,
-            revision_low: node.revision[0],
-            revision_high: node.revision[1],
-            ...(value === undefined ? { action } : { value }),
-          },
-        });
-      }, [canvas, imeInput]);
+    if (imeInput) {
+      if (frame.ime_active) {
+        imeInput.style.left = `${frame.ime_x}px`;
+        imeInput.style.top = `${frame.ime_y}px`;
+        if (document.activeElement !== imeInput) {
+          imeInput.focus({ preventScroll: true });
+        }
+      } else if (document.activeElement === imeInput) {
+        if (typeof canvas.focus === 'function') canvas.focus({ preventScroll: true });
+        else imeInput.blur();
+      }
     }
+    syncA11yDom(a11yRoot, frame, (node, action = 0, value) => {
+      pushEvent({
+        tag: value === undefined ? 'EvAccessible' : 'EvSetValue',
+        value: {
+          node: node.id,
+          incarnation: node.incarnation,
+          revision_low: node.revision[0],
+          revision_high: node.revision[1],
+          ...(value === undefined ? { action } : { value }),
+        },
+      });
+    }, [canvas, imeInput]);
 
     canvas.style.cursor = CURSORS[frame.cursor] || 'default';
     if (frame.title && document.title !== frame.title) {
@@ -302,17 +312,6 @@ async function start({
     }
     notifier.apply(frame);
     if (signal.aborted) return;
-    if (imeInput) {
-      if (frame.ime_active) {
-        imeInput.style.left = `${frame.ime_x}px`;
-        imeInput.style.top = `${frame.ime_y}px`;
-        if (document.activeElement !== imeInput) {
-          imeInput.focus({ preventScroll: true });
-        }
-      } else if (document.activeElement === imeInput) {
-        imeInput.blur();
-      }
-    }
 
     if (signal.aborted) return;
     wantsFrames = frame.wants_frames;

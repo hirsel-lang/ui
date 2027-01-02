@@ -214,11 +214,49 @@ function identity(n) {
 // since key events come from there. `focusOwners` get aria-activedescendant naming the
 // focused node's element, and the first owns the mirror (aria-owns) so that the reference is
 // to one of its own descendants; a screen reader then announces the node as focused.
+function syncFocusOwners(rootEl, st, focusOwners, imeActive, doc) {
+  let activeOwner = null;
+  for (const owner of focusOwners) {
+    if (owner && doc && doc.activeElement === owner) {
+      activeOwner = owner;
+      break;
+    }
+  }
+  if (!activeOwner) {
+    activeOwner = (imeActive && focusOwners[1]) || focusOwners[0] || null;
+  }
+  for (const owner of focusOwners) {
+    if (!owner) continue;
+    if (owner === activeOwner) {
+      if (owner.getAttribute('aria-owns') !== rootEl.id) {
+        owner.setAttribute('aria-owns', rootEl.id);
+      }
+      if (st.focusedEl) {
+        if (owner.getAttribute('aria-activedescendant') !== st.focusedEl.id) {
+          owner.setAttribute('aria-activedescendant', st.focusedEl.id);
+        }
+      } else if (owner.getAttribute('aria-activedescendant') !== null) {
+        owner.removeAttribute('aria-activedescendant');
+      }
+    } else {
+      if (owner.getAttribute('aria-owns') !== null) owner.removeAttribute('aria-owns');
+      if (owner.getAttribute('aria-activedescendant') !== null) {
+        owner.removeAttribute('aria-activedescendant');
+      }
+    }
+  }
+}
+
 export function syncA11yDom(rootEl, frame, onActivateNode, focusOwners = [], doc = globalThis.document) {
-  if (!rootEl || !frame.a11y_dirty) return;
+  if (!rootEl) return;
+  if (!frame.a11y_dirty) {
+    const st = STATE.get(rootEl);
+    if (st) syncFocusOwners(rootEl, st, focusOwners, Boolean(frame.ime_active), doc);
+    return;
+  }
   let st = STATE.get(rootEl);
   if (!st) {
-    st = { elements: new Map(), prefix: `hirsel-a11y-${nextMirror++}-`, listeners: new AbortController() };
+    st = { elements: new Map(), prefix: `hirsel-a11y-${nextMirror++}-`, listeners: new AbortController(), focusedEl: null };
     STATE.set(rootEl, st);
     if (!rootEl.id) rootEl.id = `${st.prefix}root`;
   }
@@ -303,6 +341,15 @@ export function syncA11yDom(rootEl, frame, onActivateNode, focusOwners = [], doc
 
   // Put each element under its parent, in order, moving only those that are out of place.
   const place = (parentEl, kids) => {
+    if (parentEl.childNodes) {
+      for (let i = parentEl.childNodes.length - 1; i >= 0; i--) {
+        const node = parentEl.childNodes[i];
+        if (node.nodeType !== 1) {
+          if (typeof parentEl.removeChild === 'function') parentEl.removeChild(node);
+          else node.remove();
+        }
+      }
+    }
     for (let k = 0; k < kids.length; k++) {
       const el = kids[k];
       const at = parentEl.children[k];
@@ -324,18 +371,6 @@ export function syncA11yDom(rootEl, frame, onActivateNode, focusOwners = [], doc
     if (!seen.has(who)) st.elements.delete(who);
   }
 
-  const focusedEl = els[nodes.findIndex((n) => n.id === frame.a11y_focused_id)];
-  focusOwners.forEach((owner, k) => {
-    if (!owner) return;
-    if (k === 0 && owner.getAttribute('aria-owns') !== rootEl.id) {
-      owner.setAttribute('aria-owns', rootEl.id);
-    }
-    if (focusedEl) {
-      if (owner.getAttribute('aria-activedescendant') !== focusedEl.id) {
-        owner.setAttribute('aria-activedescendant', focusedEl.id);
-      }
-    } else if (owner.getAttribute('aria-activedescendant') !== null) {
-      owner.removeAttribute('aria-activedescendant');
-    }
-  });
+  st.focusedEl = els[nodes.findIndex((n) => n.id === frame.a11y_focused_id)] || null;
+  syncFocusOwners(rootEl, st, focusOwners, Boolean(frame.ime_active), doc);
 }

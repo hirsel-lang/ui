@@ -9,35 +9,64 @@ const src = readFileSync(fileURLToPath(new URL('./a11y_dom.js', import.meta.url)
 const { A11Y_WORDS, FLAG, ROLE, ARIA_ROLES, decodeA11yNodes, a11yAttributes, syncA11yDom } =
   await import(`data:text/javascript;base64,${Buffer.from(src).toString('base64')}`);
 
+class FakeText {
+  constructor(data) {
+    this.nodeType = 3;
+    this.data = String(data);
+    this.parent = null;
+  }
+  get textContent() { return this.data; }
+  remove() {
+    if (!this.parent) return;
+    this.parent.removeChild(this);
+  }
+}
+
 class FakeElement {
   constructor() {
+    this.nodeType = 1;
     this.attrs = new Map();
-    this.children = [];
+    this.childNodes = [];
     this.parent = null;
     this.style = {};
     this.listeners = {};
-    this.text = '';
     this.id = '';
   }
+  get children() { return this.childNodes.filter((n) => n.nodeType === 1); }
   getAttribute(n) { return this.attrs.has(n) ? this.attrs.get(n) : null; }
   setAttribute(n, v) { this.attrs.set(n, String(v)); }
   removeAttribute(n) { this.attrs.delete(n); }
   addEventListener(t, f) { this.listeners[t] = f; }
-  get textContent() { return this.text; }
-  set textContent(v) { this.text = v; this.children.forEach((c) => { c.parent = null; }); this.children = []; }
+  get textContent() { return this.childNodes.map((n) => n.textContent).join(''); }
+  set textContent(v) {
+    for (const c of this.childNodes) c.parent = null;
+    this.childNodes = [];
+    const s = String(v);
+    if (s.length > 0) {
+      const node = new FakeText(s);
+      node.parent = this;
+      this.childNodes.push(node);
+    }
+  }
+  removeChild(node) {
+    const idx = this.childNodes.indexOf(node);
+    if (idx < 0) return node;
+    this.childNodes.splice(idx, 1);
+    node.parent = null;
+    return node;
+  }
   remove() {
     if (!this.parent) return;
-    this.parent.children.splice(this.parent.children.indexOf(this), 1);
-    this.parent = null;
+    this.parent.removeChild(this);
   }
   insertBefore(el, ref) {
     el.remove();
-    const at = ref ? this.children.indexOf(ref) : this.children.length;
-    this.children.splice(at, 0, el);
+    const at = ref ? this.childNodes.indexOf(ref) : this.childNodes.length;
+    this.childNodes.splice(at < 0 ? this.childNodes.length : at, 0, el);
     el.parent = this;
   }
 }
-const doc = { createElement: () => new FakeElement() };
+const doc = { createElement: () => new FakeElement(), activeElement: null };
 
 // Builds the wire from [{id, role, flags, rect, label, value, kids, now, min, max, level, pos, count}].
 function wire(list, focused = 0xffffffff) {
@@ -178,4 +207,69 @@ test('a range sends direct set and step actions with its current identity', () =
   draw(13, FLAG.DISABLED);
   el.listeners.input();
   assert.deepEqual(calls, [[4, 11, 0, 28], [4, 12, 1, undefined]]);
+});
+
+test('a leaf node that gains children clears its old text node across transitions', () => {
+  const root = new FakeElement();
+  const canvas = new FakeElement();
+  syncA11yDom(root, wire([
+    { id: 1, role: ROLE.WINDOW, kids: 1 },
+    { id: 10, role: ROLE.COMBO_BOX, label: 'Theme', value: 'Dark', kids: 0 },
+  ]), () => {}, [canvas], doc);
+  const combo = root.children[0].children[0];
+  assert.equal(combo.textContent, 'Dark');
+  assert.deepEqual(combo.childNodes.map((n) => n.nodeType), [3]);
+
+  syncA11yDom(root, wire([
+    { id: 1, role: ROLE.WINDOW, kids: 1 },
+    { id: 10, role: ROLE.COMBO_BOX, label: 'Theme', value: 'Dark', kids: 1 },
+    { id: 11, role: ROLE.LABEL, label: 'Light' },
+  ]), () => {}, [canvas], doc);
+  assert.equal(root.children[0].children[0], combo);
+  assert.deepEqual(combo.childNodes.map((n) => n.nodeType), [1]);
+  assert.equal(combo.textContent, 'Light');
+  assert.equal(combo.getAttribute('aria-description'), 'Dark');
+
+  // Returning to a leaf restores plain text without stale child elements.
+  syncA11yDom(root, wire([
+    { id: 1, role: ROLE.WINDOW, kids: 1 },
+    { id: 10, role: ROLE.COMBO_BOX, label: 'Theme', value: 'Auto', kids: 0 },
+  ]), () => {}, [canvas], doc);
+  assert.deepEqual(combo.childNodes.map((n) => n.nodeType), [3]);
+  assert.equal(combo.textContent, 'Auto');
+  assert.equal(combo.getAttribute('aria-description'), null);
+});
+
+test('aria-owns and aria-activedescendant stay together on the single active focus owner', () => {
+  const root = new FakeElement();
+  const canvas = new FakeElement();
+  const imeInput = new FakeElement();
+  const localDoc = { createElement: () => new FakeElement(), activeElement: canvas };
+  const frame = wire([
+    { id: 1, role: ROLE.WINDOW, kids: 1 },
+    { id: 7, role: ROLE.TEXT_INPUT, label: 'Title', value: 'Hello', flags: FLAG.FOCUSED },
+  ], 7);
+
+  syncA11yDom(root, frame, () => {}, [canvas, imeInput], localDoc);
+  const textbox = root.children[0].children[0];
+  assert.equal(canvas.getAttribute('aria-owns'), root.id);
+  assert.equal(canvas.getAttribute('aria-activedescendant'), textbox.id);
+  assert.equal(imeInput.getAttribute('aria-owns'), null);
+  assert.equal(imeInput.getAttribute('aria-activedescendant'), null);
+
+  // Moving focus to imeInput transfers both attributes even on a non-dirty a11y frame.
+  localDoc.activeElement = imeInput;
+  syncA11yDom(root, { a11y_dirty: false, ime_active: true }, () => {}, [canvas, imeInput], localDoc);
+  assert.equal(imeInput.getAttribute('aria-owns'), root.id);
+  assert.equal(imeInput.getAttribute('aria-activedescendant'), textbox.id);
+  assert.equal(canvas.getAttribute('aria-owns'), null);
+  assert.equal(canvas.getAttribute('aria-activedescendant'), null);
+
+  // Leaving text editing returns both attributes to canvas.
+  localDoc.activeElement = canvas;
+  syncA11yDom(root, { a11y_dirty: false, ime_active: false }, () => {}, [canvas, imeInput], localDoc);
+  assert.equal(canvas.getAttribute('aria-owns'), root.id);
+  assert.equal(canvas.getAttribute('aria-activedescendant'), textbox.id);
+  assert.equal(imeInput.getAttribute('aria-owns'), null);
+  assert.equal(imeInput.getAttribute('aria-activedescendant'), null);
 });
