@@ -472,6 +472,178 @@ fn opentype_gpos_kerning_and_gsub_ligatures() -> Result[(), ()] {
     Ok(())
 }
 
+// Packs sorted `(tag, bytes)` tables into a minimal TrueType SFNT binary.
+fn pack_sfnt(tags: List[u32], tables: List[Bytes]) -> Bytes {
+    let n = list.len(tags)
+    let mut out: Bytes = list.new()
+    testfont.push_u32_be(mut out, 0x00010000)
+    testfont.push_u16_be(mut out, int.narrow(n))
+    testfont.push_u16_be(mut out, 128)
+    testfont.push_u16_be(mut out, 3)
+    testfont.push_u16_be(mut out, 16)
+    let base_off: u32 = 12 + int.narrow(n) * 16
+    let mut dir: Bytes = list.new()
+    let mut payload: Bytes = list.new()
+    for i in 0u64 .. n {
+        let off: u32 = base_off + int.narrow(list.len(payload))
+        let len: u32 = int.narrow(list.len(tables[i]))
+        testfont.push_u32_be(mut dir, tags[i])
+        testfont.push_u32_be(mut dir, 0)
+        testfont.push_u32_be(mut dir, off)
+        testfont.push_u32_be(mut dir, len)
+        list.append(mut payload, tables[i])
+        testfont.pad4(mut payload)
+    }
+    list.append(mut out, dir)
+    list.append(mut out, payload)
+    out
+}
+
+// Builds a spec-valid RTL TTF with Dalet (gid 1, adv 600), Dagesh mark (gid 2, adv 0),
+// Bet (gid 3, adv 600), GDEF classes [Base, Mark, Base], and GPOS PairPos Format 1
+// (`IGNORE_MARKS`) kerning (gid 1, gid 3) by xAdvance = -100 FUnits.
+fn build_rtl_pairpos_unattached_mark_ttf() -> Bytes {
+    let mut t_head: Bytes = list.new()
+    list.fill(mut t_head, 54, 0u8)
+    t_head[18] = 0x03
+    t_head[19] = 0xE8
+    t_head[51] = 1
+
+    let mut t_hhea: Bytes = list.new()
+    list.fill(mut t_hhea, 36, 0u8)
+    t_hhea[4] = 0x03
+    t_hhea[5] = 0x20
+    t_hhea[6] = 0xFF
+    t_hhea[7] = 0x38
+    t_hhea[8] = 0x00
+    t_hhea[9] = 0xC8
+    t_hhea[35] = 4
+
+    let mut t_maxp: Bytes = list.new()
+    testfont.push_u32_be(mut t_maxp, 0x00005000)
+    testfont.push_u16_be(mut t_maxp, 4)
+
+    let mut t_hmtx: Bytes = list.new()
+    for a in [500u16, 600u16, 0u16, 600u16] {
+        testfont.push_u16_be(mut t_hmtx, a)
+        testfont.push_i16_be(mut t_hmtx, 0)
+    }
+
+    let mut t_cmap: Bytes = list.new()
+    for v in [0u16, 1u16, 3u16, 10u16] {
+        testfont.push_u16_be(mut t_cmap, v)
+    }
+    testfont.push_u32_be(mut t_cmap, 12)
+    testfont.push_u16_be(mut t_cmap, 12)
+    testfont.push_u16_be(mut t_cmap, 0)
+    testfont.push_u32_be(mut t_cmap, 52)
+    testfont.push_u32_be(mut t_cmap, 0)
+    testfont.push_u32_be(mut t_cmap, 3)
+    for (cp, gid) in [(0x05BCu32, 2u32), (0x05D1u32, 3u32), (0x05D3u32, 1u32)] {
+        testfont.push_u32_be(mut t_cmap, cp)
+        testfont.push_u32_be(mut t_cmap, cp)
+        testfont.push_u32_be(mut t_cmap, gid)
+    }
+
+    let t_glyf: Bytes = list.new()
+    let mut t_loca: Bytes = list.new()
+    for _ in 0u64 .. 5 {
+        testfont.push_u32_be(mut t_loca, 0)
+    }
+
+    let mut t_gdef: Bytes = list.new()
+    for v in [1u16, 0u16, 12u16, 0u16, 0u16, 0u16, 1u16, 1u16, 3u16, 1u16, 3u16, 1u16] {
+        testfont.push_u16_be(mut t_gdef, v)
+    }
+
+    let mut t_gpos: Bytes = list.new()
+    for v in [1u16, 0u16, 10u16, 12u16, 26u16, 0u16, 1u16] {
+        testfont.push_u16_be(mut t_gpos, v)
+    }
+    testfont.push_u32_be(mut t_gpos, 0x6b65726e)
+    for v in [
+        8u16,
+        0u16,
+        1u16,
+        0u16,
+        1u16,
+        4u16,
+        2u16,
+        8u16,
+        1u16,
+        8u16,
+        1u16,
+        12u16,
+        4u16,
+        0u16,
+        1u16,
+        18u16,
+        1u16,
+        1u16,
+        1u16,
+        1u16,
+        3u16,
+    ] {
+        testfont.push_u16_be(mut t_gpos, v)
+    }
+    testfont.push_i16_be(mut t_gpos, -100)
+    let at: u16 = int.narrow(list.len(t_gpos))
+    t_gpos[4] = int.narrow(at >> 8)
+    t_gpos[5] = int.narrow(at & 0xFF)
+    for v in [1u16, 0x6865u16, 0x6272u16, 8u16, 4u16, 0u16, 0u16, 0xFFFFu16, 1u16, 0u16] {
+        testfont.push_u16_be(mut t_gpos, v)
+    }
+
+    pack_sfnt(
+        [
+            0x47444546u32,
+            0x47504f53u32,
+            0x636d6170u32,
+            0x676c7966u32,
+            0x68656164u32,
+            0x68686561u32,
+            0x686d7478u32,
+            0x6c6f6361u32,
+            0x6d617870u32,
+        ],
+        [
+            take t_gdef,
+            take t_gpos,
+            take t_cmap,
+            take t_glyf,
+            take t_head,
+            take t_hhea,
+            take t_hmtx,
+            take t_loca,
+            take t_maxp,
+        ],
+    )
+}
+
+@test
+fn rtl_pairpos_kerning_keeps_intervening_unattached_marks_on_their_base() -> Result[(), ()] {
+    let mut reg = text.registry_new()
+    let fid = result.unwrap(text.register_ttf(mut reg, build_rtl_pairpos_unattached_mark_ttf()))
+    let lay = text.layout_text(mut reg, "\u{05D3}\u{05BC}\u{05D1}", fid, 1000.0, 0, None)
+    assert(list.len(lay.glyphs) == 3)
+    // Visual left-to-right per OpenType GPOS RTL PairPos:
+    // Bet (gid 3) at x=0 adv=600; Dagesh (gid 2) at x=600; Dalet (gid 1) at x=600 eff. adv=500.
+    assert(near(lay.width, 1100.0))
+    for g in lay.glyphs {
+        let pos = g.x + g.dx
+        if g.glyph_id == 3 {
+            assert(near(pos, 0.0))
+        } else if g.glyph_id == 2 {
+            assert(near(pos, 600.0))
+        } else if g.glyph_id == 1 {
+            assert(near(pos, 600.0))
+        } else {
+            assert(false)
+        }
+    }
+    Ok(())
+}
+
 @test
 fn font_fallback() -> Result[(), ()] {
     // Primary TTF only maps 'A', 'V', 'f', 'i'. Register font 0 (builtin geometric) as fallback for 'Z'.
