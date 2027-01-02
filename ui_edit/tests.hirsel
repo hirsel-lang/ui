@@ -726,7 +726,10 @@ fn composition_shows_without_entering_the_text_until_committed() -> Result[(), (
     // grapheme cluster edges so composition_span and display_caret stay valid and consistent.
     let mut single = edit.new_single_line("xy")
     edit.set_cursor(mut single, 1, false)
-    assert(edit.ime_step(mut single, ImePreedit(text: "a\r\n\u{7}b\u{2028}c", cursor_start: 4, cursor_end: 8)))
+    assert(edit.ime_step(
+        mut single,
+        ImePreedit(text: "a\r\n\u{7}b\u{2028}c", cursor_start: 4, cursor_end: 8),
+    ))
     assert(edit.display_text(single) == "xa b cy")
     assert(edit.composition_span(single) == Some((1u64, 6u64)))
     assert(edit.display_caret(single) == 5)
@@ -1007,5 +1010,431 @@ fn text_from_elsewhere_changes_only_what_differs() -> Result[(), ()] {
     assert(edit.selected_text(ed) == "two" && edit.display_text(ed) == "zero one ni three")
     let _ = edit.ime_step(mut ed, ImeCommit(text: "2"))
     assert(ed.text == "zero one 2 three")
+    Ok(())
+}
+
+// Reference model for differential random-sequence testing: plain string, anchor/focus,
+// and an explicit list of past/future snapshots.
+type ModelState {
+    text: String,
+    anchor: u64,
+    focus: u64,
+    after_text: String,
+    after_anchor: u64,
+    after_focus: u64,
+    at: u64,
+    removed: u64,
+    inserted: u64,
+}
+
+type RefModel {
+    text: String,
+    anchor: u64,
+    focus: u64,
+    past: List[ModelState],
+    future: List[ModelState],
+    comp: Option[(u64, u64)],
+}
+
+fn ref_carry_comp(mut m: RefModel, a: u64, b: u64, ins: u64) noalloc {
+    match m.comp {
+        None => {},
+        Some((cs, ce)) => if b <= cs {
+            m.comp = Some((cs + ins - (b - a), ce + ins - (b - a)))
+        } else if a < ce {
+            m.comp = None
+        },
+    }
+}
+
+fn ref_splice(mut m: RefModel, a: u64, b: u64, ins: String, record: bool) {
+    let ins_len = string.byte_len(ins)
+    if a == b && ins_len == 0 {
+        return
+    }
+    let before_text = string.from(m.text)
+    let before_anchor = m.anchor
+    let before_focus = m.focus
+    ref_carry_comp(mut m, a, b, ins_len)
+    m.text = model.splice(m.text, a, b, ins)
+    let pos = a + ins_len
+    m.anchor = pos
+    m.focus = pos
+    if record {
+        list.push(
+            mut m.past,
+            ModelState(
+                text: take before_text,
+                anchor: before_anchor,
+                focus: before_focus,
+                after_text: string.from(m.text),
+                after_anchor: pos,
+                after_focus: pos,
+                at: a,
+                removed: b - a,
+                inserted: ins_len,
+            ),
+        )
+        list.clear(mut m.future)
+    }
+}
+
+fn xorshift64(mut s: u64) -> u64 noalloc {
+    let mut x = s
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    s = x
+    x
+}
+
+fn rand_piece(idx: u64) -> String {
+    let pieces: Inline[
+        String,
+        14,
+    ] = [
+        "a",
+        " ",
+        "\n",
+        "e\u{0301}",
+        "\u{0308}",
+        "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}",
+        "\u{1F1FA}\u{1F1F8}",
+        "\u{1F44B}\u{1F3FD}",
+        "\u{05E9}\u{05DC}\u{05D5}\u{05DD}",
+        "\u{0645}\u{0631}\u{062D}\u{0628}\u{0627}",
+        "ab\ncd",
+        "\r\n",
+        "\u{0915}\u{094D}\u{0937}",
+        "123",
+    ]
+    string.from(pieces[idx % 14])
+}
+
+fn layouts_equal(a: ui_text.text.TextLayout, b: ui_text.text.TextLayout) -> bool noalloc {
+    if list.len(a.lines) != list.len(b.lines) || list.len(a.glyphs) != list.len(b.glyphs) {
+        return false
+    }
+    if float.gt(float.abs(a.width - b.width), 0.05)
+        || float.gt(float.abs(a.height - b.height), 0.05) {
+        return false
+    }
+    for i in 0 .. list.len(a.lines) {
+        let la = a.lines[i]
+        let lb = b.lines[i]
+        if la.byte_start != lb.byte_start
+            || la.byte_end != lb.byte_end
+            || la.glyph_start != lb.glyph_start
+            || la.glyph_count != lb.glyph_count
+            || float.gt(float.abs(la.x - lb.x), 0.05)
+            || float.gt(float.abs(la.width - lb.width), 0.05)
+            || float.gt(float.abs(la.baseline_y - lb.baseline_y), 0.05) {
+            return false
+        }
+    }
+    for i in 0 .. list.len(a.glyphs) {
+        let ga = a.glyphs[i]
+        let gb = b.glyphs[i]
+        if ga.glyph_id != gb.glyph_id
+            || ga.font_id != gb.font_id
+            || ga.offset != gb.offset
+            || ga.level != gb.level
+            || float.gt(float.abs(ga.x - gb.x), 0.05)
+            || float.gt(float.abs(ga.dx - gb.dx), 0.05)
+            || float.gt(float.abs(ga.dy - gb.dy), 0.05)
+            || float.gt(float.abs(ga.advance - gb.advance), 0.05) {
+            return false
+        }
+    }
+    true
+}
+
+// One encoded operation in a random editing sequence, so failures can be shrunk and printed.
+type EditOp {
+    kind: u64,
+    arg: u64,
+}
+
+fn describe_op(op: EditOp) -> String {
+    let k = op.kind % 12
+    if k == 0 {
+        return "type(\(op.arg % 14))"
+    }
+    if k == 1 {
+        return "paste(\(op.arg % 14))"
+    }
+    if k == 2 {
+        return "backspace"
+    }
+    if k == 3 {
+        return "delete_fwd"
+    }
+    if k == 4 {
+        return "move_left(\(op.arg % 2))"
+    }
+    if k == 5 {
+        return "move_right(\(op.arg % 2))"
+    }
+    if k == 6 {
+        return "select(\(op.arg))"
+    }
+    if k == 7 {
+        return "ime_preedit(\(op.arg % 14))"
+    }
+    if k == 8 {
+        return "ime_commit(\(op.arg % 14))"
+    }
+    if k == 9 {
+        return "ime_disable"
+    }
+    if k == 10 {
+        return "undo"
+    }
+    "redo"
+}
+
+fn run_edit_sequence(ops: List[EditOp], max_w: Option[f32]) -> Option[String] {
+    let mut ed = edit.new("")
+    let mut m = RefModel(
+        text: string.new(),
+        anchor: 0,
+        focus: 0,
+        past: list.new(),
+        future: list.new(),
+        comp: None,
+    )
+    let mut reg = ui_text.text.registry_new()
+    let mut lay = ui_text.text.layout_text(mut reg, ed.text, 0, 16.0, 0, max_w)
+    let mut was = ui_text.text.LaidText(content: string.from(ed.text), font_id: 0, size_px: 16.0)
+    let mut last_rev = ed.revision
+    let mut last_text = string.from(ed.text)
+
+    for step in 0 .. list.len(ops) {
+        let op = ops[step]
+        let k = op.kind % 12
+        // Break coalescing before edits so every mutating op corresponds to one reference undo step.
+        if k == 0 || k == 1 || k == 2 || k == 3 || k == 8 {
+            edit.close_run(mut ed)
+        }
+        if k == 0 {
+            let raw = rand_piece(op.arg)
+            let ins = edit.clean_text(raw, false)
+            let (lo, hi) = edit.selection(ed)
+            let _ = edit.insert_text(mut ed, raw)
+            ref_splice(mut m, lo, hi, ins, true)
+        } else if k == 1 {
+            let raw = rand_piece(op.arg)
+            let ins = edit.clean_text(raw, false)
+            let (lo, hi) = edit.selection(ed)
+            let _ = edit.paste(mut ed, raw)
+            ref_splice(mut m, lo, hi, ins, true)
+        } else if k == 2 {
+            let (lo, hi) = edit.selection(ed)
+            let _ = edit.backspace(mut ed)
+            if lo < hi {
+                ref_splice(mut m, lo, hi, string.new(), true)
+            } else if lo > 0 {
+                let prev = ui_text.grapheme.prev_boundary(m.text, lo)
+                ref_splice(mut m, prev, lo, string.new(), true)
+            }
+        } else if k == 3 {
+            let (lo, hi) = edit.selection(ed)
+            let _ = edit.delete_forward(mut ed)
+            if lo < hi {
+                ref_splice(mut m, lo, hi, string.new(), true)
+            } else if lo < string.byte_len(m.text) {
+                let next = ui_text.grapheme.next_boundary(m.text, lo)
+                ref_splice(mut m, lo, next, string.new(), true)
+            }
+        } else if k == 4 {
+            let extend = op.arg % 2 == 1
+            edit.move_left(mut ed, extend)
+            m.anchor = ed.anchor
+            m.focus = ed.focus
+        } else if k == 5 {
+            let extend = op.arg % 2 == 1
+            edit.move_right(mut ed, extend)
+            m.anchor = ed.anchor
+            m.focus = ed.focus
+        } else if k == 6 {
+            let n = string.byte_len(ed.text)
+            let a = if n == 0 {
+                0
+            } else {
+                op.arg % (n + 1)
+            }
+            let b = if n == 0 {
+                0
+            } else {
+                (op.arg / 17) % (n + 1)
+            }
+            edit.set_selection(mut ed, a, b)
+            m.anchor = ed.anchor
+            m.focus = ed.focus
+        } else if k == 7 {
+            let pre = rand_piece(op.arg)
+            let plen = string.byte_len(pre)
+            let span = match m.comp {
+                Some(pair) => pair,
+                None => edit.selection(ed),
+            }
+            let _ = edit.ime_step(
+                mut ed,
+                ImePreedit(text: pre, cursor_start: plen, cursor_end: plen),
+            )
+            m.comp = Some(span)
+        } else if k == 8 {
+            let raw = rand_piece(op.arg)
+            let ins = edit.clean_text(raw, false)
+            let (lo, hi) = match m.comp {
+                Some((cs, ce)) => {
+                    m.comp = None
+                    m.anchor = cs
+                    m.focus = ce
+                    (cs, ce)
+                },
+                None => edit.selection(ed),
+            }
+            let _ = edit.ime_step(mut ed, ImeCommit(text: raw))
+            ref_splice(mut m, lo, hi, ins, true)
+        } else if k == 9 {
+            let _ = edit.ime_step(mut ed, ImeDisable)
+            m.comp = None
+        } else if k == 10 {
+            let ok = edit.undo(mut ed)
+            match list.pop(mut m.past) {
+                Some(take prev) => {
+                    if !ok {
+                        return Some("step \(step): undo returned false with non-empty history")
+                    }
+                    ref_carry_comp(mut m, prev.at, prev.at + prev.inserted, prev.removed)
+                    m.text = string.from(prev.text)
+                    m.anchor = prev.anchor
+                    m.focus = prev.focus
+                    list.push(mut m.future, take prev)
+                },
+                None => {
+                    if ok {
+                        return Some("step \(step): undo returned true with empty history")
+                    }
+                },
+            }
+        } else {
+            let ok = edit.redo(mut ed)
+            match list.pop(mut m.future) {
+                Some(take next) => {
+                    if !ok {
+                        return Some("step \(step): redo returned false with non-empty redo stack")
+                    }
+                    ref_carry_comp(mut m, next.at, next.at + next.removed, next.inserted)
+                    m.text = string.from(next.after_text)
+                    m.anchor = next.after_anchor
+                    m.focus = next.after_focus
+                    list.push(mut m.past, take next)
+                },
+                None => {
+                    if ok {
+                        return Some("step \(step): redo returned true with empty redo stack")
+                    }
+                },
+            }
+        }
+
+        // Invariant 1: cursor and selection always sit on UTF-8 character boundaries.
+        let n = string.byte_len(ed.text)
+        if ed.anchor > n
+            || ed.focus > n
+            || !std.string.is_boundary(ed.text, ed.anchor)
+            || !std.string.is_boundary(ed.text, ed.focus) {
+            return Some("step \(step): cursor/selection off character boundary")
+        }
+
+        // Invariant 2: exact text and selection match the reference model.
+        if ed.text != m.text || ed.anchor != m.anchor || ed.focus != m.focus {
+            return Some(
+                "step \(step): model mismatch (ed len=\(n) sel=\(ed.anchor)..\(ed.focus), ref len=\(string.byte_len(m.text)) sel=\(m.anchor)..\(m.focus))",
+            )
+        }
+
+        // Invariant 3: incremental relayout_text matches fresh layout_text, and changes_since agrees.
+        if ed.revision != last_rev {
+            match edit.changes_since(ed, last_rev) {
+                SinceEdit(at, removed, inserted) => {
+                    let rep = model.sub(ed.text, at, at + inserted)
+                    if model.splice(last_text, at, at + removed, rep) != ed.text {
+                        return Some("step \(step): changes_since splice did not reconstruct text")
+                    }
+                },
+                SinceSame => {
+                    return Some("step \(step): changes_since returned SinceSame on new revision")
+                },
+                SinceUnknown => {},
+            }
+            ui_text.text.relayout_text(mut reg, mut lay, mut was, ed.text, 0, 16.0, max_w)
+            last_rev = ed.revision
+            last_text = string.from(ed.text)
+            let fresh = ui_text.text.layout_text(mut reg, ed.text, 0, 16.0, 0, max_w)
+            if !layouts_equal(lay, fresh) {
+                return Some("step \(step): incremental relayout diverged from fresh layout")
+            }
+        }
+    }
+    None
+}
+
+fn shrink_edit_sequence(ops: List[EditOp], max_w: Option[f32]) -> List[EditOp] {
+    let mut best = clone(ops)
+    let mut changed = true
+    while changed && list.len(best) > 1 {
+        changed = false
+        let mut i: u64 = 0
+        while i < list.len(best) {
+            let mut cand: List[EditOp] = list.with_capacity(list.len(best) - 1)
+            for j in 0 .. list.len(best) {
+                if j != i {
+                    list.push(mut cand, best[j])
+                }
+            }
+            if option.is_some(run_edit_sequence(cand, max_w)) {
+                best = take cand
+                changed = true
+                break
+            }
+            i += 1
+        }
+    }
+    best
+}
+
+@test
+fn random_edits_match_reference_model_and_fresh_layout() -> Result[(), ()] {
+    let seed: u64 = 0x5EED_ED17_2027_0102
+    let mut rng = seed
+    for trial in 0u64 .. 24 {
+        let max_w: Option[f32] = if trial % 2 == 0 {
+            Some(96.0f32)
+        } else {
+            None
+        }
+        let mut ops: List[EditOp] = list.with_capacity(60)
+        for _ in 0u64 .. 60 {
+            let k = xorshift64(mut rng)
+            let a = xorshift64(mut rng)
+            list.push(mut ops, EditOp(kind: k, arg: a))
+        }
+        if let Some(msg) = run_edit_sequence(ops, max_w) {
+            let short = shrink_edit_sequence(ops, max_w)
+            let mut seq = string.new()
+            for idx in 0 .. list.len(short) {
+                if idx > 0 {
+                    string.push(mut seq, ", ")
+                }
+                string.push(mut seq, describe_op(short[idx]))
+            }
+            assert(
+                false, "seed=\(seed) trial=\(trial) \(msg); shortened(\(list.len(short))): [\(seq)]",
+            )
+        }
+    }
     Ok(())
 }
