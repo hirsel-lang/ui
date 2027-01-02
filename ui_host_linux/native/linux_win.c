@@ -432,6 +432,18 @@ enum {
     CLIP_PASTE_FAILED    = 3,
 };
 
+// Error codes written to out_meta_ptr[0] when hlinw_open returns NULL.
+enum {
+    WIN_OPEN_ERR_NO_WAYLAND_DISPLAY  = 1,
+    WIN_OPEN_ERR_NO_RUNTIME_DIR      = 2,
+    WIN_OPEN_ERR_CONNECT_FAILED      = 3,
+    WIN_OPEN_ERR_MISSING_COMPOSITOR  = 4,
+    WIN_OPEN_ERR_MISSING_XDG_WM_BASE = 5,
+    WIN_OPEN_ERR_SURFACE_FAILED      = 6,
+    WIN_OPEN_ERR_WAKE_FD_FAILED      = 7,
+    WIN_OPEN_ERR_OOM                 = 8,
+};
+
 // EV_WINDOW_STATE a0 bits (ui_core.window).
 #define WIN_MAXIMIZED       1u
 #define WIN_FULLSCREEN      2u
@@ -2004,7 +2016,12 @@ static int conn_acquire(void) {
     g_wl.display = wl_display_connect(NULL);
     if (!g_wl.display) {
         memset(&g_wl, 0, sizeof(g_wl));
-        return -1;
+        const char *ws = getenv("WAYLAND_SOCKET");
+        const char *wd = getenv("WAYLAND_DISPLAY");
+        const char *xr = getenv("XDG_RUNTIME_DIR");
+        if ((!ws || !ws[0]) && (!wd || !wd[0])) return WIN_OPEN_ERR_NO_WAYLAND_DISPLAY;
+        if ((!ws || !ws[0]) && wd && wd[0] != '/' && (!xr || !xr[0])) return WIN_OPEN_ERR_NO_RUNTIME_DIR;
+        return WIN_OPEN_ERR_CONNECT_FAILED;
     }
 
     g_wl.registry = wl_proxy_marshal_flags(
@@ -2013,9 +2030,13 @@ static int conn_acquire(void) {
     wl_display_roundtrip(g_wl.display);
     wl_display_roundtrip(g_wl.display);
 
-    if (!g_wl.compositor || !g_wl.xdg_wm_base) {
+    if (!g_wl.compositor) {
         conn_teardown();
-        return -2;
+        return WIN_OPEN_ERR_MISSING_COMPOSITOR;
+    }
+    if (!g_wl.xdg_wm_base) {
+        conn_teardown();
+        return WIN_OPEN_ERR_MISSING_XDG_WM_BASE;
     }
     if (g_wl.cursor_mgr && g_wl.pointer && !g_wl.cursor_dev) {
         g_wl.cursor_dev = wl_proxy_marshal_flags(
@@ -2045,8 +2066,12 @@ void *hlinw_open(
     uint32_t width, uint32_t height,
     uint64_t *out_meta_ptr, uint64_t out_meta_len)
 {
+    if (out_meta_ptr && out_meta_len >= 1u) out_meta_ptr[0] = 0u;
     LinuxWinState *st = (LinuxWinState *)calloc(1, sizeof(LinuxWinState));
-    if (!st) return NULL;
+    if (!st) {
+        if (out_meta_ptr && out_meta_len >= 1u) out_meta_ptr[0] = WIN_OPEN_ERR_OOM;
+        return NULL;
+    }
     st->width = width ? width : 800u;
     st->height = height ? height : 600u;
     st->scale_x120 = 120u;
@@ -2054,11 +2079,14 @@ void *hlinw_open(
     st->wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     for (uint32_t i = 0u; i < EXTRA_FDS; i++) st->extra_fds[i] = -1;
     if (st->wake_fd < 0) {
+        if (out_meta_ptr && out_meta_len >= 1u) out_meta_ptr[0] = WIN_OPEN_ERR_WAKE_FD_FAILED;
         free(st);
         return NULL;
     }
 
-    if (conn_acquire() != 0) {
+    int conn_err = conn_acquire();
+    if (conn_err != 0) {
+        if (out_meta_ptr && out_meta_len >= 1u) out_meta_ptr[0] = (uint64_t)conn_err;
         close(st->wake_fd);
         free(st);
         return NULL;
@@ -2075,6 +2103,7 @@ void *hlinw_open(
     if (st->xdg_toplevel) wl_proxy_add_listener(st->xdg_toplevel, xdg_toplevel_listener, st);
 
     if (!st->surface || !st->xdg_surface || !st->xdg_toplevel) {
+        if (out_meta_ptr && out_meta_len >= 1u) out_meta_ptr[0] = WIN_OPEN_ERR_SURFACE_FAILED;
         st->next = g_wl.windows;
         g_wl.windows = st;
         g_wl.window_count += 1u;

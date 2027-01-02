@@ -90,12 +90,38 @@ const SHOWN_WORDS: u64 = 80
 // The longest wait before a frame that did not reach the compositor is drawn again.
 const RETRY_MS: u32 = 16
 
+pub type WaylandFeature =
+    WlCompositor
+    | XdgWmBase
+
 pub type HostError =
-    WindowOpenFailed
+    NoWaylandDisplay
+    | NoWaylandRuntimeDir
+    | WaylandConnectFailed
+    | MissingWaylandFeature(WaylandFeature)
+    | WaylandSurfaceFailed
+    | WakeFdFailed
+    | SessionBusFailed
+    | AccessibilityBusFailed
     | MissingUiFont
-    | GpuInitFailed
+    | NoUsableGpu
+    | OutOfMemory
     | FrameSubmitFailed(i32)
     | VulkanFailed(vulkan.Failure)
+
+fn open_error_from_code(code: u64) -> HostError noalloc {
+    match code {
+        1 => NoWaylandDisplay,
+        2 => NoWaylandRuntimeDir,
+        3 => WaylandConnectFailed,
+        4 => MissingWaylandFeature(WlCompositor),
+        5 => MissingWaylandFeature(XdgWmBase),
+        6 => WaylandSurfaceFailed,
+        7 => WakeFdFailed,
+        8 => OutOfMemory,
+        _ => WaylandConnectFailed,
+    }
+}
 
 pub opaque resource type LinuxWindow {
     win_cap: Foreign[LinuxWin],
@@ -172,7 +198,7 @@ pub fn open_window(
     let win_opt = win_native.open(win_cap, string.as_bytes(title), width, height, mut meta)
     let win = match win_opt {
         Some(w) => w,
-        None => return Error(WindowOpenFailed),
+        None => return Error(open_error_from_code(meta[0])),
     }
 
     let wl_display = meta[0]
@@ -192,7 +218,7 @@ pub fn open_window(
         Some(g) => g,
         None => {
             win_native.close(win_cap, take win)
-            return Error(GpuInitFailed)
+            return Error(NoUsableGpu)
         },
     }
     let _ = gpu_native.resize(gpu_cap, gpu, pixels(width, scale), pixels(height, scale))
@@ -202,7 +228,7 @@ pub fn open_window(
         None => {
             gpu_native.destroy(gpu_cap, take gpu)
             win_native.close(win_cap, take win)
-            return Error(WindowOpenFailed)
+            return Error(SessionBusFailed)
         },
     }
     let sandboxed = win_native.in_flatpak(win_cap) != 0
@@ -210,13 +236,13 @@ pub fn open_window(
         gpu_native.destroy(gpu_cap, take gpu)
         win_native.bus_close(win_cap, take bus)
         win_native.close(win_cap, take win)
-        return Error(WindowOpenFailed)
+        return Error(AccessibilityBusFailed)
     }
     let Some(look_bus) = win_native.bus_open(win_cap) else {
         gpu_native.destroy(gpu_cap, take gpu)
         win_native.bus_close(win_cap, take bus)
         win_native.close(win_cap, take win)
-        return Error(WindowOpenFailed)
+        return Error(SessionBusFailed)
     }
     let mut look = settings.start()
     if win_native.bus_connect(win_cap, look_bus, string.as_bytes(bus_path(sandboxed))) == 1 {
@@ -302,7 +328,7 @@ pub fn open_window(
             win_native.bus_close(wc, take lh)
             win_native.bus_close(wc, take bh)
             win_native.close(wc, take wh)
-            Error(WindowOpenFailed)
+            Error(OutOfMemory)
         },
     }
 }
@@ -1306,13 +1332,13 @@ pub fn open_offscreen(
     frag_spv: Bytes,
 ) -> Result[Offscreen, HostError] {
     let Some(take service) = vulkan.open(cap) else {
-        return Error(GpuInitFailed)
+        return Error(NoUsableGpu)
     }
     let gpu = vulkan.create(service, width, height, vert_spv, frag_spv)
         ?=> |e| VulkanFailed(clone(e))
     match Offscreen(service: take service, gpu: take gpu) {
         Ok(take w) => Ok(take w),
-        Error(_) => Error(GpuInitFailed),
+        Error(_) => Error(OutOfMemory),
     }
 }
 

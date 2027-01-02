@@ -1077,6 +1077,89 @@ static void test_activation_cleanup(void) {
     pthread_mutex_unlock(&g_srv.mu);
 }
 
+// ---- Test 9: Open failure diagnostics (missing env, dead socket, missing globals) ----
+typedef struct {
+    struct wl_display *d;
+    int stop_fd;
+} MiniSrv;
+
+static void *mini_server_loop(void *arg) {
+    MiniSrv *ms = (MiniSrv *)arg;
+    struct wl_event_loop *el = wl_display_get_event_loop(ms->d);
+    int el_fd = wl_event_loop_get_fd(el);
+    for (;;) {
+        wl_display_flush_clients(ms->d);
+        struct pollfd fds[2] = {
+            { .fd = el_fd, .events = POLLIN, .revents = 0 },
+            { .fd = ms->stop_fd, .events = POLLIN, .revents = 0 },
+        };
+        if (poll(fds, 2, 50) > 0 && (fds[1].revents & POLLIN)) break;
+        wl_event_loop_dispatch(el, 0);
+    }
+    return NULL;
+}
+
+static uint64_t try_open_against_partial_compositor(int with_compositor, int with_wm_base) {
+    struct wl_display *d = wl_display_create();
+    CHECK(d != NULL);
+    int sp[2];
+    CHECK(pipe2(sp, O_CLOEXEC | O_NONBLOCK) == 0);
+    char sock[96];
+    snprintf(sock, sizeof(sock), "hirsel-partial-%d-%d%d", (int)getpid(), with_compositor, with_wm_base);
+    CHECK(wl_display_add_socket(d, sock) == 0);
+    if (with_compositor) wl_global_create(d, &wl_compositor_interface, 4, NULL, bind_compositor);
+    if (with_wm_base) wl_global_create(d, &xdg_wm_base_iface, 1, NULL, bind_wm_base);
+
+    MiniSrv ms = { d, sp[0] };
+    pthread_t th;
+    CHECK(pthread_create(&th, NULL, mini_server_loop, &ms) == 0);
+    setenv("WAYLAND_DISPLAY", sock, 1);
+
+    uint64_t meta[5] = { 0 };
+    void *w = hlinw_open((const uint8_t *)"P", 1, 300, 200, meta, 5);
+    CHECK(w == NULL);
+
+    uint8_t b = 1;
+    ssize_t _w = write(sp[1], &b, 1);
+    (void)_w;
+    pthread_join(th, NULL);
+    close(sp[0]);
+    close(sp[1]);
+    wl_display_destroy(d);
+    return meta[0];
+}
+
+static void test_open_errors(void) {
+    char saved_wd[128] = {0}, saved_xr[128] = {0};
+    const char *wd = getenv("WAYLAND_DISPLAY");
+    const char *xr = getenv("XDG_RUNTIME_DIR");
+    if (wd) snprintf(saved_wd, sizeof(saved_wd), "%s", wd);
+    if (xr) snprintf(saved_xr, sizeof(saved_xr), "%s", xr);
+
+    uint64_t meta[5] = {0};
+    unsetenv("WAYLAND_SOCKET");
+    unsetenv("WAYLAND_DISPLAY");
+    CHECK(hlinw_open((const uint8_t *)"E", 1, 300, 200, meta, 5) == NULL);
+    CHECK(meta[0] == WIN_OPEN_ERR_NO_WAYLAND_DISPLAY);
+
+    setenv("WAYLAND_DISPLAY", "hirsel-no-such-socket", 1);
+    unsetenv("XDG_RUNTIME_DIR");
+    meta[0] = 0;
+    CHECK(hlinw_open((const uint8_t *)"E", 1, 300, 200, meta, 5) == NULL);
+    CHECK(meta[0] == WIN_OPEN_ERR_NO_RUNTIME_DIR);
+
+    setenv("XDG_RUNTIME_DIR", saved_xr, 1);
+    meta[0] = 0;
+    CHECK(hlinw_open((const uint8_t *)"E", 1, 300, 200, meta, 5) == NULL);
+    CHECK(meta[0] == WIN_OPEN_ERR_CONNECT_FAILED);
+
+    CHECK(try_open_against_partial_compositor(1, 0) == WIN_OPEN_ERR_MISSING_XDG_WM_BASE);
+    CHECK(try_open_against_partial_compositor(0, 1) == WIN_OPEN_ERR_MISSING_COMPOSITOR);
+
+    if (saved_xr[0]) setenv("XDG_RUNTIME_DIR", saved_xr, 1);
+    if (saved_wd[0]) setenv("WAYLAND_DISPLAY", saved_wd, 1);
+}
+
 int main(void) {
     server_start();
     test_clipboard_and_shared_conn();
@@ -1085,6 +1168,7 @@ int main(void) {
     test_ime_done_protocol();
     test_xkb_compose();
     test_activation_cleanup();
+    test_open_errors();
     server_stop();
     printf(failures ? "%d failures\n" : "win_test: ok\n", failures);
     return failures ? 1 : 0;
