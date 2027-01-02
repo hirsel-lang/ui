@@ -1636,6 +1636,63 @@ static void accessibleFocusReplacement(void) {
     hdarw_close(f.host);
 }
 
+static void accessibleAttributeReset(void) {
+    Fixture f = {0};
+    NSWindow *window = create(&f, @"Accessible reset", 0);
+    uint32_t nodes[6 * 23] = {0};
+    const uint8_t text[] = "hello";
+    // Window -> [Table -> [Row -> [Cell]], TreeItem, TextInput]
+    nodes[0 * 23 + 0] = 1; nodes[0 * 23 + 11] = 3;
+    nodes[1 * 23 + 0] = 2; nodes[1 * 23 + 1] = 28; nodes[1 * 23 + 11] = 1;
+    nodes[2 * 23 + 0] = 3; nodes[2 * 23 + 1] = 29; nodes[2 * 23 + 11] = 1;
+    nodes[2 * 23 + 16] = 3; nodes[2 * 23 + 17] = 10;
+    nodes[3 * 23 + 0] = 4; nodes[3 * 23 + 1] = 30;
+    nodes[3 * 23 + 16] = 2; nodes[3 * 23 + 17] = 4;
+    nodes[4 * 23 + 0] = 5; nodes[4 * 23 + 1] = 27; nodes[4 * 23 + 16] = 5;
+    nodes[5 * 23 + 0] = 6; nodes[5 * 23 + 1] = 4;
+    nodes[5 * 23 + 10] = 5; nodes[5 * 23 + 18] = 1; nodes[5 * 23 + 19] = 4;
+    assert(hdarw_sync_a11y(f.host, 1, 0, 1, nodes, 6 * 23, text, 5) == 5);
+    NSArray<NSAccessibilityElement *> *roots = window.contentView.accessibilityChildren;
+    assert(roots.count == 3);
+    NSAccessibilityElement *table = roots[0];
+    NSAccessibilityElement *row = table.accessibilityChildren.firstObject;
+    NSAccessibilityElement *cell = row.accessibilityChildren.firstObject;
+    NSAccessibilityElement *item = roots[1];
+    NSAccessibilityElement *field = roots[2];
+    assert(table.accessibilityRowCount == 10 && table.accessibilityColumnCount == 4);
+    assert(row.accessibilityIndex == 2 && item.accessibilityIndex == 4);
+    assert(NSEqualRanges(cell.accessibilityColumnIndexRange, NSMakeRange(1, 1)));
+    assert(NSEqualRanges(cell.accessibilityRowIndexRange, NSMakeRange(2, 1)));
+    assert(NSEqualRanges(field.accessibilitySelectedTextRange, NSMakeRange(1, 3)));
+    assert(field.accessibilityNumberOfCharacters == 5);
+
+    // Clear positions/counts and repurpose the text input while keeping every node identity.
+    nodes[2 * 23 + 16] = 0; nodes[2 * 23 + 17] = 0;
+    nodes[3 * 23 + 16] = 0; nodes[3 * 23 + 17] = 0;
+    nodes[4 * 23 + 16] = 0;
+    nodes[5 * 23 + 1] = 3;
+    assert(hdarw_sync_a11y(f.host, 1, 0, 2, nodes, 6 * 23, text, 5) == 5);
+    roots = window.contentView.accessibilityChildren;
+    assert(roots[0] == table && table.accessibilityChildren.firstObject == row);
+    assert(row.accessibilityChildren.firstObject == cell && roots[1] == item && roots[2] == field);
+    assert(table.accessibilityRowCount == 0 && table.accessibilityColumnCount == 0);
+    assert(row.accessibilityIndex == 0 && item.accessibilityIndex == 0);
+    assert(NSEqualRanges(cell.accessibilityColumnIndexRange, NSMakeRange(0, 0)));
+    assert(NSEqualRanges(cell.accessibilityRowIndexRange, NSMakeRange(0, 0)));
+    assert(NSEqualRanges(field.accessibilitySelectedTextRange, NSMakeRange(0, 0)));
+    assert(field.accessibilityNumberOfCharacters == 0);
+
+    // A cell with a column position under a row without a position clears only row range.
+    nodes[2 * 23 + 16] = 3; nodes[3 * 23 + 16] = 2;
+    assert(hdarw_sync_a11y(f.host, 1, 0, 3, nodes, 6 * 23, text, 5) == 5);
+    assert(NSEqualRanges(cell.accessibilityRowIndexRange, NSMakeRange(2, 1)));
+    nodes[2 * 23 + 16] = 0;
+    assert(hdarw_sync_a11y(f.host, 1, 0, 4, nodes, 6 * 23, text, 5) == 5);
+    assert(NSEqualRanges(cell.accessibilityColumnIndexRange, NSMakeRange(1, 1)));
+    assert(NSEqualRanges(cell.accessibilityRowIndexRange, NSMakeRange(0, 0)));
+    hdarw_close(f.host);
+}
+
 #include "input_test.h"
 #include "plugin_test.h"
 #include "print_test.h"
@@ -1702,6 +1759,7 @@ int main(int argc, char **argv) {
         gesturesAndKeys();
         accessibleEditing();
         accessibleFocusReplacement();
+        accessibleAttributeReset();
         authentication();
         printingTests();
         imageTests();

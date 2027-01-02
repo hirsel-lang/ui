@@ -2403,11 +2403,11 @@ uint32_t hdarw_sync_a11y(
         if (flags & A11Y_VERTICAL) orientation = 1;
         else if (role == AR_SLIDER || role == AR_SEPARATOR || role == AR_TAB_LIST || role == AR_TOOLBAR) orientation = 2;
         MSG1(void, el, sel_registerName("setAccessibilityOrientation:"), long, orientation);
+        NSRange zero_range = {0, 0};
         // A row's place in its table or outline, counted from 0; the tree may hold only the
         // rows on screen.
-        if ((role == AR_ROW || role == AR_TREE_ITEM) && w[16] > 0u) {
-            MSG1(void, el, sel_registerName("setAccessibilityIndex:"), long, (long)w[16] - 1);
-        }
+        long row_index = ((role == AR_ROW || role == AR_TREE_ITEM) && w[16] > 0u) ? (long)w[16] - 1 : 0;
+        MSG1(void, el, sel_registerName("setAccessibilityIndex:"), long, row_index);
         if (role == AR_TEXT_INPUT && (uint64_t)w[9] + w[10] <= utf8_len) {
             const uint8_t *val = utf8_ptr + w[9];
             uint64_t a = a11y_utf16_units(val, w[10], w[18]);
@@ -2419,9 +2419,16 @@ uint32_t hdarw_sync_a11y(
             if (old_value && (old.location != sel.location || old.length != sel.length)) changed[idx] |= 2;
             ax_publish_range(el, sel);
             MSG1(void, el, sel_registerName("setAccessibilityNumberOfCharacters:"), long, (long)a11y_utf16_units(val, w[10], w[10]));
+        } else {
+            ax_publish_range(el, zero_range);
+            MSG1(void, el, sel_registerName("setAccessibilityNumberOfCharacters:"), long, 0);
         }
 
         // Rows and cells tell their table how many there are of them, and a cell where it is.
+        MSG1(void, el, sel_registerName("setAccessibilityRowCount:"), long, 0);
+        MSG1(void, el, sel_registerName("setAccessibilityColumnCount:"), long, 0);
+        NSRange col_range = zero_range;
+        NSRange row_range = zero_range;
         if ((role == AR_ROW || role == AR_CELL || role == AR_COLUMN_HEADER) && (w[16] > 0u || w[17] > 0u)) {
             uint32_t row = A11Y_TOP;
             uint32_t table = parent;
@@ -2434,18 +2441,16 @@ uint32_t hdarw_sync_a11y(
                 MSG1(void, elems[table], sel_registerName(setter), long, (long)w[17]);
             }
             if (role != AR_ROW && w[16] > 0u) {
-                NSRange col;
-                col.location = (uint64_t)w[16] - 1u;
-                col.length = 1u;
-                MSG1(void, el, sel_registerName("setAccessibilityColumnIndexRange:"), NSRange, col);
+                col_range.location = (uint64_t)w[16] - 1u;
+                col_range.length = 1u;
                 if (row != A11Y_TOP && el_pos[row] > 0u) {
-                    NSRange rr;
-                    rr.location = (uint64_t)el_pos[row] - 1u;
-                    rr.length = 1u;
-                    MSG1(void, el, sel_registerName("setAccessibilityRowIndexRange:"), NSRange, rr);
+                    row_range.location = (uint64_t)el_pos[row] - 1u;
+                    row_range.length = 1u;
                 }
             }
         }
+        MSG1(void, el, sel_registerName("setAccessibilityColumnIndexRange:"), NSRange, col_range);
+        MSG1(void, el, sel_registerName("setAccessibilityRowIndexRange:"), NSRange, row_range);
 
         if (parent != A11Y_TOP) {
             if (!kids[parent]) kids[parent] = MSG0(id, (id)array_cls, sel_registerName("array"));
