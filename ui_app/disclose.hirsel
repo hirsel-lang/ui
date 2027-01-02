@@ -1,0 +1,120 @@
+// A section's title is its identity within a stack, so moving a section preserves
+// the right disclosure. Defaults apply only when a title is first shown.
+type Input: codec {
+    labels: List[String],
+    initial: List[bool],
+    disabled: List[bool],
+    exclusive: bool
+}
+
+type State: codec {
+    open: Map[String, bool]
+}
+
+fn expanded(s: State, i: Input, n: u64) -> bool {
+    map.get(s.open, i.labels[n]) ?? i.initial[n]
+}
+
+fn update(mut s: State, i: Input, take ev: ui_app.Event) -> Option[()] {
+    let n: u64 = if let Choice(k) | Key(part: Some(k), ..) = ev {
+        int.widen(k)
+    } else {
+        0
+    }
+    if n >= list.len(i.labels) || i.disabled[n] {
+        return None
+    }
+    let mut next = !expanded(s, i, n)
+    if let Cancel = ev {
+        for j in 0u64 .. list.len(i.labels) {
+            map.insert(mut s.open, string.from(i.labels[j]), false)
+        }
+        return None
+    } else if let Key(code, ..) = ev {
+        if code == ui_core.root.KEY_LEFT {
+            next = false
+        } else if code == ui_core.root.KEY_RIGHT {
+            next = true
+        } else {
+            return None
+        }
+    } else if let Activate | Choice(..) = ev {} else {
+        return None
+    }
+    if next && i.exclusive {
+        for j in 0u64 .. list.len(i.labels) {
+            map.insert(mut s.open, string.from(i.labels[j]), false)
+        }
+    }
+    map.insert(mut s.open, string.from(i.labels[n]), next)
+    None
+}
+
+fn kind() -> ui_app.Kind[State, Input, ()] {
+    ui_app.Kind(
+        name: "disclosure",
+        initial: fn(_: Input) -> State {
+            State(open: map.new())
+        },
+        update,
+    )
+}
+
+pub fn bind[M: codec + shareable]() -> ui_app.Definition[M] {
+    ui_app.local(kind())
+}
+
+pub fn show[M](
+    mut cx: ui_app.Cx,
+    name: String,
+    take trigger: ui_widgets.disclosure.Trigger,
+    take trailing: List[ui_app.Element[M]],
+    take content: List[ui_app.Element[M]],
+) -> ui_app.Element[M] {
+    let mut t = take trigger
+    let i = Input(
+        labels: [string.from(t.title)],
+        initial: [t.open],
+        disabled: [t.disabled],
+        exclusive: false,
+    )
+    let (key, s) = ui_app.mount(mut cx, name, "", kind(), i)
+    t.open = expanded(s, i, 0)
+    ui_widgets.disclosure.collapsible(cx.theme, key, t, Invoke(key), take trailing, take content)
+}
+
+pub fn stack[M](
+    mut cx: ui_app.Cx,
+    name: String,
+    exclusive: bool,
+    ops: List[ui_core.style.StyleOp],
+    take sections: List[ui_widgets.disclosure.Section],
+    take contents: List[ui_app.Element[M]],
+) -> ui_app.Element[M] {
+    let mut i = Input(labels: list.new(), initial: list.new(), disabled: list.new(), exclusive)
+    let mut rows = take sections
+    let mut names: Map[String, ()] = map.new()
+    for row in rows {
+        if map.contains(names, row.title) {
+            fail("Duplicate disclosure: \(row.title)")
+        }
+        map.insert(mut names, string.from(row.title), ())
+        list.push(mut i.labels, string.from(row.title))
+        list.push(mut i.initial, row.open)
+        list.push(mut i.disabled, row.disabled)
+    }
+    let (key, s) = ui_app.mount(mut cx, name, "", kind(), i)
+    for n in 0u64 .. list.len(rows) {
+        rows[n].open = expanded(s, i, n)
+    }
+    ui_widgets.disclosure.accordion(
+        cx.theme,
+        key,
+        ops,
+        rows,
+        scoped fn(k: u32) -> ui_core.vnode.Activation[M] {
+            Select(key, k)
+        },
+        take contents,
+    )
+}

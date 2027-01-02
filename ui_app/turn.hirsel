@@ -27,7 +27,7 @@ pub type Input[
 
 pub type Output[M] {
     windows: List[String],
-    commands: List[ui_core.root.RenderRootSignal[Action[M]]],
+    commands: List[ui_core.root.RenderRootSignal[M]],
     deadline: Option[f64],
 }
 
@@ -69,10 +69,9 @@ fn apply[S: codec, M: codec + shareable](mut s: Session[S, M], p: Program[S, M],
     s.changed = true
 }
 
-fn deliver[M, N](
-    mut rr: ui_core.root.RenderRoot[N],
+fn deliver[M](
+    mut rr: ui_core.root.RenderRoot[M],
     defs: List[Definition[M]],
-    wrap: fn(take M) -> N nowait,
     key: u64,
     take ev: Event,
 ) -> bool {
@@ -88,28 +87,21 @@ fn deliver[M, N](
     let old = clone(slot.state)
     let out = run(defs, mut slot, take ev)
     if old != slot.state {
-        let mut up = entry.parent
-        while up != 0 {
-            up = option.unwrap(map.update(
-                mut rr.widgets.nodes,
-                up,
-                fn(mut e: Entry) -> u64 {
-                    e.dirty = true
-                    e.parent
-                },
-            ))
-        }
+        mark(mut rr.widgets, entry.parent)
         rr.view_due = true
     }
     entry.slot = Some(take slot)
     map.insert(mut rr.widgets.nodes, key, take entry)
     if let Some(take msg) = take out {
-        list.push(mut rr.signals, SigAction(wrap(take msg)))
+        list.push(mut rr.signals, SigAction(take msg))
     }
     true
 }
 
-fn start[N](mut rr: ui_core.root.RenderRoot[N], mut cx: Cx) {
+fn start[M](mut rr: ui_core.root.RenderRoot[M], mut cx: Cx) {
+    cx.now = rr.now
+    cx.reduce_motion = rr.reduce_motion
+    cx.springs = replace(mut rr.springs, list.new())
     cx.meter_visible = rr.meter.visible
     cx.focus = ui_core.root.focused_key(rr)
     cx.focus_request = 0
@@ -122,18 +114,17 @@ fn start[N](mut rr: ui_core.root.RenderRoot[N], mut cx: Cx) {
     cx.regions = replace(mut rr.tree.regions, ui_core.reuse.regions_new())
 }
 
-pub fn begin[N](mut rr: ui_core.root.RenderRoot[N], theme: ui_widgets.theme.Theme) -> Cx {
+pub fn begin[M](mut rr: ui_core.root.RenderRoot[M], theme: ui_widgets.theme.Theme) -> Cx {
     let mut cx = context(rr.viewport.w, rr.viewport.h, rr.scale_factor)
     cx.theme = theme
     start(mut rr, mut cx)
     take cx
 }
 
-pub fn finish[M, N: shareable](
-    mut rr: ui_core.root.RenderRoot[N],
+pub fn finish[M: shareable](
+    mut rr: ui_core.root.RenderRoot[M],
     mut cx: Cx,
     defs: List[Definition[M]],
-    wrap: fn(take M) -> N nowait,
 ) {
     if cx.focus_request != 0 && cx.focus_request != cx.focus {
         let _ = ui_core.root.focus_key(mut rr, cx.focus_request)
@@ -141,6 +132,7 @@ pub fn finish[M, N: shareable](
     let old = replace(mut cx.tree.roots, replace(mut cx.children, list.new()))
     sweep(mut cx, old)
     rr.tree.regions = replace(mut cx.regions, ui_core.reuse.regions_new())
+    rr.springs = replace(mut cx.springs, list.new())
     rr.widgets = replace(mut cx.tree, ui_core.widget.tree_new())
     let gone = replace(mut cx.removed, list.new())
     for take removed in take gone {
@@ -158,17 +150,9 @@ pub fn finish[M, N: shareable](
         }
         let mut slot = take saved
         if let Some(take msg) = run(defs, mut slot, Cancel) {
-            list.push(mut rr.signals, SigAction(wrap(take msg)))
+            list.push(mut rr.signals, SigAction(take msg))
         }
     }
-}
-
-pub fn direct[M](take m: M) -> M {
-    take m
-}
-
-fn send[M](take m: M) -> Action[M] {
-    Send(take m)
 }
 
 fn draw[S: codec, M: codec + shareable](mut s: Session[S, M], p: Program[S, M]) {
@@ -177,17 +161,19 @@ fn draw[S: codec, M: codec + shareable](mut s: Session[S, M], p: Program[S, M]) 
     s.root.meter_font = s.cx.theme.font_mono
     start(mut s.root, mut s.cx)
     let tree = build(mut s.cx, s.state)
-    finish(mut s.root, mut s.cx, p.widgets, send)
+    finish(mut s.root, mut s.cx, p.widgets)
     ui_core.root.set_view(mut s.root, take tree)
 }
 
-fn control[M, N](
-    mut rr: ui_core.root.RenderRoot[N],
+fn control[M](
+    mut rr: ui_core.root.RenderRoot[M],
     defs: List[Definition[M]],
-    wrap: fn(take M) -> N nowait,
     a: ui_core.root.ControlInput,
 ) {
     let event: Event = match a.event {
+        Pressed => Activate,
+        Picked(n) => Choice(n),
+        Closed => Cancel,
         Value(x) => Set(x),
         Nudge(up) => Step(up),
         Held => LongPress,
@@ -198,36 +184,40 @@ fn control[M, N](
             Release
         },
     }
-    let _ = deliver(mut rr, defs, wrap, a.key, take event)
+    let _ = deliver(mut rr, defs, a.key, take event)
+}
+
+fn focused_owner[M](rr: ui_core.root.RenderRoot[M]) -> u64 {
+    if rr.focused_node != ui_core.arena.NONE_NODE {
+        if let Some(Invoke(k)) | Some(Select(k, _)) = rr.tree.clicks[int.widen(rr.focused_node)] {
+            return k
+        }
+    }
+    ui_core.root.focused_key(rr)
 }
 
 // Resolve input against the mounted path before handing the typed output to the parent.
 // The delivery order matters when one gesture cancels another in the same turn.
-pub fn dispatch[M, N](
-    mut rr: ui_core.root.RenderRoot[N],
-    defs: List[Definition[M]],
-    wrap: fn(take M) -> N nowait,
-) {
+pub fn dispatch[M](mut rr: ui_core.root.RenderRoot[M], defs: List[Definition[M]]) {
     let controls = replace(mut rr.controls, list.new())
     let signals = ui_core.root.drain_signals(mut rr)
     let mut at = 0u64
     let mut index = 0u64
     for take sig in take signals {
         while at < list.len(controls) && controls[at].before <= index {
-            control(mut rr, defs, wrap, controls[at])
+            control(mut rr, defs, controls[at])
             at += 1
         }
         index += 1
         let mut used = false
         if let SigTextChanged(key, value, ..) = sig {
-            used = deliver(mut rr, defs, wrap, key, Edit(string.from(value)))
+            used = deliver(mut rr, defs, key, Edit(string.from(value)))
         } else if let SigPointerDrag(d) = sig {
-            used = deliver(mut rr, defs, wrap, d.key, Drag(d))
+            used = deliver(mut rr, defs, d.key, Drag(d))
         } else if let SigPointerDragEnd(key, cancelled) = sig {
             used = deliver(
                 mut rr,
                 defs,
-                wrap,
                 key,
                 if cancelled {
                     Cancel
@@ -236,18 +226,24 @@ pub fn dispatch[M, N](
                 },
             )
         } else if let SigKey(key_code: code, mods, ..) = sig {
-            let key = ui_core.root.focused_key(rr)
-            used = deliver(mut rr, defs, wrap, key, Key(code, mods))
+            let key = focused_owner(rr)
+            let mut part: Option[u32] = None
+            if rr.focused_node != ui_core.arena.NONE_NODE {
+                if let Some(Select(_, n)) = rr.tree.clicks[int.widen(rr.focused_node)] {
+                    part = Some(n)
+                }
+            }
+            used = deliver(mut rr, defs, key, Key(code, mods, part))
         } else if let SigEscape = sig {
-            let key = ui_core.root.focused_key(rr)
-            used = deliver(mut rr, defs, wrap, key, Cancel)
+            let key = focused_owner(rr)
+            used = deliver(mut rr, defs, key, Cancel)
         }
         if !used {
             list.push(mut rr.signals, take sig)
         }
     }
     while at < list.len(controls) {
-        control(mut rr, defs, wrap, controls[at])
+        control(mut rr, defs, controls[at])
         at += 1
     }
 }
@@ -257,27 +253,10 @@ fn drain[S: codec, M: codec + shareable](
     p: Program[S, M],
     mut out: Output[M],
 ) {
-    dispatch(mut s.root, p.widgets, send)
+    dispatch(mut s.root, p.widgets)
     for take sig in ui_core.root.drain_signals(mut s.root) {
-        if let SigAction(action) = sig {
-            match action {
-                ToggleMeter => {
-                    let _ = ui_core.root.handle_builtin_key_action(
-                        mut s.root,
-                        ui_core.root.ACTION_TOGGLE_FPS,
-                    )
-                },
-                Send(m) => apply(mut s, p, clone(m)),
-                Select(key, n) => {
-                    let _ = deliver(mut s.root, p.widgets, send, key, Choice(n))
-                },
-                Dismiss(key) => {
-                    let _ = deliver(mut s.root, p.widgets, send, key, Cancel)
-                },
-                Invoke(key) => {
-                    let _ = deliver(mut s.root, p.widgets, send, key, Activate)
-                },
-            }
+        if let SigAction(m) = sig {
+            apply(mut s, p, clone(m))
         } else if let SigKeyAction(id) = sig {
             if !ui_core.root.handle_builtin_key_action(mut s.root, id) {
                 list.push(mut out.commands, take sig)

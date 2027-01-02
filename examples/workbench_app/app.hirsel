@@ -52,9 +52,9 @@ pub type WorkbenchMsg: codec + shareable =
     | SideSubmit
     | Shell(ui_widgets.shell_page.ShellMsg)
     | SelectFilter(u32)
-    | ToggleEarlyZ
-    | ToggleSquircle
-    | ToggleReuse
+    | ToggleEarlyZ(bool)
+    | ToggleSquircle(bool)
+    | ToggleReuse(bool)
     | RunSuite
     | CopyTrace
     | ConfirmRun
@@ -236,9 +236,6 @@ pub type Live {
 
 // Spring-driven values for one frame.
 pub type Anim {
-    knob_ez: f32,
-    knob_sq: f32,
-    knob_reuse: f32,
     toast_dy: f32,
 }
 
@@ -977,73 +974,6 @@ fn code_panel(st: WorkbenchState, p: Pal, fonts: FontSet) -> ui_core.vnode.Eleme
     ui_core.vnode.col(ops, take kids)
 }
 
-fn knob_row(
-    key_name: String,
-    take text: String,
-    on: bool,
-    knob: f32,
-    take msg: WorkbenchMsg,
-    p: Pal,
-    fonts: FontSet,
-) -> ui_core.vnode.Element[WorkbenchMsg] {
-    // `knob` runs 0..1 on a spring; the track colour follows it past the midpoint.
-    let lit = float.gt(knob, 0.5f32)
-    let track_bg = if lit {
-        p.th.accent
-    } else {
-        p.th.surface_raised
-    }
-    let thumb = if lit {
-        p.th.text_inverse
-    } else {
-        p.th.text_muted
-    }
-    let mut track: List[
-        ui_core.vnode.Element[WorkbenchMsg],
-    ] = [spacer(std.float.clamp(knob, 0.0f32, 1.0f32) * 16.0, 1.0), dot(12.0, thumb)]
-    let mut kids: List[
-        ui_core.vnode.Element[WorkbenchMsg],
-    ] = [
-        label(take text, 12.5, fonts.regular, p.th.text),
-        // Off, the track is outlined as `controls.toggle_switch` is: its fill alone is too close
-        // to the panel and to the row's hover fill.
-        ui_core.vnode.row(
-            [
-                W(34.0),
-                H(18.0),
-                PadXY(x: 3.0, y: 3.0),
-                AlignItems(AlignCenter),
-                Radius(9.0),
-                Bg(track_bg),
-                Border(
-                    width: 1.0,
-                    color: if lit {
-                        p.th.accent
-                    } else {
-                        p.th.border
-                    },
-                ),
-            ],
-            take track,
-        ),
-    ]
-    ui_core.vnode.clickable(
-        ui_core.vnode.key_str(key_name),
-        [
-            Row,
-            JustifyContent(JustifyBetween),
-            AlignItems(AlignCenter),
-            PadXY(x: 8.0, y: 5.0),
-            Radius(7.0),
-            SemRole(RoleSwitch),
-            SemChecked(on),
-        ],
-        [Bg(ui_core.geom.color_scale_alpha(p.th.surface_raised, 0.6))],
-        take msg,
-        take kids,
-    )
-}
-
 fn filter_chip(
     idx: u32,
     cur: u32,
@@ -1300,33 +1230,9 @@ fn pipeline_panel(
     let mut toggles: List[
         ui_core.vnode.Element[WorkbenchMsg],
     ] = [
-        knob_row(
-            "tog_ez",
-            "Early-Z opaque split",
-            st.early_z,
-            anim.knob_ez,
-            ToggleEarlyZ,
-            p,
-            fonts,
-        ),
-        knob_row(
-            "tog_sq",
-            "Continuous squircle SDF",
-            st.squircle_cards,
-            anim.knob_sq,
-            ToggleSquircle,
-            p,
-            fonts,
-        ),
-        knob_row(
-            "tog_mm",
-            "Keep unchanged regions",
-            st.reuse_enabled,
-            anim.knob_reuse,
-            ToggleReuse,
-            p,
-            fonts,
-        ),
+        ui.toggle.show(mut cx, "tog_ez", "Early-Z opaque split", st.early_z),
+        ui.toggle.show(mut cx, "tog_sq", "Continuous squircle SDF", st.squircle_cards),
+        ui.toggle.show(mut cx, "tog_mm", "Keep unchanged regions", st.reuse_enabled),
         radius_slider(mut cx, st, p, fonts),
     ]
 
@@ -2516,6 +2422,23 @@ fn run_modal(st: WorkbenchState, p: Pal, fonts: FontSet) -> ui_core.vnode.Elemen
 
 fn widgets() -> List[ui.Definition[WorkbenchMsg]] {
     [
+        ui.toggle.bind(
+            fn(name: String, take on: bool) -> WorkbenchMsg {
+                if name == "tog_ez" {
+                    ToggleEarlyZ(on)
+                } else if name == "tog_sq" {
+                    ToggleSquircle(on)
+                } else {
+                    ToggleReuse(on)
+                }
+            },
+        ),
+        ui.choice.bind(
+            fn(name: String, take n: u64) -> WorkbenchMsg {
+                PgControls(demo_controls.pick(name, n))
+            },
+        ),
+        ui.disclose.bind(),
         ui.range.bind(
             fn(_, take result) {
                 PgCharts(Prices(take result))
@@ -2534,7 +2457,7 @@ fn widgets() -> List[ui.Definition[WorkbenchMsg]] {
 }
 
 pub fn dispatch(mut rr: ui_core.root.RenderRoot[WorkbenchMsg]) {
-    ui.dispatch(mut rr, widgets(), ui.direct)
+    ui.dispatch(mut rr, widgets())
 }
 
 pub fn render(
@@ -2557,7 +2480,7 @@ pub fn render(
     } else {
         overview_tab(mut cx, st, p, fonts, live, anim)
     }
-    ui.finish(mut rr, mut cx, widgets(), ui.direct)
+    ui.finish(mut rr, mut cx, widgets())
     let size = pane_size(st)
     let main_col = ui_core.vnode.named(
         ui_core.vnode.keyed_box(
@@ -2633,24 +2556,7 @@ pub fn render(
 
 // The animated values at rest, for a host loop that does not run springs.
 pub fn settled_anim(st: WorkbenchState) -> Anim {
-    Anim(
-        knob_ez: if st.early_z {
-            1.0f32
-        } else {
-            0.0f32
-        },
-        knob_sq: if st.squircle_cards {
-            1.0f32
-        } else {
-            0.0f32
-        },
-        knob_reuse: if st.reuse_enabled {
-            1.0f32
-        } else {
-            0.0f32
-        },
-        toast_dy: -20.0f32,
-    )
+    Anim(toast_dy: -20.0f32)
 }
 
 pub fn live_new() -> Live {
@@ -2687,30 +2593,6 @@ pub fn live_new() -> Live {
 pub fn animate(mut rr: ui_core.root.RenderRoot[WorkbenchMsg], st: WorkbenchState) -> Anim {
     let rest = settled_anim(st)
     Anim(
-        knob_ez: ui_core.root.animate_spring(
-            mut rr,
-            ui_core.vnode.key_str("sp_ez"),
-            rest.knob_ez,
-            rest.knob_ez,
-            420.0f32,
-            30.0f32,
-        ),
-        knob_sq: ui_core.root.animate_spring(
-            mut rr,
-            ui_core.vnode.key_str("sp_sq"),
-            rest.knob_sq,
-            rest.knob_sq,
-            420.0f32,
-            30.0f32,
-        ),
-        knob_reuse: ui_core.root.animate_spring(
-            mut rr,
-            ui_core.vnode.key_str("sp_mm"),
-            rest.knob_reuse,
-            rest.knob_reuse,
-            420.0f32,
-            30.0f32,
-        ),
         // A new spring per toast message: only animate once a toast has actually fired.
         toast_dy: if st.toast_gen == 0 {
             rest.toast_dy
@@ -2834,7 +2716,7 @@ fn page_view(mut cx: ui.Cx, st: WorkbenchState, p: Pal) -> ui_core.vnode.Element
             wrap_menus,
         ),
         ModControls => ui_core.vnode.map_msg(
-            demo_controls.demo_view(p.th, st.pg_controls, part, w, h),
+            demo_controls.demo_view(mut cx, p.th, st.pg_controls, part, w, h),
             wrap_controls,
         ),
         ModInputs => ui_core.vnode.map_msg(
@@ -2858,7 +2740,7 @@ fn page_view(mut cx: ui.Cx, st: WorkbenchState, p: Pal) -> ui_core.vnode.Element
             wrap_lists,
         ),
         ModContainers => ui_core.vnode.map_msg(
-            demo_containers.demo_view(p.th, st.pg_containers, part, w, h),
+            demo_containers.demo_view(mut cx, p.th, st.pg_containers, part, w, h),
             wrap_containers,
         ),
         ModCharts => ui_core.vnode.map_msg(
@@ -3256,9 +3138,9 @@ fn page_msg(mut st: WorkbenchState, msg: WorkbenchMsg) -> bool {
             | SideSubmit
             | Shell(..)
             | SelectFilter(..)
-            | ToggleEarlyZ
-            | ToggleSquircle
-            | ToggleReuse
+            | ToggleEarlyZ(..)
+            | ToggleSquircle(..)
+            | ToggleReuse(..)
             | RunSuite
             | CopyTrace
             | ConfirmRun
@@ -3374,9 +3256,9 @@ pub fn on_signal(
                 | SideSubmit
                 | Shell(..)
                 | SelectFilter(..)
-                | ToggleEarlyZ
-                | ToggleSquircle
-                | ToggleReuse
+                | ToggleEarlyZ(..)
+                | ToggleSquircle(..)
+                | ToggleReuse(..)
                 | RunSuite
                 | CopyTrace
                 | ConfirmRun
@@ -4200,9 +4082,9 @@ pub fn apply_msg(mut st: WorkbenchState, msg: WorkbenchMsg) {
             | SideSubmit
             | Shell(..)
             | SelectFilter(..)
-            | ToggleEarlyZ
-            | ToggleSquircle
-            | ToggleReuse
+            | ToggleEarlyZ(..)
+            | ToggleSquircle(..)
+            | ToggleReuse(..)
             | RunSuite
             | CopyTrace
             | ConfirmRun
@@ -4245,9 +4127,9 @@ pub fn apply_msg(mut st: WorkbenchState, msg: WorkbenchMsg) {
             | SideSubmit
             | Shell(..)
             | SelectFilter(..)
-            | ToggleEarlyZ
-            | ToggleSquircle
-            | ToggleReuse
+            | ToggleEarlyZ(..)
+            | ToggleSquircle(..)
+            | ToggleReuse(..)
             | RunSuite
             | CopyTrace
             | ConfirmRun
@@ -4311,14 +4193,14 @@ pub fn apply_msg(mut st: WorkbenchState, msg: WorkbenchMsg) {
             st.toast_gen += 1;
             clear_toasts(mut st)
         },
-        ToggleEarlyZ => {
-            st.early_z = !st.early_z
+        ToggleEarlyZ(on) => {
+            st.early_z = on
         },
-        ToggleSquircle => {
-            st.squircle_cards = !st.squircle_cards
+        ToggleSquircle(on) => {
+            st.squircle_cards = on
         },
-        ToggleReuse => {
-            st.reuse_enabled = !st.reuse_enabled
+        ToggleReuse(on) => {
+            st.reuse_enabled = on
         },
         CopyTrace => {}, // The host signal needs the frozen capture in Live.
         RunSuite => {
@@ -6777,6 +6659,19 @@ fn radius_escape_repro() -> Result[(), ()] {
     let live = live_new()
     let mut clip = string.new()
     settle(mut rr, mut st, fonts, live)
+    let toggle = option.unwrap(ui.lookup(rr, ["tog_ez"]))
+    let flag = st.early_z
+    let rect = rect_of(rr, toggle)
+    press(mut rr, rect.x + 5.0, mid_y(rect), 0)
+    route(mut rr, mut st, fonts, live, mut clip, "")
+    assert(st.early_z == flag)
+    release(mut rr, rect.x + 5.0, mid_y(rect))
+    route(mut rr, mut st, fonts, live, mut clip, "")
+    assert(st.early_z != flag)
+    let target = ui_core.root.target_of(rr, ui_core.root.node_of_key(rr, toggle))
+    assert(ui_core.root.activate(mut rr, target) == ActionSent)
+    route(mut rr, mut st, fonts, live, mut clip, "")
+    assert(st.early_z == flag)
     let id = option.unwrap(ui.lookup(rr, ["corner"]))
     let r = rect_of(rr, id)
     let start = st.corner

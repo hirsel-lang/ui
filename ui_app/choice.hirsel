@@ -1,0 +1,98 @@
+type Settings: codec {
+    selected: Option[u64],
+    options: List[ui_widgets.choice.ChoiceOption],
+}
+
+fn update(mut _: (), i: Settings, take ev: ui_app.Event) -> Option[u64] {
+    if let Choice(n) = ev {
+        let at: u64 = int.widen(n)
+        if at < list.len(i.options) && !i.options[at].disabled {
+            return Some(at)
+        }
+    } else if let Key(code, mods, part) = ev {
+        let at: u64 = match part {
+            Some(n) => int.widen(n),
+            None => i.selected ?? 0
+        }
+        return ui_widgets.choice.next_index(i.options, at, code, mods)
+    }
+    None
+}
+
+fn kind() -> ui_app.Kind[(), Settings, u64] {
+    ui_app.Kind(
+        name: "choice",
+        initial: fn(_: Settings) -> () {
+            ()
+        },
+        update,
+    )
+}
+
+pub fn bind[M: codec + shareable](send: fn(String, take u64) -> M nowait) -> ui_app.Definition[M] {
+    ui_app.bind(kind(), send)
+}
+
+pub type Look = Radios(vertical: bool) | Segments(width: f32)
+
+pub fn show[M](
+    mut cx: ui_app.Cx,
+    name: String,
+    take label: String,
+    selected: Option[u64],
+    take options: List[ui_widgets.choice.ChoiceOption],
+    look: Look,
+) -> ui_app.Element[M] {
+    let i = Settings(selected, options: take options)
+    let (key, _) = ui_app.mount(mut cx, name, name, kind(), i)
+    let n = list.len(i.options)
+    let mut c = ui_widgets.choice.choice_new(selected)
+    if let Some(chosen) = selected {
+        if chosen < n && !i.options[chosen].disabled {
+            if let Some(at) = ui_widgets.choice.focused_option(key, cx.focus, n) {
+                if at != chosen {
+                    cx.focus_request = ui_widgets.choice.option_key(key, chosen)
+                }
+            }
+            if let Segments(width) = look {
+                let x = ui_app.spring(mut cx, key, ui_widgets.choice.segment_x(width, n, chosen))
+                let _ = ui_widgets.slide.slide_to(
+                    mut c.thumb,
+                    x,
+                    ui_widgets.choice.segment_width(width, n),
+                    cx.now,
+                    true,
+                )
+            }
+        }
+    }
+    match look {
+        Segments(
+            width,
+        ) => ui_widgets.choice.segmented_view(
+            cx.theme,
+            key,
+            c,
+            take label,
+            i.options,
+            width,
+            cx.now,
+            scoped fn(index: u64) -> ui_core.vnode.Activation[M] {
+                Select(key, int.narrow(index))
+            },
+        ),
+        Radios(
+            vertical,
+        ) => ui_widgets.choice.radio_group_view(
+            cx.theme,
+            key,
+            c,
+            take label,
+            i.options,
+            vertical,
+            scoped fn(index: u64) -> ui_core.vnode.Activation[M] {
+                Select(key, int.narrow(index))
+            },
+        ),
+    }
+}

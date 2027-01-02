@@ -250,6 +250,22 @@ pub fn sb_u32_to_justify(v: u32) -> style.Justify noalloc {
 // Closed declarative Element[Msg] tree. Plain functions compose components naturally:
 //   fn counter_card(count: u64) -> vnode.Element[AppMsg] { ... }
 // A resolved style is over a kilobyte, so an element points to its own and stays cheap to move.
+// A retained activation contains only data. Mapping the parent's message type
+// never changes which mounted part receives a press or a dismissal.
+pub type Activation[
+    M,
+]: codec + shareable = Send(M) | Invoke(u64) | Select(u64, u32) | Dismiss(u64) | ToggleMeter
+
+fn map_activation[A, B](take a: Activation[A], f: fn(take A) -> B) -> Activation[B] {
+    match take a {
+        Send(take m) => Send(f(take m)),
+        Invoke(k) => Invoke(k),
+        Select(k, n) => Select(k, n),
+        Dismiss(k) => Dismiss(k),
+        ToggleMeter => ToggleMeter,
+    }
+}
+
 pub type Element[
     Msg,
 ] =
@@ -282,7 +298,7 @@ pub type Element[
         style: Box[style.ResolvedStyle],
         hover_look: Option[Box[style.VisualStyle]],
         pressed_look: Option[Box[style.VisualStyle]],
-        on_click: Option[Msg],
+        on_click: Option[Activation[Msg]],
         label: String,
         value: String,
         children: List[Element[Msg]],
@@ -313,7 +329,7 @@ pub type Element[
         key: u64,
         spec: OverlaySpec,
         style: Box[style.ResolvedStyle],
-        on_dismiss: Option[Msg],
+        on_dismiss: Option[Activation[Msg]],
         label: String,
         child: Box[Element[Msg]],
     )
@@ -775,7 +791,7 @@ pub fn input_scope[Msg](
         style: box.new(take rs),
         hover_look: None,
         pressed_look: None,
-        on_click: Some(take enter),
+        on_click: Some(Send(take enter)),
         label: string.new(),
         value: string.new(),
         children: take children,
@@ -1056,6 +1072,16 @@ pub fn button[Msg](
     hover_ops: List[style.StyleOp],
     take msg: Msg,
 ) -> Element[Msg] {
+    trigger(key, take label, ops, hover_ops, Send(take msg))
+}
+
+pub fn trigger[Msg](
+    key: u64,
+    take label: String,
+    ops: List[style.StyleOp],
+    hover_ops: List[style.StyleOp],
+    take msg: Activation[Msg],
+) -> Element[Msg] {
     let base = style.resolve_ops(ops)
     let mut label_style = style.resolved_default()
     label_style.visual.text_color = base.visual.text_color
@@ -1083,6 +1109,21 @@ pub fn pressable[Msg](
     take on_click: Option[Msg],
     take children: List[Element[Msg]],
 ) -> Element[Msg] {
+    let action: Option[Activation[Msg]] = match take on_click {
+        Some(take m) => Some(Send(take m)),
+        None => None
+    }
+    press_target(key, ops, hover_ops, pressed_ops, take action, take children)
+}
+
+pub fn press_target[Msg](
+    key: u64,
+    ops: List[style.StyleOp],
+    hover_ops: List[style.StyleOp],
+    pressed_ops: List[style.StyleOp],
+    take on_click: Option[Activation[Msg]],
+    take children: List[Element[Msg]],
+) -> Element[Msg] {
     button_box(key, style.resolve_ops(ops), hover_ops, pressed_ops, take on_click, take children)
 }
 
@@ -1091,7 +1132,7 @@ fn button_box[Msg](
     style0: style.ResolvedStyle,
     hover_ops: List[style.StyleOp],
     pressed_ops: List[style.StyleOp],
-    take on_click: Option[Msg],
+    take on_click: Option[Activation[Msg]],
     take children: List[Element[Msg]],
 ) -> Element[Msg] {
     let mut base = style0
@@ -1145,7 +1186,7 @@ pub fn clickable[Msg](
         style: box.new(base),
         hover_look: Some(box.new(hover)),
         pressed_look: None,
-        on_click: Some(take msg),
+        on_click: Some(Send(take msg)),
         label: string.new(),
         value: string.new(),
         children: take children,
@@ -1170,7 +1211,7 @@ pub fn clickable_states[Msg](
         style: box.new(base),
         hover_look: Some(box.new(hover)),
         pressed_look: Some(box.new(pressed)),
-        on_click: Some(take msg),
+        on_click: Some(Send(take msg)),
         label: string.new(),
         value: string.new(),
         children: take children,
@@ -1250,6 +1291,16 @@ pub fn popup[Msg](
     spec: OverlaySpec,
     ops: List[style.StyleOp],
     take on_dismiss: Msg,
+    take child: Element[Msg],
+) -> Element[Msg] {
+    dismissible(key, spec, ops, Send(take on_dismiss), take child)
+}
+
+pub fn dismissible[Msg](
+    key: u64,
+    spec: OverlaySpec,
+    ops: List[style.StyleOp],
+    take on_dismiss: Activation[Msg],
     take child: Element[Msg],
 ) -> Element[Msg] {
     OverlayNode(
@@ -1551,7 +1602,7 @@ pub fn map_msg[A, B](take v: Element[A], f: fn(take A) -> B) -> Element[B] {
             children: take kids,
         ) => {
             let mapped_click = match take oc {
-                Some(take m) => Some(f(take m)),
+                Some(take m) => Some(map_activation(take m, f)),
                 None => None,
             }
             let mut mapped_kids: List[Element[B]] = list.with_capacity(list.len(kids))
@@ -1638,7 +1689,7 @@ pub fn map_msg[A, B](take v: Element[A], f: fn(take A) -> B) -> Element[B] {
         ) => {
             let inner = box.unbox(take ch)
             let mapped_dismiss = match take od {
-                Some(take m) => Some(f(take m)),
+                Some(take m) => Some(map_activation(take m, f)),
                 None => None,
             }
             OverlayNode(

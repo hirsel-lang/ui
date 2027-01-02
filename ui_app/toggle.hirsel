@@ -1,0 +1,106 @@
+fn kind() -> ui_app.Kind[(), bool, bool] {
+    ui_app.Kind(
+        name: "toggle",
+        initial: fn(_: bool) -> () {
+            ()
+        },
+        update: fn(mut _: (), on: bool, take e: ui_app.Event) -> Option[bool] {
+            if let Activate = e {
+                return Some(!on)
+            }
+            if let Step(up) = e {
+                return Some(up)
+            }
+            if let Key(code, ..) = e {
+                if code == ui_core.root.KEY_LEFT {
+                    return Some(false)
+                }
+                if code == ui_core.root.KEY_RIGHT {
+                    return Some(true)
+                }
+            }
+            None
+        },
+    )
+}
+
+pub fn bind[M: codec + shareable](send: fn(String, take bool) -> M nowait) -> ui_app.Definition[M] {
+    ui_app.bind(kind(), send)
+}
+
+pub fn show[M](mut cx: ui_app.Cx, name: String, take text: String, on: bool) -> ui_app.Element[M] {
+    let (id, _) = ui_app.mount(mut cx, name, name, kind(), on)
+    let th = cx.theme
+    let knob = ui_app.spring(
+        mut cx,
+        id,
+        if on {
+            1.0
+        } else {
+            0.0
+        },
+    )
+    // `knob` runs 0..1 on a spring; the track colour follows it past the midpoint.
+    let lit = float.gt(knob, 0.5f32)
+    let track_bg = if lit {
+        th.accent
+    } else {
+        th.surface_raised
+    }
+    let thumb = if lit {
+        th.text_inverse
+    } else {
+        th.text_muted
+    }
+    let mut track: List[
+        ui_app.Element[M],
+    ] = [
+        ui_core.vnode.box_v([W(std.float.clamp(knob, 0.0f32, 1.0f32) * 16.0), H(1.0)], []),
+        ui_core.vnode.box_v([W(12.0), H(12.0), Radius(6.0), Bg(thumb)], []),
+    ]
+    let mut kids: List[
+        ui_app.Element[M],
+    ] = [
+        ui_core.vnode.text_v(
+            take text,
+            [FontSize(ui_widgets.theme.size(th, Label)), FontId(th.font_ui), TextColor(th.text)],
+        ),
+        // Off, the track is outlined as `controls.toggle_switch` is: its fill alone is too close
+        // to the panel and to the row's hover fill.
+        ui_core.vnode.row(
+            [
+                W(34.0),
+                H(18.0),
+                PadXY(x: 3.0, y: 3.0),
+                AlignItems(AlignCenter),
+                Radius(9.0),
+                Bg(track_bg),
+                Border(
+                    width: 1.0,
+                    color: if lit {
+                        th.accent
+                    } else {
+                        th.border
+                    },
+                ),
+            ],
+            take track,
+        ),
+    ]
+    ui_core.vnode.press_target(
+        id,
+        [
+            Row,
+            JustifyContent(JustifyBetween),
+            AlignItems(AlignCenter),
+            PadXY(x: 8.0, y: 5.0),
+            Radius(7.0),
+            SemRole(RoleSwitch),
+            SemChecked(on),
+        ],
+        [Bg(ui_core.geom.color_scale_alpha(th.surface_raised, 0.6))],
+        [],
+        Some(Invoke(id)),
+        take kids,
+    )
+}

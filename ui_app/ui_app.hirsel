@@ -1,10 +1,6 @@
-pub type Action[
-    M,
-]: codec + shareable = Send(M) | ToggleMeter | Invoke(u64) | Select(u64, u32) | Dismiss(u64)
+pub type Element[M] = ui_core.vnode.Element[M]
 
-pub type Element[M] = ui_core.vnode.Element[Action[M]]
-
-pub type Root[M] = ui_core.root.RenderRoot[Action[M]]
+pub type Root[M] = ui_core.root.RenderRoot[M]
 
 pub type Event =
     Activate
@@ -13,7 +9,7 @@ pub type Event =
     | Drag(ui_core.root.PointerDrag)
     | Release
     | Cancel
-    | Key(code: u32, mods: u32)
+    | Key(code: u32, mods: u32, part: Option[u32])
     | Step(bool)
     | Set(f32)
     | LongPress
@@ -53,6 +49,18 @@ pub fn bind[S: codec, I: codec, O: codec, M: codec + shareable](
     kind: Kind[S, I, O],
     send: fn(String, take O) -> M nowait,
 ) -> Definition[M] {
+    definition(kind, Some(send))
+}
+
+pub fn local[S: codec, I: codec, M: codec + shareable](kind: Kind[S, I, ()]) -> Definition[M] {
+    let none: Option[fn(String, take ()) -> M nowait] = None
+    definition(kind, none)
+}
+
+fn definition[S: codec, I: codec, O: codec, M: codec + shareable](
+    kind: Kind[S, I, O],
+    output: Option[fn(String, take O) -> M nowait],
+) -> Definition[M] {
     let update = kind.update
     Definition(
         name: string.from(kind.name),
@@ -61,6 +69,7 @@ pub fn bind[S: codec, I: codec, O: codec, M: codec + shareable](
             let i: I = unpack(args)
             let out = update(mut s, i, take event)
             raw = pack(s)
+            let send = output?
             match take out {
                 Some(take o) => Some(send(id, take o)),
                 None => None,
@@ -98,6 +107,9 @@ pub type Cx {
     focus: u64,
     focus_request: u64,
     meter_visible: bool,
+    now: f64,
+    reduce_motion: bool,
+    springs: List[ui_core.root.SpringTrack],
 }
 
 fn context(width: f32, height: f32, scale: f32) -> Cx {
@@ -114,6 +126,9 @@ fn context(width: f32, height: f32, scale: f32) -> Cx {
         focus: 0,
         focus_request: 0,
         meter_visible: false,
+        now: 0.0,
+        reduce_motion: false,
+        springs: list.new(),
     )
 }
 
@@ -138,6 +153,12 @@ fn retire(mut cx: Cx, id: u64) {
     ) = option.unwrap(map.remove(mut cx.tree.nodes, id))
     let _ = map.remove(mut cx.tree.names, (parent, take name))
     if let Some(take s) = take slot {
+        for j in 0u64 .. list.len(cx.springs) {
+            if cx.springs[j].key == id {
+                let _ = list.remove(mut cx.springs, j);
+                break
+            }
+        }
         list.push(mut cx.removed, (id, take s))
     }
     for k in kids {
@@ -324,10 +345,10 @@ pub fn styled_button[M: codec + shareable](
     take title: String,
     ops: List[ui_core.style.StyleOp],
     hover: List[ui_core.style.StyleOp],
-    take action: Action[M],
+    take action: ui_core.vnode.Activation[M],
 ) -> Element[M] {
     let id = identify(mut cx, name, "")
-    ui_core.vnode.button(id, take title, ops, hover, take action)
+    ui_core.vnode.trigger(id, take title, ops, hover, take action)
 }
 
 pub fn button[M: codec + shareable](
@@ -351,7 +372,7 @@ pub fn button[M: codec + shareable](
             FontSize(ui_widgets.theme.size(th, Body)),
         ],
         [Bg(th.hover)],
-        Send(take message),
+        take message,
     )
 }
 
@@ -406,4 +427,40 @@ fn scoped_builds_follow_input_theme_and_available_size() {
     limits.left = 12.0
     let _ = turn(mut s, p, [Viewport(limits)], 0.4)
     assert(s.cx.builds == n + 3)
+}
+
+// A moving control keeps the enclosing scopes open until the last frame.
+// The retained window owns the clock, the spring and the reduced-motion policy.
+pub fn spring(mut cx: Cx, key: u64, target: f32) -> f32 {
+    let (
+        v,
+        moving,
+    ) = ui_core.root.sample_spring(
+        mut cx.springs,
+        cx.now,
+        cx.reduce_motion,
+        key,
+        target,
+        target,
+        420.0,
+        30.0,
+    )
+    if moving {
+        mark(mut cx.tree, cx.at)
+    }
+    v
+}
+
+fn mark(mut tree: Tree, parent: u64) {
+    let mut up = parent
+    while up != 0 {
+        up = option.unwrap(map.update(
+            mut tree.nodes,
+            up,
+            fn(mut e: Entry) -> u64 {
+                e.dirty = true
+                e.parent
+            },
+        ))
+    }
 }

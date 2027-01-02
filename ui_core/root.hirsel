@@ -113,7 +113,15 @@ pub type Contest: codec {
     scrolling: bool,
 }
 
-pub type ControlEvent = Nudge(bool) | Value(f32) | Held | Magnify(f32) | Finished(bool)
+pub type ControlEvent =
+    Pressed
+    | Picked(u32)
+    | Closed
+    | Nudge(bool)
+    | Value(f32)
+    | Held
+    | Magnify(f32)
+    | Finished(bool)
 
 pub type ControlInput {
     before: u64,
@@ -399,7 +407,7 @@ pub fn target_from_words(node: u32, incarnation: u32, low: u32, high: u32) -> Ac
 
 type Intent[Msg] {
     target: ActionTarget,
-    message: Msg,
+    message: vnode.Activation[Msg],
 }
 
 pub type ActionResult: key =
@@ -548,25 +556,50 @@ pub fn animate_spring[Msg](
     stiffness: f32,
     damping: f32,
 ) -> f32 {
-    let now = rr.now
-    let mut at = list.len(rr.springs)
-    for i in 0 .. list.len(rr.springs) {
-        if rr.springs[i].key == key {
+    let (
+        value,
+        _,
+    ) = sample_spring(
+        mut rr.springs,
+        rr.now,
+        rr.reduce_motion,
+        key,
+        initial,
+        target,
+        stiffness,
+        damping,
+    )
+    value
+}
+
+pub fn sample_spring(
+    mut tracks: List[SpringTrack],
+    now: f64,
+    reduce: bool,
+    key: u64,
+    initial: f32,
+    target: f32,
+    stiffness: f32,
+    damping: f32,
+) -> (f32, bool) {
+    let mut at = list.len(tracks)
+    for i in 0 .. list.len(tracks) {
+        if tracks[i].key == key {
             at = i
             break
         }
     }
-    if at == list.len(rr.springs) {
+    if at == list.len(tracks) {
         list.push(
-            mut rr.springs,
+            mut tracks,
             SpringTrack(key: key, at: motion.at_rest(initial, stiffness, damping)),
         )
     }
-    motion.aim(mut rr.springs[at].at, target, now)
-    if rr.reduce_motion {
-        motion.land(mut rr.springs[at].at)
+    motion.aim(mut tracks[at].at, target, now)
+    if reduce {
+        motion.land(mut tracks[at].at)
     }
-    motion.value(rr.springs[at].at, now)
+    (motion.value(tracks[at].at, now), motion.moving(tracks[at].at, now))
 }
 
 // The next frame shows at `now`, in seconds. Call it before handing the root what has
@@ -1599,7 +1632,7 @@ fn dismiss_top_layer[Msg: shareable](mut rr: RenderRoot[Msg]) -> bool {
     match top_dismiss_layer(rr) {
         Some(layer) => {
             if let Some(take msg) = message_at(rr.tree.dismisses, int.widen(layer.node_id)) {
-                list.push(mut rr.signals, SigAction(take msg))
+                fire(mut rr, take msg)
             }
             true
         },
@@ -2210,7 +2243,7 @@ fn enter_scope[Msg: shareable](mut rr: RenderRoot[Msg], node: u32) {
     let owner = scope_of(rr, node)
     if owner != arena.NONE_NODE {
         if let Some(take msg) = message_at(rr.tree.clicks, int.widen(owner)) {
-            list.push(mut rr.signals, SigAction(take msg))
+            fire(mut rr, take msg)
         }
     }
 }
@@ -2300,6 +2333,18 @@ pub fn native_placement[Msg](rr: RenderRoot[Msg], key: u64) -> Option[(geom.Rect
         return Some((frame, visible, std.float.min_f32(opacity, 1.0)))
     }
     None
+}
+
+fn fire[Msg](mut rr: RenderRoot[Msg], take action: vnode.Activation[Msg]) {
+    match take action {
+        Send(take msg) => list.push(mut rr.signals, SigAction(take msg)),
+        Invoke(k) => control(mut rr, k, Pressed),
+        Select(k, n) => control(mut rr, k, Picked(n)),
+        Dismiss(k) => control(mut rr, k, Closed),
+        ToggleMeter => {
+            let _ = handle_builtin_key_action(mut rr, ACTION_TOGGLE_FPS)
+        },
+    }
 }
 
 fn control[Msg](mut rr: RenderRoot[Msg], key: u64, event: ControlEvent) {
@@ -3693,7 +3738,7 @@ pub fn activate[Msg: shareable](mut rr: RenderRoot[Msg], target: ActionTarget) -
         return ActionNone
     }
     enter_scope(mut rr, owner)
-    list.push(mut rr.signals, SigAction(take message))
+    fire(mut rr, take message)
     ActionSent
 }
 
@@ -3704,7 +3749,7 @@ fn activate_focused[Msg: shareable](mut rr: RenderRoot[Msg]) -> bool {
         return false
     }
     if let Some(take message) = message_at(rr.tree.clicks, int.widen(owner)) {
-        list.push(mut rr.signals, SigAction(take message))
+        fire(mut rr, take message)
         return true
     }
     false
@@ -3901,7 +3946,7 @@ pub fn handle_pointer_event[Msg: shareable](mut rr: RenderRoot[Msg], ev: Pointer
                             }
                             break
                         } else if let Some(take msg) = message_at(rr.tree.clicks, idx) {
-                            list.push(mut rr.signals, SigAction(take msg))
+                            fire(mut rr, take msg)
                             fired_click = true
                         }
                     }
@@ -4010,7 +4055,7 @@ pub fn handle_pointer_event[Msg: shareable](mut rr: RenderRoot[Msg], ev: Pointer
             run_hit_test(mut rr)
             if let Some(Intent(target, message: take msg)) = take released {
                 if release_inside(rr, target.node) && option.is_none(refusal(rr, target)) {
-                    list.push(mut rr.signals, SigAction(take msg))
+                    fire(mut rr, take msg)
                 }
             }
             run_rewrite_passes(mut rr)

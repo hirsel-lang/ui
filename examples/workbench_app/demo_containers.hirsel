@@ -18,11 +18,8 @@ pub const PART_LIST: u32 = 3
 pub const PART_ROLLING: u32 = 4
 
 pub type DemoMsg: key + codec =
-// A collapsible's header: 0 the build settings, 1 the notes.
-    ToggleOpen(u32)
-    | ToggleSection(u32)
-    // A card's action: 0 deploy, 1 dismiss.
-    | CardAct(u32)
+// A card's action: 0 deploy, 1 dismiss.
+    CardAct(u32)
     | ListPick(u32)
     | ListAdd
     // Adds to the counter: 0 one, 1 a hundred and thirty-seven, 2 takes off two hundred and fifty.
@@ -30,9 +27,6 @@ pub type DemoMsg: key + codec =
     | AutoToggle
 
 pub type Demo {
-    // The two collapsibles and the three sections of the accordion.
-    open: List[bool],
-    sections: List[bool],
     // How many times the deploy card's action ran, and whether the notice is still there.
     deploys: u64,
     notice: bool,
@@ -59,14 +53,6 @@ const HEAD_H: f32 = 24.0
 const AUTO_EVERY: f64 = 1.4
 
 const ID_ADDED: u32 = 100
-
-pub fn disclosure_key(which: u64) -> u64 noalloc {
-    ui_core.vnode.key_indexed("containers_disclosure", which)
-}
-
-pub fn accordion_key() -> u64 noalloc {
-    ui_core.vnode.key_str("containers_accordion")
-}
 
 pub fn card_key(which: u64) -> u64 noalloc {
     ui_core.vnode.key_indexed("containers_card", which)
@@ -179,8 +165,6 @@ pub fn demo_new() -> Demo {
     ]
     let count: u64 = 1284
     Demo(
-        open: [true, false],
-        sections: [true, false, false],
         deploys: 0u64,
         notice: true,
         groups: take groups,
@@ -224,13 +208,6 @@ fn toggle_item(mut d: Demo, id: u32) {
 
 pub fn update(mut d: Demo, msg: DemoMsg, now: f64) {
     match msg {
-        ToggleOpen(which) => {
-            ui_widgets.disclosure.toggled(mut d.open, int.widen(which), false)
-        },
-        // One section of the stack at a time.
-        ToggleSection(which) => {
-            ui_widgets.disclosure.toggled(mut d.sections, int.widen(which), true)
-        },
         CardAct(which) => {
             if which == 0 {
                 d.deploys += 1
@@ -505,6 +482,7 @@ fn shortcut(
 }
 
 fn sections_panel(
+    mut cx: ui.Cx,
     th: ui_widgets.theme.Theme,
     d: Demo,
     w: f32,
@@ -513,11 +491,10 @@ fn sections_panel(
     let shortcut: ui_core.vnode.Element[
         DemoMsg,
     ] = ui_widgets.keybind.keybind(th, ["Ctrl", "b"], KeysGhost, false)
-    let build = ui_widgets.disclosure.collapsible(
-        th,
-        disclosure_key(0),
-        ui_widgets.disclosure.trigger("Build settings", d.open[0]),
-        ToggleOpen(0),
+    let build = ui.disclose.show(
+        mut cx,
+        "build",
+        ui_widgets.disclosure.trigger("Build settings", true),
         [take shortcut],
         [
             plain(th, "Profile: release", 12.5f32, false),
@@ -525,40 +502,38 @@ fn sections_panel(
         ],
     )
     let none: List[ui_core.vnode.Element[DemoMsg]] = list.new()
-    let notes = ui_widgets.disclosure.collapsible(
-        th,
-        disclosure_key(1),
+    let notes = ui.disclose.show(
+        mut cx,
+        "notes",
         ui_widgets
             .disclosure
             .ghost(ui_widgets
             .disclosure
-            .arrow_at_end(ui_widgets.disclosure.trigger("Notes", d.open[1]))),
-        ToggleOpen(1),
+            .arrow_at_end(ui_widgets.disclosure.trigger("Notes", false))),
         take none,
         [plain(th, "Nothing is waiting on this build.", 12.5f32, false)],
     )
     let off: List[ui_core.vnode.Element[DemoMsg]] = list.new()
     let none_too: List[ui_core.vnode.Element[DemoMsg]] = list.new()
-    let locked = ui_widgets.disclosure.collapsible(
-        th,
-        disclosure_key(2),
+    let locked = ui.disclose.show(
+        mut cx,
+        "signing",
         ui_widgets.disclosure.disabled(ui_widgets.disclosure.trigger("Signing (no key)", false)),
-        ToggleOpen(1),
         take off,
         take none_too,
     )
-    let stack = ui_widgets.disclosure.accordion(
-        th,
-        accordion_key(),
+    let stack: ui.Element[
+        DemoMsg,
+    ] = ui.disclose.stack(
+        mut cx,
+        "settings",
+        true,
         [],
         [
-            ui_widgets.disclosure.section("General", d.sections[0]),
-            ui_widgets.disclosure.section("Network", d.sections[1]),
-            ui_widgets
-                .disclosure
-                .section_disabled(ui_widgets.disclosure.section("Billing", d.sections[2])),
+            ui_widgets.disclosure.section("General", true),
+            ui_widgets.disclosure.section("Network", false),
+            ui_widgets.disclosure.section_disabled(ui_widgets.disclosure.section("Billing", false)),
         ],
-        section_msg,
         [
             plain(th, "Name, region and time zone.", 12.5f32, false),
             plain(th, "Proxy, ports and allowed hosts.", 12.5f32, false),
@@ -567,10 +542,6 @@ fn sections_panel(
     )
     let _ = w
     panel(th, w, h, "Sections", [take build, take notes, take locked, take stack])
-}
-
-fn section_msg(which: u32) -> DemoMsg {
-    ToggleSection(which)
 }
 
 fn pick_msg(id: u32) -> DemoMsg {
@@ -706,6 +677,7 @@ fn rolling_panel(
 
 // Named `demo_view` because `view` is a reserved word.
 pub fn demo_view(
+    mut cx: ui.Cx,
     th: ui_widgets.theme.Theme,
     d: Demo,
     part: u32,
@@ -716,7 +688,7 @@ pub fn demo_view(
         // One family's panel, no wider than it reads well.
         let pw = std.float.min_f32(w, 480.0f32)
         let one = if part == PART_SECTIONS {
-            sections_panel(th, d, pw, h)
+            sections_panel(mut cx, th, d, pw, h)
         } else if part == PART_CARDS {
             cards_panel(th, d, pw, h)
         } else if part == PART_LIST {
@@ -737,7 +709,7 @@ pub fn demo_view(
         ui_core.vnode.key_str("containers_demo"),
         [Row, W(w), H(h), Gap(GAP)],
         [
-            sections_panel(th, d, col_w, h),
+            sections_panel(mut cx, th, d, col_w, h),
             cards_panel(th, d, col_w, h),
             ui_core.vnode.col(
                 [W(col_w), H(h), Gap(GAP)],
@@ -760,6 +732,8 @@ fn frame(mut rr: ui_core.root.RenderRoot[DemoMsg], mut d: Demo, w: f32, h: f32, 
     let th = ui_widgets.theme.theme_dark()
     let _ = tick(mut d, now)
     for _ in 0u64 .. 3 {
+        let defs: List[ui.Definition[DemoMsg]] = [ui.disclose.bind()]
+        ui.dispatch(mut rr, defs)
         let sigs = ui_core.root.drain_signals(mut rr)
         for take s in take sigs {
             match s {
@@ -811,7 +785,11 @@ fn frame(mut rr: ui_core.root.RenderRoot[DemoMsg], mut d: Demo, w: f32, h: f32, 
             }
         }
         let _ = sync(mut d, mut rr, now)
-        ui_core.root.set_view(mut rr, demo_view(th, d, PART_ALL, w, h))
+        let mut cx = ui.begin(mut rr, th)
+        let shown = demo_view(mut cx, th, d, PART_ALL, w, h)
+        ui.finish(mut rr, mut cx, defs)
+        ui_core.root.set_view(mut rr, take shown)
+        let _ = ui_core.root.sync_a11y(mut rr)
         ui_core.root.redraw(mut rr)
         let _ = sync(mut d, mut rr, now)
     }
@@ -861,27 +839,30 @@ fn containers_sections_open_under_their_headers_and_the_stack_keeps_one_open() -
     let mut rr: ui_core.root.RenderRoot[DemoMsg] = ui_core.root.root_checked(TEST_W, TEST_H, 1.0f32)
     let mut d = demo_new()
     frame(mut rr, mut d, TEST_W, TEST_H, 0.0)
+    let a = option.unwrap(ui.lookup(rr, ["build"]))
+    let b = option.unwrap(ui.lookup(rr, ["notes"]))
+    let c = option.unwrap(ui.lookup(rr, ["signing"]))
+    let stack = option.unwrap(ui.lookup(rr, ["settings"]))
     assert(
-        shown(rr, ui_widgets.disclosure.content_key(disclosure_key(0)))
-            && !shown(rr, ui_widgets.disclosure.content_key(disclosure_key(1))),
+        shown(rr, ui_widgets.disclosure.content_key(a))
+            && !shown(rr, ui_widgets.disclosure.content_key(b)),
     )
-    click(mut rr, ui_widgets.disclosure.trigger_key(disclosure_key(1)))
-    click(mut rr, ui_widgets.disclosure.trigger_key(disclosure_key(0)))
-    click(mut rr, ui_widgets.disclosure.trigger_key(disclosure_key(2)))
+    click(mut rr, ui_widgets.disclosure.trigger_key(b))
+    click(mut rr, ui_widgets.disclosure.trigger_key(a))
+    click(mut rr, ui_widgets.disclosure.trigger_key(c))
     frame(mut rr, mut d, TEST_W, TEST_H, 1.0)
-    assert(!d.open[0] && d.open[1])
     assert(
-        !shown(rr, ui_widgets.disclosure.content_key(disclosure_key(0)))
-            && shown(rr, ui_widgets.disclosure.content_key(disclosure_key(1))),
+        !shown(rr, ui_widgets.disclosure.content_key(a))
+            && shown(rr, ui_widgets.disclosure.content_key(b)),
     )
 
     // Opening Network closes General; Billing is disabled.
-    click(mut rr, ui_widgets.disclosure.section_key(accordion_key(), 1))
+    click(mut rr, ui_widgets.disclosure.section_key(stack, 1))
     frame(mut rr, mut d, TEST_W, TEST_H, 2.0)
-    assert(!d.sections[0] && d.sections[1])
-    click(mut rr, ui_widgets.disclosure.section_key(accordion_key(), 2))
+    assert(!has(rr, RoleGroup, "General") && has(rr, RoleGroup, "Network"))
+    click(mut rr, ui_widgets.disclosure.section_key(stack, 2))
     frame(mut rr, mut d, TEST_W, TEST_H, 3.0)
-    assert(d.sections[1] && !d.sections[2])
+    assert(has(rr, RoleGroup, "Network") && !has(rr, RoleGroup, "Billing"))
     Ok(())
 }
 

@@ -46,8 +46,8 @@ pub type Demo {
     open_tabs: List[u32],
     top: ui_widgets.tabs.Tabs,
     side: ui_widgets.tabs.Tabs,
-    density: ui_widgets.choice.Choice,
-    layout: ui_widgets.choice.Choice,
+    density: Option[u64],
+    layout: Option[u64],
 }
 
 const TOP_TAB_COUNT: u32 = 6
@@ -79,8 +79,8 @@ pub fn demo_new() -> Demo {
         open_tabs: take open_tabs,
         top: ui_widgets.tabs.tabs_new(0, false, false),
         side: ui_widgets.tabs.tabs_new(0, true, true),
-        density: ui_widgets.choice.choice_new(Some(0u64)),
-        layout: ui_widgets.choice.choice_new(Some(0u64)),
+        density: Some(0u64),
+        layout: Some(0u64),
     )
 }
 
@@ -130,14 +130,6 @@ pub fn top_key() -> u64 {
 
 pub fn side_key() -> u64 {
     ui_core.vnode.key_str("controls_side_tabs")
-}
-
-pub fn density_key() -> u64 {
-    ui_core.vnode.key_str("controls_density")
-}
-
-pub fn layout_key() -> u64 {
-    ui_core.vnode.key_str("controls_layout")
 }
 
 pub fn reopen_key() -> u64 {
@@ -247,11 +239,8 @@ fn layout_options() -> List[ui_widgets.choice.ChoiceOption] {
     ]
 }
 
-fn chosen_label(
-    c: ui_widgets.choice.Choice,
-    options: List[ui_widgets.choice.ChoiceOption],
-) -> String {
-    match c.selected {
+fn chosen_label(c: Option[u64], options: List[ui_widgets.choice.ChoiceOption]) -> String {
+    match c {
         Some(i) => if i < list.len(options) {
             string.from(options[i].label)
         } else {
@@ -279,14 +268,6 @@ fn side_pick(i: u64) -> DemoMsg noalloc {
 
 fn side_close(i: u64) -> DemoMsg noalloc {
     SideClose(i)
-}
-
-fn density_pick(i: u64) -> DemoMsg noalloc {
-    DensityPick(i)
-}
-
-fn layout_pick(i: u64) -> DemoMsg noalloc {
-    LayoutPick(i)
 }
 
 // Removes tab `i` of the top list. `refocus`: the keyboard asked, so focus follows.
@@ -345,8 +326,12 @@ pub fn update(mut d: Demo, msg: DemoMsg, now: f64) {
         },
         SidePick(i) => ui_widgets.tabs.tabs_select(mut d.side, i),
         SideClose(_) => {},
-        DensityPick(i) => ui_widgets.choice.choice_pick(mut d.density, i),
-        LayoutPick(i) => ui_widgets.choice.choice_pick(mut d.layout, i),
+        DensityPick(i) => {
+            d.density = Some(i)
+        },
+        LayoutPick(i) => {
+            d.layout = Some(i)
+        },
     }
 }
 
@@ -385,32 +370,6 @@ pub fn on_key(
         side_items(),
     ) {} else {
         return true
-    }
-    match ui_widgets.choice.choice_key_pressed(
-        mut d.density,
-        density_key(),
-        focus_key,
-        key_code,
-        mods,
-        density_options(),
-    ) {
-        Some(_) => {
-            return true
-        },
-        None => {},
-    }
-    match ui_widgets.choice.choice_key_pressed(
-        mut d.layout,
-        layout_key(),
-        focus_key,
-        key_code,
-        mods,
-        layout_options(),
-    ) {
-        Some(_) => {
-            return true
-        },
-        None => {},
     }
     false
 }
@@ -467,21 +426,6 @@ pub fn sync[Msg](mut d: Demo, mut rr: ui_core.root.RenderRoot[Msg], now: f64) ->
     if ui_widgets.tabs.tabs_sync(mut d.side, mut rr, side_key(), now) {
         changed = true
     }
-    if ui_widgets.choice.choice_sync(mut d.density, mut rr, density_key()) {
-        changed = true
-    }
-    if ui_widgets.choice.choice_sync(mut d.layout, mut rr, layout_key()) {
-        changed = true
-    }
-    if ui_widgets.choice.segmented_settle(
-        mut d.layout,
-        SEGMENTED_W,
-        list.len(layout_options()),
-        now,
-        rr.reduce_motion,
-    ) {
-        changed = true
-    }
     changed
 }
 
@@ -489,11 +433,7 @@ pub fn tick(mut d: Demo, now: f64) -> bool {
     d.now = now
     let a = ui_widgets.tooltip.tips_poll(mut d.tips, now)
     let b = ui_widgets.popover.hover_card_poll(mut d.card, now)
-    a
-        || b
-        || ui_widgets.tabs.tabs_moving(d.top, now)
-        || ui_widgets.tabs.tabs_moving(d.side, now)
-        || ui_widgets.choice.choice_moving(d.layout, now)
+    a || b || ui_widgets.tabs.tabs_moving(d.top, now) || ui_widgets.tabs.tabs_moving(d.side, now)
 }
 
 fn pending(wake: Option[f64]) -> bool noalloc {
@@ -512,7 +452,6 @@ pub fn wants_frames(d: Demo, now: f64) -> bool {
         || ui_widgets.popover.hover_card_moving(d.card)
         || ui_widgets.tabs.tabs_moving(d.top, now)
         || ui_widgets.tabs.tabs_moving(d.side, now)
-        || ui_widgets.choice.choice_moving(d.layout, now)
 }
 
 // ---------------------------------------------------------------------------------------
@@ -897,16 +836,22 @@ fn side_tabs_card(
     )
 }
 
-fn density_card(th: ui_widgets.theme.Theme, d: Demo, width: f32) -> ui_core.vnode.Element[DemoMsg] {
+fn density_card(
+    mut cx: ui.Cx,
+    th: ui_widgets.theme.Theme,
+    d: Demo,
+    width: f32,
+) -> ui_core.vnode.Element[DemoMsg] {
     let options = density_options()
-    let group = ui_widgets.choice.radio_group_view(
-        th,
-        density_key(),
-        d.density,
+    let group: ui.Element[
+        DemoMsg,
+    ] = ui.choice.show(
+        mut cx,
+        "density",
         "Density",
-        options,
-        true,
-        density_pick,
+        d.density,
+        clone(options),
+        Radios(vertical: true),
     )
     demo_card(
         th,
@@ -917,17 +862,22 @@ fn density_card(th: ui_widgets.theme.Theme, d: Demo, width: f32) -> ui_core.vnod
     )
 }
 
-fn layout_card(th: ui_widgets.theme.Theme, d: Demo, width: f32) -> ui_core.vnode.Element[DemoMsg] {
+fn layout_card(
+    mut cx: ui.Cx,
+    th: ui_widgets.theme.Theme,
+    d: Demo,
+    width: f32,
+) -> ui_core.vnode.Element[DemoMsg] {
     let options = layout_options()
-    let seg = ui_widgets.choice.segmented_view(
-        th,
-        layout_key(),
-        d.layout,
+    let seg: ui.Element[
+        DemoMsg,
+    ] = ui.choice.show(
+        mut cx,
+        "layout",
         "Layout",
-        options,
-        SEGMENTED_W,
-        d.now,
-        layout_pick,
+        d.layout,
+        clone(options),
+        Segments(width: SEGMENTED_W),
     )
     demo_card(
         th,
@@ -940,6 +890,7 @@ fn layout_card(th: ui_widgets.theme.Theme, d: Demo, width: f32) -> ui_core.vnode
 
 // `view` is a reserved word in Hirsel, so the page's view function is `demo_view`.
 pub fn demo_view(
+    mut cx: ui.Cx,
     th: ui_widgets.theme.Theme,
     d: Demo,
     part: u32,
@@ -977,8 +928,8 @@ pub fn demo_view(
         list.push(mut cards, side_tabs_card(th, d, card_w))
     }
     if part == PART_ALL || part == PART_CHOICE {
-        list.push(mut cards, density_card(th, d, card_w))
-        list.push(mut cards, layout_card(th, d, card_w))
+        list.push(mut cards, density_card(mut cx, th, d, card_w))
+        list.push(mut cards, layout_card(mut cx, th, d, card_w))
     }
     let grid = ui_core.vnode.row([Wrap, Gap(PAGE_GAP), W(room), AlignItems(AlignStart)], take cards)
     ui_core.vnode.scroll(scroll_key(), [W(w), H(h)], 0.0f32, d.scroll, take grid)
@@ -990,8 +941,19 @@ pub fn demo_view(
 
 // Hands every queued signal to the page, then rebuilds, lays out, syncs and ticks, a few
 // times over so focus moves, scrolls and measurements settle.
+pub fn pick(name: String, take n: u64) -> DemoMsg {
+    if name == "layout" {
+        LayoutPick(n)
+    } else {
+        DensityPick(n)
+    }
+}
+
 fn frame(mut rr: ui_core.root.RenderRoot[DemoMsg], mut d: Demo, w: f32, h: f32, now: f64) {
     for _ in 0u64 .. 3 {
+        ui_core.root.tick(mut rr, now)
+        let defs: List[ui.Definition[DemoMsg]] = [ui.choice.bind(pick)]
+        ui.dispatch(mut rr, defs)
         let sigs = ui_core.root.drain_signals(mut rr)
         for take s in take sigs {
             match take s {
@@ -1047,7 +1009,11 @@ fn frame(mut rr: ui_core.root.RenderRoot[DemoMsg], mut d: Demo, w: f32, h: f32, 
                     | ui_core.root.SigDesktop(..) => {},
             }
         }
-        ui_core.root.set_view(mut rr, demo_view(ui_widgets.theme.theme_dark(), d, PART_ALL, w, h))
+        let th = ui_widgets.theme.theme_dark()
+        let mut cx = ui.begin(mut rr, th)
+        let shown = demo_view(mut cx, th, d, PART_ALL, w, h)
+        ui.finish(mut rr, mut cx, defs)
+        ui_core.root.set_view(mut rr, take shown)
         ui_core.root.redraw(mut rr)
         let _ = sync(mut d, mut rr, now)
         let _ = tick(mut d, now)
@@ -1124,7 +1090,7 @@ fn controls_page_lays_out_every_card_inside_a_wide_and_a_narrow_pane() -> Result
     let b = rect_of(rr, pop_trigger_key())
     let c = rect_of(rr, card_key())
     assert(float.gt(b.x, a.x + 200.0) && float.gt(c.x, b.x + 200.0))
-    let seg = rect_of(rr, layout_key())
+    let seg = rect_of(rr, option.unwrap(ui.lookup(rr, ["layout"])))
     assert(float.gt(seg.w, 200.0f32) && float.le(seg.x + seg.w, 1000.0f32))
     let strip = rect_of(rr, ui_widgets.tabs.strip_key(top_key()))
     assert(float.le(strip.x + strip.w, 1000.0f32))
@@ -1133,7 +1099,7 @@ fn controls_page_lays_out_every_card_inside_a_wide_and_a_narrow_pane() -> Result
     let mut n = demo_new()
     let mut nr = mounted(700.0, 420.0)
     frame(mut nr, mut n, 700.0, 420.0, 1.0)
-    let seg2 = rect_of(nr, layout_key())
+    let seg2 = rect_of(nr, option.unwrap(ui.lookup(nr, ["layout"])))
     assert(float.le(seg2.x + seg2.w, 700.0f32))
     let strip2 = rect_of(nr, ui_widgets.tabs.strip_key(top_key()))
     assert(float.le(strip2.x + strip2.w, 700.0f32))
@@ -1379,11 +1345,11 @@ fn controls_page_radio_group_and_segmented_control_choose_by_click_and_arrow() -
     let mut d = demo_new()
     let mut rr = mounted(1000.0, 600.0)
     frame(mut rr, mut d, 1000.0, 600.0, 1.0)
-    let rk = density_key()
+    let rk = option.unwrap(ui.lookup(rr, ["density"]))
     click_key(mut rr, ui_widgets.choice.option_key(rk, 1))
     frame(mut rr, mut d, 1000.0, 600.0, 2.0)
     assert(
-        match d.density.selected {
+        match d.density {
             Some(i) => i == 1,
             None => false
         },
@@ -1392,7 +1358,7 @@ fn controls_page_radio_group_and_segmented_control_choose_by_click_and_arrow() -
     key_down(mut rr, 0, ui_core.root.KEY_DOWN)
     frame(mut rr, mut d, 1000.0, 600.0, 2.1)
     assert(
-        match d.density.selected {
+        match d.density {
             Some(i) => i == 3,
             None => false
         },
@@ -1401,13 +1367,13 @@ fn controls_page_radio_group_and_segmented_control_choose_by_click_and_arrow() -
     key_down(mut rr, 0, ui_core.root.KEY_DOWN)
     frame(mut rr, mut d, 1000.0, 600.0, 2.2)
     assert(
-        match d.density.selected {
+        match d.density {
             Some(i) => i == 0,
             None => false
         },
     )
 
-    let sk = layout_key()
+    let sk = option.unwrap(ui.lookup(rr, ["layout"]))
     let thumb = ui_core.vnode.key_indexed("choice_thumb", sk)
     let list_seg = rect_of(rr, ui_widgets.choice.option_key(sk, 0))
     assert(close_to(rect_of(rr, thumb).x, list_seg.x))
@@ -1415,20 +1381,20 @@ fn controls_page_radio_group_and_segmented_control_choose_by_click_and_arrow() -
     click(mut rr, cal)
     frame(mut rr, mut d, 1000.0, 600.0, 3.0)
     assert(
-        match d.layout.selected {
+        match d.layout {
             Some(i) => i == 3,
             None => false
         },
     )
-    assert(wants_frames(d, 3.05))
+    assert(ui_core.root.in_motion(rr))
     frame(mut rr, mut d, 1000.0, 600.0, 4.0)
     assert(close_to(rect_of(rr, thumb).x, cal.x))
-    assert(!wants_frames(d, 4.0))
+    assert(!ui_core.root.in_motion(rr) && !wants_frames(d, 4.0))
     // Left from Calendar skips Timeline to Board.
     key_down(mut rr, 0, ui_core.root.KEY_LEFT)
     frame(mut rr, mut d, 1000.0, 600.0, 5.0)
     assert(
-        match d.layout.selected {
+        match d.layout {
             Some(i) => i == 1,
             None => false
         },
