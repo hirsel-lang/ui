@@ -1,0 +1,323 @@
+fn clock_at(h: u32, m: u32, s: u32) -> Time {
+    Time(hour: h, minute: m, second: s)
+}
+
+fn time_is(got: Option[Time], h: u32, m: u32, s: u32) -> bool {
+    match got {
+        Some(t) => t == clock_at(h, m, s),
+        None => false,
+    }
+}
+
+fn no_time(got: Option[Time]) -> bool {
+    match got {
+        Some(_) => false,
+        None => true,
+    }
+}
+
+// Sends one key and moves focus where the field asks, as the app does.
+fn tkey(mut f: TimeField, spec: TimeSpec, codepoint: u32, key_code: u32) -> bool {
+    let r = key_pressed(mut f, spec, codepoint, key_code, 0)
+    if let Some(seg) = r.focus {
+        focus_segment(mut f, seg)
+    }
+    r.used
+}
+
+fn type_text(mut f: TimeField, spec: TimeSpec, text: String) {
+    for b in string.as_bytes(text) {
+        let cp: u32 = int.widen(b)
+        let _ = tkey(mut f, spec, cp, 0)
+    }
+}
+
+fn on_segment(f: TimeField, seg: Segment) -> bool {
+    match f.active {
+        Some(a) => a == seg,
+        None => false,
+    }
+}
+
+@test
+fn time_digits_fill_a_segment_move_on_and_stop_at_its_highest_number() -> Result[(), ()] {
+    let spec = spec_24h()
+    let mut f = field_new(None)
+    focus_segment(mut f, SegHour)
+    // 1 then 4 makes 14 and moves to the minutes; the field has no value until they are in.
+    type_text(mut f, spec, "1")
+    assert(segment_text(f, spec, SegHour) == "01" && on_segment(f, SegHour))
+    type_text(mut f, spec, "4")
+    assert(no_time(f.value) && on_segment(f, SegMinute))
+    assert(segment_text(f, spec, SegMinute) == "--")
+    type_text(mut f, spec, "35")
+    assert(time_is(f.value, 14, 35, 0))
+    // A first digit that no second digit could follow is taken at once.
+    assert(tkey(mut f, spec, 0, ui_core.root.KEY_LEFT))
+    assert(tkey(mut f, spec, 0, ui_core.root.KEY_LEFT))
+    assert(on_segment(f, SegHour))
+    type_text(mut f, spec, "7")
+    assert(time_is(f.value, 7, 35, 0) && on_segment(f, SegMinute))
+    // 29 is past the last hour: it becomes 23.
+    let _ = tkey(mut f, spec, 0, ui_core.root.KEY_LEFT)
+    type_text(mut f, spec, "29")
+    assert(time_is(f.value, 23, 35, 0) && on_segment(f, SegMinute))
+    assert(format_time(clock_at(23, 35, 0), false, false) == "23:35")
+    // Letters are not the field's.
+    assert(!tkey(mut f, spec, 120, 0))
+    Ok(())
+}
+
+@test
+fn time_twelve_hour_form_edits_am_and_pm_and_keeps_the_time_across_forms() -> Result[(), ()] {
+    let h12 = spec_new(true, false, 1, 1, None, None, true)
+    let h24 = spec_24h()
+    let mut f = field_new(Some(clock_at(14, 30, 0)))
+    assert(segment_text(f, h12, SegHour) == "02")
+    assert(segment_text(f, h12, SegMinute) == "30")
+    assert(segment_text(f, h12, SegPeriod) == "PM")
+    assert(list.len(segments(h12)) == 3 && list.len(segments(h24)) == 2)
+    // `a` makes it AM, Up flips it back.
+    focus_segment(mut f, SegPeriod)
+    type_text(mut f, h12, "a")
+    assert(time_is(f.value, 2, 30, 0) && segment_text(f, h12, SegPeriod) == "AM")
+    assert(tkey(mut f, h12, 0, ui_core.root.KEY_UP))
+    assert(time_is(f.value, 14, 30, 0))
+    // The same field read in 24-hour form shows 14.
+    assert(segment_text(f, h24, SegHour) == "14")
+    // 12 typed in the morning is midnight.
+    type_text(mut f, h12, "a")
+    focus_segment(mut f, SegHour)
+    type_text(mut f, h12, "12")
+    assert(time_is(f.value, 0, 30, 0))
+    // 15 is past the last hour of a 12-hour clock: it becomes 12.
+    focus_segment(mut f, SegHour)
+    type_text(mut f, h12, "15")
+    assert(time_is(f.value, 0, 30, 0))
+    assert(format_time(clock_at(0, 30, 0), true, false) == "12:30 AM")
+    assert(format_time(clock_at(12, 5, 9), true, true) == "12:05:09 PM")
+    // The hour steps round the clock face without touching AM.
+    focus_segment(mut f, SegHour)
+    assert(tkey(mut f, h12, 0, ui_core.root.KEY_UP))
+    assert(time_is(f.value, 1, 30, 0))
+    let _ = tkey(mut f, h12, 0, ui_core.root.KEY_DOWN)
+    let _ = tkey(mut f, h12, 0, ui_core.root.KEY_DOWN)
+    assert(time_is(f.value, 11, 30, 0))
+    Ok(())
+}
+
+@test
+fn time_steps_wrap_follow_the_step_sizes_and_jump_to_the_ends() -> Result[(), ()] {
+    let spec = spec_new(false, true, 15, 10, None, None, true)
+    let mut f = field_new(Some(clock_at(23, 45, 50)))
+    focus_segment(mut f, SegHour)
+    assert(tkey(mut f, spec, 0, ui_core.root.KEY_UP))
+    assert(time_is(f.value, 0, 45, 50))
+    assert(tkey(mut f, spec, 0, ui_core.root.KEY_DOWN))
+    assert(time_is(f.value, 23, 45, 50))
+    // Right goes to the minutes, which step by 15 and wrap.
+    assert(tkey(mut f, spec, 0, ui_core.root.KEY_RIGHT))
+    assert(on_segment(f, SegMinute))
+    let _ = tkey(mut f, spec, 0, ui_core.root.KEY_UP)
+    assert(time_is(f.value, 23, 0, 50))
+    let _ = tkey(mut f, spec, 0, ui_core.root.KEY_UP)
+    assert(time_is(f.value, 23, 15, 50))
+    // A colon moves on to the seconds, which step by 10.
+    type_text(mut f, spec, ":")
+    assert(on_segment(f, SegSecond))
+    let _ = tkey(mut f, spec, 0, ui_core.root.KEY_UP)
+    assert(time_is(f.value, 23, 15, 0))
+    let _ = tkey(mut f, spec, 0, ui_core.root.KEY_END)
+    assert(time_is(f.value, 23, 15, 59))
+    let _ = tkey(mut f, spec, 0, ui_core.root.KEY_HOME)
+    assert(time_is(f.value, 23, 15, 0))
+    // Right at the last segment stays; Left at the first does too.
+    assert(tkey(mut f, spec, 0, ui_core.root.KEY_RIGHT) && on_segment(f, SegSecond))
+
+    // A step off the grid lands on it; a step of one just counts.
+    assert(step_segment(7, 1, 0, 59, 15, true) == 15)
+    assert(step_segment(7, -1, 0, 59, 15, true) == 0)
+    assert(step_segment(0, -1, 0, 59, 15, true) == 45)
+    assert(step_segment(45, 1, 0, 59, 15, false) == 59)
+    assert(step_segment(23, 1, 0, 23, 1, true) == 0)
+    assert(step_segment(23, 1, 0, 23, 1, false) == 23)
+    assert(step_segment(0, -3, 0, 23, 1, true) == 21)
+    Ok(())
+}
+
+@test
+fn time_bounds_stop_the_steps_and_hold_a_typed_time_back_until_commit() -> Result[(), ()] {
+    let spec = spec_new(false, false, 1, 1, Some(clock_at(9, 0, 0)), Some(clock_at(17, 0, 0)), true)
+    let mut f = field_new(Some(clock_at(9, 30, 0)))
+    focus_segment(mut f, SegHour)
+    // Stepping below the lower bound stops on it.
+    assert(tkey(mut f, spec, 0, ui_core.root.KEY_DOWN))
+    assert(time_is(f.value, 9, 0, 0) && !is_invalid(f))
+    // 20 typed is out of range: marked, and the value kept until a commit clamps it.
+    type_text(mut f, spec, "20")
+    assert(is_invalid(f) && time_is(f.value, 9, 0, 0))
+    assert(tkey(mut f, spec, 0, ui_core.root.KEY_ENTER))
+    assert(!is_invalid(f) && time_is(f.value, 17, 0, 0))
+    assert(segment_text(f, spec, SegHour) == "17")
+
+    // Backspace empties a segment and the field has no value; a blur leaves it empty.
+    let free = spec_24h()
+    let mut e = field_new(Some(clock_at(8, 5, 0)))
+    focus_segment(mut e, SegMinute)
+    assert(tkey(mut e, free, 0, ui_core.root.KEY_BACKSPACE))
+    assert(no_time(e.value) && segment_text(e, free, SegMinute) == "--")
+    assert(!blur(mut e, free))
+    assert(no_time(e.value) && !is_focused(e))
+    // A field that may not be empty zeroes the segment instead, and a blur with a half-typed
+    // number keeps what was applied.
+    let required = spec_new(false, false, 1, 1, None, None, false)
+    let mut r = field_new(Some(clock_at(8, 5, 0)))
+    focus_segment(mut r, SegMinute)
+    let _ = tkey(mut r, required, 0, ui_core.root.KEY_BACKSPACE)
+    assert(time_is(r.value, 8, 0, 0))
+    type_text(mut r, required, "4")
+    assert(segment_text(r, required, SegMinute) == "04")
+    let _ = blur(mut r, required)
+    assert(time_is(r.value, 8, 4, 0) && segment_text(r, required, SegMinute) == "04")
+    // An empty segment's first step starts from the bound on that side.
+    let mut s = field_new(None)
+    focus_segment(mut s, SegHour)
+    let _ = tkey(mut s, spec, 0, ui_core.root.KEY_UP)
+    assert(segment_text(s, spec, SegHour) == "09")
+    assert(time_new(24, 0, 0) == None && time_new(0, 60, 0) == None)
+    Ok(())
+}
+
+fn find(
+    rr: ui_core.root.RenderRoot[Option[Time]],
+    role: ui_core.a11y.A11yRole,
+    name: String,
+) -> Option[u64] {
+    for i in 0u64 .. list.len(rr.a11y.nodes) {
+        if rr.a11y.nodes[i].role == role && rr.a11y.nodes[i].label == name {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn at(rr: ui_core.root.RenderRoot[Option[Time]], role: ui_core.a11y.A11yRole, name: String) -> u64 {
+    option.unwrap(find(rr, role, name))
+}
+
+fn has(
+    rr: ui_core.root.RenderRoot[Option[Time]],
+    role: ui_core.a11y.A11yRole,
+    name: String,
+) -> bool {
+    match find(rr, role, name) {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+fn count(rr: ui_core.root.RenderRoot[Option[Time]], role: ui_core.a11y.A11yRole) -> u64 {
+    let mut n: u64 = 0
+    for node in rr.a11y.nodes {
+        if node.role == role {
+            n += 1
+        }
+    }
+    n
+}
+
+fn clean(rr: ui_core.root.RenderRoot[Option[Time]]) -> bool {
+    list.len(ui_core.a11y.audit(rr.a11y)) == 0
+}
+
+fn range_is(
+    rr: ui_core.root.RenderRoot[Option[Time]],
+    i: u64,
+    now: f32,
+    min: f32,
+    max: f32,
+) -> bool {
+    let s = rr.a11y.nodes[i].sem
+    s.has_range
+        && float.lt(float.abs(s.val_now - now), 0.01f32)
+        && float.lt(float.abs(s.val_min - min), 0.01f32)
+        && float.lt(float.abs(s.val_max - max), 0.01f32)
+}
+
+fn alarm_spec() -> TimeSpec {
+    spec_new(true, false, 5, 1, None, None, true)
+}
+
+@test
+fn a_time_field_is_a_named_group_of_spin_buttons_that_follow_the_keys() -> Result[(), ()] {
+    let p: ui_app.Program[Option[Time], Option[Time]] = ui_app.Program(
+        init: fn() -> Option[Time] {
+            Some(clock_at(14, 30, 0))
+        },
+        update: fn(mut state: Option[Time], take m: Option[Time]) {
+            state = m
+        },
+        view: fn(mut cx: ui_app.Cx, value: Option[Time]) -> ui_app.Element[Option[Time]] {
+            let (
+                _,
+                take field,
+            ): (
+                Readout,
+                ui_app.Element[Option[Time]],
+            ) = show(mut cx, "alarm", "Alarm", value, alarm_spec())
+            ui_core.vnode.col(
+                [W(cx.limits.width), H(cx.limits.height), Pad(10.0), AlignItems(AlignStart)],
+                [take field],
+            )
+        },
+        widgets: [
+            bind(
+                fn(_, take value) {
+                    value
+                },
+            ),
+        ],
+    )
+    let mut s = ui_app.open(p, 400.0, 120.0, 1.0)
+    s.root = ui_core.root.root_checked(400.0, 120.0, 1.0)
+    let _ = ui_app.turn(mut s, p, [], 0.0)
+    let _ = ui_core.root.sync_a11y(mut s.root)
+    assert(clean(s.root))
+    let group = at(s.root, RoleGroup, "Alarm")
+    assert(list.len(s.root.a11y.nodes[group].children) == 3)
+    let hours = at(s.root, RoleSpinButton, "Hours")
+    assert(s.root.a11y.nodes[hours].value == "02" && range_is(s.root, hours, 2.0, 1.0, 12.0))
+    let minutes = at(s.root, RoleSpinButton, "Minutes")
+    assert(s.root.a11y.nodes[minutes].value == "30" && range_is(s.root, minutes, 30.0, 0.0, 59.0))
+    let period = at(s.root, RoleSpinButton, "AM or PM")
+    assert(s.root.a11y.nodes[period].value == "PM" && !s.root.a11y.nodes[period].sem.has_range)
+    // The colon between them is not read out.
+    assert(!has(s.root, RoleLabel, ":"))
+
+    // Focus on the minutes segment lands on its spin button; Up steps it by the spec's five.
+    let seg_key = segment_key(option.unwrap(ui_app.lookup(s.root, ["alarm"])), SegMinute)
+    assert(ui_core.root.focus_key(mut s.root, seg_key))
+    let _ = ui_app.turn(
+        mut s,
+        p,
+        [Keyboard(KeyDown(codepoint: 0, key_code: ui_core.root.KEY_UP, mods: 0))],
+        0.1,
+    )
+    let _ = ui_core.root.sync_a11y(mut s.root)
+    let after = at(s.root, RoleSpinButton, "Minutes")
+    assert(s.root.a11y.nodes[after].value == "35" && range_is(s.root, after, 35.0, 0.0, 59.0))
+    assert(
+        s.root.a11y.nodes[after].focused
+            && s.root.a11y.focused_id == s.root.a11y.nodes[after].node_id,
+    )
+    assert(clean(s.root))
+    let target = ui_core.root.target_of(s.root, s.root.a11y.nodes[after].node_id)
+    let _ = ui_app.turn(
+        mut s,
+        p,
+        [SetValue(target, 40.0), Accessible(target, ui_core.root.ACCESSIBLE_INCREMENT)],
+        0.2,
+    )
+    assert(s.state == Some(clock_at(14, 45, 0)))
+    Ok(())
+}

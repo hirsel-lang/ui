@@ -7,13 +7,9 @@
 // The square and the strips are dragged, and each takes the keyboard: on the square Left and
 // Right change saturation and Up and Down the value, by 1% (Shift, or the Page keys, 10%); on
 // the hue strip the arrows turn the hue a degree (Shift ten) and Home and End go to its
-// ends; the alpha strip steps by 1%. Escape during a drag puts back the colour it started
-// from. Typing a whole hex code (3, 4, 6 or 8 digits, `#` optional) changes the colour at
+// ends; the alpha strip steps by 1%. Escape during a drag reveals the current accepted
+// colour. Typing a whole hex code (3, 4, 6 or 8 digits, `#` optional) changes the colour at
 // once and leaves the text as typed; Enter rewrites it in full.
-//
-// The app keeps a `ColorPicker`, hands it drags (`dragged`, `drag_ended`), keys
-// (`key_pressed`) and the hex field's text (`hex_changed`, `hex_commit`), and shows it with
-// `color_picker_view`.
 //
 // The square is drawn as columns, each a gradient from its saturation at full value down to
 // black, and the strips as stacked gradients: the styles have a vertical two-colour gradient
@@ -28,7 +24,7 @@ pub const STEP: f32 = 0.01
 // Columns the square is drawn in.
 const COLUMNS: u32 = 32
 
-pub type Hsv {
+pub type Hsv: codec {
     // Hue in degrees: 0 red, 120 green, 240 blue, 360 red again.
     h: f32,
     // Saturation, 0 (gray) to 1 (the pure hue).
@@ -307,7 +303,7 @@ pub fn snap(x: f32) -> f32 noalloc {
 
 pub type Part: key = PartSquare | PartHue | PartAlpha
 
-pub type ColorPicker {
+type ColorPicker: codec {
     hsv: Hsv,
     // 0 to 1; stays 1 without an alpha strip.
     alpha: f32,
@@ -330,7 +326,7 @@ fn code_of(p: ColorPicker) -> String {
     }
 }
 
-pub fn picker_new(hsv: Hsv, alpha: f32, with_alpha: bool) -> ColorPicker {
+fn picker_new(hsv: Hsv, alpha: f32, with_alpha: bool) -> ColorPicker {
     let a = if with_alpha {
         unit(alpha)
     } else {
@@ -351,7 +347,7 @@ pub fn picker_new(hsv: Hsv, alpha: f32, with_alpha: bool) -> ColorPicker {
 }
 
 // A picker on the colour a hex code names, black when it is no code.
-pub fn picker_from_hex(text: String, with_alpha: bool) -> ColorPicker {
+fn picker_from_hex(text: String, with_alpha: bool) -> ColorPicker {
     match parse_hex(text) {
         Some(c) => picker_new(from_rgb8(c.rgb), channel(c.alpha), with_alpha),
         None => picker_new(Hsv(h: 0.0f32, s: 0.0f32, v: 0.0f32), 1.0, with_alpha),
@@ -393,7 +389,7 @@ fn apply(mut p: ColorPicker, next: Hsv, alpha: f32) -> bool {
 // The square reads saturation across and value upwards; the hue strip runs from 0 at the top
 // to 360 at the bottom; the alpha strip from opaque at the top. Returns true when the colour
 // changed.
-pub fn dragged(mut p: ColorPicker, part: Part, rel_x: f32, rel_y: f32) -> bool {
+fn dragged(mut p: ColorPicker, part: Part, rel_x: f32, rel_y: f32) -> bool {
     if !p.dragging {
         p.dragging = true
         p.drag_hsv = p.hsv
@@ -410,7 +406,7 @@ pub fn dragged(mut p: ColorPicker, part: Part, rel_x: f32, rel_y: f32) -> bool {
 
 // The drag ended; a cancelled one puts back the colour it started from. Returns true when
 // that changed the colour.
-pub fn drag_ended(mut p: ColorPicker, cancelled: bool) -> bool {
+fn drag_ended(mut p: ColorPicker, cancelled: bool) -> bool {
     if !p.dragging {
         return false
     }
@@ -432,7 +428,7 @@ fn clamp_hue(h: f32) -> f32 noalloc {
 }
 
 // A key press with `part` focused. Returns true when the key was the picker's.
-pub fn key_pressed(mut p: ColorPicker, part: Part, key_code: u32, mods: u32) -> bool {
+fn key_pressed(mut p: ColorPicker, part: Part, key_code: u32, mods: u32) -> bool {
     if (mods & (ui_core.root.MOD_CTRL | ui_core.root.MOD_META | ui_core.root.MOD_ALT)) != 0 {
         return false
     }
@@ -522,7 +518,7 @@ pub fn key_pressed(mut p: ColorPicker, part: Part, key_code: u32, mods: u32) -> 
 // The user edited the hex field. A whole code changes the colour and the text stays as
 // typed; anything else marks the field and leaves the colour. Returns true when the colour
 // changed.
-pub fn hex_changed(mut p: ColorPicker, take text: String) -> bool {
+fn hex_changed(mut p: ColorPicker, take text: String) -> bool {
     p.hex_text = take text
     match parse_hex(p.hex_text) {
         Some(c) => {
@@ -548,13 +544,13 @@ pub fn hex_changed(mut p: ColorPicker, take text: String) -> bool {
 }
 
 // Enter or a blur of the hex field: the text becomes the colour's full code.
-pub fn hex_commit(mut p: ColorPicker) {
+fn hex_commit(mut p: ColorPicker) {
     p.hex_text = code_of(p)
     p.hex_invalid = false
 }
 
 // A swatch was chosen. Returns true when the colour changed.
-pub fn pick_swatch(mut p: ColorPicker, color: Hsv) -> bool {
+fn pick_swatch(mut p: ColorPicker, color: Hsv) -> bool {
     let a = p.alpha
     apply(mut p, hsv_new(color.h, color.s, color.v), a)
 }
@@ -575,23 +571,15 @@ pub fn part_key(key: u64, part: Part) -> u64 noalloc {
     )
 }
 
-// Key of the node that takes the keyboard for `part`.
-pub fn part_focus_key(key: u64, part: Part) -> u64 noalloc {
-    ui_core.vnode.key_indexed(
-        "color_focus",
-        int.wrapping_add(int.wrapping_mul(key, 4u64), part_index(part)),
-    )
-}
-
 // The part a dragged or focused key belongs to.
-pub fn part_of_key(key: u64, node_key: u64) -> Option[Part] noalloc {
-    if node_key == part_key(key, PartSquare) || node_key == part_focus_key(key, PartSquare) {
+fn part_of_key(key: u64, node_key: u64) -> Option[Part] noalloc {
+    if node_key == part_key(key, PartSquare) {
         return Some(PartSquare)
     }
-    if node_key == part_key(key, PartHue) || node_key == part_focus_key(key, PartHue) {
+    if node_key == part_key(key, PartHue) {
         return Some(PartHue)
     }
-    if node_key == part_key(key, PartAlpha) || node_key == part_focus_key(key, PartAlpha) {
+    if node_key == part_key(key, PartAlpha) {
         return Some(PartAlpha)
     }
     None
@@ -763,7 +751,7 @@ fn percent_text(x: f32) -> String {
     s
 }
 
-fn focus_ring(th: theme.Theme, focused: bool) -> ui_core.geom.Color noalloc {
+fn focus_ring(th: ui_widgets.theme.Theme, focused: bool) -> ui_core.geom.Color noalloc {
     if focused {
         th.border_focus
     } else {
@@ -772,19 +760,16 @@ fn focus_ring(th: theme.Theme, focused: bool) -> ui_core.geom.Color noalloc {
 }
 
 // The picker. `width` and `height` size the square (the width is rounded as `square_width`
-// says). `focus`: the part with the keyboard. `swatches` are offered under it; choosing one
-// sends `on_swatch` with its index. The hex field has `hex_key(key)` and sends `on_hex_submit`
-// on Enter.
-pub fn color_picker_view[Msg: shareable](
-    th: theme.Theme,
+// says). The swatches and text field are part of the same colour control.
+fn color_picker_view[Msg: shareable](
+    th: ui_widgets.theme.Theme,
     key: u64,
     p: ColorPicker,
     width: f32,
     height: f32,
     focus: Option[Part],
     swatches: List[Hsv],
-    on_swatch: fn(u32) -> Msg,
-    on_hex_submit: Msg,
+    id: u64,
 ) -> ui_core.vnode.Element[Msg] {
     let sq_w = square_width(width)
     let cols: f32 = float.from_int(COLUMNS)
@@ -839,19 +824,21 @@ pub fn color_picker_view[Msg: shareable](
             ui_core.vnode.key_indexed("color_thumb", key),
         ),
     ]
-    let square = ui_core.vnode.focusable(
-        part_focus_key(key, PartSquare),
-        0,
-        0u64,
-        ui_core.vnode.described(
-            ui_core.vnode.keyed_box(
-                part_key(key, PartSquare),
-                [W(sq_w), H(height), Draggable, Cursor(CursorPointer), SemRole(RoleSlider)],
-                take sq_kids,
-            ),
-            "Saturation and brightness",
-            square_text(p.hsv),
+    let square = ui_core.vnode.described(
+        ui_core.vnode.keyed_box(
+            part_key(key, PartSquare),
+            [
+                W(sq_w),
+                H(height),
+                Draggable,
+                Cursor(CursorPointer),
+                SemRole(RoleSlider),
+                SemAdjustable,
+            ],
+            take sq_kids,
         ),
+        "Saturation and brightness",
+        square_text(p.hsv),
     )
 
     // The hue strip: six gradients, one per sixth of the wheel.
@@ -890,28 +877,24 @@ pub fn color_picker_view[Msg: shareable](
         ),
         bar(p.hsv.h / 360.0 * height, ui_core.vnode.key_indexed("color_hue_thumb", key)),
     ]
-    let hue = ui_core.vnode.focusable(
-        part_focus_key(key, PartHue),
-        0,
-        0u64,
-        ui_core.vnode.named(
-            ui_core.vnode.keyed_box(
-                part_key(key, PartHue),
-                [
-                    W(STRIP_W),
-                    H(height),
-                    Draggable,
-                    Cursor(CursorPointer),
-                    // The thumb reaches 3pt past the strip: the keyboard ring goes around it.
-                    FocusRingGap(3.0),
-                    SemRole(RoleSlider),
-                    SemVertical,
-                    SemRange(now: p.hsv.h, min: 0.0, max: 360.0),
-                ],
-                take hue_kids,
-            ),
-            "Hue",
+    let hue = ui_core.vnode.named(
+        ui_core.vnode.keyed_box(
+            part_key(key, PartHue),
+            [
+                W(STRIP_W),
+                H(height),
+                Draggable,
+                Cursor(CursorPointer),
+                // The thumb reaches 3pt past the strip: the keyboard ring goes around it.
+                FocusRingGap(3.0),
+                SemRole(RoleSlider),
+                SemAdjustable,
+                SemVertical,
+                SemRange(now: p.hsv.h, min: 0.0, max: 360.0),
+            ],
+            take hue_kids,
         ),
+        "Hue",
     )
 
     let mut top: List[ui_core.vnode.Element[Msg]] = [take square, take hue]
@@ -939,28 +922,24 @@ pub fn color_picker_view[Msg: shareable](
         ]
         list.push(
             mut top,
-            ui_core.vnode.focusable(
-                part_focus_key(key, PartAlpha),
-                0,
-                0u64,
-                ui_core.vnode.described(
-                    ui_core.vnode.keyed_box(
-                        part_key(key, PartAlpha),
-                        [
-                            W(STRIP_W),
-                            H(height),
-                            Draggable,
-                            Cursor(CursorPointer),
-                            FocusRingGap(3.0),
-                            SemRole(RoleSlider),
-                            SemVertical,
-                            SemRange(now: p.alpha, min: 0.0, max: 1.0),
-                        ],
-                        take fill,
-                    ),
-                    "Opacity",
-                    percent_text(p.alpha),
+            ui_core.vnode.described(
+                ui_core.vnode.keyed_box(
+                    part_key(key, PartAlpha),
+                    [
+                        W(STRIP_W),
+                        H(height),
+                        Draggable,
+                        Cursor(CursorPointer),
+                        FocusRingGap(3.0),
+                        SemRole(RoleSlider),
+                        SemAdjustable,
+                        SemVertical,
+                        SemRange(now: p.alpha, min: 0.0, max: 1.0),
+                    ],
+                    take fill,
                 ),
+                "Opacity",
+                percent_text(p.alpha),
             ),
         )
     }
@@ -1011,7 +990,7 @@ pub fn color_picker_view[Msg: shareable](
                             th.border
                         },
                     ),
-                    FontSize(theme.size(th, Control)),
+                    FontSize(ui_widgets.theme.size(th, Control)),
                     FontId(th.font_mono),
                     TextColor(th.text),
                 ],
@@ -1025,7 +1004,7 @@ pub fn color_picker_view[Msg: shareable](
                         },
                     ),
                 ],
-                Some(clone(on_hex_submit)),
+                None,
             ),
             "Hex colour",
         ),
@@ -1046,10 +1025,11 @@ pub fn color_picker_view[Msg: shareable](
             let empty: List[ui_core.vnode.Element[Msg]] = list.new()
             let index: u32 = int.narrow(i)
             // A swatch is a toggle named by its code: down when it is the colour shown.
+            let pick: Option[ui_core.vnode.Activation[Msg]] = Some(Select(id, index))
             list.push(
                 mut chips,
                 ui_core.vnode.named(
-                    ui_core.vnode.clickable(
+                    ui_core.vnode.press_target(
                         swatch_key(key, i),
                         [
                             W(20.0),
@@ -1078,7 +1058,8 @@ pub fn color_picker_view[Msg: shareable](
                                 },
                             ),
                         ],
-                        on_swatch(index),
+                        [],
+                        take pick,
                         take empty,
                     ),
                     hex(swatches[i]),
@@ -1094,4 +1075,179 @@ pub fn color_picker_view[Msg: shareable](
         )
     }
     ui_core.vnode.keyed_box(key, [Col, Gap(10.0)], take kids)
+}
+
+pub type Value: codec + shareable {
+    hsv: Hsv,
+    alpha: f32
+}
+
+pub type Out: codec + shareable = Preview(Value) | Commit(Value) | Cancelled
+
+type Input: codec {
+    base: u64,
+    value: Value,
+    alpha: bool,
+    swatches: List[Hsv]
+}
+
+type State: codec {
+    picker: ColorPicker,
+    editing: bool
+}
+
+fn current(p: ColorPicker) -> Value {
+    Value(hsv: p.hsv, alpha: p.alpha)
+}
+
+pub fn value(text: String, alpha: bool) -> Value {
+    current(picker_from_hex(text, alpha))
+}
+
+fn initial(i: Input) -> State {
+    State(picker: picker_new(i.value.hsv, i.value.alpha, i.alpha), editing: false)
+}
+
+fn reconcile(mut s: State, i: Input) {
+    if s.picker.dragging {
+        s.picker.drag_hsv = i.value.hsv
+        s.picker.drag_alpha = i.value.alpha
+    } else if s.picker.with_alpha != i.alpha
+        || differs(s.picker.hsv.h, i.value.hsv.h)
+        || differs(s.picker.hsv.s, i.value.hsv.s)
+        || differs(s.picker.hsv.v, i.value.hsv.v)
+        || (i.alpha && differs(s.picker.alpha, i.value.alpha)) {
+        s = initial(i)
+    }
+}
+
+fn indexed(n: u32) -> Option[Part] {
+    if n == 0 {
+        return Some(PartSquare)
+    }
+    if n == 1 {
+        return Some(PartHue)
+    }
+    if n == 2 {
+        return Some(PartAlpha)
+    }
+    None
+}
+
+fn update(mut s: State, i: Input, take e: ui_app.Event) -> Option[Out] {
+    reconcile(mut s, i)
+    if let Edit(text) = e {
+        if !hex_changed(mut s.picker, string.from(text)) {
+            return None
+        }
+    } else if let Choice(index) = e {
+        let n: u64 = int.widen(index)
+        if n >= list.len(i.swatches) || !pick_swatch(mut s.picker, i.swatches[n]) {
+            return None
+        }
+    } else if let Key(code, mods, part: Some(n), ..) = e {
+        if n == 3 {
+            if code == ui_core.root.KEY_ENTER {
+                hex_commit(mut s.picker)
+            }
+            return None
+        }
+        let target = indexed(n)?
+        if !key_pressed(mut s.picker, target, code, mods) {
+            return None
+        }
+    } else if let Step(up, part: Some(n)) = e {
+        let target = indexed(n)?
+        let code = if target == PartHue {
+            if up {
+                ui_core.root.KEY_DOWN
+            } else {
+                ui_core.root.KEY_UP
+            }
+        } else if up {
+            ui_core.root.KEY_UP
+        } else {
+            ui_core.root.KEY_DOWN
+        }
+        let _ = key_pressed(mut s.picker, target, code, 0)
+    } else if let Set(value, part: Some(n)) = e {
+        let current = s.picker.hsv
+        let a = s.picker.alpha
+        if n == 1 {
+            let _ = apply(mut s.picker, Hsv(h: clamp_hue(value), s: current.s, v: current.v), a)
+        } else if n == 2 && i.alpha {
+            let _ = apply(mut s.picker, current, unit(value))
+        } else {
+            return None
+        }
+    } else if let Drag(d) = e {
+        let target = part_of_key(i.base, d.key)?
+        let _ = dragged(mut s.picker, target, d.rel_x, d.rel_y)
+        return Some(Preview(current(s.picker)))
+    } else if let Release = e {
+        if !s.picker.dragging {
+            return None
+        }
+        let _ = drag_ended(mut s.picker, false)
+    } else if let Cancel = e {
+        if !s.picker.dragging {
+            hex_commit(mut s.picker);
+            return None
+        }
+        let _ = drag_ended(mut s.picker, true)
+        return Some(Cancelled)
+    } else {
+        return None
+    }
+    Some(Commit(current(s.picker)))
+}
+
+fn kind() -> ui_app.Kind[State, Input, Out] {
+    ui_app.Kind(name: "colour", initial, update)
+}
+
+pub fn bind[M: codec + shareable](send: fn(String, take Out) -> M nowait) -> ui_app.Definition[M] {
+    ui_app.measured(
+        kind(),
+        send,
+        fn(mut s: State, i: Input, mut rr: ui_app.Root[M], _: u64) -> ui_app.Schedule {
+            reconcile(mut s, i)
+            let editing = ui_core.root.focused_key(rr) == hex_key(i.base)
+            if s.editing && !editing {
+                hex_commit(mut s.picker)
+            }
+            s.editing = editing
+            Still
+        },
+    )
+}
+
+pub fn show[M: shareable](
+    mut cx: ui_app.Cx,
+    name: String,
+    value: Value,
+    alpha: bool,
+    width: f32,
+    height: f32,
+    take swatches: List[Hsv],
+) -> (Value, ui_app.Element[M]) {
+    let group = ui_app.group(mut cx, name)
+    let base = ui_app.key(mut cx, "picker")
+    let i = Input(base, value, alpha, swatches: take swatches)
+    let (id, mut s) = ui_app.mount(mut cx, "value", kind(), i)
+    reconcile(mut s, i)
+    for part in [PartSquare, PartHue, PartAlpha] {
+        if part != PartAlpha || alpha {
+            let index: u32 = int.narrow(part_index(part))
+            ui_app.attach(mut cx, id, part_key(base, part), index)
+        }
+    }
+    ui_app.attach(mut cx, id, hex_key(base), 3)
+    ui_app.watch(mut cx, id)
+    ui_app.leave(mut cx, take group)
+    let focus = part_of_key(base, cx.focus)
+    (
+        current(s.picker),
+        color_picker_view(cx.theme, base, s.picker, width, height, focus, i.swatches, id),
+    )
 }

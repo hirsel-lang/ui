@@ -1,0 +1,646 @@
+fn day(y: i32, m: u32, d: u32) -> Date {
+    match date_new(y, m, d) {
+        Some(x) => x,
+        None => Date(year: 0, month: 0u32, day: 0u32),
+    }
+}
+
+fn real(y: i32, m: u32, d: u32) -> bool {
+    match date_new(y, m, d) {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+fn day_is(got: Option[Date], y: i32, m: u32, d: u32) -> bool {
+    match got {
+        Some(x) => x == day(y, m, d),
+        None => false,
+    }
+}
+
+fn no_day(got: Option[Date]) -> bool {
+    match got {
+        Some(_) => false,
+        None => true,
+    }
+}
+
+@test
+fn dates_follow_the_gregorian_leap_rules_and_know_their_weekday() -> Result[(), ()] {
+    assert(is_leap_year(2000) && !is_leap_year(1900) && !is_leap_year(2100))
+    assert(is_leap_year(2024) && !is_leap_year(2025) && !is_leap_year(2026))
+    assert(real(2000, 2, 29) && real(2024, 2, 29))
+    assert(!real(2100, 2, 29) && !real(1900, 2, 29))
+    assert(!real(2026, 13, 1) && !real(2026, 4, 31) && !real(0, 1, 1) && !real(10000, 1, 1))
+    assert(days_in_month(2000, 2) == 29 && days_in_month(2100, 2) == 28)
+
+    // 0 is Sunday.
+    assert(weekday(day(1, 1, 1)) == 1)
+    assert(weekday(day(1970, 1, 1)) == 4)
+    assert(weekday(day(2000, 1, 1)) == 6)
+    assert(weekday(day(2000, 2, 29)) == 2)
+    assert(weekday(day(2024, 2, 29)) == 4)
+    assert(weekday(day(2026, 4, 3)) == 5)
+    assert(weekday(day(2026, 12, 2)) == 3)
+    assert(weekday(day(2100, 2, 28)) == 0)
+    assert(weekday(day(2100, 3, 1)) == 1)
+
+    // Days round-trip through their day number across the whole range.
+    assert(days_from_civil(day(1970, 1, 1)) == 0)
+    for d in [
+        day(1, 1, 1),
+        day(1600, 2, 29),
+        day(1969, 12, 31),
+        day(2026, 12, 3),
+        day(9999, 12, 31),
+    ] {
+        assert(civil_from_days(days_from_civil(d)) == d)
+    }
+    Ok(())
+}
+
+@test
+fn date_arithmetic_rolls_over_years_and_stops_at_short_month_ends() -> Result[(), ()] {
+    assert(day_is(add_months(day(2024, 1, 31), 1), 2024, 2, 29))
+    assert(day_is(add_months(day(2025, 1, 31), 1), 2025, 2, 28))
+    assert(day_is(add_months(day(2100, 1, 31), 1), 2100, 2, 28))
+    assert(day_is(add_months(day(2026, 12, 31), 1), 2027, 1, 31))
+    assert(day_is(add_months(day(2026, 1, 15), -1), 2025, 12, 15))
+    assert(day_is(add_months(day(2026, 3, 31), -13), 2025, 2, 28))
+
+    let feb29 = day(2024, 2, 29)
+    assert(day_is(add_years(feb29, 1), 2025, 2, 28))
+    assert(day_is(add_years(feb29, 4), 2028, 2, 29))
+    assert(day_is(add_years(feb29, -4), 2020, 2, 29))
+    assert(day_is(add_years(day(2000, 2, 29), 100), 2100, 2, 28))
+
+    assert(day_is(add_days(day(2026, 12, 31), 1), 2027, 1, 1))
+    assert(day_is(add_days(day(2024, 3, 1), -1), 2024, 2, 29))
+
+    // Past year 1 or 9999 there is no date.
+    assert(no_day(add_months(day(1, 1, 15), -1)))
+    assert(no_day(add_months(day(9999, 12, 15), 1)))
+    assert(no_day(add_years(day(1, 5, 1), -1)))
+    assert(no_day(add_years(day(9999, 5, 1), 1)))
+    assert(no_day(add_days(day(1, 1, 1), -1)))
+    assert(no_day(add_days(day(9999, 12, 31), 1)))
+    Ok(())
+}
+
+fn cell_day(cells: List[Option[DayCell]], i: u64) -> Date {
+    match cells[i] {
+        Some(c) => c.date,
+        None => Date(year: 0, month: 0u32, day: 0u32),
+    }
+}
+
+fn cell_missing(cells: List[Option[DayCell]], i: u64) -> bool {
+    match cells[i] {
+        Some(_) => false,
+        None => true,
+    }
+}
+
+fn grid_has(cells: List[Option[DayCell]], d: Date) -> bool {
+    for c in cells {
+        if let Some(x) = c {
+            if x.date == d {
+                return true
+            }
+        }
+    }
+    false
+}
+
+@test
+fn month_grid_lines_its_columns_up_with_the_first_weekday() -> Result[(), ()] {
+    // April 2026 starts on a Wednesday.
+    let april = Month(year: 2026, month: 4u32)
+    let sun = month_grid(april, SUNDAY)
+    assert(list.len(sun) == 42)
+    assert(cell_day(sun, 0) == day(2026, 3, 29))
+    assert(cell_day(sun, 3) == day(2026, 4, 1))
+    match sun[0] {
+        Some(c) => assert(!c.in_month),
+        None => assert(false),
+    }
+    match sun[3] {
+        Some(c) => assert(c.in_month),
+        None => assert(false),
+    }
+    // Every cell is the day after the one before, under its weekday's column.
+    for i in 0u64 .. 42 {
+        let col: u32 = int.narrow(i % 7)
+        assert(weekday(cell_day(sun, i)) == col)
+        if i > 0 {
+            assert(day_is(
+                add_days(cell_day(sun, i - 1), 1),
+                cell_day(sun, i).year,
+                cell_day(sun, i).month,
+                cell_day(sun, i).day,
+            ))
+        }
+    }
+
+    let mon = month_grid(april, MONDAY)
+    assert(cell_day(mon, 0) == day(2026, 3, 30))
+    assert(cell_day(mon, 2) == day(2026, 4, 1))
+
+    let feb24 = month_grid(Month(year: 2024, month: 2u32), SUNDAY)
+    assert(grid_has(feb24, day(2024, 2, 29)))
+    let feb2100 = month_grid(Month(year: 2100, month: 2u32), MONDAY)
+    assert(cell_day(feb2100, 0) == day(2100, 2, 1))
+    assert(cell_day(feb2100, 28) == day(2100, 3, 1))
+
+    // The first and last months leave the cells outside the calendar empty.
+    let first = month_grid(Month(year: 1, month: 1u32), SUNDAY)
+    assert(cell_missing(first, 0))
+    assert(cell_day(first, 1) == day(1, 1, 1))
+    let last = month_grid(Month(year: 9999, month: 12u32), SUNDAY)
+    assert(grid_has(last, day(9999, 12, 31)))
+    assert(cell_missing(last, 41))
+
+    // 2026-04-15 is a Wednesday.
+    let wed = day(2026, 4, 15)
+    assert(start_of_week(wed, SUNDAY) == day(2026, 4, 12))
+    assert(end_of_week(wed, SUNDAY) == day(2026, 4, 18))
+    assert(start_of_week(wed, MONDAY) == day(2026, 4, 13))
+    assert(end_of_week(wed, MONDAY) == day(2026, 4, 19))
+    assert(month_title(april) == "April 2026")
+    Ok(())
+}
+
+@test
+fn dates_are_read_and_written_as_iso_text() -> Result[(), ()] {
+    assert(format_iso(day(2026, 4, 3)) == "2026-04-03")
+    assert(format_iso(day(33, 12, 25)) == "0033-12-25")
+    assert(day_is(parse_iso("2026-04-03"), 2026, 4, 3))
+    assert(day_is(parse_iso("  2026-4-3 "), 2026, 4, 3))
+    for bad in [
+        "",
+        "2026",
+        "2026-04",
+        "2026-02-30",
+        "26-04-03",
+        "2026/04/03",
+        "2026-04-03x",
+        "2026--04",
+        "2026-13-01",
+    ] {
+        assert(no_day(parse_iso(bad)))
+    }
+    match parse_range("2026-04-20 to 2026-04-10") {
+        Some(r) => {
+            assert(r.from == day(2026, 4, 10) && r.to == day(2026, 4, 20))
+            assert(format_range(r) == "2026-04-10 to 2026-04-20")
+        },
+        None => assert(false),
+    }
+    assert(parse_range("2026-04-20") == None)
+    assert(parse_range("2026-04-20 to tomorrow") == None)
+    // A date packed for a message comes back whole.
+    assert(day_is(unpack(pack(day(2026, 12, 31))), 2026, 12, 31))
+    assert(no_day(unpack(20260231)))
+    Ok(())
+}
+
+fn fx_is(got: Option[CalEffect], want: CalEffect) -> bool {
+    match got {
+        Some(x) => x == want,
+        None => false,
+    }
+}
+
+@test
+fn calendar_keys_move_by_day_week_month_and_year_and_pick() -> Result[(), ()] {
+    let free = no_limits()
+    let mut c = calendar_new(Some(day(2026, 4, 15)), None, SUNDAY)
+    assert(fx_is(key_pressed(mut c, free, ui_core.root.KEY_RIGHT, 0), CalMoved))
+    assert(c.focused == day(2026, 4, 16))
+    let _ = key_pressed(mut c, free, ui_core.root.KEY_DOWN, 0)
+    assert(c.focused == day(2026, 4, 23))
+    let _ = key_pressed(mut c, free, ui_core.root.KEY_UP, 0)
+    let _ = key_pressed(mut c, free, ui_core.root.KEY_LEFT, 0)
+    assert(c.focused == day(2026, 4, 15))
+    let _ = key_pressed(mut c, free, ui_core.root.KEY_HOME, 0)
+    assert(c.focused == day(2026, 4, 12))
+    let _ = key_pressed(mut c, free, ui_core.root.KEY_END, 0)
+    assert(c.focused == day(2026, 4, 18))
+    // The month shown follows the focused day across its edge.
+    let _ = key_pressed(mut c, free, ui_core.root.KEY_DOWN, 0)
+    let _ = key_pressed(mut c, free, ui_core.root.KEY_DOWN, 0)
+    assert(c.focused == day(2026, 5, 2) && c.shown == Month(year: 2026, month: 5u32))
+    let _ = key_pressed(mut c, free, ui_core.root.KEY_PAGE_DOWN, 0)
+    assert(c.focused == day(2026, 6, 2))
+    let _ = key_pressed(mut c, free, ui_core.root.KEY_PAGE_UP, ui_core.root.MOD_SHIFT)
+    assert(c.focused == day(2025, 6, 2))
+    let _ = key_pressed(mut c, free, ui_core.root.KEY_PAGE_DOWN, ui_core.root.MOD_SHIFT)
+    let _ = key_pressed(mut c, free, ui_core.root.KEY_PAGE_UP, 0)
+    assert(c.focused == day(2026, 5, 2))
+    // Enter picks the focused day; the selection was April 15 until then.
+    assert(day_is(c.selected, 2026, 4, 15))
+    assert(fx_is(key_pressed(mut c, free, ui_core.root.KEY_ENTER, 0), CalPicked(day(2026, 5, 2))))
+    assert(day_is(c.selected, 2026, 5, 2))
+    assert(fx_is(key_pressed(mut c, free, ui_core.root.KEY_ESCAPE, 0), CalDismiss))
+    assert(key_pressed(mut c, free, ui_core.root.KEY_TAB, 0) == None)
+    assert(key_pressed(mut c, free, ui_core.root.KEY_LEFT, ui_core.root.MOD_CTRL) == None)
+
+    // Paging with the buttons carries the day along, and a short month shortens it only
+    // while it is shown.
+    let mut jan = calendar_new(Some(day(2026, 1, 31)), None, SUNDAY)
+    move_months(mut jan, free, 1)
+    assert(jan.focused == day(2026, 2, 28))
+    Ok(())
+}
+
+@test
+fn calendar_moves_stop_at_the_limits_and_closed_days_are_refused() -> Result[(), ()] {
+    let lim = limits_between(Some(day(2026, 4, 10)), Some(day(2026, 4, 20)))
+    let mut c = calendar_new(Some(day(2026, 4, 15)), None, SUNDAY)
+    move_days(mut c, lim, -7)
+    assert(c.focused == day(2026, 4, 10))
+    move_months(mut c, lim, 1)
+    assert(c.focused == day(2026, 4, 20))
+    assert(select(mut c, lim, day(2026, 4, 25)) == CalRefused)
+    assert(day_is(c.selected, 2026, 4, 15))
+    assert(!can_go_prev_month(lim, c.shown) && !can_go_next_month(lim, c.shown))
+    assert(!can_go_prev_year(lim, c.shown) && !can_go_next_year(lim, c.shown))
+    assert(can_go_next_month(no_limits(), c.shown))
+    assert(!can_go_next_month(no_limits(), Month(year: 9999, month: 12u32)))
+
+    // Weekends and one listed day are closed; a day's look says so.
+    let mut closed = no_limits()
+    closed.off_weekdays = OFF_WEEKENDS
+    list.push(mut closed.off_dates, day(2026, 4, 14))
+    assert(is_disabled(closed, day(2026, 4, 18)))
+    assert(is_disabled(closed, day(2026, 4, 19)))
+    assert(is_disabled(closed, day(2026, 4, 14)))
+    assert(!is_disabled(closed, day(2026, 4, 13)))
+    let mut w = calendar_new(None, Some(day(2026, 4, 13)), MONDAY)
+    assert(w.focused == day(2026, 4, 13))
+    assert(select(mut w, closed, day(2026, 4, 18)) == CalRefused)
+    let look = day_look(w, closed, day(2026, 4, 13))
+    assert(look.today && look.focused && !look.selected && !look.disabled)
+    assert(day_look(w, closed, day(2026, 4, 14)).disabled)
+    // Bounds given the wrong way round collapse to the lower one.
+    let crossed = limits_between(Some(day(2026, 4, 20)), Some(day(2026, 4, 10)))
+    assert(clamp(crossed, day(2026, 5, 1)) == day(2026, 4, 20))
+    Ok(())
+}
+
+@test
+fn calendar_range_takes_two_picks_in_either_order_and_then_starts_over() -> Result[(), ()] {
+    let free = no_limits()
+    let mut c = calendar_new_range(None, Some(day(2026, 4, 1)), SUNDAY)
+    assert(picked_range(c) == None && !range_pending(c))
+    assert(select(mut c, free, day(2026, 4, 20)) == CalRangeStarted(day(2026, 4, 20)))
+    assert(range_pending(c))
+    // While it waits, the days up to the focused one show as the range to be.
+    move_days(mut c, free, -3)
+    assert(day_look(c, free, day(2026, 4, 18)).in_range)
+    assert(!day_look(c, free, day(2026, 4, 16)).in_range)
+    // The second pick is earlier: the range is put in order.
+    let want = DateRange(from: day(2026, 4, 10), to: day(2026, 4, 20))
+    assert(select(mut c, free, day(2026, 4, 10)) == CalRangePicked(want))
+    assert(picked_range(c) == Some(want) && !range_pending(c))
+    // The band behind the range is rounded off at its first and last day only.
+    let edge = day_look(c, free, day(2026, 4, 10))
+    assert(edge.selected && edge.in_range && edge.range_first && !edge.range_last)
+    let last = day_look(c, free, day(2026, 4, 20))
+    assert(last.selected && last.range_last && !last.range_first)
+    let inside = day_look(c, free, day(2026, 4, 15))
+    assert(inside.in_range && !inside.selected && !inside.range_first && !inside.range_last)
+    assert(!day_look(c, free, day(2026, 4, 21)).in_range)
+    // A third pick starts a new range.
+    assert(select(mut c, free, day(2026, 5, 5)) == CalRangeStarted(day(2026, 5, 5)))
+    assert(picked_range(c) == None)
+    // Picking the same day twice is a range of one day.
+    let one = DateRange(from: day(2026, 5, 5), to: day(2026, 5, 5))
+    assert(select(mut c, free, day(2026, 5, 5)) == CalRangePicked(one))
+    // It has no band, only the picked day's own fill.
+    let alone = day_look(c, free, day(2026, 5, 5))
+    assert(alone.selected && !alone.range_first && !alone.range_last)
+    Ok(())
+}
+
+@test
+fn date_field_takes_typed_dates_and_picks_from_its_calendar() -> Result[(), ()] {
+    let lim = limits_between(Some(day(2026, 1, 1)), Some(day(2026, 12, 31)))
+    let mut f = field_new(Some(day(2026, 4, 15)), Some(day(2026, 4, 1)), MONDAY)
+    assert(f.text == "2026-04-15" && !f.open)
+    // Half a date is invalid and keeps the value; the whole one is taken at once.
+    assert(!field_text_changed(mut f, lim, "2026-05-"))
+    assert(f.invalid && day_is(f.value, 2026, 4, 15))
+    assert(field_text_changed(mut f, lim, "2026-5-9"))
+    assert(!f.invalid && day_is(f.value, 2026, 5, 9))
+    field_commit(mut f)
+    assert(f.text == "2026-05-09")
+    // A date outside the limits is refused, and a commit writes the value back.
+    assert(!field_text_changed(mut f, lim, "2027-01-01"))
+    assert(f.invalid)
+    field_commit(mut f)
+    assert(f.text == "2026-05-09" && !f.invalid)
+
+    // Down opens the calendar on the value; the keys are then the calendar's.
+    assert(field_key(mut f, lim, ui_core.root.KEY_DOWN, 0))
+    assert(f.open && f.cal.focused == day(2026, 5, 9))
+    assert(field_key(mut f, lim, ui_core.root.KEY_RIGHT, 0))
+    assert(field_key(mut f, lim, ui_core.root.KEY_ENTER, 0))
+    assert(!f.open && day_is(f.value, 2026, 5, 10) && f.text == "2026-05-10")
+    // A clicked day does the same; a closed calendar takes no pick.
+    field_open(mut f, lim)
+    field_page(mut f, lim, 1)
+    assert(f.cal.shown == Month(year: 2026, month: 6u32))
+    assert(field_pick(mut f, lim, day(2026, 6, 21)))
+    assert(!f.open && f.text == "2026-06-21")
+    assert(!field_pick(mut f, lim, day(2026, 6, 22)))
+    // Escape closes without changing anything. Clearing the text clears the value.
+    field_toggle(mut f, lim)
+    assert(field_key(mut f, lim, ui_core.root.KEY_ESCAPE, 0))
+    assert(!f.open && day_is(f.value, 2026, 6, 21))
+    assert(field_text_changed(mut f, lim, string.new()))
+    assert(no_day(f.value) && !f.invalid)
+    // With no value the calendar opens on today.
+    field_open(mut f, lim)
+    assert(f.cal.focused == day(2026, 4, 1))
+
+    // A range field stays open after the first pick and closes on the second.
+    let mut r = field_new_range(None, Some(day(2026, 4, 1)), MONDAY)
+    field_open(mut r, lim)
+    assert(!field_pick(mut r, lim, day(2026, 4, 20)))
+    assert(r.open && r.text == "")
+    assert(field_pick(mut r, lim, day(2026, 4, 8)))
+    assert(!r.open && r.text == "2026-04-08 to 2026-04-20")
+    assert(field_text_changed(mut r, lim, "2026-07-01 to 2026-07-04"))
+    match field_range(r) {
+        Some(x) => assert(x.from == day(2026, 7, 1) && x.to == day(2026, 7, 4)),
+        None => assert(false),
+    }
+    Ok(())
+}
+
+@test
+fn calendar_moves_pass_over_closed_days_the_way_they_were_heading() -> Result[(), ()] {
+    let mut l = limits_between(Some(day(2026, 4, 1)), Some(day(2026, 4, 30)))
+    l.off_weekdays = OFF_WEEKENDS
+    l.off_dates = [day(2026, 4, 20)]
+    // Friday the 17th: Right passes the weekend and the closed Monday.
+    let mut c = calendar_new(Some(day(2026, 4, 17)), None, MONDAY)
+    move_days(mut c, l, 1)
+    assert(c.focused == day(2026, 4, 21))
+    move_days(mut c, l, -1)
+    assert(c.focused == day(2026, 4, 17))
+    // A week on from Monday the 13th is the closed 20th: on to the 21st.
+    c = calendar_new(Some(day(2026, 4, 13)), None, MONDAY)
+    move_days(mut c, l, 7)
+    assert(c.focused == day(2026, 4, 21))
+    // Home and End go to the first and last open day of the week.
+    c = calendar_new(Some(day(2026, 4, 22)), None, MONDAY)
+    to_week_start(mut c, l)
+    assert(c.focused == day(2026, 4, 21))
+    to_week_end(mut c, l)
+    assert(c.focused == day(2026, 4, 24))
+    // The move stops at the limit: past the 30th there is nothing, so a week on from the
+    // 28th lands on the 30th, and Right from there stays.
+    c = calendar_new(Some(day(2026, 4, 28)), None, MONDAY)
+    move_days(mut c, l, 7)
+    assert(c.focused == day(2026, 4, 30))
+    move_days(mut c, l, 1)
+    assert(c.focused == day(2026, 4, 30))
+    // A limit that falls on a closed day: the last open day short of it.
+    let mut m = limits_between(Some(day(2026, 4, 1)), Some(day(2026, 4, 26)))
+    m.off_weekdays = OFF_WEEKENDS
+    c = calendar_new(Some(day(2026, 4, 23)), None, MONDAY)
+    move_days(mut c, m, 7)
+    assert(c.focused == day(2026, 4, 24))
+    move_days(mut c, m, 1)
+    assert(c.focused == day(2026, 4, 24))
+    // A month back from Sunday-bound dates heads backwards.
+    let mut w = no_limits()
+    w.off_weekdays = OFF_WEEKENDS
+    c = calendar_new(Some(day(2026, 5, 18)), None, MONDAY)
+    move_months(mut c, w, -1)
+    assert(c.focused == day(2026, 4, 17))
+    move_months(mut c, w, 1)
+    assert(c.focused == day(2026, 5, 18))
+    Ok(())
+}
+
+@test
+fn typed_dates_are_read_in_several_forms_by_the_field_order() -> Result[(), ()] {
+    let dmy: DateOrder = DayFirst
+    let mdy: DateOrder = MonthFirst
+    assert(day_is(parse_date("2026-12-03", dmy), 2026, 12, 3))
+    assert(day_is(parse_date("3/12/2026", dmy), 2026, 12, 3))
+    assert(day_is(parse_date("3/12/2026", mdy), 2026, 3, 12))
+    assert(day_is(parse_date(" 03.12.2026 ", dmy), 2026, 12, 3))
+    assert(day_is(parse_date("3-12-2026", dmy), 2026, 12, 3))
+    assert(day_is(parse_date("3 Dec 2026", dmy), 2026, 12, 3))
+    assert(day_is(parse_date("3 december 2026", mdy), 2026, 12, 3))
+    assert(day_is(parse_date("December 3, 2026", dmy), 2026, 12, 3))
+    assert(day_is(parse_date("3. Sept 2026", dmy), 2026, 9, 3))
+    assert(day_is(parse_date("29 FEB 2024", dmy), 2024, 2, 29))
+    for bad in [
+        "13/13/2026",
+        "31/4/2026",
+        "29 Feb 2026",
+        "3 De 2026",
+        "3 Decx 2026",
+        "3 Dec 26",
+        "3/12",
+        "3/12/2026/1",
+        "Dec Dec 2026",
+        "3 Dec 2026 x",
+        "3_12_2026",
+        "",
+    ] {
+        assert(no_day(parse_date(bad, dmy)))
+    }
+    // 13 cannot be a month, so the month-first reading has no date.
+    assert(day_is(parse_date("13/2/2026", dmy), 2026, 2, 13))
+    assert(no_day(parse_date("13/2/2026", mdy)))
+    match parse_date_range("20 Apr 2026 to 10/4/2026", dmy) {
+        Some(r) => assert(format_range(r) == "2026-04-10 to 2026-04-20"),
+        None => assert(false),
+    }
+    assert(parse_date_range("20 Apr 2026", dmy) == None)
+
+    // The field reads them and still writes ISO.
+    let lim = no_limits()
+    let mut f = field_new(None, None, MONDAY)
+    assert(field_text_changed(mut f, lim, "7/8/2026"))
+    assert(f.value == Some(day(2026, 8, 7)))
+    field_commit(mut f)
+    assert(f.text == "2026-08-07")
+    f.order = MonthFirst
+    assert(field_text_changed(mut f, lim, "7/8/2026"))
+    assert(f.value == Some(day(2026, 7, 8)))
+    Ok(())
+}
+
+@test
+fn a_range_being_chosen_is_shown_up_to_the_focused_day_until_a_pointer_leads() -> Result[(), ()] {
+    let free = no_limits()
+    let mut c = calendar_new_range(None, Some(day(2026, 4, 1)), SUNDAY)
+    assert(range_preview(c, free) == None)
+    let _ = select(mut c, free, day(2026, 4, 10))
+    move_days(mut c, free, 2)
+    assert(range_preview(c, free) == Some(DateRange(from: day(2026, 4, 10), to: day(2026, 4, 12))))
+    let _ = select(mut c, free, day(2026, 4, 12))
+    assert(range_preview(c, free) == None)
+    Ok(())
+}
+
+fn find(
+    rr: ui_core.root.RenderRoot[Value],
+    role: ui_core.a11y.A11yRole,
+    name: String,
+) -> Option[u64] {
+    for i in 0u64 .. list.len(rr.a11y.nodes) {
+        if rr.a11y.nodes[i].role == role && rr.a11y.nodes[i].label == name {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn at(rr: ui_core.root.RenderRoot[Value], role: ui_core.a11y.A11yRole, name: String) -> u64 {
+    option.unwrap(find(rr, role, name))
+}
+
+fn has(rr: ui_core.root.RenderRoot[Value], role: ui_core.a11y.A11yRole, name: String) -> bool {
+    match find(rr, role, name) {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+fn count(rr: ui_core.root.RenderRoot[Value], role: ui_core.a11y.A11yRole) -> u64 {
+    let mut n: u64 = 0
+    for node in rr.a11y.nodes {
+        if node.role == role {
+            n += 1
+        }
+    }
+    n
+}
+
+fn clean(rr: ui_core.root.RenderRoot[Value]) -> bool {
+    list.len(ui_core.a11y.audit(rr.a11y)) == 0
+}
+
+fn drive(
+    mut s: ui_app.Session[Value, Value],
+    p: ui_app.Program[Value, Value],
+    take events: List[ui_app.Input[Value]],
+) {
+    let _ = ui_app.turn(mut s, p, take events, 0.0)
+    let _ = ui_core.root.sync_a11y(mut s.root)
+}
+
+fn click(mut s: ui_app.Session[Value, Value], p: ui_app.Program[Value, Value], i: u64) {
+    let r = s.root.a11y.nodes[i].bounds
+    let x = r.x + r.w / 2.0
+    let y = r.y + r.h / 2.0
+    drive(
+        mut s,
+        p,
+        [
+            Pointer(PointerMove(x, y)),
+            Pointer(PointerDown(x, y, button: 0, mods: 0, clicks: 1)),
+            Pointer(PointerUp(x, y, button: 0, mods: 0)),
+        ],
+    )
+}
+
+@test
+fn a_date_field_opens_a_dialog_with_a_grid_of_days_read_as_whole_dates() -> Result[(), ()] {
+    let p: ui_app.Program[Value, Value] = ui_app.Program(
+        init: fn() -> Value {
+            Single(Some(day(2026, 4, 15)))
+        },
+        update: fn(mut state: Value, take m: Value) {
+            state = m
+        },
+        view: fn(mut cx: ui_app.Cx, value: Value) -> ui_app.Element[Value] {
+            let lim = limits_between(Some(day(2026, 4, 10)), Some(day(2026, 12, 31)))
+            let (
+                _,
+                take field,
+            ): (
+                Readout,
+                ui_app.Element[Value],
+            ) = show(
+                mut cx,
+                "start",
+                "Start date",
+                value,
+                lim,
+                Some(day(2026, 4, 1)),
+                MONDAY,
+                DayFirst,
+                132.0,
+            )
+            ui_core.vnode.col(
+                [W(cx.limits.width), H(cx.limits.height), Pad(10.0), AlignItems(AlignStart)],
+                [take field],
+            )
+        },
+        widgets: [
+            bind(
+                fn(_, take out) {
+                    take out
+                },
+            ),
+        ],
+    )
+    let mut s = ui_app.open(p, 500.0, 420.0, 1.0)
+    s.root = ui_core.root.root_checked(500.0, 420.0, 1.0)
+    drive(mut s, p, [])
+    assert(clean(s.root))
+    let input = at(s.root, RoleTextInput, "Start date")
+    assert(s.root.a11y.nodes[input].value == "2026-04-15")
+    let opener = at(s.root, RoleButton, "Choose date")
+    assert(
+        s.root.a11y.nodes[opener].sem.has_popup && s.root.a11y.nodes[opener].sem.expanded == SemOff,
+    )
+    assert(count(s.root, RoleDialog) == 0)
+
+    // The button opens the calendar; the grid takes the keyboard.
+    click(mut s, p, opener)
+    assert(clean(s.root))
+    assert(s.root.a11y.nodes[at(s.root, RoleButton, "Choose date")].sem.expanded == SemOn)
+    assert(has(s.root, RoleDialog, "Choose date"))
+    assert(has(s.root, RoleTable, "April 2026") && count(s.root, RoleRow) == 6)
+    let head = at(s.root, RoleHeading, "April 2026")
+    assert(s.root.a11y.nodes[head].sem.level == 2)
+    // The two-letter weekday names are not read; each day carries its weekday instead.
+    assert(!has(s.root, RoleLabel, "Mo"))
+    let picked = at(s.root, RoleCell, "Wednesday 15 April 2026")
+    assert(s.root.a11y.nodes[picked].sem.selected == SemOn && !s.root.a11y.nodes[picked].disabled)
+    // The focused day is what the screen reader's focus is on, not the grid around it.
+    assert(
+        s.root.a11y.focused_id == s.root.a11y.nodes[picked].node_id
+            && s.root.a11y.nodes[picked].focused,
+    )
+    let other = at(s.root, RoleCell, "Thursday 16 April 2026")
+    assert(s.root.a11y.nodes[other].sem.selected == SemOff)
+    // Days outside the limits, and the buttons that would leave them, are disabled.
+    assert(s.root.a11y.nodes[at(s.root, RoleCell, "Thursday 9 April 2026")].disabled)
+    assert(s.root.a11y.nodes[at(s.root, RoleButton, "Previous month")].disabled)
+    assert(!s.root.a11y.nodes[at(s.root, RoleButton, "Next month")].disabled)
+
+    drive(mut s, p, [Keyboard(KeyDown(codepoint: 0, key_code: ui_core.root.KEY_RIGHT, mods: 0))])
+    let moved = at(s.root, RoleCell, "Thursday 16 April 2026")
+    assert(s.root.a11y.focused_id == s.root.a11y.nodes[moved].node_id)
+    assert(s.root.a11y.nodes[at(s.root, RoleCell, "Wednesday 15 April 2026")].sem.selected == SemOn)
+
+    // Clicking a day picks it and closes the dialog.
+    let target = at(s.root, RoleCell, "Monday 20 April 2026")
+    click(mut s, p, target)
+    assert(s.state == Single(Some(day(2026, 4, 20))))
+    assert(count(s.root, RoleDialog) == 0 && count(s.root, RoleCell) == 0)
+    assert(s.root.a11y.nodes[at(s.root, RoleTextInput, "Start date")].value == "2026-04-20")
+    Ok(())
+}

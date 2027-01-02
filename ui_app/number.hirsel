@@ -10,16 +10,14 @@
 // since.
 //
 // Up and Down step by `step` (Shift ten steps, Alt a tenth), Page Up and Page Down by
-// `page_step`. As in Rune, Home and End are left to the text, where they move the caret;
+// `page_step`. Home and End are left to the text, where they move the caret;
 // with Ctrl or Cmd they go to the bounds. Dragging the label scrubs: every `rate` pixels of
 // sideways travel is one step, scaled by the modifiers passed with each step of the drag,
 // so pressing or letting go of Shift or Alt part way changes the rate from there on; a
 // press released inside the dead zone is a click, and Escape during a scrub puts the value
 // back.
 //
-// The app keeps a `NumberField` and a `NumberSpec`, hands text changes to `text_changed`,
-// focus arriving to `focus_gained`, Enter and blur to `commit`, Escape to `revert`, keys to `key_pressed`, the label's drag to `scrub_dragged` and
-// `scrub_ended`, and shows it with `number_field_view`. Numbers are exact to 15 significant
+// The mounted field owns its draft and scrub. Numbers are exact to 15 significant
 // digits; longer ones are refused.
 //
 // Ported from anomalyco/rune (MIT, Copyright (c) 2026 Anomaly):
@@ -279,7 +277,7 @@ pub fn parse_number(text: String) -> Option[f64] noalloc {
 }
 
 // What the text being typed is, before any bounds.
-pub type Draft =
+type Draft =
 // Nothing but white space.
     DraftEmpty
     // On the way to a number: `-`, `+`, `.`, `-.` or digits ending in a point.
@@ -298,7 +296,7 @@ fn whole_only(decimals: Option[u32]) -> bool noalloc {
     }
 }
 
-pub fn parse_draft(text: String, decimals: Option[u32]) -> Draft noalloc {
+fn parse_draft(text: String, decimals: Option[u32]) -> Draft noalloc {
     let raw = string.as_bytes(text)
     let (lo, hi) = trimmed(raw)
     let n = hi - lo
@@ -352,7 +350,7 @@ fn fits_decimals(text: String, decimals: Option[u32]) -> bool noalloc {
 }
 
 // What a field accepts and how it steps.
-pub type NumberSpec {
+pub type NumberSpec: codec {
     min: Option[f64],
     max: Option[f64],
     step: f64,
@@ -435,7 +433,7 @@ pub fn spec_integer(min: f64, max: f64) -> NumberSpec noalloc {
     spec_new(Some(min), Some(max), 1.0, None, Some(0u32), false, false)
 }
 
-pub fn clamp(spec: NumberSpec, v: f64) -> f64 noalloc {
+fn clamp(spec: NumberSpec, v: f64) -> f64 noalloc {
     let mut out = v
     if let Some(lo) = spec.min {
         out = fmax(out, lo)
@@ -446,7 +444,7 @@ pub fn clamp(spec: NumberSpec, v: f64) -> f64 noalloc {
     tidy(out)
 }
 
-pub fn in_bounds(spec: NumberSpec, v: f64) -> bool noalloc {
+fn in_bounds(spec: NumberSpec, v: f64) -> bool noalloc {
     let above = match spec.min {
         Some(lo) => float.ge(v, lo),
         None => true,
@@ -472,7 +470,7 @@ fn finalize(spec: NumberSpec, v: f64) -> f64 noalloc {
 }
 
 // Where the draft stands against the accepted value.
-pub type DraftState: key =
+type DraftState: key + codec =
 // The text shows the accepted value: a blur has nothing to commit.
     DraftSynced
     // Edited since the value settled, and acceptable so far.
@@ -480,7 +478,7 @@ pub type DraftState: key =
     // Edited into text that is no number, has too many decimals, or is out of bounds.
     | DraftBad
 
-pub type Scrub =
+type Scrub: codec =
     ScrubIdle
     // Pressed at this point and not yet out of the dead zone sideways; `strayed` once the
     // pointer left it in any direction, after which a release is no click.
@@ -489,7 +487,7 @@ pub type Scrub =
     | ScrubActive(start: f64, raw: f64, current: f64, precision: u32)
 
 // What a step of the label's drag did.
-pub type ScrubPhase: key =
+type ScrubPhase: key =
     ScrubQuiet
     // The travel left the dead zone; the value may already have moved.
     | ScrubBegan
@@ -500,7 +498,7 @@ pub type ScrubPhase: key =
     // Released inside the dead zone: a click, for the app to focus the input.
     | ScrubClicked
 
-pub type NumberField {
+type NumberField: codec {
     // The text in the input.
     text: String,
     // The last accepted number; None for an empty field.
@@ -515,7 +513,7 @@ pub type NumberField {
     anchor: Option[f64],
 }
 
-pub fn field_new(spec: NumberSpec, value: Option[f64]) -> NumberField {
+fn field_new(spec: NumberSpec, value: Option[f64]) -> NumberField {
     let v = sane(value)
     let text = match v {
         Some(x) => format(spec, x),
@@ -533,7 +531,7 @@ pub fn field_new(spec: NumberSpec, value: Option[f64]) -> NumberField {
 }
 
 // Sets the value from the app and writes it in the field's form.
-pub fn set_value(mut nf: NumberField, spec: NumberSpec, value: Option[f64]) {
+fn set_value(mut nf: NumberField, spec: NumberSpec, value: Option[f64]) {
     nf.value = sane(value)
     nf.anchor = nf.value
     nf.text = match nf.value {
@@ -544,15 +542,15 @@ pub fn set_value(mut nf: NumberField, spec: NumberSpec, value: Option[f64]) {
 }
 
 // The field took the keyboard: Escape will come back to the value it has now.
-pub fn focus_gained(mut nf: NumberField) noalloc {
+fn focus_gained(mut nf: NumberField) noalloc {
     nf.anchor = nf.value
 }
 
-pub fn is_invalid(nf: NumberField) -> bool noalloc {
+fn is_invalid(nf: NumberField) -> bool noalloc {
     nf.draft == DraftBad
 }
 
-pub fn is_scrubbing(nf: NumberField) -> bool noalloc {
+fn is_scrubbing(nf: NumberField) -> bool noalloc {
     if let ScrubActive(..) = nf.scrub {
         true
     } else {
@@ -561,14 +559,14 @@ pub fn is_scrubbing(nf: NumberField) -> bool noalloc {
 }
 
 // The number the text reads as, or the accepted value when it reads as none.
-pub fn effective(nf: NumberField) -> Option[f64] noalloc {
+fn effective(nf: NumberField) -> Option[f64] noalloc {
     match parse_number(nf.text) {
         Some(v) => Some(v),
         None => nf.value,
     }
 }
 
-pub fn at_min(nf: NumberField, spec: NumberSpec) -> bool noalloc {
+fn at_min(nf: NumberField, spec: NumberSpec) -> bool noalloc {
     let Some(lo) = spec.min else {
         return false
     }
@@ -578,7 +576,7 @@ pub fn at_min(nf: NumberField, spec: NumberSpec) -> bool noalloc {
     }
 }
 
-pub fn at_max(nf: NumberField, spec: NumberSpec) -> bool noalloc {
+fn at_max(nf: NumberField, spec: NumberSpec) -> bool noalloc {
     let Some(hi) = spec.max else {
         return false
     }
@@ -589,7 +587,7 @@ pub fn at_max(nf: NumberField, spec: NumberSpec) -> bool noalloc {
 }
 
 // The user edited the text to `text`. Returns true when the accepted value changed.
-pub fn text_changed(mut nf: NumberField, spec: NumberSpec, take text: String) -> bool {
+fn text_changed(mut nf: NumberField, spec: NumberSpec, take text: String) -> bool {
     nf.text = take text
     let mut invalid = false
     let mut changed = false
@@ -624,7 +622,7 @@ pub fn text_changed(mut nf: NumberField, spec: NumberSpec, take text: String) ->
 }
 
 // What a commit did.
-pub type Commit: key {
+type CommitInfo: key {
     // The commit ran: a blur with nothing edited does not.
     ran: bool,
     changed: bool,
@@ -632,10 +630,10 @@ pub type Commit: key {
 
 // Enter (`force`) or a blur: rounds, clamps and rewrites the draft, or puts back the accepted
 // value when the text is no number.
-pub fn commit(mut nf: NumberField, spec: NumberSpec, force: bool) -> Commit {
+fn commit(mut nf: NumberField, spec: NumberSpec, force: bool) -> CommitInfo {
     if !force && nf.draft == DraftSynced {
         nf.anchor = nf.value
-        return Commit(ran: false, changed: false)
+        return CommitInfo(ran: false, changed: false)
     }
     let kept: Option[f64] = match nf.value {
         Some(v) => Some(finalize(spec, v)),
@@ -661,12 +659,12 @@ pub fn commit(mut nf: NumberField, spec: NumberSpec, force: bool) -> Commit {
         None => string.new(),
     }
     nf.draft = DraftSynced
-    Commit(ran: true, changed: changed)
+    CommitInfo(ran: true, changed: changed)
 }
 
 // Escape: the field goes back to the value it had when it took the keyboard or when Enter
 // last committed, and shows it. True when that changed the value.
-pub fn revert(mut nf: NumberField, spec: NumberSpec) -> bool {
+fn revert(mut nf: NumberField, spec: NumberSpec) -> bool {
     let changed = !same(nf.value, nf.anchor)
     nf.value = nf.anchor
     nf.text = match nf.value {
@@ -687,7 +685,7 @@ fn settle_at(mut nf: NumberField, spec: NumberSpec, next: f64) -> bool {
 
 // Moves the number by `offset` from what the text reads as (0 when empty). Returns true when
 // the accepted value changed.
-pub fn step_offset(mut nf: NumberField, spec: NumberSpec, offset: f64) -> bool {
+fn step_offset(mut nf: NumberField, spec: NumberSpec, offset: f64) -> bool {
     let base = match effective(nf) {
         Some(v) => v,
         None => 0.0f64,
@@ -706,13 +704,13 @@ pub fn step_offset(mut nf: NumberField, spec: NumberSpec, offset: f64) -> bool {
 }
 
 // `steps` single steps, negative for down.
-pub fn step_by(mut nf: NumberField, spec: NumberSpec, steps: i32) -> bool {
+fn step_by(mut nf: NumberField, spec: NumberSpec, steps: i32) -> bool {
     let n: f64 = float.from_int(steps)
     step_offset(mut nf, spec, n * spec.step)
 }
 
 // One page step up or down.
-pub fn page_by(mut nf: NumberField, spec: NumberSpec, up: bool) -> bool {
+fn page_by(mut nf: NumberField, spec: NumberSpec, up: bool) -> bool {
     step_offset(
         mut nf,
         spec,
@@ -725,7 +723,7 @@ pub fn page_by(mut nf: NumberField, spec: NumberSpec, up: bool) -> bool {
 }
 
 // To the lower or upper bound; nothing happens where there is none.
-pub fn to_bound(mut nf: NumberField, spec: NumberSpec, to_max: bool) -> bool {
+fn to_bound(mut nf: NumberField, spec: NumberSpec, to_max: bool) -> bool {
     let target = if to_max {
         spec.max
     } else {
@@ -751,9 +749,9 @@ fn modifier_scale(mods: u32) -> f64 noalloc {
 }
 
 // A key press with the field focused. Returns true when the key was the field's: the arrows,
-// the Page keys, Home and End. Enter and Escape are the app's to hand to `commit` and
+// the Page keys, Home and End. Enter and Escape go to `commit` and
 // `revert`.
-pub fn key_pressed(mut nf: NumberField, spec: NumberSpec, key_code: u32, mods: u32) -> bool {
+fn key_pressed(mut nf: NumberField, spec: NumberSpec, key_code: u32, mods: u32) -> bool {
     let scale = modifier_scale(mods)
     if key_code == ui_core.root.KEY_UP {
         let _ = step_offset(mut nf, spec, spec.step * scale)
@@ -793,7 +791,7 @@ fn scrub_apply(mut nf: NumberField, spec: NumberSpec, value: f64) {
 // One step of the label's drag: the press or a move. `x`, `y` is the pointer in the window,
 // `dx` its sideways travel since the last step, `mods` the modifiers that scale this step
 // (Shift for ten steps a notch, Alt for a tenth). `rate` is the pixels per step.
-pub fn scrub_dragged(
+fn scrub_dragged(
     mut nf: NumberField,
     spec: NumberSpec,
     rate: f32,
@@ -888,7 +886,7 @@ pub fn scrub_dragged(
 }
 
 // The label's drag ended; `cancelled` for Escape or a lost pointer.
-pub fn scrub_ended(mut nf: NumberField, cancelled: bool) -> ScrubPhase {
+fn scrub_ended(mut nf: NumberField, cancelled: bool) -> ScrubPhase {
     let was = nf.scrub
     nf.scrub = ScrubIdle
     match was {
@@ -910,26 +908,13 @@ pub fn scrub_ended(mut nf: NumberField, cancelled: bool) -> ScrubPhase {
     }
 }
 
-// Keys of the field's parts; the text input itself has the field's `key`.
-pub fn scrub_key(key: u64) -> u64 noalloc {
-    ui_core.vnode.key_indexed("number_scrub", key)
-}
-
-pub fn dec_key(key: u64) -> u64 noalloc {
-    ui_core.vnode.key_indexed("number_dec", key)
-}
-
-pub fn inc_key(key: u64) -> u64 noalloc {
-    ui_core.vnode.key_indexed("number_inc", key)
-}
-
 fn step_button[Msg](
-    th: theme.Theme,
+    th: ui_widgets.theme.Theme,
     key: u64,
     sign: String,
     take name: String,
     dimmed: bool,
-    take msg: Msg,
+    take msg: ui_core.vnode.Activation[Msg],
 ) -> ui_core.vnode.Element[Msg] {
     let mut kids: List[
         ui_core.vnode.Element[Msg],
@@ -937,7 +922,7 @@ fn step_button[Msg](
         ui_core.vnode.text_v(
             string.from(sign),
             [
-                FontSize(theme.size(th, Body)),
+                FontSize(ui_widgets.theme.size(th, Body)),
                 FontId(th.font_ui),
                 TextColor(
                     if dimmed {
@@ -991,31 +976,27 @@ fn step_button[Msg](
         [Bg(th.pressed)]
     }
     ui_core.vnode.named(
-        ui_core.vnode.clickable_states(key, ops, hover, pressed, take msg, take kids),
+        ui_core.vnode.press_target(key, ops, hover, pressed, Some(take msg), take kids),
         take name,
     )
 }
 
-// The field: a label that scrubs, a minus button, the text input and a plus button. The input
-// has `key` and sends `on_submit` on Enter; the label is `Draggable` with `scrub_key(key)`.
-// `width` is the input's width. To a screen reader the input is a spin button named by
-// `label`, with its limits when the spec has both.
-pub fn number_field_view[Msg](
-    th: theme.Theme,
+fn number_field_view[Msg](
+    th: ui_widgets.theme.Theme,
     key: u64,
     nf: NumberField,
     spec: NumberSpec,
     take label: String,
     width: f32,
-    take on_dec: Msg,
-    take on_inc: Msg,
-    take on_submit: Msg,
+    scrub: u64,
+    dec: u64,
+    inc: u64,
 ) -> ui_core.vnode.Element[Msg] {
     let bad = is_invalid(nf)
     let scrubbing = is_scrubbing(nf)
     let mut kids: List[ui_core.vnode.Element[Msg]] = list.new()
-    let less = controls.phrase("Decrease", label)
-    let more = controls.phrase("Increase", label)
+    let less = ui_widgets.controls.phrase("Decrease", label)
+    let more = ui_widgets.controls.phrase("Increase", label)
     let field_name = string.from(label)
     let mut label_kids: List[
         ui_core.vnode.Element[Msg],
@@ -1023,7 +1004,7 @@ pub fn number_field_view[Msg](
         ui_core.vnode.text_v(
             take label,
             [
-                FontSize(theme.size(th, Label)),
+                FontSize(ui_widgets.theme.size(th, Label)),
                 FontId(th.font_ui),
                 TextColor(
                     if scrubbing {
@@ -1038,7 +1019,7 @@ pub fn number_field_view[Msg](
     list.push(
         mut kids,
         ui_core.vnode.keyed_box(
-            scrub_key(key),
+            scrub,
             [
                 H(28.0),
                 PadEdges(ui_core.geom.Edges(top: 0.0, right: 4.0, bottom: 0.0, left: 0.0)),
@@ -1052,7 +1033,7 @@ pub fn number_field_view[Msg](
     )
     list.push(
         mut kids,
-        step_button(th, dec_key(key), "\u{2212}", take less, at_min(nf, spec), take on_dec),
+        step_button(th, dec, "\u{2212}", take less, at_min(nf, spec), Select(key, 0)),
     )
     let edge = if bad {
         th.danger
@@ -1068,14 +1049,15 @@ pub fn number_field_view[Msg](
         Radius(th.radius_sm),
         Bg(th.surface_alt),
         Border(width: 1.0, color: edge),
-        FontSize(theme.size(th, Control)),
+        FontSize(ui_widgets.theme.size(th, Control)),
         FontId(th.font_mono),
         TextColor(th.text),
         SemRole(RoleSpinButton),
+        SemAdjustable,
     ]
     if let Some(lo) = spec.min {
         if let Some(hi) = spec.max {
-            if let Some(v) = effective(nf) {
+            if let Some(v) = nf.value {
                 list.push(
                     mut input_ops,
                     SemRange(now: float.narrow(v), min: float.narrow(lo), max: float.narrow(hi)),
@@ -1101,14 +1083,194 @@ pub fn number_field_view[Msg](
                         },
                     ),
                 ],
-                Some(take on_submit),
+                None,
             ),
             take field_name,
         ),
     )
-    list.push(
-        mut kids,
-        step_button(th, inc_key(key), "+", take more, at_max(nf, spec), take on_inc),
-    )
+    list.push(mut kids, step_button(th, inc, "+", take more, at_max(nf, spec), Select(key, 1)))
     ui_core.vnode.row([Gap(6.0), AlignItems(AlignCenter)], take kids)
+}
+
+pub type Out: codec + shareable = Preview(Option[f64]) | Commit(Option[f64]) | Cancelled
+
+pub type Readout {
+    value: Option[f64],
+    invalid: bool
+}
+
+type Input: codec {
+    value: Option[f64],
+    spec: NumberSpec
+}
+
+type State: codec {
+    field: NumberField,
+    accepted: Option[f64],
+    focused: bool,
+    want_focus: bool,
+    held: u32,
+}
+
+fn reconcile(mut s: State, i: Input) {
+    if same(i.value, s.accepted) {
+        return
+    }
+    s.accepted = i.value
+    if is_scrubbing(s.field) {
+        let next = field_new(i.spec, i.value)
+        s.field.restore_value = next.value
+        s.field.restore_text = string.from(next.text)
+        s.field.anchor = next.value
+    } else {
+        set_value(mut s.field, i.spec, i.value)
+    }
+}
+
+fn accept(mut s: State) -> Option[Out] {
+    s.field.anchor = s.field.value
+    s.accepted = s.field.value
+    Some(Commit(s.accepted))
+}
+
+fn update(mut s: State, i: Input, take e: ui_app.Event) -> Option[Out] {
+    reconcile(mut s, i)
+    if let Edit(text) = e {
+        if text_changed(mut s.field, i.spec, string.from(text)) {
+            return Some(Preview(s.field.value))
+        }
+    } else if let Choice(which) = e {
+        let _ = step_by(
+            mut s.field,
+            i.spec,
+            if which == 0 {
+                -1
+            } else {
+                1
+            },
+        )
+        return accept(mut s)
+    } else if let Step(up, ..) = e {
+        let _ = step_by(
+            mut s.field,
+            i.spec,
+            if up {
+                1
+            } else {
+                -1
+            },
+        )
+        return accept(mut s)
+    } else if let Set(value, ..) = e {
+        set_value(mut s.field, i.spec, Some(finalize(i.spec, float.widen(value))))
+        return accept(mut s)
+    } else if let Key(code, mods, ..) = e {
+        if code == ui_core.root.KEY_ENTER {
+            let _ = commit(mut s.field, i.spec, true)
+            return accept(mut s)
+        }
+        if key_pressed(mut s.field, i.spec, code, mods) {
+            return Some(Preview(s.field.value))
+        }
+    } else if let Drag(d) = e {
+        let mods = if is_scrubbing(s.field) {
+            s.held
+        } else {
+            d.mods
+        }
+        let phase = scrub_dragged(mut s.field, i.spec, SCRUB_RATE, d.x, d.y, d.dx, mods)
+        if phase != ScrubQuiet {
+            return Some(Preview(s.field.value))
+        }
+    } else if let Release = e {
+        let phase = scrub_ended(mut s.field, false)
+        if phase == ScrubClicked {
+            s.want_focus = true
+        }
+        if phase == ScrubEnded {
+            return accept(mut s)
+        }
+    } else if let Cancel = e {
+        if let ScrubIdle = s.field.scrub {
+            let _ = revert(mut s.field, i.spec)
+        } else {
+            let _ = scrub_ended(mut s.field, true)
+        }
+        return Some(Cancelled)
+    }
+    None
+}
+
+fn kind() -> ui_app.Kind[State, Input, Out] {
+    ui_app.Kind(
+        name: "number",
+        initial: fn(i: Input) -> State {
+            State(
+                field: field_new(i.spec, i.value),
+                accepted: i.value,
+                focused: false,
+                want_focus: false,
+                held: 0,
+            )
+        },
+        update,
+    )
+}
+
+pub fn bind[M: codec + shareable](send: fn(String, take Out) -> M nowait) -> ui_app.Definition[M] {
+    ui_app.observed(
+        kind(),
+        send,
+        fn(
+            mut s: State,
+            i: Input,
+            mut rr: ui_app.Root[M],
+            id: u64,
+        ) -> (ui_app.Schedule, Option[Out]) {
+            reconcile(mut s, i)
+            if replace(mut s.want_focus, false) {
+                let _ = ui_core.root.focus_key(mut rr, id)
+            }
+            if is_scrubbing(s.field) {
+                s.held = ui_core.root.held_mods(rr)
+            }
+            let focused = ui_core.root.focused_key(rr) == id
+            if focused != s.focused {
+                s.focused = focused
+                if focused {
+                    focus_gained(mut s.field)
+                } else if !is_scrubbing(s.field) {
+                    let _ = commit(mut s.field, i.spec, false)
+                    if !same(s.accepted, s.field.value) {
+                        return (Still, accept(mut s))
+                    }
+                }
+            }
+            (Still, None)
+        },
+    )
+}
+
+pub fn show[M](
+    mut cx: ui_app.Cx,
+    name: String,
+    take label: String,
+    value: Option[f64],
+    spec: NumberSpec,
+    width: f32,
+) -> (Readout, ui_app.Element[M]) {
+    let group = ui_app.group(mut cx, name)
+    let i = Input(value, spec)
+    let (key, mut s) = ui_app.mount(mut cx, "field", kind(), i)
+    let scrub = ui_app.key(mut cx, "scrub")
+    let dec = ui_app.key(mut cx, "decrease")
+    let inc = ui_app.key(mut cx, "increase")
+    ui_app.attach(mut cx, key, scrub, 0)
+    ui_app.watch(mut cx, key)
+    ui_app.leave(mut cx, take group)
+    reconcile(mut s, i)
+    (
+        Readout(value: s.field.value, invalid: is_invalid(s.field)),
+        number_field_view(cx.theme, key, s.field, spec, take label, width, scrub, dec, inc),
+    )
 }

@@ -11,14 +11,10 @@
 //
 // Hours are kept in 24-hour form, so switching forms never changes the time.
 //
-// The app keeps a `TimeField` and a `TimeSpec`, tells the field which segment has focus
-// (`focus_segment`, `blur`), hands it keys (`key_pressed`) and moves focus where the answer
-// says, and shows it with `time_field_view`.
-//
 // Ported from anomalyco/rune (MIT, Copyright (c) 2026 Anomaly):
 // crates/rune-kit/src/controls/time_field/{machine,state,value}.rs.
 
-pub type Time: key {
+pub type Time: key + codec {
     // 0 to 23.
     hour: u32,
     minute: u32,
@@ -83,9 +79,9 @@ pub fn format_time(t: Time, h12: bool, show_seconds: bool) -> String {
     s
 }
 
-pub type Segment: key = SegHour | SegMinute | SegSecond | SegPeriod
+pub type Segment: key + codec = SegHour | SegMinute | SegSecond | SegPeriod
 
-pub type TimeSpec {
+pub type TimeSpec: codec {
     // The 12-hour form, with an AM/PM segment.
     h12: bool,
     show_seconds: bool,
@@ -282,7 +278,7 @@ pub fn step_segment(
     }
 }
 
-pub type TimeField {
+type TimeField: codec {
     // The accepted time; None while a segment shown is empty.
     value: Option[Time],
     hour: Option[u32],
@@ -298,7 +294,7 @@ pub type TimeField {
     out_of_range: bool,
 }
 
-pub fn field_new(value: Option[Time]) -> TimeField noalloc {
+fn field_new(value: Option[Time]) -> TimeField noalloc {
     let mut f = TimeField(
         value: None,
         hour: None,
@@ -331,7 +327,7 @@ fn clear_slots(mut f: TimeField) noalloc {
 }
 
 // Sets the time from the app and fills every segment from it.
-pub fn set_value(mut f: TimeField, value: Option[Time]) noalloc {
+fn set_value(mut f: TimeField, value: Option[Time]) noalloc {
     match value {
         Some(t) => {
             fill_from(mut f, t)
@@ -346,11 +342,11 @@ pub fn set_value(mut f: TimeField, value: Option[Time]) noalloc {
     f.typed = 0
 }
 
-pub fn is_invalid(f: TimeField) -> bool noalloc {
+fn is_invalid(f: TimeField) -> bool noalloc {
     f.out_of_range
 }
 
-pub fn is_focused(f: TimeField) -> bool noalloc {
+fn is_focused(f: TimeField) -> bool noalloc {
     match f.active {
         Some(_) => true,
         None => false,
@@ -358,7 +354,7 @@ pub fn is_focused(f: TimeField) -> bool noalloc {
 }
 
 // The time the segments make, when every one shown is filled.
-pub fn assembled(f: TimeField, spec: TimeSpec) -> Option[Time] noalloc {
+fn assembled(f: TimeField, spec: TimeSpec) -> Option[Time] noalloc {
     let h = f.hour?
     let m = f.minute?
     let s = match f.second {
@@ -417,7 +413,7 @@ fn sync_after_edit(mut f: TimeField, spec: TimeSpec) -> bool noalloc {
 
 // Enter or a blur: a time out of range is clamped; a field that may not be empty goes back
 // to its accepted time. Returns true when the value changed.
-pub fn commit(mut f: TimeField, spec: TimeSpec) -> bool noalloc {
+fn commit(mut f: TimeField, spec: TimeSpec) -> bool noalloc {
     f.buffer = 0
     f.typed = 0
     let next: Option[Time] = match assembled(f, spec) {
@@ -718,7 +714,7 @@ fn clamp_slots(mut f: TimeField, spec: TimeSpec) noalloc {
 }
 
 // Steps `seg` and works out the value. Returns true when the value changed.
-pub fn step_by(mut f: TimeField, spec: TimeSpec, seg: Segment, delta: i32) -> bool noalloc {
+fn step_by(mut f: TimeField, spec: TimeSpec, seg: Segment, delta: i32) -> bool noalloc {
     f.buffer = 0
     f.typed = 0
     step_time(mut f, seg, delta, spec)
@@ -727,7 +723,7 @@ pub fn step_by(mut f: TimeField, spec: TimeSpec, seg: Segment, delta: i32) -> bo
 }
 
 // Sends `seg` to its lowest or highest number.
-pub fn to_limit(mut f: TimeField, spec: TimeSpec, seg: Segment, to_max: bool) -> bool noalloc {
+fn to_limit(mut f: TimeField, spec: TimeSpec, seg: Segment, to_max: bool) -> bool noalloc {
     f.buffer = 0
     f.typed = 0
     match seg {
@@ -831,7 +827,7 @@ fn type_digit(
 }
 
 // The segment `seg` got the keyboard.
-pub fn focus_segment(mut f: TimeField, seg: Segment) noalloc {
+fn focus_segment(mut f: TimeField, seg: Segment) noalloc {
     let same = match f.active {
         Some(a) => a == seg,
         None => false,
@@ -845,7 +841,7 @@ pub fn focus_segment(mut f: TimeField, seg: Segment) noalloc {
 }
 
 // The keyboard left the field: commits. Returns true when the value changed.
-pub fn blur(mut f: TimeField, spec: TimeSpec) -> bool noalloc {
+fn blur(mut f: TimeField, spec: TimeSpec) -> bool noalloc {
     if !is_focused(f) {
         return false
     }
@@ -854,7 +850,7 @@ pub fn blur(mut f: TimeField, spec: TimeSpec) -> bool noalloc {
 }
 
 // What a key press did.
-pub type TimeKey {
+type TimeKey {
     // The key was the field's.
     used: bool,
     // The value changed.
@@ -868,7 +864,7 @@ fn key_result(used: bool, changed: bool, focus: Option[Segment]) -> TimeKey noal
 }
 
 // A key press with a segment focused.
-pub fn key_pressed(
+fn key_pressed(
     mut f: TimeField,
     spec: TimeSpec,
     codepoint: u32,
@@ -962,7 +958,7 @@ pub fn key_pressed(
 
 // What a segment shows: its number in two digits, the digits being typed, AM or PM, or
 // `--` when empty.
-pub fn segment_text(f: TimeField, spec: TimeSpec, seg: Segment) -> String {
+fn segment_text(f: TimeField, spec: TimeSpec, seg: Segment) -> String {
     let mut s = string.new()
     let typing = f.typed > 0
         && match f.active {
@@ -1025,9 +1021,8 @@ pub fn segment_key(key: u64, seg: Segment) -> u64 noalloc {
     )
 }
 
-// The segment of the field with `key` that `focus_key` belongs to: what the app hands
-// `focus_segment` after reading `ui_core.root.focused_key`.
-pub fn segment_of_key(key: u64, spec: TimeSpec, focus_key: u64) -> Option[Segment] {
+// Resolve the focused segment after layout.
+fn segment_of_key(key: u64, spec: TimeSpec, focus_key: u64) -> Option[Segment] {
     for seg in segments(spec) {
         if segment_key(key, seg) == focus_key {
             return Some(seg)
@@ -1074,8 +1069,8 @@ fn segment_range(
 
 // The field: its segments in a row, each a focusable node (`segment_key`). To a screen reader
 // it is a group called `name` holding one spin button per segment.
-pub fn time_field_view[Msg](
-    th: theme.Theme,
+fn time_field_view[Msg](
+    th: ui_widgets.theme.Theme,
     key: u64,
     take name: String,
     f: TimeField,
@@ -1099,7 +1094,11 @@ pub fn time_field_view[Msg](
             ] = [
                 ui_core.vnode.text_v(
                     string.from(sep),
-                    [FontSize(theme.size(th, Control)), FontId(th.font_mono), TextColor(th.text_muted)],
+                    [
+                        FontSize(ui_widgets.theme.size(th, Control)),
+                        FontId(th.font_mono),
+                        TextColor(th.text_muted),
+                    ],
                 ),
             ]
             list.push(
@@ -1147,7 +1146,7 @@ pub fn time_field_view[Msg](
         ] = [
             ui_core.vnode.text_v(
                 segment_text(f, spec, seg),
-                [FontSize(theme.size(th, Control)), FontId(th.font_mono), TextColor(fg)],
+                [FontSize(ui_widgets.theme.size(th, Control)), FontId(th.font_mono), TextColor(fg)],
             ),
         ]
         let mut ops: List[
@@ -1164,16 +1163,17 @@ pub fn time_field_view[Msg](
                 },
             ),
             SemRole(RoleSpinButton),
+            SemAdjustable,
         ]
         if let Some(range) = segment_range(f, spec, seg) {
             list.push(mut ops, range)
         }
         let cell = ui_core.vnode.described(
-            ui_core.vnode.box_v(ops, take one),
+            ui_core.vnode.keyed_box(segment_key(key, seg), ops, take one),
             segment_name(seg),
             segment_text(f, spec, seg),
         )
-        list.push(mut kids, ui_core.vnode.focusable(segment_key(key, seg), 0, 0u64, take cell))
+        list.push(mut kids, take cell)
     }
     let edge = if f.out_of_range {
         th.danger
@@ -1205,5 +1205,129 @@ pub fn time_field_view[Msg](
             take kids,
         ),
         take name,
+    )
+}
+
+type Input: codec {
+    value: Option[Time],
+    spec: TimeSpec
+}
+
+type State: codec {
+    field: TimeField,
+    focus: Option[Segment]
+}
+
+pub type Readout {
+    value: Option[Time],
+    invalid: bool
+}
+
+fn reconcile(mut s: State, i: Input) {
+    if s.field.value != i.value {
+        set_value(mut s.field, i.value)
+    }
+}
+
+fn by_index(spec: TimeSpec, part: Option[u32]) -> Option[Segment] {
+    let n = part?
+    for seg in segments(spec) {
+        if segment_index(seg) == int.widen(n) {
+            return Some(seg)
+        }
+    }
+    None
+}
+
+fn update(mut s: State, i: Input, take e: ui_app.Event) -> Option[Option[Time]] {
+    reconcile(mut s, i)
+    if let Key(code, mods, part, point) = e {
+        let seg = by_index(i.spec, part)?
+        focus_segment(mut s.field, seg)
+        let result = key_pressed(mut s.field, i.spec, point, code, mods)
+        s.focus = result.focus
+    } else if let Step(up, part) = e {
+        let seg = by_index(i.spec, part)?
+        let _ = step_by(
+            mut s.field,
+            i.spec,
+            seg,
+            if up {
+                1
+            } else {
+                -1
+            },
+        )
+    } else if let Set(value, part) = e {
+        let seg = by_index(i.spec, part)?
+        let n: u32 = result.unwrap(float.to_int(float.round(value)))
+        apply_number(mut s.field, seg, n, i.spec.h12)
+        s.field.buffer = 0
+        s.field.typed = 0
+        clamp_slots(mut s.field, i.spec)
+        let _ = sync_after_edit(mut s.field, i.spec)
+    } else if let Cancel = e {
+        set_value(mut s.field, i.value)
+    }
+    if s.field.value != i.value {
+        Some(s.field.value)
+    } else {
+        None
+    }
+}
+
+fn kind() -> ui_app.Kind[State, Input, Option[Time]] {
+    ui_app.Kind(
+        name: "time",
+        initial: fn(i: Input) -> State {
+            State(field: field_new(i.value), focus: None)
+        },
+        update,
+    )
+}
+
+pub fn bind[M: codec + shareable](
+    send: fn(String, take Option[Time]) -> M nowait,
+) -> ui_app.Definition[M] {
+    ui_app.observed(
+        kind(),
+        send,
+        fn(
+            mut s: State,
+            i: Input,
+            mut rr: ui_app.Root[M],
+            id: u64,
+        ) -> (ui_app.Schedule, Option[Option[Time]]) {
+            reconcile(mut s, i)
+            if let Some(seg) = replace(mut s.focus, None) {
+                let _ = ui_core.root.focus_key(mut rr, segment_key(id, seg))
+            }
+            if let Some(seg) = segment_of_key(id, i.spec, ui_core.root.focused_key(rr)) {
+                focus_segment(mut s.field, seg)
+            } else if blur(mut s.field, i.spec) {
+                return (Still, Some(s.field.value))
+            }
+            (Still, None)
+        },
+    )
+}
+
+pub fn show[M](
+    mut cx: ui_app.Cx,
+    name: String,
+    take label: String,
+    value: Option[Time],
+    spec: TimeSpec,
+) -> (Readout, ui_app.Element[M]) {
+    let i = Input(value, spec)
+    let (key, mut s) = ui_app.mount(mut cx, name, kind(), i)
+    reconcile(mut s, i)
+    for seg in segments(spec) {
+        ui_app.attach(mut cx, key, segment_key(key, seg), int.narrow(segment_index(seg)))
+    }
+    ui_app.watch(mut cx, key)
+    (
+        Readout(value: s.field.value, invalid: is_invalid(s.field)),
+        time_field_view(cx.theme, key, take label, s.field, spec),
     )
 }

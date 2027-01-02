@@ -76,12 +76,13 @@ fn deliver[M](
     key: u64,
     take ev: Event,
 ) -> bool {
-    let Some(take node) = map.remove(mut rr.widgets.nodes, key) else {
+    let target = ui_core.widget.owner(rr.widgets, key)
+    let Some(take node) = map.remove(mut rr.widgets.nodes, target) else {
         return false
     }
     let mut entry = take node
     let Some(take part) = replace(mut entry.slot, None) else {
-        map.insert(mut rr.widgets.nodes, key, take entry)
+        map.insert(mut rr.widgets.nodes, target, take entry)
         return false
     }
     let mut slot = take part
@@ -99,7 +100,7 @@ fn deliver[M](
         rr.view_due = true
     }
     entry.slot = Some(take slot)
-    map.insert(mut rr.widgets.nodes, key, take entry)
+    map.insert(mut rr.widgets.nodes, target, take entry)
     if let Some(take msg) = take out {
         list.push(mut rr.signals, SigAction(take msg))
     }
@@ -146,7 +147,13 @@ pub fn finish[M: shareable](
     let gone = replace(mut cx.removed, list.new())
     for take removed in take gone {
         let (key, take saved) = take removed
-        if !ui_core.root.retire_capture(mut rr, key) {
+        let mut cancelled = ui_core.root.retire_capture(mut rr, key)
+        for part in saved.parts {
+            if ui_core.root.retire_capture(mut rr, part) {
+                cancelled = true
+            }
+        }
+        if !cancelled {
             continue
         }
         let mut slot = take saved
@@ -171,12 +178,13 @@ fn control[M](
     defs: List[Definition[M]],
     a: ui_core.root.ControlInput,
 ) {
+    let part = ui_core.widget.part(rr.widgets, a.key)
     let event: Event = match a.event {
         Pressed => Activate,
         Picked(n) => Choice(n),
         Closed => Cancel,
-        Value(x) => Set(x),
-        Nudge(up) => Step(up),
+        Value(x) => Set(value: x, part),
+        Nudge(up) => Step(up, part),
         Held => LongPress,
         Magnify(ratio) => Pinch(ratio),
         Finished(cancelled) => if cancelled {
@@ -228,15 +236,15 @@ pub fn dispatch[M](mut rr: ui_core.root.RenderRoot[M], defs: List[Definition[M]]
                     Release
                 },
             )
-        } else if let SigKey(key_code: code, mods, ..) = sig {
+        } else if let SigKey(codepoint: point, key_code: code, mods) = sig {
             let key = focused_owner(rr)
-            let mut part: Option[u32] = None
+            let mut part = ui_core.widget.part(rr.widgets, key)
             if rr.focused_node != ui_core.arena.NONE_NODE {
                 if let Some(Select(_, n)) = rr.tree.clicks[int.widen(rr.focused_node)] {
                     part = Some(n)
                 }
             }
-            used = deliver(mut rr, defs, key, Key(code, mods, part))
+            used = deliver(mut rr, defs, key, Key(code, mods, part, point))
         } else if let SigEscape = sig {
             let key = focused_owner(rr)
             used = deliver(mut rr, defs, key, Cancel)
@@ -277,7 +285,14 @@ pub fn measured[S: codec, I: codec, O: codec, M: codec + shareable](
     sample: fn(mut S, I, mut Root[M], u64) -> Schedule nowait,
 ) -> Definition[M] {
     let mut def = bind(kind, send)
-    def.measure = fn(mut rr: Root[M], id: u64, mut raw: Bytes, args: Bytes) -> (Schedule, bool) {
+    def
+        .measure = fn(
+        mut rr: Root[M],
+        id: u64,
+        _: String,
+        mut raw: Bytes,
+        args: Bytes,
+    ) -> (Schedule, bool) {
         let mut state: S = unpack(raw)
         let input: I = unpack(args)
         let next = sample(mut state, input, mut rr, id)
@@ -289,6 +304,35 @@ pub fn measured[S: codec, I: codec, O: codec, M: codec + shareable](
     take def
 }
 
+// A focus transition can commit a draft without an input event on the field.
+pub fn observed[S: codec, I: codec, O: codec, M: codec + shareable](
+    kind: Kind[S, I, O],
+    send: fn(String, take O) -> M nowait,
+    sample: fn(mut S, I, mut Root[M], u64) -> (Schedule, Option[O]) nowait,
+) -> Definition[M] {
+    let mut def = bind(kind, send)
+    def
+        .measure = fn(
+        mut rr: Root[M],
+        id: u64,
+        owner: String,
+        mut raw: Bytes,
+        args: Bytes,
+    ) -> (Schedule, bool) {
+        let mut state: S = unpack(raw)
+        let input: I = unpack(args)
+        let (schedule, take result) = sample(mut state, input, mut rr, id)
+        if let Some(take out) = take result {
+            list.push(mut rr.signals, SigAction(send(owner, take out)))
+        }
+        let encoded = pack(state)
+        let changed = raw != encoded
+        raw = take encoded
+        (schedule, changed)
+    }
+    take def
+}
+
 // A passive measurement can arm a timer without a visual change. The
 // callback reports whether the view actually needs another layout.
 pub fn passive[S: codec, I: codec, M: codec + shareable](
@@ -296,7 +340,14 @@ pub fn passive[S: codec, I: codec, M: codec + shareable](
     sample: fn(mut S, I, mut Root[M], u64) -> (Schedule, bool) nowait,
 ) -> Definition[M] {
     let mut def: Definition[M] = local(kind)
-    def.measure = fn(mut rr: Root[M], id: u64, mut raw: Bytes, args: Bytes) -> (Schedule, bool) {
+    def
+        .measure = fn(
+        mut rr: Root[M],
+        id: u64,
+        _: String,
+        mut raw: Bytes,
+        args: Bytes,
+    ) -> (Schedule, bool) {
         let mut state: S = unpack(raw)
         let input: I = unpack(args)
         let next = sample(mut state, input, mut rr, id)
@@ -325,7 +376,7 @@ pub fn measure[M](mut rr: Root[M], defs: List[Definition[M]]) -> bool {
         let mut slot = option.unwrap(replace(mut e.slot, None))
         for d in defs {
             if d.name == slot.kind {
-                let (next, redraw) = d.measure(mut rr, id, mut slot.state, slot.input)
+                let (next, redraw) = d.measure(mut rr, id, slot.owner, mut slot.state, slot.input)
                 if redraw {
                     mark(mut rr.widgets, e.parent)
                     changed = true

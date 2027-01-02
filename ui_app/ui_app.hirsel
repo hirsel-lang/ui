@@ -9,9 +9,9 @@ pub type Event =
     | Drag(ui_core.root.PointerDrag)
     | Release
     | Cancel
-    | Key(code: u32, mods: u32, part: Option[u32])
-    | Step(bool)
-    | Set(f32)
+    | Key(code: u32, mods: u32, part: Option[u32], point: u32)
+    | Step(up: bool, part: Option[u32])
+    | Set(value: f32, part: Option[u32])
     | LongPress
     | DoubleTap
     | Pinch(f32)
@@ -26,7 +26,7 @@ pub type Kind[S, I, O] {
 pub type Schedule = Still | Animate | Wake(f64)
 
 pub type Definition[M] {
-    measure: own fn(mut Root[M], u64, mut Bytes, Bytes) -> (Schedule, bool) nowait,
+    measure: own fn(mut Root[M], u64, String, mut Bytes, Bytes) -> (Schedule, bool) nowait,
     name: String,
     deliver: own fn(mut Bytes, Bytes, String, take Event) -> Option[M] nowait,
 }
@@ -68,7 +68,7 @@ fn definition[S: codec, I: codec, O: codec, M: codec + shareable](
 ) -> Definition[M] {
     let update = kind.update
     Definition(
-        measure: fn(mut _: Root[M], _: u64, mut _: Bytes, _: Bytes) -> (Schedule, bool) {
+        measure: fn(mut _: Root[M], _: u64, _: String, mut _: Bytes, _: Bytes) -> (Schedule, bool) {
             (Still, false)
         },
         name: string.from(kind.name),
@@ -166,6 +166,9 @@ fn retire(mut cx: Cx, id: u64) {
     ) = option.unwrap(map.remove(mut cx.tree.nodes, id))
     let _ = map.remove(mut cx.tree.names, (parent, take name))
     if let Some(take s) = take slot {
+        for part in s.parts {
+            let _ = map.remove(mut cx.tree.parts, part)
+        }
         if let Some(at) = measured {
             let last = option.unwrap(list.pop(mut cx.tree.measured))
             if at < list.len(cx.tree.measured) {
@@ -285,7 +288,7 @@ fn mounted[S: codec, I: codec, O: codec](
     let shown = map.update(
         mut cx.tree.nodes,
         k,
-        scoped fn(mut e: Entry) -> S {
+        scoped fn(mut e: Entry) -> (S, List[u64]) {
             let args = pack(input)
             if let Some(take held) = replace(mut e.slot, None) {
                 let mut slot = take held
@@ -304,8 +307,9 @@ fn mounted[S: codec, I: codec, O: codec](
                 if schema(value) != slot.schema {
                     fail("Widget state type changed for \(kind.name)")
                 }
+                let parts = replace(mut slot.parts, list.new())
                 e.slot = Some(take slot)
-                return take value
+                return (take value, take parts)
             }
             let value = initial(input)
             e
@@ -319,11 +323,34 @@ fn mounted[S: codec, I: codec, O: codec](
                 schema: schema(value),
                 state: pack(value),
                 input: take args,
+                parts: list.new(),
             ))
-            take value
+            (take value, list.new())
         },
     )
-    (k, option.unwrap(take shown))
+    let (take value, take parts) = option.unwrap(take shown)
+    for part in parts {
+        let _ = map.remove(mut cx.tree.parts, part)
+    }
+    (k, take value)
+}
+
+// Register a hit target or focus stop belonging to a compound control. All
+// events still reach the control's one state and its one cancellation point.
+pub fn attach(mut cx: Cx, id: u64, target: u64, part: u32) {
+    if id == target || map.contains(cx.tree.parts, target) {
+        fail("Duplicate widget part")
+    }
+    let _ = option.unwrap(map.update(
+        mut cx.tree.nodes,
+        id,
+        scoped fn(mut e: Entry) {
+            let mut slot = option.unwrap(replace(mut e.slot, None))
+            list.push(mut slot.parts, target)
+            e.slot = Some(take slot)
+        },
+    ))
+    map.insert(mut cx.tree.parts, target, (id, part))
 }
 
 type Level {

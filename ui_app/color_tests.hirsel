@@ -1,0 +1,335 @@
+fn near32(a: f32, b: f32) -> bool {
+    float.lt(float.abs(a - b), 0.0001f32)
+}
+
+fn rgb8(r: u32, g: u32, b: u32) -> Rgb8 {
+    Rgb8(r: r, g: g, b: b)
+}
+
+fn hex_of(text: String) -> String {
+    match from_hex(text) {
+        Some(c) => hex(c),
+        None => "none",
+    }
+}
+
+@test
+fn colour_hex_codes_round_trip_exactly() -> Result[(), ()] {
+    let mut r = 0u32
+    while r <= 255 {
+        let mut g = 0u32
+        while g <= 255 {
+            let mut b = 0u32
+            while b <= 255 {
+                let want = rgb8(r, g, b)
+                let hsv = from_rgb8(want)
+                assert(to_rgb8(hsv) == want)
+                assert(hex_of(hex(hsv)) == hex(hsv))
+                b += 15
+            }
+            g += 15
+        }
+        r += 15
+    }
+    // Every level of each channel on its own, and of the grays.
+    for v in 0u32 .. 256 {
+        assert(to_rgb8(from_rgb8(rgb8(v, 0, 0))) == rgb8(v, 0, 0))
+        assert(to_rgb8(from_rgb8(rgb8(0, v, 0))) == rgb8(0, v, 0))
+        assert(to_rgb8(from_rgb8(rgb8(0, 0, v))) == rgb8(0, 0, v))
+        assert(to_rgb8(from_rgb8(rgb8(v, v, v))) == rgb8(v, v, v))
+        assert(to_rgb8(from_rgb8(rgb8(255, v, 255 - v))) == rgb8(255, v, 255 - v))
+    }
+    Ok(())
+}
+
+@test
+fn colour_hex_reads_three_four_six_and_eight_digits_only() -> Result[(), ()] {
+    assert(hex_of(" #F80 ") == "#ff8800")
+    assert(hex_of("3366FF") == "#3366ff")
+    assert(hex_of("#3366ff80") == "#3366ff")
+    match parse_hex("#3366ff80") {
+        Some(c) => assert(c.has_alpha && c.alpha == 128 && c.rgb == rgb8(51, 102, 255)),
+        None => assert(false),
+    }
+    match parse_hex("#f80c") {
+        Some(c) => assert(c.has_alpha && c.alpha == 204 && c.rgb == rgb8(255, 136, 0)),
+        None => assert(false),
+    }
+    match parse_hex("fff") {
+        Some(c) => assert(!c.has_alpha && c.alpha == 255),
+        None => assert(false),
+    }
+    for bad in ["", "#", "#12", "#12345", "#1234567", "#33 6ff", "#gg0000", "#3366ff800"] {
+        assert(parse_hex(bad) == None)
+    }
+    let red = from_rgb8(rgb8(255, 0, 0))
+    assert(near32(red.h, 0.0) && near32(red.s, 1.0) && near32(red.v, 1.0))
+    let blue = from_rgb8(rgb8(0, 0, 255))
+    assert(near32(blue.h, 240.0))
+    assert(hex_alpha(blue, 0.5) == "#0000ff80")
+    // Hue wraps and the other two are kept in range.
+    let wrapped = hsv_new(-90.0, 2.0, -1.0)
+    assert(near32(wrapped.h, 270.0) && near32(wrapped.s, 1.0) && near32(wrapped.v, 0.0))
+    Ok(())
+}
+
+@test
+fn colour_grays_and_black_keep_the_hue_they_had() -> Result[(), ()] {
+    let teal = hsv_new(180.0, 0.6, 0.7)
+    let gray = keep_hue(from_rgb8(rgb8(128, 128, 128)), teal)
+    assert(near32(gray.h, 180.0) && near32(gray.s, 0.0))
+    let black = keep_hue(from_rgb8(rgb8(0, 0, 0)), teal)
+    assert(near32(black.h, 180.0) && near32(black.s, 0.6) && near32(black.v, 0.0))
+    assert(hex(black) == "#000000")
+    let red = keep_hue(from_rgb8(rgb8(255, 0, 0)), teal)
+    assert(near32(red.h, 0.0))
+    Ok(())
+}
+
+@test
+fn colour_picker_follows_drags_keys_the_hex_field_and_swatches() -> Result[(), ()] {
+    let mut p = picker_from_hex("#ff0000", false)
+    assert(p.hex_text == "#ff0000")
+    // The square: saturation across, value upwards. The hue stays.
+    assert(dragged(mut p, PartSquare, 0.5, 0.25))
+    assert(near32(p.hsv.s, 0.5) && near32(p.hsv.v, 0.75) && near32(p.hsv.h, 0.0))
+    assert(p.hex_text == hex(p.hsv))
+    assert(!drag_ended(mut p, false))
+    // Right adds saturation, Down takes value away, each a hundredth.
+    assert(key_pressed(mut p, PartSquare, ui_core.root.KEY_RIGHT, 0))
+    assert(key_pressed(mut p, PartSquare, ui_core.root.KEY_DOWN, 0))
+    assert(near32(p.hsv.s, 0.51) && near32(p.hsv.v, 0.74))
+    assert(key_pressed(mut p, PartSquare, ui_core.root.KEY_LEFT, ui_core.root.MOD_SHIFT))
+    assert(near32(p.hsv.s, 0.41))
+    assert(!key_pressed(mut p, PartSquare, ui_core.root.KEY_HOME, 0))
+    assert(!key_pressed(mut p, PartSquare, ui_core.root.KEY_RIGHT, ui_core.root.MOD_CTRL))
+
+    // Down to black and back: the hue is kept through it.
+    let mut q = picker_from_hex("#3366ff", false)
+    let hue = q.hsv.h
+    for _ in 0u64 .. 11 {
+        let _ = key_pressed(mut q, PartSquare, ui_core.root.KEY_PAGE_DOWN, 0)
+    }
+    assert(near32(q.hsv.v, 0.0) && q.hex_text == "#000000" && near32(q.hsv.h, hue))
+    let _ = key_pressed(mut q, PartSquare, ui_core.root.KEY_PAGE_UP, 0)
+    assert(near32(q.hsv.v, 0.1) && near32(q.hsv.h, hue))
+
+    // The hue strip runs from the top; its keys turn the hue a degree.
+    let mut h = picker_from_hex("#ff0000", false)
+    assert(dragged(mut h, PartHue, 0.5, 0.5))
+    assert(near32(h.hsv.h, 180.0) && near32(h.hsv.s, 1.0))
+    assert(h.hex_text == "#00ffff")
+    let _ = drag_ended(mut h, false)
+    assert(key_pressed(mut h, PartHue, ui_core.root.KEY_DOWN, 0))
+    assert(near32(h.hsv.h, 181.0))
+    assert(key_pressed(mut h, PartHue, ui_core.root.KEY_UP, ui_core.root.MOD_SHIFT))
+    assert(near32(h.hsv.h, 171.0))
+    assert(key_pressed(mut h, PartHue, ui_core.root.KEY_END, 0))
+    assert(near32(h.hsv.h, 360.0) && h.hex_text == "#ff0000")
+    assert(key_pressed(mut h, PartHue, ui_core.root.KEY_HOME, 0))
+    assert(near32(h.hsv.h, 0.0))
+
+    // Escape during a drag puts back the colour it began with, exactly.
+    let mut e = picker_from_hex("#3366ff", false)
+    let start = e.hsv
+    let _ = dragged(mut e, PartSquare, 0.2, 0.6)
+    let _ = dragged(mut e, PartSquare, 0.3, 0.7)
+    assert(e.hex_text != "#3366ff")
+    assert(drag_ended(mut e, true))
+    assert(
+        e.hex_text == "#3366ff"
+            && near32(e.hsv.h, start.h)
+            && near32(e.hsv.s, start.s)
+            && near32(e.hsv.v, start.v),
+    )
+
+    // A whole code typed changes the colour and the text stays as typed; Enter writes it out.
+    let mut t = picker_from_hex("#ff0000", false)
+    assert(!hex_changed(mut t, "#00"))
+    assert(t.hex_invalid && hex(t.hsv) == "#ff0000")
+    assert(hex_changed(mut t, "#00f"))
+    assert(!t.hex_invalid && hex(t.hsv) == "#0000ff" && t.hex_text == "#00f")
+    hex_commit(mut t)
+    assert(t.hex_text == "#0000ff")
+    // The same colour typed another way is no change.
+    assert(!hex_changed(mut t, "0000FF"))
+
+    // A swatch sets the colour and the field follows.
+    assert(pick_swatch(mut t, from_rgb8(rgb8(0, 255, 0))))
+    assert(t.hex_text == "#00ff00")
+    assert(!pick_swatch(mut t, from_rgb8(rgb8(0, 255, 0))))
+    Ok(())
+}
+
+@test
+fn colour_alpha_strip_is_dragged_stepped_and_written_in_the_code() -> Result[(), ()] {
+    let mut p = picker_from_hex("#3366ff", true)
+    assert(p.hex_text == "#3366ffff" && near32(p.alpha, 1.0))
+    // Opaque at the top.
+    assert(dragged(mut p, PartAlpha, 0.5, 0.75))
+    assert(near32(p.alpha, 0.25) && p.hex_text == "#3366ff40")
+    let _ = drag_ended(mut p, false)
+    assert(key_pressed(mut p, PartAlpha, ui_core.root.KEY_UP, 0))
+    assert(near32(p.alpha, 0.26))
+    assert(key_pressed(mut p, PartAlpha, ui_core.root.KEY_HOME, 0))
+    assert(near32(p.alpha, 0.0) && p.hex_text == "#3366ff00")
+    assert(key_pressed(mut p, PartAlpha, ui_core.root.KEY_END, 0))
+    assert(near32(p.alpha, 1.0))
+    // A code with alpha sets both; one without leaves the alpha alone.
+    assert(hex_changed(mut p, "#ff000080"))
+    assert(hex(p.hsv) == "#ff0000" && near32(p.alpha, 128.0f32 / 255.0))
+    assert(hex_changed(mut p, "#00ff00"))
+    assert(near32(p.alpha, 128.0f32 / 255.0))
+    hex_commit(mut p)
+    assert(p.hex_text == "#00ff0080")
+    // A picker without the strip ignores a typed alpha.
+    let mut q = picker_from_hex("#000000", false)
+    let _ = hex_changed(mut q, "#ff000080")
+    assert(near32(q.alpha, 1.0))
+    assert(near32(square_width(203.0), 192.0))
+    Ok(())
+}
+
+fn find(
+    rr: ui_core.root.RenderRoot[Out],
+    role: ui_core.a11y.A11yRole,
+    name: String,
+) -> Option[u64] {
+    for i in 0u64 .. list.len(rr.a11y.nodes) {
+        if rr.a11y.nodes[i].role == role && rr.a11y.nodes[i].label == name {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn at(rr: ui_core.root.RenderRoot[Out], role: ui_core.a11y.A11yRole, name: String) -> u64 {
+    option.unwrap(find(rr, role, name))
+}
+
+fn has(rr: ui_core.root.RenderRoot[Out], role: ui_core.a11y.A11yRole, name: String) -> bool {
+    match find(rr, role, name) {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+fn count(rr: ui_core.root.RenderRoot[Out], role: ui_core.a11y.A11yRole) -> u64 {
+    let mut n: u64 = 0
+    for node in rr.a11y.nodes {
+        if node.role == role {
+            n += 1
+        }
+    }
+    n
+}
+
+fn clean(rr: ui_core.root.RenderRoot[Out]) -> bool {
+    list.len(ui_core.a11y.audit(rr.a11y)) == 0
+}
+
+fn range_is(rr: ui_core.root.RenderRoot[Out], i: u64, now: f32, min: f32, max: f32) -> bool {
+    let s = rr.a11y.nodes[i].sem
+    s.has_range
+        && float.lt(float.abs(s.val_now - now), 0.01f32)
+        && float.lt(float.abs(s.val_min - min), 0.01f32)
+        && float.lt(float.abs(s.val_max - max), 0.01f32)
+}
+
+fn swatches() -> List[Hsv] {
+    [option.unwrap(from_hex("#ff0000")), option.unwrap(from_hex("#00ff00"))]
+}
+
+@test
+fn a_colour_picker_is_three_sliders_a_code_field_and_swatch_toggles() -> Result[(), ()] {
+    let p: ui_app.Program[Value, Out] = ui_app.Program(
+        init: fn() -> Value {
+            Value(hsv: option.unwrap(from_hex("#ff0000")), alpha: 0.5)
+        },
+        update: fn(mut state: Value, take m: Out) {
+            if let Commit(v) = m {
+                state = v
+            }
+        },
+        view: fn(mut cx: ui_app.Cx, v: Value) -> ui_app.Element[Out] {
+            let (
+                _,
+                take field,
+            ): (
+                Value,
+                ui_app.Element[Out],
+            ) = show(mut cx, "paint", v, true, 160.0, 120.0, swatches())
+            ui_core.vnode.col([W(400.0), H(320.0), Pad(10.0), AlignItems(AlignStart)], [take field])
+        },
+        widgets: [
+            bind(
+                fn(_, take out) {
+                    take out
+                },
+            ),
+        ],
+    )
+    let mut s = ui_app.open(p, 400.0, 320.0, 1.0)
+    s.root = ui_core.root.root_checked(400.0, 320.0, 1.0)
+    let _ = ui_app.turn(mut s, p, [], 0.0)
+    let _ = ui_core.root.sync_a11y(mut s.root)
+    assert(clean(s.root))
+    let square = at(s.root, RoleSlider, "Saturation and brightness")
+    assert(s.root.a11y.nodes[square].value == "saturation 100%, brightness 100%")
+    let hue = at(s.root, RoleSlider, "Hue")
+    assert(s.root.a11y.nodes[hue].sem.vertical && range_is(s.root, hue, 0.0, 0.0, 360.0))
+    let alpha = at(s.root, RoleSlider, "Opacity")
+    assert(s.root.a11y.nodes[alpha].value == "50%" && range_is(s.root, alpha, 0.5, 0.0, 1.0))
+    assert(s.root.a11y.nodes[at(s.root, RoleTextInput, "Hex colour")].value == "#ff000080")
+    // The thumbs and the gradient bands are decoration: nothing but the controls is listed.
+    assert(count(s.root, RoleDialog) == 0 && count(s.root, RoleImage) == 0)
+    let group = at(s.root, RoleGroup, "Swatches")
+    assert(list.len(s.root.a11y.nodes[group].children) == 2)
+    assert(s.root.a11y.nodes[at(s.root, RoleButton, "#ff0000")].sem.pressed == SemOn)
+    let green = at(s.root, RoleButton, "#00ff00")
+    assert(s.root.a11y.nodes[green].sem.pressed == SemOff)
+
+    // Choosing the other swatch moves the hue and the pressed state.
+    let b = s.root.a11y.nodes[green].bounds
+    let x = b.x + b.w / 2.0
+    let y = b.y + b.h / 2.0
+    let _ = ui_app.turn(
+        mut s,
+        p,
+        [
+            Pointer(PointerDown(x, y, button: 0, mods: 0, clicks: 1)),
+            Pointer(PointerUp(x, y, button: 0, mods: 0)),
+        ],
+        0.1,
+    )
+    let _ = ui_core.root.sync_a11y(mut s.root)
+    assert(s.root.a11y.nodes[at(s.root, RoleButton, "#00ff00")].sem.pressed == SemOn)
+    assert(s.root.a11y.nodes[at(s.root, RoleButton, "#ff0000")].sem.pressed == SemOff)
+    assert(range_is(s.root, at(s.root, RoleSlider, "Hue"), 120.0, 0.0, 360.0))
+
+    // The hue strip takes the keyboard; Down turns the hue a degree.
+    let base = option.unwrap(ui_app.lookup(s.root, ["paint", "picker"]))
+    assert(ui_core.root.focus_key(mut s.root, part_key(base, PartHue)))
+    let _ = ui_app.turn(
+        mut s,
+        p,
+        [Keyboard(KeyDown(codepoint: 0, key_code: ui_core.root.KEY_DOWN, mods: 0))],
+        0.2,
+    )
+    let _ = ui_core.root.sync_a11y(mut s.root)
+    let hue2 = at(s.root, RoleSlider, "Hue")
+    assert(range_is(s.root, hue2, 121.0, 0.0, 360.0))
+    assert(
+        s.root.a11y.nodes[hue2].focused
+            && s.root.a11y.focused_id == s.root.a11y.nodes[hue2].node_id,
+    )
+    let target = ui_core.root.target_of(s.root, s.root.a11y.nodes[hue2].node_id)
+    let _ = ui_app.turn(
+        mut s,
+        p,
+        [SetValue(target, 33.0), Accessible(target, ui_core.root.ACCESSIBLE_INCREMENT)],
+        0.3,
+    )
+    assert(near32(s.state.hsv.h, 34.0))
+    Ok(())
+}

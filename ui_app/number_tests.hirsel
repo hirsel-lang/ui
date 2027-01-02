@@ -1,0 +1,443 @@
+fn near(a: f64, b: f64) -> bool {
+    float.lt(float.abs(a - b), 0.000000001f64)
+}
+
+fn near32(a: f32, b: f32) -> bool {
+    float.lt(float.abs(a - b), 0.0001f32)
+}
+
+fn is(v: Option[f64], want: f64) -> bool {
+    match v {
+        Some(x) => near(x, want),
+        None => false,
+    }
+}
+
+fn empty(v: Option[f64]) -> bool {
+    match v {
+        Some(_) => false,
+        None => true,
+    }
+}
+
+// 0 empty, 1 partial, 2 a number, 3 not a number.
+fn draft_kind(text: String, decimals: Option[u32]) -> u64 {
+    match parse_draft(text, decimals) {
+        DraftEmpty => 0,
+        DraftPartial => 1,
+        DraftNumber(_) => 2,
+        DraftNotNumber => 3,
+    }
+}
+
+fn draft_number(text: String, decimals: Option[u32]) -> f64 {
+    if let DraftNumber(v) = parse_draft(text, decimals) {
+        v
+    } else {
+        -999.0
+    }
+}
+
+fn free_spec(step: f64, decimals: Option[u32]) -> NumberSpec {
+    spec_new(None, None, step, None, decimals, false, true)
+}
+
+@test
+fn number_draft_tells_empty_partial_whole_and_malformed_text_apart() -> Result[(), ()] {
+    let any: Option[u32] = None
+    assert(draft_kind("", any) == 0)
+    assert(draft_kind("   ", any) == 0)
+    assert(draft_kind("-", any) == 1)
+    assert(draft_kind("+", any) == 1)
+    assert(draft_kind(".", any) == 1)
+    assert(draft_kind("-.", any) == 1)
+    assert(draft_kind("1.", any) == 1)
+    assert(draft_kind("-12.", Some(2u32)) == 1)
+
+    assert(near(draft_number("0", any), 0.0))
+    assert(near(draft_number("-0", any), 0.0))
+    assert(near(draft_number(".5", any), 0.5))
+    assert(near(draft_number("-.5", any), -0.5))
+    assert(near(draft_number("42.75", Some(2u32)), 42.75))
+    assert(near(draft_number(" 7 ", any), 7.0))
+
+    // A field of whole numbers refuses a point while typing.
+    assert(draft_kind(".", Some(0u32)) == 3)
+    assert(draft_kind("1.", Some(0u32)) == 3)
+    assert(draft_kind("-", Some(0u32)) == 1)
+
+    for bad in ["abc", "1.2.3", "--1", "NaN", "inf", "-inf", "1e5", "1 2"] {
+        assert(draft_kind(bad, any) == 3)
+        assert(empty(parse_number(bad)))
+    }
+    // More digits than a double holds exactly are refused.
+    assert(empty(parse_number("12345678901234567")))
+    assert(is(parse_number("123456789012345"), 123456789012345.0))
+    Ok(())
+}
+
+@test
+fn number_is_written_without_negative_zero_or_float_noise() -> Result[(), ()] {
+    let any: Option[u32] = None
+    assert(format_number(-0.0, any, false) == "0")
+    assert(format_number(-0.0001, Some(2u32), true) == "0.00")
+    assert(format_number(1.5, Some(2u32), false) == "1.5")
+    assert(format_number(1.5, Some(2u32), true) == "1.50")
+    assert(format_number(2.0, Some(2u32), false) == "2")
+    assert(format_number(2.0, Some(0u32), false) == "2")
+    assert(format_number(-12.25, any, false) == "-12.25")
+    assert(format_number(0.05, any, false) == "0.05")
+    assert(format_number(1234567.0, any, false) == "1234567")
+    assert(format_number(0.999, Some(2u32), false) == "1")
+    assert(near(round_to_decimals(0.1f64 + 0.2, 1), 0.3))
+    assert(format_number(0.1f64 + 0.2, Some(1u32), false) == "0.3")
+    assert(decimal_places(0.25) == 2)
+    assert(decimal_places(3.0) == 0)
+    Ok(())
+}
+
+@test
+fn number_steps_without_drift_and_an_empty_field_steps_from_its_bounds() -> Result[(), ()] {
+    let tenths = free_spec(0.1, None)
+    let mut s = field_new(tenths, Some(0.1f64))
+    assert(step_by(mut s, tenths, 1))
+    assert(is(s.value, 0.2) && s.text == "0.2")
+    let _ = step_by(mut s, tenths, 1)
+    assert(is(s.value, 0.3) && s.text == "0.3")
+    let _ = step_by(mut s, tenths, -1)
+    assert(is(s.value, 0.2) && s.text == "0.2")
+
+    let quarters = free_spec(0.25, Some(2u32))
+    let mut up = field_new(quarters, None)
+    let _ = step_by(mut up, quarters, 1)
+    assert(is(up.value, 0.25) && up.text == "0.25")
+    let mut down = field_new(quarters, None)
+    let _ = step_by(mut down, quarters, -1)
+    assert(is(down.value, -0.25) && down.text == "-0.25")
+
+    // Bounded 10..60 with a page of 5: an empty field steps up onto the lower bound.
+    let bounded = spec_new(Some(10.0f64), Some(60.0f64), 1.0, Some(5.0f64), Some(0u32), false, true)
+    let mut b = field_new(bounded, None)
+    let _ = step_by(mut b, bounded, 1)
+    assert(is(b.value, 10.0) && b.text == "10")
+    assert(at_min(b, bounded) && !at_max(b, bounded))
+    let _ = page_by(mut b, bounded, true)
+    assert(is(b.value, 15.0) && b.text == "15")
+    // Stepping stops at the bounds.
+    for _ in 0u64 .. 80 {
+        let _ = step_by(mut b, bounded, 1)
+    }
+    assert(is(b.value, 60.0) && at_max(b, bounded))
+    assert(!step_by(mut b, bounded, 1))
+    Ok(())
+}
+
+@test
+fn number_empty_is_not_zero_and_a_required_field_goes_back_to_its_value() -> Result[(), ()] {
+    let optional = free_spec(1.0, None)
+    let mut s = field_new(optional, Some(0.0f64))
+    assert(is(s.value, 0.0) && s.text == "0")
+    assert(text_changed(mut s, optional, string.new()))
+    assert(empty(s.value) && !is_invalid(s))
+    assert(text_changed(mut s, optional, "0"))
+    assert(is(s.value, 0.0))
+
+    let required = spec_new(Some(1.0f64), Some(10.0f64), 1.0, None, Some(0u32), false, false)
+    let mut r = field_new(required, Some(5.0f64))
+    assert(!text_changed(mut r, required, string.new()))
+    assert(is_invalid(r) && is(r.value, 5.0))
+    let done = commit(mut r, required, true)
+    assert(done.ran && !done.changed)
+    assert(is(r.value, 5.0) && r.text == "5" && !is_invalid(r))
+
+    // Out of bounds and too many decimals mark the field and keep the value; a commit clamps
+    // and rounds.
+    assert(!text_changed(mut r, required, "99"))
+    assert(is_invalid(r) && is(r.value, 5.0))
+    assert(commit(mut r, required, false).changed)
+    assert(is(r.value, 10.0) && r.text == "10")
+    assert(!text_changed(mut r, required, "2.5"))
+    assert(is_invalid(r))
+    let _ = commit(mut r, required, true)
+    assert(is(r.value, 3.0) && r.text == "3")
+    // Text that is no number goes back to the accepted value; so does Escape.
+    let _ = text_changed(mut r, required, "abc")
+    let _ = commit(mut r, required, false)
+    assert(is(r.value, 3.0) && r.text == "3" && !is_invalid(r))
+    let _ = text_changed(mut r, required, "-")
+    assert(!is_invalid(r) && r.text == "-")
+    assert(!revert(mut r, required))
+    assert(r.text == "3")
+
+    // Escape undoes a whole visit: a number typed and accepted, and steps taken, since the
+    // field took the keyboard. After Enter it comes back to what Enter committed.
+    focus_gained(mut r)
+    assert(text_changed(mut r, required, "7"))
+    assert(is(r.value, 7.0))
+    let _ = key_pressed(mut r, required, ui_core.root.KEY_UP, 0)
+    assert(is(r.value, 8.0))
+    assert(revert(mut r, required))
+    assert(is(r.value, 3.0) && r.text == "3" && !is_invalid(r))
+    let _ = text_changed(mut r, required, "6")
+    let _ = commit(mut r, required, true)
+    let _ = text_changed(mut r, required, "9")
+    assert(revert(mut r, required))
+    assert(is(r.value, 6.0) && r.text == "6")
+    Ok(())
+}
+
+@test
+fn number_blur_commits_only_a_draft_edited_since_it_settled() -> Result[(), ()] {
+    let spec = spec_new(Some(1.0f64), Some(10.0f64), 1.0, None, Some(0u32), false, false)
+    let mut s = field_new(spec, Some(4.0f64))
+    // Untouched: a blur has nothing to do, Enter always commits.
+    assert(!commit(mut s, spec, false).ran)
+    assert(commit(mut s, spec, true).ran)
+    // An edit makes the next blur commit, once.
+    let _ = text_changed(mut s, spec, "7")
+    assert(commit(mut s, spec, false).ran)
+    assert(!commit(mut s, spec, false).ran)
+    // A step and a value set by the app both settle the draft.
+    let _ = text_changed(mut s, spec, "abc")
+    assert(is_invalid(s))
+    let _ = step_by(mut s, spec, 1)
+    assert(!is_invalid(s) && is(s.value, 8.0))
+    assert(!commit(mut s, spec, false).ran)
+    let _ = text_changed(mut s, spec, "99")
+    set_value(mut s, spec, Some(2.0f64))
+    assert(!is_invalid(s) && s.text == "2")
+    assert(!commit(mut s, spec, false).ran)
+    Ok(())
+}
+
+@test
+fn number_keys_step_page_and_jump_to_the_bounds() -> Result[(), ()] {
+    let spec = spec_new(Some(0.0f64), Some(100.0f64), 1.0, None, None, false, true)
+    let mut s = field_new(spec, Some(20.0f64))
+    assert(key_pressed(mut s, spec, ui_core.root.KEY_UP, 0))
+    assert(is(s.value, 21.0))
+    assert(key_pressed(mut s, spec, ui_core.root.KEY_UP, ui_core.root.MOD_SHIFT))
+    assert(is(s.value, 31.0))
+    assert(key_pressed(mut s, spec, ui_core.root.KEY_DOWN, ui_core.root.MOD_ALT))
+    assert(is(s.value, 30.9) && s.text == "30.9")
+    assert(key_pressed(mut s, spec, ui_core.root.KEY_PAGE_DOWN, 0))
+    assert(is(s.value, 20.9))
+    // Plain Home and End are the text's; with Ctrl or Cmd they go to the bounds.
+    assert(!key_pressed(mut s, spec, ui_core.root.KEY_END, 0))
+    assert(!key_pressed(mut s, spec, ui_core.root.KEY_HOME, 0))
+    assert(is(s.value, 20.9))
+    assert(key_pressed(mut s, spec, ui_core.root.KEY_END, ui_core.root.MOD_CTRL))
+    assert(is(s.value, 100.0))
+    assert(key_pressed(mut s, spec, ui_core.root.KEY_HOME, ui_core.root.MOD_META))
+    assert(is(s.value, 0.0))
+    assert(!key_pressed(mut s, spec, ui_core.root.KEY_LEFT, 0))
+    // The keys step from what is typed, not from the last accepted value.
+    let _ = text_changed(mut s, spec, "41")
+    let _ = key_pressed(mut s, spec, ui_core.root.KEY_UP, 0)
+    assert(is(s.value, 42.0) && s.text == "42")
+    Ok(())
+}
+
+@test
+fn number_scrub_waits_for_the_dead_zone_and_a_short_press_is_a_click() -> Result[(), ()] {
+    let spec = free_spec(1.0, Some(0u32))
+    let mut s = field_new(spec, Some(10.0f64))
+    // A press released inside 3 pixels is a click.
+    assert(scrub_dragged(mut s, spec, 4.0, 50.0, 20.0, 0.0, 0) == ScrubQuiet)
+    assert(scrub_dragged(mut s, spec, 4.0, 52.5, 20.5, 2.5, 0) == ScrubQuiet)
+    assert(scrub_ended(mut s, false) == ScrubClicked)
+    assert(is(s.value, 10.0))
+    // A cancelled press neither scrubs nor clicks.
+    let _ = scrub_dragged(mut s, spec, 4.0, 50.0, 20.0, 0.0, 0)
+    assert(scrub_ended(mut s, true) == ScrubQuiet)
+    // A drag straight down does neither.
+    let _ = scrub_dragged(mut s, spec, 4.0, 50.0, 20.0, 0.0, 0)
+    assert(scrub_dragged(mut s, spec, 4.0, 50.0, 35.0, 0.0, 0) == ScrubQuiet)
+    assert(scrub_ended(mut s, false) == ScrubQuiet)
+    assert(is(s.value, 10.0) && !is_scrubbing(s))
+    Ok(())
+}
+
+@test
+fn number_scrub_adds_steps_by_travel_scaled_by_shift_and_alt_without_jumping() -> Result[(), ()] {
+    let spec = spec_new(Some(-100.0f64), Some(100.0f64), 1.0, None, None, false, true)
+    let mut s = field_new(spec, Some(10.0f64))
+    let _ = scrub_dragged(mut s, spec, 4.0, 100.0, 10.0, 0.0, 0)
+    // 8 pixels at 4 a step: two steps.
+    assert(scrub_dragged(mut s, spec, 4.0, 108.0, 10.0, 8.0, 0) == ScrubBegan)
+    assert(is(s.value, 12.0) && is_scrubbing(s))
+    // With Shift 4 more pixels are ten steps, counted from here, not from the press.
+    assert(
+        scrub_dragged(mut s, spec, 4.0, 112.0, 10.0, 4.0, ui_core.root.MOD_SHIFT) == ScrubChanged,
+    )
+    assert(is(s.value, 22.0))
+    // With Alt 8 pixels are two tenths.
+    assert(scrub_dragged(mut s, spec, 4.0, 120.0, 10.0, 8.0, ui_core.root.MOD_ALT) == ScrubChanged)
+    assert(is(s.value, 22.2) && s.text == "22.2")
+    assert(scrub_dragged(mut s, spec, 4.0, 124.0, 10.0, 4.0, 0) == ScrubChanged)
+    assert(is(s.value, 23.2))
+    // Travel past a bound is not owed back.
+    let _ = scrub_dragged(mut s, spec, 4.0, 1124.0, 10.0, 1000.0, 0)
+    assert(is(s.value, 100.0))
+    assert(scrub_dragged(mut s, spec, 4.0, 1120.0, 10.0, -4.0, 0) == ScrubChanged)
+    assert(is(s.value, 99.0))
+    assert(scrub_ended(mut s, false) == ScrubEnded)
+    assert(is(s.value, 99.0) && !is_scrubbing(s))
+    Ok(())
+}
+
+@test
+fn number_scrub_cancelled_puts_back_the_value_and_text_it_started_from() -> Result[(), ()] {
+    let spec = spec_new(Some(0.0f64), Some(50.0f64), 1.0, None, Some(0u32), false, true)
+    let mut s = field_new(spec, None)
+    let _ = scrub_dragged(mut s, spec, 4.0, 40.0, 10.0, 0.0, 0)
+    assert(scrub_dragged(mut s, spec, 4.0, 56.0, 10.0, 16.0, 0) == ScrubBegan)
+    assert(is(s.value, 4.0) && s.text == "4")
+    assert(scrub_ended(mut s, true) == ScrubCancelled)
+    assert(empty(s.value) && s.text == "")
+
+    // A typed draft comes back as typed.
+    let mut t = field_new(spec, Some(8.0f64))
+    let _ = text_changed(mut t, spec, "12.")
+    let _ = scrub_dragged(mut t, spec, 4.0, 40.0, 10.0, 0.0, 0)
+    let _ = scrub_dragged(mut t, spec, 4.0, 48.0, 10.0, 8.0, 0)
+    assert(is(t.value, 14.0))
+    assert(scrub_ended(mut t, true) == ScrubCancelled)
+    assert(is(t.value, 8.0) && t.text == "12.")
+    Ok(())
+}
+
+fn find(
+    rr: ui_core.root.RenderRoot[Out],
+    role: ui_core.a11y.A11yRole,
+    name: String,
+) -> Option[u64] {
+    for i in 0u64 .. list.len(rr.a11y.nodes) {
+        if rr.a11y.nodes[i].role == role && rr.a11y.nodes[i].label == name {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn at(rr: ui_core.root.RenderRoot[Out], role: ui_core.a11y.A11yRole, name: String) -> u64 {
+    option.unwrap(find(rr, role, name))
+}
+
+fn range_is(rr: ui_core.root.RenderRoot[Out], i: u64, now: f32, min: f32, max: f32) -> bool {
+    let s = rr.a11y.nodes[i].sem
+    s.has_range
+        && float.lt(float.abs(s.val_now - now), 0.01f32)
+        && float.lt(float.abs(s.val_min - min), 0.01f32)
+        && float.lt(float.abs(s.val_max - max), 0.01f32)
+}
+
+// A click at the centre of the listed node `i`; the messages it sent.
+fn level_spec() -> NumberSpec {
+    spec_new(Some(0.0f64), Some(10.0f64), 1.0, None, Some(0u32), false, false)
+}
+
+@test
+fn a_number_field_is_a_spin_button_with_limits_and_its_buttons_go_dead_at_them() -> Result[(), ()] {
+    let p: ui_app.Program[Option[f64], Out] = ui_app.Program(
+        init: fn() -> Option[f64] {
+            Some(9.0f64)
+        },
+        update: fn(mut state: Option[f64], take m: Out) {
+            if let Commit(value) = m {
+                state = value
+            }
+        },
+        view: fn(mut cx: ui_app.Cx, value: Option[f64]) -> ui_app.Element[Out] {
+            let (
+                _,
+                take level,
+            ): (
+                Readout,
+                ui_app.Element[Out],
+            ) = show(mut cx, "level", "Level", value, level_spec(), 80.0)
+            let free = spec_new(None, None, 0.5, None, None, false, true)
+            let (
+                _,
+                take gain,
+            ): (
+                Readout,
+                ui_app.Element[Out],
+            ) = show(mut cx, "gain", "Gain", Some(2.5f64), free, 80.0)
+            ui_core.vnode.col([], [take level, take gain])
+        },
+        widgets: [
+            bind(
+                fn(_, take out) {
+                    take out
+                },
+            ),
+        ],
+    )
+    let mut s = ui_app.open(p, 400.0, 120.0, 1.0)
+    s.root = ui_core.root.root_checked(400.0, 120.0, 1.0)
+    let _ = ui_app.turn(mut s, p, [], 0.0)
+    let _ = ui_core.root.sync_a11y(mut s.root)
+    assert(list.len(ui_core.a11y.audit(s.root.a11y)) == 0)
+    let spin = at(s.root, RoleSpinButton, "Level")
+    assert(range_is(s.root, spin, 9.0, 0.0, 10.0) && s.root.a11y.nodes[spin].value == "9")
+    assert(!s.root.a11y.nodes[at(s.root, RoleButton, "Increase Level")].disabled)
+    assert(!s.root.a11y.nodes[at(s.root, RoleButton, "Decrease Level")].disabled)
+    let plus = option.unwrap(ui_app.lookup(s.root, ["level", "increase"]))
+    let r = option.unwrap(ui_core.root.rect_of_key(s.root, plus))
+    let x = r.x + 8.0
+    let y = r.y + 8.0
+    let _ = ui_app.turn(
+        mut s,
+        p,
+        [
+            Pointer(PointerDown(x, y, button: 0, mods: 0, clicks: 1)),
+            Pointer(PointerUp(x, y, button: 0, mods: 0)),
+        ],
+        0.1,
+    )
+    let _ = ui_core.root.sync_a11y(mut s.root)
+    let spin2 = at(s.root, RoleSpinButton, "Level")
+    assert(range_is(s.root, spin2, 10.0, 0.0, 10.0) && s.root.a11y.nodes[spin2].value == "10")
+    assert(s.root.a11y.nodes[at(s.root, RoleButton, "Increase Level")].disabled)
+    let gain = at(s.root, RoleSpinButton, "Gain")
+    assert(!s.root.a11y.nodes[gain].sem.has_range && s.root.a11y.nodes[gain].value == "2.5")
+    let key = option.unwrap(ui_app.lookup(s.root, ["level", "field"]))
+    let target = ui_core.root.target_of(s.root, ui_core.root.node_of_key(s.root, key))
+    let _ = ui_app.turn(
+        mut s,
+        p,
+        [SetValue(target, 6.0), Accessible(target, ui_core.root.ACCESSIBLE_DECREMENT)],
+        0.2,
+    )
+    assert(is(s.state, 5.0))
+    let scrub = option.unwrap(ui_app.lookup(s.root, ["level", "scrub"]))
+    let label = option.unwrap(ui_core.root.rect_of_key(s.root, scrub))
+    let a = label.x + 4.0
+    let b = label.y + 9.0
+    let _ = ui_app.turn(
+        mut s,
+        p,
+        [
+            Pointer(PointerDown(x: a, y: b, button: 0, mods: 0, clicks: 1)),
+            Pointer(PointerMove(x: a + 12.0, y: b)),
+            Message(Commit(Some(2.0f64))),
+        ],
+        0.3,
+    )
+    assert(s.root.drag_key == scrub && is(s.state, 2.0))
+    let _ = ui_app.turn(
+        mut s,
+        p,
+        [
+            Keyboard(KeyDown(codepoint: 0, key_code: ui_core.root.KEY_ESCAPE, mods: 0)),
+            Pointer(PointerUp(x: a + 12.0, y: b, button: 0, mods: 0)),
+        ],
+        0.4,
+    )
+    let _ = ui_core.root.sync_a11y(mut s.root)
+    assert(
+        is(s.state, 2.0) && range_is(s.root, at(s.root, RoleSpinButton, "Level"), 2.0, 0.0, 10.0),
+    )
+    Ok(())
+}
