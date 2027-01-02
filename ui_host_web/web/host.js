@@ -344,6 +344,9 @@ async function start({
       throw error;
     }
     lastStepMs = performance.now() - t0;
+    if (frame.drawing_warning?.tag === 'Some') {
+      console.warn(frame.drawing_warning.value);
+    }
     if (frame.rendered) {
       trace?.painted(
         frame.work,

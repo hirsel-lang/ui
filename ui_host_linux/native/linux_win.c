@@ -2373,6 +2373,10 @@ uint32_t hlinw_presented(void *win, uint64_t *out_ptr, uint64_t out_len) {
     return count;
 }
 
+void hlinw_report_drawing(const uint8_t *message, uint64_t len) {
+    (void)write(STDERR_FILENO, message, len);
+}
+
 void hlinw_set_title(void *win, const uint8_t *title_ptr, uint64_t title_len) {
     LinuxWinState *st = (LinuxWinState *)win;
     if (!st || !st->xdg_toplevel) return;

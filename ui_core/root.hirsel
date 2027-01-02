@@ -6384,6 +6384,35 @@ pub fn redraw[Msg](mut rr: RenderRoot[Msg]) {
 
 // A refused clip leaves its group invisible. Repair the style and redraw to recover.
 pub fn try_redraw[Msg](mut rr: RenderRoot[Msg]) -> Result[(), String] {
+    draw_frame(mut rr)
+    if let Some(node) = rr.scene.refused_curve {
+        return Error(curve_refusal(node, rr.scene.invalid_curve))
+    }
+    Ok(())
+}
+
+fn curve_refusal(node: u32, invalid: bool) -> String {
+    if invalid {
+        return "Invalid ClipCurve on node \(node)"
+    }
+    "ClipCurve on node \(node) exceeds four nested opacity or curve groups"
+}
+
+// A running window still presents the rest of the picture. Report a refusal once
+// until it clears or the node or reason changes. Tests use redraw for strict errors.
+pub fn redraw_live[Msg](mut rr: RenderRoot[Msg]) -> Option[String] {
+    let previous = rr.scene.refused_curve
+    let invalid = rr.scene.invalid_curve
+    draw_frame(mut rr)
+    if let Some(node) = rr.scene.refused_curve {
+        if previous != Some(node) || invalid != rr.scene.invalid_curve {
+            return Some(curve_refusal(node, rr.scene.invalid_curve))
+        }
+    }
+    None
+}
+
+fn draw_frame[Msg](mut rr: RenderRoot[Msg]) {
     // Focus moves without a new view, and fonts arrive without one.
     if unsettled(rr) {
         run_rewrite_passes(mut rr)
@@ -6402,6 +6431,7 @@ pub fn try_redraw[Msg](mut rr: RenderRoot[Msg]) -> Result[(), String] {
         Some(take words) => take words,
         None => list.new(),
     }
+    let filtered_before = option.is_some(rr.scene.unfiltered)
     scene.scene_restore_runs(mut rr.scene)
     rr.last_words = Some(replace(mut rr.scene.words, take spare))
     rr.frames += 1
@@ -6461,13 +6491,11 @@ pub fn try_redraw[Msg](mut rr: RenderRoot[Msg]) -> Result[(), String] {
     scene.scene_finalize_layers(mut rr.scene, vp)
     rr.needs_redraw = false
     rr.drawn_images = rr.images.version
-    if let Some(node) = rr.scene.refused_curve {
-        if rr.scene.invalid_curve {
-            return Error("Invalid ClipCurve on node \(node)")
-        }
-        return Error("ClipCurve on node \(node) exceeds four nested opacity or curve groups")
+    // A cached draw can be present in the retained run and absent on the screen.
+    // Send the actual differences on both entry to and recovery from suppression.
+    if filtered_before || option.is_some(rr.scene.unfiltered) {
+        list.clear(mut rr.scene.kept)
     }
-    Ok(())
 }
 
 // Toolbar commands address the editor by key, even when the press

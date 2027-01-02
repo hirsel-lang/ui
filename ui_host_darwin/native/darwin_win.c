@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <unistd.h>
 #include <time.h>
 
 #include "hdarw_abi.h"
@@ -3021,6 +3022,10 @@ void hdarw_window_activate(void *win) {
     MSG1(void, st->window, sel_registerName("makeKeyAndOrderFront:"), id, NULL);
     if (app) MSG1(void, app, sel_registerName("activateIgnoringOtherApps:"), BOOL, 1);
     objc_autoreleasePoolPop(pool);
+}
+
+void hdarw_report_drawing(const uint8_t *message, uint64_t len) {
+    (void)write(STDERR_FILENO, message, len);
 }
 
 void hdarw_set_title(void *win, const uint8_t *title_ptr, uint64_t title_len) {

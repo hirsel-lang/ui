@@ -85,7 +85,7 @@ Use `BgLinear(brush.linear(0.0, 1.0, top, bottom))` for a vertical fill. The fir
 
 `ClipCurve(curve)` masks the node and its children together. Hits follow the curve and the rounded corners, including when a scroll moves the group. Clipping leaves accessibility intact. Give decorative content `NoPointer` and `SemHidden` when appropriate.
 
-At most four groups can nest, counting opacity groups too. There is no limit on siblings. An invalid or over-depth curve hides its group and blocks its hits. `root.try_redraw` returns the cause and node, so a caller can repair the style and redraw. `root.redraw` fails on that error.
+At most four groups can nest, counting opacity groups too. There is no limit on siblings. An invalid or over-depth curve hides its group and blocks its hits. Running hosts present the rest of the frame and report the node and cause once until the refusal clears or changes. Tests and offscreen tools use `root.redraw`, which fails on the error. `root.try_redraw` returns it for callers that inspect the result themselves.
 
 ## Acceptance workload
 

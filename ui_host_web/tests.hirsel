@@ -419,3 +419,58 @@ fn restore_preserves_reduce_motion_text_scale_and_viewport() -> Result[(), ()] {
     assert(!b.session.root.reduce_motion)
     Ok(())
 }
+
+fn fading_parent(mut _cx: ui.Cx, _s: u32) -> ui.Element[u32] {
+    let curve = ui_core.brush.Curve(
+        side: Left,
+        u1: 0.3,
+        u2: 0.7,
+        v0: 0.5,
+        v1: 0.5,
+        v2: 0.5,
+        v3: 0.5,
+    )
+    let mut child: ui.Element[
+        u32,
+    ] = ui_core.vnode.keyed_box(
+        19,
+        [W(80.0), H(60.0), ClipCurve(curve)],
+        [ui_core.vnode.box_v([W(80.0), H(60.0), Bg(ui_core.geom.hex(0xff0000))], [])],
+    )
+    for _ in 0u64 .. 3 {
+        child = ui_core.vnode.box_v([W(80.0), H(60.0), Opacity(0.9)], [take child])
+    }
+    ui_core.vnode.keyed_box(18, [W(80.0), H(60.0)], [take child])
+}
+
+@test
+fn a_fading_parent_can_temporarily_exceed_the_curve_limit() {
+    let p = ui.Program(init: empty_init, update: empty_update, view: fading_parent, widgets: [])
+    let mut b = runner.open(p, "Test", 80.0, 60.0, 1.0)
+    let mut page: List[u32] = list.new()
+    let mut now = 0.0f64
+    for opacity in [1.0f32, 0.5f32, 0.6f32, 1.0f32, 0.5f32, 1.0f32] {
+        ui_core.root.set_opacity(mut b.session.root, 18, opacity)
+        let frame = runner.step(mut b, p, [], now)
+        assert(frame.rendered)
+        let node = ui_core.root.node_of_key(b.session.root, 19)
+        if float.eq(opacity, 0.5f32) {
+            assert(
+                option.unwrap(clone(frame.drawing_warning))
+                    == "ClipCurve on node \(node) exceeds four nested opacity or curve groups",
+            )
+        } else {
+            assert(option.is_none(frame.drawing_warning))
+        }
+        page_applies(mut page, frame)
+        assert(page == b.session.root.scene.words)
+        let mut visible = false
+        for i in 0 .. list.len(page) / 32 {
+            if page[i * 32 + 17] == ui_core.scene.KIND_RECT {
+                visible = true
+            }
+        }
+        assert(visible == float.eq(opacity, 1.0f32))
+        now += 16.0
+    }
+}
