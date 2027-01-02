@@ -163,6 +163,7 @@ fn touch(id: u64, phase: ui_core.root.Phase, x: f32) -> ui_app.Input[slider.Out]
 type Changes: codec + shareable {
     size: f32,
     cancelled: u32,
+    mode: u32,
     commits: u32
 }
 
@@ -170,7 +171,7 @@ type Changes: codec + shareable {
 fn two_contacts_take_over_drag_then_save_cancel_or_release_once() {
     let p: ui_app.Program[Changes, slider.Out] = ui_app.Program(
         init: fn() -> Changes {
-            Changes(size: 40.0, cancelled: 0, commits: 0)
+            Changes(size: 40.0, cancelled: 0, commits: 0, mode: 0)
         },
         update: fn(mut s: Changes, take m: slider.Out) {
             match m {
@@ -185,6 +186,10 @@ fn two_contacts_take_over_drag_then_save_cancel_or_release_once() {
             }
         },
         view: fn(mut cx: ui_app.Cx, s: Changes) -> ui_app.Element[slider.Out] {
+            if s.mode == 1 {
+                return ui_app.button(mut cx, "slot", "Reset", Commit(40.0))
+            }
+            let level = ui_app.group(mut cx, "slot")
             let (
                 _,
                 take bar,
@@ -192,6 +197,13 @@ fn two_contacts_take_over_drag_then_save_cancel_or_release_once() {
                 f32,
                 ui_app.Element[slider.Out],
             ) = handle(mut cx, "bar", "Height", s.size, 10.0, 200.0, 5.0, true, 240.0)
+            ui_app.leave(mut cx, take level)
+            if s.mode == 2 {
+                return ui_core.vnode.col([], [])
+            }
+            if s.mode == 3 {
+                return ui_core.vnode.col([SemDisabled], [take bar])
+            }
             take bar
         },
         widgets: [
@@ -202,6 +214,26 @@ fn two_contacts_take_over_drag_then_save_cancel_or_release_once() {
             ),
         ],
     )
+    // Replace the parent, hide its eagerly built child, or disable it.
+    // Restoring the view must never revive the interrupted gesture.
+    for mode in [1u32, 2u32, 3u32] {
+        let mut t = ui_app.open(p, 240.0, 100.0, 1.0)
+        let _ = ui_app.turn(mut t, p, [touch(1, Began, 10.0)], 0.0)
+        assert(t.root.drag_key != 0)
+        t.state.mode = mode
+        t.changed = true
+        let _ = ui_app.turn(mut t, p, [], 0.1)
+        assert(t.root.drag_key == 0 && t.state.cancelled == 1)
+        assert(option.is_none(ui_app.lookup(t.root, ["slot", "bar"])) == (mode == 1))
+        if mode == 3 {
+            let _ = ui_app.turn(mut t, p, [touch(2, Began, 10.0), touch(2, Ended, 10.0)], 0.2)
+            assert(t.root.drag_key == 0 && t.state.commits == 0)
+        }
+        t.state.mode = 0
+        t.changed = true
+        let _ = ui_app.turn(mut t, p, [touch(1, Ended, 10.0)], 0.3)
+        assert(t.state.commits == 0 && t.state.cancelled == 1)
+    }
     let mut s = ui_app.open(p, 240.0, 100.0, 1.0)
     let _ = ui_app.turn(
         mut s,

@@ -860,6 +860,11 @@ pub fn set_view[Msg](mut rr: RenderRoot[Msg], take v: vnode.Element[Msg]) {
         rr.drag_node = node_of_key(rr, rr.drag_key)
         rr.captured_node = rr.drag_node
     }
+    // A kept widget can still disappear from the rendered tree (for example
+    // inside a collapsed panel). A virtual row's raw key has no mounted slot.
+    if capture_lost(rr) {
+        cancel_capture(mut rr)
+    }
     // A view change may have recycled the pressed slot or disabled its
     // action. Re-enabling a control later must not revive the press.
     if held != arena.NONE_NODE
@@ -869,8 +874,9 @@ pub fn set_view[Msg](mut rr: RenderRoot[Msg], take v: vnode.Element[Msg]) {
                 || rr.tree.links[int.widen(held)].generation != generation
                 || !intent_holds(rr)
         ) {
+        rr.hold = None
         if rr.drag_key == 0 {
-            let _ = end_drag(mut rr, true)
+            cancel_capture(mut rr)
         }
         rr.captured_node = rr.drag_node
         rr.armed = None
@@ -3343,21 +3349,13 @@ pub fn handle_paste[Msg](mut rr: RenderRoot[Msg], text: String) {
     }
 }
 
-// Ends the drag in progress, if any. A cancelled one also lets go of the pointer, so the
-// release that follows clicks nothing.
-fn end_drag[Msg](mut rr: RenderRoot[Msg], cancelled: bool) -> bool {
+// Both release and cancellation consume the same ownership token.
+fn take_drag[Msg](mut rr: RenderRoot[Msg]) -> Option[u64] {
     if rr.drag_node == arena.NONE_NODE && rr.drag_key == 0 {
-        return false
+        return None
     }
-    list.push(mut rr.signals, SigPointerDragEnd(key: rr.drag_key, cancelled: cancelled))
-    rr.drag_key = 0
     rr.drag_node = arena.NONE_NODE
-    if cancelled {
-        rr.armed = None
-        rr.captured_node = arena.NONE_NODE
-        sync_pressed(mut rr)
-    }
-    true
+    Some(replace(mut rr.drag_key, 0))
 }
 
 fn emit_drag_signal[Msg](mut rr: RenderRoot[Msg], node_id: u32, x: f32, y: f32, dx: f32, dy: f32) {
@@ -3627,18 +3625,84 @@ pub fn pass_wheel[Msg](mut rr: RenderRoot[Msg], turn: WheelTurn) {
     wheel_scroll(mut rr, turn.x, turn.y, turn.dx, turn.dy)
 }
 
-fn leave_pointer[Msg](mut rr: RenderRoot[Msg]) {
+// Capture belongs to one gesture at a time. Detach first, so that a late
+// release, a second cancellation or a re-enabled control cannot complete it.
+fn detach_capture[Msg](mut rr: RenderRoot[Msg]) -> Option[u64] {
     rr.hold = None
     rr.contest = None
-    if let Some(pair) = replace(mut rr.pinch, None) {
-        control(mut rr, pair.key, Finished(true))
-    }
-    rr.mouse_inside = false
-    let _ = end_drag(mut rr, true)
+    rr.pinch = None
+    let drag = take_drag(mut rr)
     rr.captured_node = arena.NONE_NODE
     rr.armed = None
+    sync_pressed(mut rr)
+    drag
+}
+
+// A retired slot is already outside the dispatch table. The caller delivers
+// Cancel to that saved slot, once, instead of queuing an event for a dead key.
+pub fn retire_capture[Msg](mut rr: RenderRoot[Msg], key: u64) -> bool {
+    let owned = rr.drag_key == key
+        || (
+            if let Some(h) = rr.hold {
+                h.key == key
+            } else {
+                false
+            }
+        )
+        || (
+            if let Some(pair) = rr.pinch {
+                pair.key == key
+            } else {
+                false
+            }
+        )
+    if owned {
+        let _ = detach_capture(mut rr)
+    }
+    owned
+}
+
+fn cancel_capture[Msg](mut rr: RenderRoot[Msg]) {
+    if let Some(pair) = rr.pinch {
+        control(mut rr, pair.key, Finished(true))
+    }
+    if let Some(key) = detach_capture(mut rr) {
+        list.push(mut rr.signals, SigPointerDragEnd(key, cancelled: true))
+    }
+}
+
+fn leave_pointer[Msg](mut rr: RenderRoot[Msg]) {
+    rr.mouse_inside = false
+    cancel_capture(mut rr)
     run_hit_test(mut rr)
     run_rewrite_passes(mut rr)
+}
+
+fn available[Msg](rr: RenderRoot[Msg], node: u32) -> bool noalloc {
+    let mut at = node
+    while at != arena.NONE_NODE {
+        if !node_is_live(rr, at) || is_disabled(rr, at) {
+            return false
+        }
+        at = rr.tree.links[int.widen(at)].parent
+    }
+    node != arena.NONE_NODE
+}
+
+fn capture_lost[Msg](rr: RenderRoot[Msg]) -> bool {
+    if let Some(pair) = rr.pinch {
+        let n = node_of_key(rr, pair.key)
+        return !available(rr, n) || !rr.tree.styles[int.widen(n)].pinch
+    }
+    if let Some(h) = rr.hold {
+        if !available(rr, node_of_key(rr, h.key)) {
+            return true
+        }
+    }
+    if rr.drag_node == arena.NONE_NODE {
+        return rr.drag_key != 0 && map.contains(rr.widgets.nodes, rr.drag_key)
+    }
+    !available(rr, rr.drag_node) || !rr.tree.styles[int.widen(rr.drag_node)].draggable
 }
 
 fn is_disabled[Msg](rr: RenderRoot[Msg], node: u32) -> bool noalloc {
@@ -3704,7 +3768,7 @@ fn refusal[Msg](rr: RenderRoot[Msg], target: ActionTarget) -> Option[ActionResul
     if rr.tree.sems[idx].revision != target.revision {
         return Some(ActionStale)
     }
-    if is_disabled(rr, target.node) {
+    if !available(rr, target.node) {
         return Some(ActionDisabled)
     }
     if is_covered(rr, target.node) {
@@ -3802,6 +3866,17 @@ fn release_inside[Msg](rr: RenderRoot[Msg], target: u32) -> bool noalloc {
 }
 
 pub fn handle_pointer_event[Msg: shareable](mut rr: RenderRoot[Msg], ev: PointerEvent) {
+    // Identified contacts own the pointer until release. Ignore unrelated
+    // mouse moves and releases while the arena is resolving a touch.
+    if option.is_some(rr.contest) || option.is_some(rr.pinch) {
+        if let PointerMove(..) | PointerDown(..) | PointerUp(..) = ev {
+            return
+        }
+    }
+    pointer(mut rr, ev)
+}
+
+fn pointer[Msg: shareable](mut rr: RenderRoot[Msg], ev: PointerEvent) {
     if (rr.last_input_was_keyboard || rr.focused_via_keyboard)
         && rr.focused_node != arena.NONE_NODE {
         arena.mark_dirty_paint_only(mut rr.tree, rr.focused_node)
@@ -3857,6 +3932,10 @@ pub fn handle_pointer_event[Msg: shareable](mut rr: RenderRoot[Msg], ev: Pointer
             run_rewrite_passes(mut rr)
         },
         PointerDown(x, y, button, mods, clicks) => {
+            // A new primary press supersedes an unpaired mouse press.
+            if button == BUTTON_PRIMARY {
+                cancel_capture(mut rr)
+            }
             rr.widgets.pressed = true
             rr.hold = None
             rr.fling = None
@@ -3908,8 +3987,11 @@ pub fn handle_pointer_event[Msg: shareable](mut rr: RenderRoot[Msg], ev: Pointer
             }
             rr.captured_node = rr.hovered_node
             sync_pressed(mut rr)
-            rr.drag_node = arena.NONE_NODE
-            rr.drag_key = 0
+            if rr.hovered_node != arena.NONE_NODE && !available(rr, rr.hovered_node) {
+                cancel_capture(mut rr)
+                run_rewrite_passes(mut rr)
+                return
+            }
             let mut clicked_focus = arena.NONE_NODE
             let mut window_drag = false
             if rr.hovered_node != arena.NONE_NODE {
@@ -4061,9 +4143,10 @@ pub fn handle_pointer_event[Msg: shareable](mut rr: RenderRoot[Msg], ev: Pointer
                 if !float.eq(x, rr.last_drag_pos.x) || !float.eq(y, rr.last_drag_pos.y) {
                     drag_to(mut rr, x, y)
                 }
-                let dragged = end_drag(mut rr, false)
                 let armed = replace(mut rr.armed, None)
-                if !dragged {
+                if let Some(key) = take_drag(mut rr) {
+                    list.push(mut rr.signals, SigPointerDragEnd(key, cancelled: false))
+                } else {
                     released = take armed
                 }
                 rr.captured_node = arena.NONE_NODE
@@ -4105,7 +4188,7 @@ fn pinch_target[Msg](rr: RenderRoot[Msg], c: Contact) -> u64 {
     let mut at = node_at(rr, geom.pt(c.x, c.y))
     while at != arena.NONE_NODE {
         let i: u64 = int.widen(at)
-        if rr.tree.styles[i].pinch && !is_disabled(rr, at) {
+        if rr.tree.styles[i].pinch && available(rr, at) {
             return rr.tree.links[i].key
         }
         at = rr.tree.links[i].parent
@@ -4156,16 +4239,16 @@ fn contact[Msg: shareable](mut rr: RenderRoot[Msg], c: Contact) {
             }
             return
         }
-        rr.contest = Some(Contest(first: c, last: c, decided: c.kind != Touch, scrolling: false))
-        handle_pointer_event(
+        pointer(
             mut rr,
             PointerDown(x: c.x, y: c.y, button: BUTTON_PRIMARY, mods: c.mods, clicks: 1),
         )
+        rr.contest = Some(Contest(first: c, last: c, decided: c.kind != Touch, scrolling: false))
         return
     }
     let Some(active) = rr.contest else {
         if c.kind != Touch && c.phase == Moved {
-            handle_pointer_event(mut rr, PointerMove(x: c.x, y: c.y))
+            pointer(mut rr, PointerMove(x: c.x, y: c.y))
         }
         return
     }
@@ -4205,12 +4288,9 @@ fn contact[Msg: shareable](mut rr: RenderRoot[Msg], c: Contact) {
     if next.scrolling {
         wheel_scroll(mut rr, next.first.x, next.first.y, c.x - active.last.x, c.y - active.last.y)
     } else if c.phase == Ended {
-        handle_pointer_event(
-            mut rr,
-            PointerUp(x: c.x, y: c.y, button: BUTTON_PRIMARY, mods: c.mods),
-        )
+        pointer(mut rr, PointerUp(x: c.x, y: c.y, button: BUTTON_PRIMARY, mods: c.mods))
     } else {
-        handle_pointer_event(mut rr, PointerMove(x: c.x, y: c.y))
+        pointer(mut rr, PointerMove(x: c.x, y: c.y))
     }
 }
 
@@ -4494,17 +4574,14 @@ pub fn handle_key_event[Msg: shareable](mut rr: RenderRoot[Msg], ev: KeyEvent) {
             // both captures together, before Escape can dismiss an overlay.
             if !consumed
                 && key_code == KEY_ESCAPE
-                && (option.is_some(rr.pinch) || option.is_some(rr.hold)) {
-                leave_pointer(mut rr)
-                consumed = true
-            }
-            if !consumed && key_code == KEY_ESCAPE && end_drag(mut rr, true) {
-                consumed = true
-            }
-            if !consumed && key_code == KEY_ESCAPE && option.is_some(rr.armed) {
-                rr.armed = None
-                rr.captured_node = arena.NONE_NODE
-                sync_pressed(mut rr)
+                && (
+                    option.is_some(rr.pinch)
+                        || option.is_some(rr.hold)
+                        || rr.drag_node != arena.NONE_NODE
+                        || rr.drag_key != 0
+                        || option.is_some(rr.armed)
+                ) {
+                cancel_capture(mut rr)
                 consumed = true
             }
 
