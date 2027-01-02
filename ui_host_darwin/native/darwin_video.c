@@ -13,6 +13,8 @@ HIRSEL_ABI_TEXT
 typedef struct { int64_t value; int32_t timescale; uint32_t flags; int64_t epoch; } CMTime;
 extern CMTime CMTimeMake(int64_t value, int32_t timescale);
 extern double CMTimeGetSeconds(CMTime time);
+extern void *CMClockGetHostTimeClock(void);
+extern CMTime CMClockGetTime(void *clock);
 extern id hdarw_copy_selected_url(uint32_t, uint32_t, uint32_t, uint32_t *);
 extern id const kCVPixelBufferPixelFormatTypeKey;
 extern id const kCVPixelBufferMetalCompatibilityKey;
@@ -22,9 +24,10 @@ extern void CVBufferRelease(void *);
 typedef struct Player {
     struct Player *next;
     id view, player, item, scoped, output;
-    id end, failure;
+    id end, failure, time_observer;
     uint64_t token;
     uint32_t window_id;
+    uint32_t position_ms;
     BOOL loop;
 } Player;
 
@@ -48,7 +51,7 @@ static void snapshot(Player *p, uint32_t topic, uint64_t ticket) {
     if (p->item) {
         words[0] = 1u + (uint32_t)SEND0(int64_t, p->item, "status");
         words[1] = (uint32_t)SEND0(int64_t, p->player, "timeControlStatus");
-        words[2] = millis(SEND0(CMTime, p->player, "currentTime"), 0);
+        words[2] = p->position_ms;
         words[3] = millis(SEND0(CMTime, p->item, "duration"), UINT32_MAX);
     }
     float volume = SEND0(float, p->player, "volume");
@@ -100,8 +103,10 @@ static id item_notification(Player *p, const char *name, BOOL failed) {
     void (^block)(id) = ^(id note) {
         Player *current = find_player(token);
         if (!current || SEND0(id, note, "object") != current->item) return;
+        if (!failed) current->position_ms = millis(SEND0(CMTime, current->item, "duration"), current->position_ms);
         snapshot(current, failed ? 3 : 2, 0);
         if (!failed && current->loop) {
+            current->position_ms = 0;
             SEND1(void, current->player, "seekToTime:", CMTime, CMTimeMake(0, 1));
             SEND0(void, current->player, "play");
         }
@@ -114,6 +119,7 @@ static id item_notification(Player *p, const char *name, BOOL failed) {
 }
 
 static void unload(Player *p) {
+    p->position_ms = 0;
     if (!p->item) return;
     observe(p, p->item, "status", 0);
     id center = SEND0(id, objc_getClass("NSNotificationCenter"), "defaultCenter");
@@ -143,6 +149,11 @@ static void video_dispose(void *user) {
         while (*link && *link != p) link = &(*link)->next;
         if (*link) *link = p->next;
         observe(p, p->player, "timeControlStatus", 0);
+        if (p->time_observer) {
+            SEND1(void, p->player, "removeTimeObserver:", id, p->time_observer);
+            SEND0(void, p->time_observer, "release");
+            p->time_observer = NULL;
+        }
         unload(p);
     }
     SEND1(void, p->view, "setPlayer:", id, NULL);
@@ -237,6 +248,7 @@ static void video_call(void *user, uint64_t ticket, uint32_t method, const uint8
             case 5: {
                 uint32_t ms;
                 memcpy(&ms, data, 4);
+                p->position_ms = ms;
                 SEND1(void, p->player, "seekToTime:", CMTime, CMTimeMake(ms, 1000));
                 break;
             }
@@ -261,7 +273,8 @@ static void video_call(void *user, uint64_t ticket, uint32_t method, const uint8
             case 11: unload(p); break;
             case 12: {
                 if (!p->output || !p->item) { result = 3; break; }
-                CMTime time = SEND0(CMTime, p->item, "currentTime");
+                double host = CMTimeGetSeconds(CMClockGetTime(CMClockGetHostTimeClock()));
+                CMTime time = SEND1(CMTime, p->output, "itemTimeForHostTime:", double, host);
                 uint8_t published = 0;
                 if (SEND1(BOOL, p->output, "hasNewPixelBufferForItemTime:", CMTime, time)) {
                     void *buf = SEND2(void *, p->output, "copyPixelBufferForItemTime:itemTimeForDisplay:",
@@ -309,6 +322,14 @@ static uint32_t install_video(uint32_t window_id, uint32_t channel, const uint8_
     p->next = players;
     players = p;
     observe(p, p->player, "timeControlStatus", 1);
+    uint64_t token = p->token;
+    void (^tick)(CMTime) = ^(CMTime time) {
+        Player *current = find_player(token);
+        if (current && current->item) current->position_ms = millis(time, current->position_ms);
+    };
+    id obs = SEND3(id, p->player, "addPeriodicTimeObserverForInterval:queue:usingBlock:",
+                   CMTime, CMTimeMake(1, 20), void *, NULL, id, (id)tick);
+    p->time_observer = SEND0(id, obs, "retain");
     return 1;
 }
 

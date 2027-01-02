@@ -462,7 +462,23 @@ static void videoFrames(NSString *scratch) {
         if ((pixel & 255) < 40 && ((pixel >> 16) & 255) > 200) blue = YES;
     }
     assert(red && blue);
+    uint32_t words[7] = {0};
+    NSData *state = playerCommand(&f, 10, NULL, 0, 0);
+    assert(state.length == sizeof words);
+    memcpy(words, state.bytes, sizeof words);
+    assert(words[0] == 2 && words[2] > 0 && words[3] == 1000);
+    playerCommand(&f, 4, NULL, 0, 0);
+    uint32_t seekTo = 250;
+    playerCommand(&f, 5, &seekTo, 4, 0);
+    state = playerCommand(&f, 10, NULL, 0, 0);
+    assert(state.length == sizeof words);
+    memcpy(words, state.bytes, sizeof words);
+    assert(words[2] == seekTo);
     playerCommand(&f, 11, NULL, 0, 0);
+    state = playerCommand(&f, 10, NULL, 0, 0);
+    assert(state.length == sizeof words);
+    memcpy(words, state.bytes, sizeof words);
+    assert(words[0] == 0 && words[2] == 0);
     assert(samplePosters(gpu, white) == green);
     hdarg_destroy(gpu);
     assert(hdarw_plugin_remove(f.host, 9));
