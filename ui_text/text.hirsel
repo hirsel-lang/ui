@@ -646,10 +646,11 @@ type Glyph {
     dy: f32,
 }
 
-// A line feed: how many glyphs come before it, and its byte.
+// A mandatory line break: how many glyphs come before it, its byte, and the byte after it.
 type HardEnd {
     glyphs: u64,
     byte: u64,
+    next: u64,
 }
 
 // A soft hyphen at `byte`: how wide the hyphen is that a line ending there shows.
@@ -675,12 +676,21 @@ type Wrapping {
     hyphens: List[u64],
 }
 
-// A line before it is placed: where its glyphs and its text end.
+// A line before it is placed: where its glyphs and its text end, and where the next begins.
 type Cut {
     glyphs: u64,
     byte: u64,
+    next: u64,
     soft: bool,
     base: u32,
+}
+
+fn is_hard_break(cp: u32) -> bool noalloc {
+    cp == 10 || cp == 0x85 || cp == 0x2028 || cp == 0x2029
+}
+
+fn is_para_break(cp: u32) -> bool noalloc {
+    cp == 10 || cp == 0x85 || cp == 0x2029
 }
 
 // The levels of every scalar of a text, and which are blanks at a line's end.
@@ -693,6 +703,7 @@ type Directions {
 fn directions(content: String) -> Directions {
     let mut out = Directions(levels: list.new(), blank: list.new(), bases: list.new())
     let mut cps: List[u32] = list.new()
+    let mut line_seps: u64 = 0
     let mut at: u64 = 0
     while true {
         let step = string.next_scalar(content, at)
@@ -700,7 +711,7 @@ fn directions(content: String) -> Directions {
             Some((ch, _)) => char.to_u32(ch),
             None => 10,
         }
-        if cp == 10 {
+        if is_para_break(cp) {
             let par = bidi.resolve(cps, None)
             for i in 0 .. list.len(cps) {
                 list.push(mut out.levels, par.levels[i])
@@ -708,9 +719,15 @@ fn directions(content: String) -> Directions {
             }
             list.push(mut out.levels, par.base)
             list.push(mut out.blank, true)
-            list.push(mut out.bases, par.base)
+            for _ in 0 ..= line_seps {
+                list.push(mut out.bases, par.base)
+            }
             list.clear(mut cps)
+            line_seps = 0
         } else {
+            if cp == 0x2028 {
+                line_seps += 1
+            }
             list.push(mut cps, cp)
         }
         match step {
@@ -790,8 +807,8 @@ fn shape(
         if untied {
             list.push(mut ties, int.narrow(run))
         }
-        if cp == 10 {
-            list.push(mut out.ends, HardEnd(glyphs: list.len(pieces), byte: at))
+        if is_hard_break(cp) {
+            list.push(mut out.ends, HardEnd(glyphs: list.len(pieces), byte: at, next: next))
             paragraph = list.len(pieces)
             script = shapedata.SC_COMMON
             scalar += 1
@@ -1209,10 +1226,10 @@ fn break_lines(content: String, mut s: Shaped, max: f32, mut hyphens: List[u64])
     let mut start: u64 = 0
     let mut soft: u64 = 0
     for par in 0 ..= list.len(s.ends) {
-        let (end, end_byte) = if par < list.len(s.ends) {
-            (s.ends[par].glyphs, s.ends[par].byte)
+        let (end, end_byte, next_end) = if par < list.len(s.ends) {
+            (s.ends[par].glyphs, s.ends[par].byte, s.ends[par].next)
         } else {
-            (n, string.byte_len(content))
+            (n, string.byte_len(content), string.byte_len(content))
         }
         let base = if par < list.len(s.bases) {
             s.bases[par]
@@ -1267,7 +1284,10 @@ fn break_lines(content: String, mut s: Shaped, max: f32, mut hyphens: List[u64])
                         list.push(mut hyphens, byte)
                         hyphen = None
                     }
-                    list.push(mut cuts, Cut(glyphs: cut, byte: next_byte, soft: true, base: base))
+                    list.push(
+                        mut cuts,
+                        Cut(glyphs: cut, byte: next_byte, next: next_byte, soft: true, base: base),
+                    )
                     start = cut
                     pen = 0.0
                     k = start
@@ -1280,7 +1300,7 @@ fn break_lines(content: String, mut s: Shaped, max: f32, mut hyphens: List[u64])
             pen = reach
             k += 1
         }
-        list.push(mut cuts, Cut(glyphs: end, byte: end_byte, soft: false, base: base))
+        list.push(mut cuts, Cut(glyphs: end, byte: end_byte, next: next_end, soft: false, base: base))
         start = end
     }
     cuts
@@ -1443,11 +1463,7 @@ fn lay_out(
     for c in cuts {
         close_line(mut lay, s, start, c.glyphs, byte, c.byte, c.soft, c.base)
         start = c.glyphs
-        byte = if c.soft {
-            c.byte
-        } else {
-            c.byte + 1
-        }
+        byte = c.next
     }
     place(mut lay, s, runs, lh, asc)
     for li in 0 .. list.len(lay.lines) {

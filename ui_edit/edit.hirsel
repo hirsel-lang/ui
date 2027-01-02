@@ -820,17 +820,44 @@ pub fn insert_marks(ed: TextEdit, a: u64, b: u64) -> List[model.Mark] {
     out
 }
 
-// `s` as it may enter the text: CR LF and CR become one line break, other control
-// characters but the tab are left out, and in a one-line field a line break is a space.
+fn break_len(raw: Bytes, i: u64, n: u64) -> u64 noalloc {
+    let b = raw[i]
+    if b == 13 {
+        return if i + 1 < n && raw[i + 1] == 10 {
+            2
+        } else {
+            1
+        }
+    }
+    if b == 10 {
+        return 1
+    }
+    if b == 0xC2 && i + 1 < n && raw[i + 1] == 0x85 {
+        return 2
+    }
+    if b == 0xE2 && i + 2 < n && raw[i + 1] == 0x80 && (raw[i + 2] == 0xA8 || raw[i + 2] == 0xA9) {
+        return 3
+    }
+    0
+}
+
+// `s` as it may enter the text: CR LF, CR, NEL (U+0085), LS (U+2028) and PS (U+2029) become
+// one line break, other control characters but the tab are left out, and in a one-line field
+// a line break is a space.
 pub fn clean_text(s: String, single_line: bool) -> String {
     let raw = string.as_bytes(s)
     let n = list.len(raw)
     let mut dirty = false
     for i in 0 .. n {
-        if raw[i] < 32 || raw[i] == 127 {
-            if raw[i] == 9 || (raw[i] == 10 && !single_line) {
+        let b = raw[i]
+        if b < 32 || b == 127 {
+            if b == 9 || (b == 10 && !single_line) {
                 continue
             }
+            dirty = true
+            break
+        }
+        if (b == 0xC2 || b == 0xE2) && break_len(raw, i, n) > 0 {
             dirty = true
             break
         }
@@ -841,11 +868,8 @@ pub fn clean_text(s: String, single_line: bool) -> String {
     let mut out: List[u8] = list.with_capacity(n)
     let mut i: u64 = 0
     while i < n {
-        let b = raw[i]
-        if b == 13 || b == 10 {
-            if b == 13 && i + 1 < n && raw[i + 1] == 10 {
-                i += 1
-            }
+        let bl = break_len(raw, i, n)
+        if bl > 0 {
             list.push(
                 mut out,
                 if single_line {
@@ -854,10 +878,14 @@ pub fn clean_text(s: String, single_line: bool) -> String {
                     10u8
                 },
             )
-        } else if b == 9 || (b >= 32 && b != 127) {
-            list.push(mut out, b)
+            i += bl
+        } else {
+            let b = raw[i]
+            if b == 9 || (b >= 32 && b != 127) {
+                list.push(mut out, b)
+            }
+            i += 1
         }
-        i += 1
     }
     match string.from_utf8(take out) {
         Ok(take res) => take res,

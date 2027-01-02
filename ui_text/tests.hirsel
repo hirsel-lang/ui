@@ -567,6 +567,41 @@ fn multiline_hit_test_and_selection_rects() -> Result[(), ()] {
     // A selection from line 0 to line 2 is one rect per line.
     let rects = selected(lay, 2, 14)
     assert(list.len(rects) == 3)
+
+    // U+0085 (NEL, 2 B), U+2028 (LS, 3 B), and U+2029 (PS, 3 B) force line breaks
+    // even without max_width while preserving the caller's exact UTF-8 byte offsets.
+    let u_sample = "ab\u{0085}cd\u{2028}ef\u{2029}gh"
+    let u_lay = text.layout_text(mut reg, u_sample, 0, 16.0, 0, None)
+    assert(list.len(u_lay.lines) == 4)
+    assert(u_lay.lines[0].byte_start == 0 && u_lay.lines[0].byte_end == 2)
+    assert(u_lay.lines[1].byte_start == 4 && u_lay.lines[1].byte_end == 6)
+    assert(u_lay.lines[2].byte_start == 9 && u_lay.lines[2].byte_end == 11)
+    assert(u_lay.lines[3].byte_start == 14 && u_lay.lines[3].byte_end == 16)
+    assert(text.caret_pos(u_lay, 4, Downstream).line_index == 1)
+    assert(text.caret_pos(u_lay, 9, Downstream).line_index == 2)
+    assert(text.caret_pos(u_lay, 14, Downstream).line_index == 3)
+    assert(text.place_beside(u_lay, 2, Downstream, true) == Some((4u64, Downstream)))
+    assert(text.place_beside(u_lay, 6, Downstream, true) == Some((9u64, Downstream)))
+    assert(text.place_beside(u_lay, 11, Downstream, true) == Some((14u64, Downstream)))
+    assert(list.len(selected(u_lay, 1, 15)) == 4)
+
+    // UAX #9: U+0085 and U+2029 (BC_B) isolate bidi paragraphs; U+2028 (BC_WS) breaks the
+    // line while keeping the paragraph's base direction.
+    let fid = real_font(mut reg, shape_cases.dejavu_font())
+    let ps_bidi = text.layout_text(mut reg, "\u{5E9}\u{5DC}\u{5D5}\u{5DD}\u{2029}abc", fid, 16.0, 0, None)
+    assert(list.len(ps_bidi.lines) == 2 && ps_bidi.lines[0].rtl && !ps_bidi.lines[1].rtl)
+    let nel_bidi = text.layout_text(mut reg, "\u{5E9}\u{5DC}\u{5D5}\u{5DD}\u{0085}abc", fid, 16.0, 0, None)
+    assert(list.len(nel_bidi.lines) == 2 && nel_bidi.lines[0].rtl && !nel_bidi.lines[1].rtl)
+    let ls_bidi = text.layout_text(mut reg, "\u{5E9}\u{5DC}\u{5D5}\u{5DD}\u{2028}abc", fid, 16.0, 0, None)
+    assert(list.len(ls_bidi.lines) == 2 && ls_bidi.lines[0].rtl && ls_bidi.lines[1].rtl)
+
+    // Incremental relayout across U+2029 matches fresh layout.
+    let mut rlay = text.layout_text(mut reg, "ab\u{2029}cd", 0, 16.0, 0, None)
+    let mut was = text.LaidText(content: "ab\u{2029}cd", font_id: 0, size_px: 16.0)
+    text.relayout_text(mut reg, mut rlay, mut was, "ab\u{2029}ce", 0, 16.0, None)
+    let fresh = text.layout_text(mut reg, "ab\u{2029}ce", 0, 16.0, 0, None)
+    assert(list.len(rlay.lines) == 2 && rlay.lines[1].byte_start == fresh.lines[1].byte_start)
+    assert(rlay.lines[1].byte_end == fresh.lines[1].byte_end)
     Ok(())
 }
 
