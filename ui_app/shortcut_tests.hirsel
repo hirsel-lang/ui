@@ -1,0 +1,232 @@
+fn chord(key_code: u32, mods: u32) -> Chord {
+    Chord(key_code: key_code, mods: mods)
+}
+
+const CTRL: u32 = 2
+
+const SHIFT: u32 = 1
+
+@test
+fn recorder_takes_a_chord_with_a_modifier_and_refuses_one_without() -> Result[(), ()] {
+    let mut r = recorder_new(Some(chord(75, CTRL)), false)
+    assert(chord_text(chord(75, CTRL | SHIFT)) == "Ctrl+Shift+K")
+    assert(chord_text(chord(ui_core.root.KEY_LEFT, 4 | 8)) == "Alt+Super+Left")
+    assert(list.len(keycaps(r)) == 2)
+    // Not recording: keys are someone else's.
+    assert(key_pressed(mut r, 74, CTRL) == HeardNothing)
+
+    pressed(mut r)
+    assert(r.recording && list.len(keycaps(r)) == 0)
+    // Held modifiers show while recording.
+    assert(hold(mut r, CTRL | SHIFT))
+    assert(list.len(keycaps(r)) == 2 && !hold(mut r, CTRL | SHIFT))
+    // A key the host has no name for (a modifier on its own) is taken and changes nothing.
+    assert(key_pressed(mut r, 0x1025, CTRL) == HeardTaken && r.recording)
+    assert(error_text(r) == None)
+
+    // A bare key, or one with Shift alone, is refused and shown; the recording goes on.
+    assert(key_pressed(mut r, 74, 0) == HeardTaken)
+    assert(r.recording && r.refused == Some(chord(74, 0)))
+    assert(error_text(r) == Some("Add Ctrl, Alt or Super."))
+    assert(key_pressed(mut r, 74, SHIFT) == HeardTaken && r.refused == Some(chord(74, SHIFT)))
+    // Pressing another modifier starts a new chord: the refusal goes.
+    assert(hold(mut r, SHIFT | CTRL) && error_text(r) == None)
+
+    // A chord with a modifier is proposed; the app takes it.
+    let next: Option[Chord] = Some(chord(74, CTRL | SHIFT))
+    assert(key_pressed(mut r, 74, CTRL | SHIFT) == HeardProposal(next))
+    resolve(mut r, next, None)
+    assert(!r.recording && r.shortcut == next && error_text(r) == None)
+
+    // A press while recording does not start over.
+    pressed(mut r)
+    assert(key_pressed(mut r, 74, 0) == HeardTaken)
+    pressed(mut r)
+    assert(r.refused == Some(chord(74, 0)))
+    cancel(mut r)
+
+    // A recorder that allows bare keys proposes them.
+    let none: Option[Chord] = None
+    let mut bare = recorder_new(none, true)
+    pressed(mut bare)
+    assert(key_pressed(mut bare, 74, 0) == HeardProposal(Some(chord(74, 0))))
+    Ok(())
+}
+
+@test
+fn recorder_cancels_clears_and_shows_what_the_app_refused() -> Result[(), ()] {
+    let had: Option[Chord] = Some(chord(75, CTRL))
+    let none: Option[Chord] = None
+    let mut r = recorder_new(had, false)
+
+    // Escape cancels and keeps the shortcut.
+    pressed(mut r)
+    assert(key_pressed(mut r, ui_core.root.KEY_ESCAPE, 0) == HeardTaken)
+    assert(!r.recording && r.shortcut == had)
+
+    // The chord it already has ends the recording with nothing to answer.
+    pressed(mut r)
+    assert(key_pressed(mut r, 75, CTRL) == HeardTaken && !r.recording && r.shortcut == had)
+    // Unless it was marked as not in force: then it is proposed again.
+    mark_unregistered(mut r)
+    pressed(mut r)
+    assert(key_pressed(mut r, 75, CTRL) == HeardProposal(had))
+    resolve(mut r, had, None)
+    assert(!r.unregistered && !r.recording)
+
+    // The app refuses a chord: it is shown with the reason and the old shortcut stays.
+    pressed(mut r)
+    let taken: Option[Chord] = Some(chord(83, CTRL))
+    assert(key_pressed(mut r, 83, CTRL) == HeardProposal(taken))
+    resolve(mut r, taken, Some(RefusedInUse))
+    assert(r.recording && r.shortcut == had && error_text(r) == Some("Ctrl+S is already in use."))
+    assert(list.len(keycaps(r)) == 2)
+    resolve(mut r, taken, Some(RefusedOther))
+    assert(error_text(r) == Some("Ctrl+S couldn't be registered."))
+    resolve(mut r, taken, Some(RefusedKey))
+    assert(error_text(r) == Some("That key can't be part of a shortcut."))
+
+    // Backspace asks to clear, with or without modifiers held; a refused clearing says so.
+    assert(key_pressed(mut r, ui_core.root.KEY_BACKSPACE, 0) == HeardProposal(none))
+    resolve(mut r, none, Some(RefusedOther))
+    assert(r.recording && error_text(r) == Some("The shortcut couldn't be cleared."))
+    resolve(mut r, none, None)
+    assert(!r.recording && r.shortcut == none && list.len(keycaps(r)) == 0)
+    Ok(())
+}
+
+type TestMsg: codec + shareable = Other | Disable | Accept(Option[Chord])
+
+type Fixture: codec {
+    disabled: bool,
+    value: Option[Chord]
+}
+
+fn frame(
+    mut s: ui_app.Session[Fixture, TestMsg],
+    p: ui_app.Program[Fixture, TestMsg],
+    take events: List[ui_app.Input[TestMsg]],
+) {
+    let _ = ui_app.turn(mut s, p, take events, 0.0)
+    let _ = ui_core.root.sync_a11y(mut s.root)
+}
+
+fn listed(rr: ui_core.root.RenderRoot[TestMsg], role: ui_core.a11y.A11yRole, name: String) -> bool {
+    for n in rr.a11y.nodes {
+        if n.role == role && n.label == name {
+            return true
+        }
+    }
+    false
+}
+
+fn value_of(
+    rr: ui_core.root.RenderRoot[TestMsg],
+    role: ui_core.a11y.A11yRole,
+    name: String,
+) -> String {
+    for n in rr.a11y.nodes {
+        if n.role == role && n.label == name {
+            return string.from(n.value)
+        }
+    }
+    "?"
+}
+
+@test
+fn recorder_field_is_pressed_keyed_and_cancelled_through_the_root() -> Result[(), ()] {
+    let p: ui_app.Program[Fixture, TestMsg] = ui_app.Program(
+        init: fn() -> Fixture {
+            Fixture(disabled: false, value: Some(chord(75, CTRL)))
+        },
+        update: fn(mut st: Fixture, take m: TestMsg) {
+            match m {
+                Other => {},
+                Disable => {
+                    st.disabled = true
+                },
+                Accept(v) => {
+                    st.value = v
+                }
+            }
+        },
+        view: fn(mut cx: ui_app.Cx, f: Fixture) -> ui_app.Element[TestMsg] {
+            ui_core.vnode.col(
+                [Gap(8.0)],
+                [
+                    show(
+                        mut cx,
+                        "save",
+                        "Save shortcut",
+                        240.0,
+                        f.value,
+                        [chord(83, CTRL)],
+                        false,
+                        f.disabled,
+                        false,
+                    ),
+                    ui_core.vnode.button(
+                        ui_app.key(mut cx, "other"),
+                        "Other",
+                        [W(80.0), H(24.0)],
+                        [],
+                        Other,
+                    ),
+                ],
+            )
+        },
+        widgets: [
+            bind(
+                fn(_, take value) {
+                    Accept(value)
+                },
+            ),
+        ],
+    )
+    let mut s = ui_app.open(p, 440.0, 320.0, 1.0)
+    s.root = ui_core.root.root_checked(440.0, 320.0, 1.0)
+    frame(mut s, p, [])
+    assert(
+        list.len(ui_core.a11y.audit(s.root.a11y)) == 0
+            && value_of(s.root, RoleButton, "Save shortcut") == "Ctrl+K",
+    )
+    let id = option.unwrap(ui_app.lookup(s.root, ["save"]))
+    let r = option.unwrap(ui_core.root.rect_of_key(s.root, id))
+    assert(float.eq(r.w, 240.0f32) && float.eq(r.h, 32.0f32))
+    let x = r.x + 100.0
+    let y = r.y + 16.0
+    frame(
+        mut s,
+        p,
+        [
+            Pointer(PointerMove(x, y)),
+            Pointer(PointerDown(x, y, button: 0, mods: 0, clicks: 1)),
+            Pointer(PointerUp(x, y, button: 0, mods: 0)),
+        ],
+    )
+    assert(
+        ui_core.root.focused_key(s.root) == id
+            && value_of(s.root, RoleButton, "Save shortcut") == "Press shortcut",
+    )
+    frame(mut s, p, [Keyboard(KeyDown(codepoint: 0, key_code: 83, mods: CTRL))])
+    assert(
+        value_of(s.root, RoleButton, "Save shortcut") == "Ctrl+S"
+            && listed(s.root, RoleAlert, "Ctrl+S is already in use."),
+    )
+    assert(list.len(ui_core.a11y.audit(s.root.a11y)) == 0 && s.state.value == Some(chord(75, CTRL)))
+    let other = option.unwrap(ui_app.lookup(s.root, ["other"]))
+    assert(ui_core.root.focus_key(mut s.root, other))
+    frame(mut s, p, [])
+    assert(
+        value_of(s.root, RoleButton, "Save shortcut") == "Ctrl+K"
+            && !listed(s.root, RoleAlert, "Ctrl+S is already in use."),
+    )
+    frame(mut s, p, [Message(Disable)])
+    assert(listed(s.root, RoleButton, "Save shortcut"))
+    for n in s.root.a11y.nodes {
+        if n.label == "Save shortcut" {
+            assert(n.disabled)
+        }
+    }
+    Ok(())
+}

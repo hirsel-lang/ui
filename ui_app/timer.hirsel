@@ -20,11 +20,11 @@ pub fn every(mut cx: ui_app.Cx, name: String, seconds: f64) {
     if !float.gt(seconds, 0.0f64) {
         return
     }
-    let (id, _) = ui_app.mount(mut cx, name, kind(), Interval(name: string.from(name), seconds))
+    let (id, _) = ui_app.derived(mut cx, name, kind(), Interval(name: string.from(name), seconds))
     ui_app.watch(mut cx, id)
 }
 
-pub fn bind[M: codec + shareable](send: fn(String) -> M nowait) -> ui_app.Definition[M] {
+pub fn bind[M: codec + shareable](send: fn(String, f64) -> M nowait) -> ui_app.Definition[M] {
     let mut def: ui_app.Definition[M] = ui_app.local(kind())
     def
         .measure = fn(
@@ -39,10 +39,54 @@ pub fn bind[M: codec + shareable](send: fn(String) -> M nowait) -> ui_app.Defini
             if float.lt(rr.now, at + i.seconds) {
                 return (Wake(at + i.seconds), false)
             }
-            list.push(mut rr.signals, SigAction(send(i.name)))
+            list.push(mut rr.signals, SigAction(send(i.name, rr.now)))
         }
         raw = ui_app.pack(Some(rr.now))
         (Wake(rr.now + i.seconds), false)
     }
     take def
+}
+
+// A continuous effect redraws while mounted. Under reduced motion it rests
+// at its starting point and asks for no animation frames.
+fn clock() -> ui_app.Kind[f64, (), ()] {
+    ui_app.Kind(
+        name: "animation-clock",
+        initial: fn(_: ()) -> f64 {
+            0.0
+        },
+        update: fn(mut _: f64, _: (), take _: ui_app.Event) -> Option[()] {
+            None
+        },
+    )
+}
+
+pub fn frames[M: codec + shareable]() -> ui_app.Definition[M] {
+    ui_app.passive(
+        clock(),
+        fn(mut shown: f64, _: (), mut rr: ui_app.Root[M], _: u64) -> (ui_app.Schedule, bool) {
+            let now = if rr.reduce_motion {
+                0.0f64
+            } else {
+                rr.now
+            }
+            let changed = !float.eq(shown, now)
+            shown = now
+            if rr.reduce_motion {
+                (Still, changed)
+            } else {
+                (Animate, changed)
+            }
+        },
+    )
+}
+
+pub fn animation(mut cx: ui_app.Cx, name: String) -> f64 {
+    let (id, _) = ui_app.mount(mut cx, name, clock(), ())
+    ui_app.watch(mut cx, id)
+    if cx.reduce_motion {
+        0.0f64
+    } else {
+        cx.now
+    }
 }

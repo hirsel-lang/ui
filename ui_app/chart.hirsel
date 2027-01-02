@@ -1,0 +1,140 @@
+// Pointer readouts are private to each plot. A scatter plot keeps its spatial
+// index across layouts until the data or plot dimensions change.
+fn bands() -> ui_app.Kind[Option[u64], u64, ()] {
+    ui_app.Kind(
+        name: "chart-bands",
+        initial: fn(_: u64) -> Option[u64] {
+            None
+        },
+        update: fn(mut _: Option[u64], _: u64, take _: ui_app.Event) -> Option[()] {
+            None
+        },
+    )
+}
+
+pub fn bind[M: codec + shareable]() -> ui_app.Definition[M] {
+    ui_app.passive(
+        bands(),
+        fn(
+            mut value: Option[u64],
+            n: u64,
+            mut rr: ui_app.Root[M],
+            id: u64,
+        ) -> (ui_app.Schedule, bool) {
+            let next = ui_widgets.chart.hover_at(rr, id, n)
+            let old = replace(mut value, next)
+            (Still, old != next)
+        },
+    )
+}
+
+fn track(mut cx: ui_app.Cx, name: String, n: u64) -> (u64, Option[u64]) {
+    let (id, over) = ui_app.mount(mut cx, name, bands(), n)
+    ui_app.watch(mut cx, id)
+    (id, over)
+}
+
+pub fn line[M](
+    mut cx: ui_app.Cx,
+    name: String,
+    label: String,
+    labels: List[String],
+    data: List[ui_widgets.chart.Series],
+    o: ui_widgets.chart.ChartOpts,
+    format: fn(f64) -> String,
+) -> ui_app.Element[M] {
+    let (id, over) = track(mut cx, name, ui_widgets.chart.band_count(labels, data))
+    ui_widgets.chart.line_chart(cx.theme, id, label, labels, data, o, over, format)
+}
+
+pub fn bars[M](
+    mut cx: ui_app.Cx,
+    name: String,
+    label: String,
+    labels: List[String],
+    data: List[ui_widgets.chart.Series],
+    o: ui_widgets.chart.ChartOpts,
+    mode: ui_widgets.chart.BarMode,
+    format: fn(f64) -> String,
+) -> ui_app.Element[M] {
+    let (id, over) = track(mut cx, name, ui_widgets.chart.band_count(labels, data))
+    ui_widgets.chart.bar_chart(cx.theme, id, label, labels, data, o, mode, over, format)
+}
+
+pub fn rows[M](
+    mut cx: ui_app.Cx,
+    name: String,
+    label: String,
+    labels: List[String],
+    data: List[f64],
+    o: ui_widgets.chart.ChartOpts,
+    color: Option[ui_core.geom.Color],
+    format: fn(f64) -> String,
+) -> ui_app.Element[M] {
+    let (id, over) = track(mut cx, name, std.order.max(list.len(labels), list.len(data)))
+    ui_widgets.chart.bar_chart_horizontal(cx.theme, id, label, labels, data, o, color, over, format)
+}
+
+type Data: codec {
+    clouds: List[ui_widgets.chart.Cloud],
+    x: Option[ui_widgets.chart.ValueRange],
+    y: Option[ui_widgets.chart.ValueRange],
+}
+
+type Plot: codec {
+    scatter: ui_widgets.chart.Scatter,
+    over: Option[u64],
+}
+
+fn points() -> ui_app.Kind[Plot, Data, ()] {
+    ui_app.Kind(
+        name: "point-chart",
+        initial: fn(data: Data) -> Plot {
+            Plot(
+                scatter: ui_widgets.chart.scatter_new(clone(data.clouds), data.x, data.y),
+                over: None,
+            )
+        },
+        update: fn(mut _: Plot, _: Data, take _: ui_app.Event) -> Option[()] {
+            None
+        },
+    )
+}
+
+pub fn marks[M: codec + shareable]() -> ui_app.Definition[M] {
+    ui_app.passive(
+        points(),
+        fn(mut plot: Plot, _: Data, mut rr: ui_app.Root[M], id: u64) -> (ui_app.Schedule, bool) {
+            let next = ui_widgets.chart.mark_at(mut plot.scatter, rr, id)
+            let old = replace(mut plot.over, next)
+            (Still, old != next)
+        },
+    )
+}
+
+pub fn scatter[M](
+    mut cx: ui_app.Cx,
+    name: String,
+    label: String,
+    take clouds: List[ui_widgets.chart.Cloud],
+    x: Option[ui_widgets.chart.ValueRange],
+    y: Option[ui_widgets.chart.ValueRange],
+    width: f32,
+    height: f32,
+    format_x: fn(f64) -> String,
+    format_y: fn(f64) -> String,
+) -> ui_app.Element[M] {
+    let (id, plot) = ui_app.derived(mut cx, name, points(), Data(clouds: take clouds, x, y))
+    ui_app.watch(mut cx, id)
+    ui_widgets.chart.scatter_chart(
+        cx.theme,
+        id,
+        label,
+        plot.scatter,
+        width,
+        height,
+        plot.over,
+        format_x,
+        format_y,
+    )
+}
