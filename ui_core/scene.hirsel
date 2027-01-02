@@ -13,7 +13,7 @@ pub const KIND_GLYPH: u32 = 2
 
 pub const KIND_INSET_SHADOW: u32 = 3
 
-pub const KIND_GRADIENT: u32 = 4
+pub const KIND_LINEAR: u32 = 4
 
 pub const KIND_SEGMENT: u32 = 5
 
@@ -29,8 +29,8 @@ pub const KIND_DASHED: u32 = 10
 pub const KIND_BACKDROP_BLUR: u32 = 11
 
 // An endless grid of control cards the GPU evaluates per pixel (`scene_push_card_field`), and
-// the records after it that carry its waves and digit outlines. Drawn by the Metal, WebGPU
-// and WebGL2 renderers; the Vulkan host and the CPU reference skip both kinds.
+// the records after it that carry its waves and digit outlines. Metal, Vulkan, WebGPU
+// and WebGL2 draw them. The CPU reference skips both kinds.
 pub const KIND_CARD_FIELD: u32 = 12
 
 pub const KIND_FIELD_DATA: u32 = 13
@@ -42,16 +42,25 @@ pub const KIND_ARC: u32 = 14
 // Draws nothing: where the records that name it stand. See `Space`.
 pub const KIND_SPACE: u32 = 15
 
+pub const KIND_EDGE: u32 = 16
+
+pub const MAX_LAYERS: u64 = 4
+
 // Instance word offsets (8 x vec4 = 32 x u32 = 128 bytes):
 //  0..4 : rect     [x, y, w, h] (f32)
 //  4..8 : radii    [tl, tr, br, bl] (f32; negative encodes continuous squircle)
 //  8..12: fill     [r, g, b, a] premultiplied (f32)
-// 12..16: border   [r, g, b, a] premultiplied (f32) OR bottom gradient color / glyph y_min,y_max
+// 12..16: border   [r, g, b, a] premultiplied (f32) OR glyph y_min,y_max
 // 16..20: params   [border_w_f32, kind_u32, sigma_or_em_per_px_f32, space_u32]
 //                  space: 0 for window coordinates, else 1 + the index of a KIND_SPACE record
 // 20..24: uv       [u0, v0, u1, v1] (f32) OR glyph em bounds [em_x0, em_y0, em_x1, em_y1]
 // 24..28: clip     [cx0, cy0, cx1, cy1] pre-intersected scissor rect (f32)
 // 28..32: aux      [aux0_u32, aux1_u32, aux2_u32, aux3_u32] (e.g. glyph band_base, band_count, flags, node_id)
+// Linear fills and edges pack each colour into two words (RG and BA as UNORM16).
+// Linear uses 8..16 for four colours, 16 and 18 for direction, 20..24 for positions
+// and 28 for count. Edge uses 8..14 for fill, stroke and glow, 16 and 18 for width
+// and falloff. Edge and masked layer ends use 14..16 and 20..24 for the cubic
+// control values, 28 for the visible side and 29 for the subdivision count.
 
 pub const FLAG_OPAQUE: u32 = 1
 
@@ -179,6 +188,11 @@ pub type Scene {
     // The first of `standing` that ends beyond `end`.
     stand: u64,
     layers: List[VisualLayer],
+    refused_curve: Option[u32],
+    invalid_curve: bool,
+    open_layers: u64,
+    needs_layer_filter: bool,
+    unfiltered: Option[List[u32]],
     // The frames outside the current one.
     outer: List[Frame],
     frame: Frame,
@@ -205,6 +219,11 @@ pub fn scene_new(viewport: geom.Rect) -> Scene {
         standing: take standing,
         stand: 0,
         layers: take layers,
+        refused_curve: None,
+        invalid_curve: false,
+        open_layers: 0,
+        needs_layer_filter: false,
+        unfiltered: None,
         outer: take outer,
         frame: window_frame(viewport),
         current_clip_radii: 0,
@@ -230,6 +249,11 @@ pub fn scene_begin_over(mut sc: Scene, viewport: geom.Rect) {
     sc.end = 0
     list.clear(mut sc.kept)
     list.clear(mut sc.layers)
+    sc.refused_curve = None
+    sc.invalid_curve = false
+    sc.open_layers = 0
+    sc.needs_layer_filter = false
+    sc.unfiltered = None
     list.clear(mut sc.outer)
     let _ = scene_swap_frame(mut sc, window_frame(viewport))
     sc.opaque_count = 0
@@ -534,34 +558,112 @@ pub fn scene_push_rect(
     )
 }
 
-pub fn scene_push_gradient(
+fn component(v: f32) -> u32 noalloc {
+    let n: Result[u32, FloatError] = float.to_int(float.round(std.float.clamp(v, 0.0f32, 1.0f32) * 65535.0))
+    match n {
+        Ok(value) => value,
+        Error(_) => 0,
+    }
+}
+
+fn set_color(mut words: List[u32], at: u64, c: geom.Color, opacity: f32) noalloc {
+    let p = geom.color_scale_alpha(c, opacity)
+    words[at] = component(p.r) | (component(p.g) << 16)
+    words[at + 1] = component(p.b) | (component(p.a) << 16)
+}
+
+// The eight colour words hold four premultiplied RGBA16 values. Keep them
+// as raw words all the way to the shader, including NaN bit patterns.
+pub fn scene_push_linear(
     mut sc: Scene,
     r: geom.Rect,
     radii: geom.Corners,
     squircle: bool,
-    top: geom.Color,
-    bottom: geom.Color,
+    linear: brush.Linear,
+    opacity: f32,
     node_id: u32,
 ) {
+    if !float.is_finite(opacity) || !float.gt(opacity, 0.0f32) {
+        return
+    }
+    if let Some(l) = brush.normalized(linear) {
+        let start = sc.end
+        scene_push_raw(
+            mut sc,
+            r,
+            radii,
+            squircle,
+            geom.transparent(),
+            geom.transparent(),
+            l.dx,
+            KIND_LINEAR,
+            l.dy,
+            l.stops[0].at,
+            l.stops[1].at,
+            l.stops[2].at,
+            l.stops[3].at,
+            l.count,
+            0,
+            0,
+            node_id,
+        )
+        if sc.end > start {
+            for i in 0u64 .. 4 {
+                set_color(mut sc.words, start + 8 + 2 * i, l.stops[i].color, opacity)
+            }
+        }
+    }
+}
+
+fn set_curve(mut words: List[u32], at: u64, r: geom.Rect, c: brush.Curve) noalloc {
+    words[at + 14] = float.to_bits32(c.u1)
+    words[at + 15] = float.to_bits32(c.u2)
+    words[at + 20] = float.to_bits32(c.v0)
+    words[at + 21] = float.to_bits32(c.v1)
+    words[at + 22] = float.to_bits32(c.v2)
+    words[at + 23] = float.to_bits32(c.v3)
+    words[at + 28] = brush.side_code(c)
+    words[at + 29] = brush.subdivisions(c, r)
+}
+
+pub fn scene_push_edge(
+    mut sc: Scene,
+    r: geom.Rect,
+    radii: geom.Corners,
+    squircle: bool,
+    edge: brush.Edge,
+    opacity: f32,
+    node_id: u32,
+) {
+    if !brush.valid_edge(edge) || !float.is_finite(opacity) || !float.gt(opacity, 0.0f32) {
+        return
+    }
+    let start = sc.end
     scene_push_raw(
         mut sc,
         r,
         radii,
         squircle,
-        top,
-        bottom,
+        geom.transparent(),
+        geom.transparent(),
+        edge.width,
+        KIND_EDGE,
+        edge.falloff,
         0.0,
-        KIND_GRADIENT,
         0.0,
         0.0,
         0.0,
-        1.0,
-        1.0,
         0,
         0,
         0,
         node_id,
     )
+    if sc.end > start {
+        set_color(mut sc.words, start + 8, edge.fill, opacity)
+        set_color(mut sc.words, start + 10, edge.stroke, opacity)
+        set_color(mut sc.words, start + 12, edge.glow, opacity)
+        set_curve(mut sc.words, start, r, edge.curve)
+    }
 }
 
 pub fn scene_push_shadow(
@@ -795,9 +897,25 @@ pub fn scene_push_backdrop_blur(
     )
 }
 
+// A legal group costs two depth updates. Only invalid or over-deep frames
+// need a second pass over records and a saved copy for retained children.
+fn begin_group(mut sc: Scene) noalloc {
+    sc.bound += 1
+    sc.open_layers += 1
+    if sc.open_layers > MAX_LAYERS {
+        sc.needs_layer_filter = true
+    }
+}
+
+fn end_group(mut sc: Scene) noalloc {
+    if sc.open_layers > 0 {
+        sc.open_layers -= 1
+    }
+}
+
 // `r` is in window coordinates, as in `scene_push_layer_end`.
 pub fn scene_push_layer_begin(mut sc: Scene, r: geom.Rect, opacity: f32, node_id: u32) {
-    sc.bound += 1
+    begin_group(mut sc)
     let window = as_window(sc.frame)
     let held = scene_swap_frame(mut sc, window)
     scene_push_raw(
@@ -823,6 +941,7 @@ pub fn scene_push_layer_begin(mut sc: Scene, r: geom.Rect, opacity: f32, node_id
 }
 
 pub fn scene_push_layer_end(mut sc: Scene, r: geom.Rect, node_id: u32) {
+    end_group(mut sc)
     let window = as_window(sc.frame)
     let held = scene_swap_frame(mut sc, window)
     scene_push_raw(
@@ -845,6 +964,74 @@ pub fn scene_push_layer_end(mut sc: Scene, r: geom.Rect, node_id: u32) {
         node_id,
     )
     let _ = scene_swap_frame(mut sc, held)
+}
+
+// The curve is applied once when the group is composited, including when
+// partially covered children overlap. Its rect is in window coordinates.
+pub fn scene_push_curve_end(mut sc: Scene, r: geom.Rect, cut: brush.Curve, node_id: u32) {
+    let start = sc.end
+    scene_push_layer_end(mut sc, r, node_id)
+    if brush.valid_curve(cut) {
+        set_curve(mut sc.words, start, r, cut)
+    } else {
+        sc.words[start + 28] = INVALID_CURVE
+        sc.needs_layer_filter = true
+    }
+}
+
+const INVALID_CURVE: u32 = 5
+
+// Save the original records only on refusal. A retained run behind a
+// temporarily invalid clip must be reusable when the next edit repairs it.
+pub fn scene_restore_runs(mut sc: Scene) {
+    if let Some(take original) = replace(mut sc.unfiltered, None) {
+        sc.words = take original
+    }
+}
+
+fn omit(mut sc: Scene, first: u64, end: u64) {
+    if !option.is_some(sc.unfiltered) {
+        sc.unfiltered = Some(clone(sc.words))
+    }
+    let empty: Inline[u32, 32] = [0u32; 32]
+    let mut at = first
+    while at < end {
+        if sc.opaque_count > 0 && sc.words[at + 30] & FLAG_OPAQUE != 0 {
+            sc.opaque_count -= 1
+        }
+        list.copy_from_slice(mut sc.words, at, inline.as_list(empty))
+        sc.words[at + 17] = KIND_FIELD_DATA
+        at += INSTANCE_WORDS
+    }
+}
+
+fn filter_layers(mut sc: Scene) {
+    let mut starts: List[u64] = list.new()
+    let mut at = 0u64
+    while at < sc.end {
+        let kind = sc.words[at + 17]
+        if kind == KIND_LAYER {
+            list.push(mut starts, at)
+        } else if kind == KIND_LAYER_END {
+            if let Some(start) = list.pop(mut starts) {
+                let side = sc.words[at + 28]
+                let invalid = side == INVALID_CURVE
+                if invalid || list.len(starts) >= MAX_LAYERS {
+                    if side == 0 {
+                        omit(mut sc, start, start + INSTANCE_WORDS)
+                        omit(mut sc, at, at + INSTANCE_WORDS)
+                    } else {
+                        if !option.is_some(sc.refused_curve) {
+                            sc.refused_curve = Some(sc.words[at + 31])
+                            sc.invalid_curve = invalid
+                        }
+                        omit(mut sc, start, at + INSTANCE_WORDS)
+                    }
+                }
+            }
+        }
+        at += INSTANCE_WORDS
+    }
 }
 
 // ============================================================================
@@ -1074,6 +1261,10 @@ fn shows_moved(
     )
 }
 
+fn in_window(kind: u32) -> bool noalloc {
+    kind == KIND_BACKDROP_BLUR || kind == KIND_LAYER || kind == KIND_LAYER_END
+}
+
 // Re-appends a cached fragment slice, which names no space, with an (dx, dy) translation for
 // zero-repaint compose.
 pub fn scene_append_translated(
@@ -1102,7 +1293,7 @@ pub fn scene_append_translated(
 
     let mut base = start * INSTANCE_WORDS
     while base < stop {
-        if src_words[base + 17] == KIND_BACKDROP_BLUR && space.id != 0 {
+        if space.id != 0 && in_window(src_words[base + 17]) {
             dst.bound += 1
             let window = as_window(dst.frame)
             let held = scene_swap_frame(mut dst, window)
@@ -1121,7 +1312,7 @@ pub fn scene_append_translated(
         // All that show in a row are copied at once.
         let first = base
         while base < stop
-            && (src_words[base + 17] != KIND_BACKDROP_BLUR || space.id == 0)
+            && (space.id == 0 || !in_window(src_words[base + 17]))
             && shows_moved(src_words, base, dx, dy, near, any) {
             base += INSTANCE_WORDS
         }
@@ -1133,11 +1324,19 @@ pub fn scene_append_translated(
         put(mut dst, list.slice(src_words, first, base))
         let end = dst.end
         while at < end {
+            let kind = dst.words[at + 17]
+            if kind == KIND_LAYER {
+                begin_group(mut dst)
+            } else if kind == KIND_LAYER_END {
+                end_group(mut dst)
+                if dst.words[at + 28] == INVALID_CURVE {
+                    dst.needs_layer_filter = true
+                }
+            }
             if shifted {
                 shift_word(mut dst.words, at, dx)
                 shift_word(mut dst.words, at + 1, dy)
                 // Shadow shape bounds and segment endpoints are in window coordinates.
-                let kind = dst.words[at + 17]
                 if kind == KIND_SHADOW || kind == KIND_INSET_SHADOW || kind == KIND_SEGMENT {
                     shift_word(mut dst.words, at + 20, dx)
                     shift_word(mut dst.words, at + 21, dy)
@@ -1202,8 +1401,8 @@ pub fn scene_append_translated(
     }
 }
 
-// Adds `count` records of the last frame as they are, `solid` of them opaque. The ones that
-// stood in this same place for two frames are already there.
+// Adds a retained run of `count` records, `solid` of them opaque. Whole runs
+// exclude window-bound group markers. Records that stayed put are already there.
 pub fn scene_append_same(mut dst: Scene, src_words: List[u32], from: u32, count: u32, solid: u32) {
     let to = from + count
     dst.opaque_count += solid
@@ -1336,6 +1535,9 @@ fn shift_word(mut words: List[u32], at: u64, by: f32) noalloc {
 
 pub fn scene_finalize_layers(mut sc: Scene, root_bounds: geom.Rect) {
     list.truncate(mut sc.words, sc.end)
+    if sc.needs_layer_filter {
+        filter_layers(mut sc)
+    }
     let count = scene_instance_count(sc)
     if list.len(sc.layers) == 0 {
         list.push(

@@ -1,0 +1,89 @@
+// Two ordinary drawing patterns. Both use the same records as styled UI nodes.
+// Fractional bounds exercise the finite ends of a curve and half-open clips.
+pub fn build_root(scale: f32) -> ui_core.root.RenderRoot[scene.DiffMsg] {
+    let mut rr: ui_core.root.RenderRoot[scene.DiffMsg] = ui_core.root.root_new(256.0, 192.0, scale)
+    let viewport = ui_core.geom.rect(0.0, 0.0, 256.0, 192.0)
+    split(mut rr.scene, ui_core.geom.rect(8.25, 8.25, 239.5, 90.75))
+    chart(mut rr.scene, ui_core.geom.rect(8.25, 106.25, 239.5, 77.5))
+    ui_core.scene.scene_finalize_layers(mut rr.scene, viewport)
+    rr
+}
+
+fn stop(t: f32, rgb: u32) -> ui_core.brush.Stop noalloc {
+    ui_core.brush.Stop(at: t, color: ui_core.geom.hex(rgb))
+}
+
+fn disc(mut sc: ui_core.scene.Scene, x: f32, y: f32, r: f32, color: ui_core.geom.Color) {
+    ui_core.scene.scene_push_rect(
+        mut sc, ui_core.geom.rect(x - r, y - r, 2.0 * r, 2.0 * r),
+        ui_core.geom.corners_all(r), false, color, ui_core.geom.transparent(), 0.0, 1,
+    )
+}
+
+// A comparison slider reveals one sky over the other. The hard horizon
+// and the sun overlap inside the mask. Only the finished group is faded.
+fn split(mut sc: ui_core.scene.Scene, r: ui_core.geom.Rect) {
+    let flat = ui_core.geom.corners_zero()
+    let clear = ui_core.geom.transparent()
+    ui_core.scene.scene_push_clip(mut sc, ui_core.geom.clip_inset(r, ui_core.geom.corners_all(14.0), 0.0))
+    let night = ui_core.brush.linear3(
+        -0.15, 1.0, stop(0.0, 0x171C42), stop(0.67, 0x6944A6), stop(1.0, 0xE88599),
+    )
+    ui_core.scene.scene_push_linear(mut sc, r, flat, false, night, 1.0, 1)
+    disc(mut sc, 204.0, 37.0, 13.0, ui_core.geom.hex(0xFFEEE1))
+    let day = ui_core.brush.linear4(
+        0.0, 1.0, stop(0.0, 0xFA7658), stop(0.67, 0xFFE0A0),
+        stop(0.67, 0xEC8562), stop(1.0, 0xB74160),
+    )
+    let seam = ui_core.brush.Curve(
+        side: Left, u1: 0.37, u2: 0.62, v0: 0.53, v1: 0.25, v2: 0.72, v3: 0.48,
+    )
+    ui_core.scene.scene_push_layer_begin(mut sc, r, 0.96, 2)
+    ui_core.scene.scene_push_linear(mut sc, r, flat, false, day, 1.0, 2)
+    disc(mut sc, 65.0, 55.0, 19.0, ui_core.geom.hex(0xFFF9E5))
+    ui_core.scene.scene_push_curve_end(mut sc, r, seam, 2)
+    let ridge = ui_core.brush.Edge(
+        curve: ui_core.brush.Curve(
+            side: Below, u1: 0.32, u2: 0.71, v0: 0.68, v1: 1.2, v2: 0.17, v3: 0.78,
+        ),
+        fill: ui_core.geom.hex(0x292448), stroke: clear, width: 0.0, glow: clear, falloff: 0.0,
+    )
+    ui_core.scene.scene_push_edge(mut sc, r, flat, false, ridge, 0.85, 3)
+    let divider = ui_core.brush.Edge(
+        curve: seam, fill: clear, stroke: ui_core.geom.hex(0xFFFFFF), width: 1.0,
+        glow: ui_core.geom.rgba(0.1, 0.05, 0.25, 0.5), falloff: 4.0,
+    )
+    ui_core.scene.scene_push_edge(mut sc, r, flat, false, divider, 1.0, 4)
+    ui_core.scene.scene_pop(mut sc)
+}
+
+// A chart shades the area under a line, then strokes only its open edge.
+fn chart(mut sc: ui_core.scene.Scene, r: ui_core.geom.Rect) {
+    let flat = ui_core.geom.corners_zero()
+    let clear = ui_core.geom.transparent()
+    let base = ui_core.brush.linear(1.0, -0.8, ui_core.geom.hex(0x252447), ui_core.geom.hex(0x141E37))
+    ui_core.scene.scene_push_clip(mut sc, ui_core.geom.clip_inset(r, ui_core.geom.corners_all(14.0), 0.0))
+    ui_core.scene.scene_push_linear(mut sc, r, flat, false, base, 1.0, 5)
+    for i in 1u32 .. 8 {
+        let x = r.x + float.from_int(i) * 30.0
+        ui_core.scene.scene_push_rect(
+            mut sc, ui_core.geom.rect(x, r.y, 0.5, r.h), flat, false,
+            ui_core.geom.rgba(0.6, 0.7, 1.0, 0.3), clear, 0.0, 6,
+        )
+    }
+    let curve = ui_core.brush.Curve(
+        side: Below, u1: 0.43, u2: 0.62, v0: 0.82, v1: -0.62, v2: 1.35, v3: 0.13,
+    )
+    let wash = ui_core.brush.linear(0.0, 1.0, ui_core.geom.hex(0x44FFE2), clear)
+    ui_core.scene.scene_push_layer_begin(mut sc, r, 0.8, 7)
+    ui_core.scene.scene_push_layer_begin(mut sc, r, 1.0, 8)
+    ui_core.scene.scene_push_linear(mut sc, r, flat, false, wash, 0.6, 8)
+    ui_core.scene.scene_push_curve_end(mut sc, r, curve, 8)
+    let line = ui_core.brush.Edge(
+        curve: curve, fill: clear, stroke: ui_core.geom.hex(0xB2FFF5), width: 1.75,
+        glow: ui_core.geom.hex(0x1BDFC6), falloff: 7.5,
+    )
+    ui_core.scene.scene_push_edge(mut sc, r, flat, false, line, 1.0, 9)
+    ui_core.scene.scene_push_layer_end(mut sc, r, 7)
+    ui_core.scene.scene_pop(mut sc)
+}

@@ -4,7 +4,8 @@ import { createHash } from 'node:crypto';
 import { copyFile, mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { launchWebGpu, rendererInfo, reportEdits } from './check-webgpu.mjs';
-import { W, H, cases, scene, reference } from './post-cases.mjs';
+import { brushes } from './scene-cases.mjs';
+import { W, H, cases, charts, scene, reference } from './post-cases.mjs';
 
 const web = new URL('./web/', import.meta.url);
 const digest = data => createHash('sha256').update(data).digest('hex');
@@ -79,7 +80,7 @@ function check(fixture, pixels) {
     const expected = reference(x, y, fixture);
     const actual = pixels.slice(4 * (y * W + x), 4 * (y * W + x) + 3);
     const delta = Math.max(...expected.map((v, c) => Math.abs(v - actual[c])));
-    assert(delta <= 2, `${fixture.name} at (${x},${y}) expected ${expected}, got ${actual}`);
+    assert(delta <= (fixture.tolerance ?? 2), `${fixture.name} at (${x},${y}) expected ${expected}, got ${actual}`);
     worst = Math.max(worst, delta);
   }
   console.log(`${fixture.name} passed ${W * H} pixels, max channel difference ${worst}`);
@@ -105,7 +106,7 @@ try {
         return route.fulfill({ contentType: 'application/json', body: artifacts[name] });
       }
     }
-    if (!['presenter.js', 'renderer_webgpu.js', 'frame_trace.js', 'post.js', 'shader.js'].includes(path)) {
+    if (!['presenter.js', 'renderer_webgpu.js', 'renderer_webgl2.js', 'frame_trace.js', 'post.js', 'shader.js'].includes(path)) {
       return route.abort();
     }
     return route.fulfill({ contentType: path.endsWith('.js') ? 'text/javascript' : 'text/plain',
@@ -114,6 +115,7 @@ try {
   await page.goto('https://ui.test.invalid/');
   const renderer = await page.evaluateHandle(async ([width, height]) => {
     const { createWebGpuRenderer } = await import('/renderer_webgpu.js');
+    const { createWebGl2Renderer } = await import('/renderer_webgl2.js');
     const { createPresenter } = await import('/presenter.js');
     const { createFrameTrace } = await import('/frame_trace.js');
     const canvas = document.createElement('canvas');
@@ -124,6 +126,9 @@ try {
       webGpu: () => createWebGpuRenderer(canvas, '/shaders'),
       webGl2: () => { throw Error('Expected WebGPU'); },
     });
+    const fallback = await createPresenter({
+      canvas: canvas.cloneNode(), size: () => [width, height], webGl2: createWebGl2Renderer,
+    });
     const trace = createFrameTrace({
       onShader(mark) {
         window.timing?.notices.push(window.markSubmitted(mark.edition, mark.submission));
@@ -132,7 +137,8 @@ try {
     const read = new OffscreenCanvas(width, height).getContext('2d', { willReadFrequently: true });
     window.reloadShaders = presenter.reloadShaders;
     window.capture = () => ({ ...JSON.parse(trace.capture()), shaders: trace.shaders });
-    window.draw = input => {
+    window.draw = (input, gl = false) => {
+      const target = gl ? fallback : presenter;
       trace.begin(performance.now(), false);
       const frame = { rendered: !!input };
       if (input) {
@@ -145,9 +151,9 @@ try {
           outlines_le: new Uint8Array(), images_runs_le: new Uint8Array(), images_le: new Uint8Array(),
         });
       }
-      if (!presenter.present(frame, trace)) return null;
+      if (!target.present(frame, trace)) return null;
       const before = performance.now();
-      read.drawImage(canvas, 0, 0);
+      read.drawImage(target.canvas, 0, 0);
       const data = read.getImageData(0, 0, width, height).data;
       if (window.timing) {
         window.timing.readPixelsMs = performance.now() - before;
@@ -162,6 +168,10 @@ try {
   }, [W, H]);
   console.log(browser.version(), JSON.stringify(await rendererInfo(renderer)));
   const draw = fixture => page.evaluate(input => window.draw(input), fixture && scene(fixture));
+  for (const fixture of [...brushes, ...charts]) {
+    const pixels = await page.evaluate(input => window.draw(input, true), scene(fixture));
+    check({ ...fixture, name: 'WebGL2 ' + fixture.name }, pixels);
+  }
   for (const fixture of cases) check(fixture, await draw(fixture));
 
   const blur = cases.at(-1);

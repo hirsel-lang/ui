@@ -52,25 +52,51 @@ fn to_u8(v: f32) -> u8 noalloc {
     }
 }
 
+// With a normalized color attachment, some devices convert the incoming
+// fragment to the attachment precision before source-over. Others keep it
+// in float through the blend. The attachment is RGBA8 in both cases.
+pub type BlendPrecision: key = FloatSource | Unorm8Source
+
+fn source_channel(v: f32, precision: BlendPrecision) -> f32 noalloc {
+    if precision == FloatSource {
+        v
+    } else {
+        float.from_int(to_u8(v)) * (1.0f32 / 255.0f32)
+    }
+}
+
+// Intermediate layer attachments store premultiplied RGBA8 like the GPU.
+// Converting to straight and back would round both the color and its alpha.
 fn blend_premul(
+    precision: BlendPrecision,
+    layer: bool,
     dst_r: u8,
     dst_g: u8,
     dst_b: u8,
     dst_a: u8,
-    sr: f32,
-    sg: f32,
-    sb: f32,
-    sa: f32,
+    red: f32,
+    green: f32,
+    blue: f32,
+    alpha: f32,
 ) -> (u8, u8, u8, u8) noalloc {
+    let sr = source_channel(red, precision)
+    let sg = source_channel(green, precision)
+    let sb = source_channel(blue, precision)
+    let sa = source_channel(alpha, precision)
     let inv = 1.0f32 / 255.0
     let da_f: f32 = float.from_int(dst_a)
     let dr_f: f32 = float.from_int(dst_r)
     let dg_f: f32 = float.from_int(dst_g)
     let db_f: f32 = float.from_int(dst_b)
     let da = da_f * inv
-    let dr = dr_f * inv * da
-    let dg = dg_f * inv * da
-    let db = db_f * inv * da
+    let factor = if layer {
+        1.0f32
+    } else {
+        da
+    }
+    let dr = dr_f * inv * factor
+    let dg = dg_f * inv * factor
+    let db = db_f * inv * factor
     let oma = 1.0 - sa
     let oa = sa + da * oma
     let out_r = sr + dr * oma
@@ -79,7 +105,11 @@ fn blend_premul(
     if float.le(oa, 1.0e-5f32) {
         return (0u8, 0u8, 0u8, 0u8)
     }
-    let inv_a = 1.0 / oa
+    let inv_a = if layer {
+        1.0f32
+    } else {
+        1.0 / oa
+    }
     (to_u8(out_r * inv_a), to_u8(out_g * inv_a), to_u8(out_b * inv_a), to_u8(oa))
 }
 
@@ -488,45 +518,358 @@ fn apply_backdrop_blur(
     }
 }
 
-fn composite_layer_over(mut dst: FrameBuffer, src: FrameBuffer, opacity: f32) noalloc {
+fn unorm16(word: u32) -> f32 noalloc {
+    let n: f32 = float.from_int(word & 0xFFFF)
+    n / 65535.0
+}
+
+fn packed_color(words: List[u32], at: u64) -> ui_core.geom.Color noalloc {
+    let rg = words[at]
+    let ba = words[at + 1]
+    ui_core.geom.Color(r: unorm16(rg), g: unorm16(rg >> 16), b: unorm16(ba), a: unorm16(ba >> 16))
+}
+
+fn linear(
+    colors: Inline[ui_core.geom.Color, 4],
+    stops: Inline[f32, 4],
+    count: u64,
+    r: ui_core.geom.Rect,
+    dx: f32,
+    dy: f32,
+    x: f32,
+    y: f32,
+) -> ui_core.geom.Color noalloc {
+    let px = x - r.x
+    let py = y - r.y
+    let u = if float.lt(dx, 0.0f32) { r.w - px } else { px }
+    let v = if float.lt(dy, 0.0f32) { r.h - py } else { py }
+    let span = float.abs(dx) * r.w + float.abs(dy) * r.h
+    let t = (u * float.abs(dx) + v * float.abs(dy)) / span
+    let mut i = 0u64
+    while i + 1 < count && float.ge(t, stops[i + 1]) {
+        i += 1
+    }
+    let a = colors[i]
+    if i + 1 == count || float.le(t, stops[i]) {
+        return a
+    }
+    let b = colors[i + 1]
+    let f = (t - stops[i]) / (stops[i + 1] - stops[i])
+    ui_core.geom.Color(
+        r: a.r + (b.r - a.r) * f,
+        g: a.g + (b.g - a.g) * f,
+        b: a.b + (b.b - a.b) * f,
+        a: a.a + (b.a - a.a) * f,
+    )
+}
+
+type Knot {
+    u: f64,
+    v: f64,
+}
+
+type Cut {
+    crossing: f64,
+    first: u64,
+    end: u64,
+    low: f64,
+    high: f64,
+}
+
+type Curve {
+    side: u32,
+    start: u64,
+    v_start: u64,
+    v_end: u64,
+    reach: f64,
+    points: List[Knot],
+    cuts: List[Cut],
+}
+
+fn center_start(x: f32, scale: f32, limit: u32) -> u64 noalloc {
+    int.widen(clamp_i32_to_u32(float.ceil(x * scale - 0.5), limit))
+}
+
+// Work in device pixels. Sweep once in increasing u, keeping only the chords
+// whose u interval can reach this scanline, plus a bound on their v extent.
+fn prepare_curve(
+    words: List[u32],
+    base: u64,
+    r: ui_core.geom.Rect,
+    width: u32,
+    height: u32,
+    scale: f32,
+    reach_px: f32,
+) -> Curve {
+    let side = words[base + 28]
+    let (u, v, w, h, cols, rows) = if side <= 2 {
+        (r.y, r.x, r.h, r.w, height, width)
+    } else {
+        (r.x, r.y, r.w, r.h, width, height)
+    }
+    let start = center_start(u, scale, cols)
+    let stop = center_start(u + w, scale, cols)
+    let reach = float.widen(reach_px)
+    let subdivisions: f32 = float.from_int(words[base + 29])
+    let scaled = float.ceil(subdivisions * float.sqrt(scale))
+    let n: u64 = int.widen(std.order.max(1u32, clamp_i32_to_u32(scaled, 4096)))
+    let count: f64 = float.from_int(n)
+    let a = float.widen(float.from_bits32(words[base + 14]))
+    let b = float.widen(float.from_bits32(words[base + 15]))
+    let v0 = float.widen(float.from_bits32(words[base + 20]))
+    let v1 = float.widen(float.from_bits32(words[base + 21]))
+    let v2 = float.widen(float.from_bits32(words[base + 22]))
+    let v3 = float.widen(float.from_bits32(words[base + 23]))
+    let mut points: List[Knot] = list.with_capacity(n + 1)
+    for i in 0 .. n + 1 {
+        let step: f64 = float.from_int(i)
+        let t = step / count
+        let s = 1.0 - t
+        let p = 3.0 * s * s * t
+        let q = 3.0 * s * t * t
+        let x = p * a + q * b + t * t * t
+        let y = s * s * s * v0 + p * v1 + q * v2 + t * t * t * v3
+        list.push(
+            mut points,
+            Knot(
+                u: (float.widen(u) + x * float.widen(w)) * float.widen(scale),
+                v: (float.widen(v) + y * float.widen(h)) * float.widen(scale),
+            ),
+        )
+    }
+    let mut cuts: List[Cut] = list.with_capacity(stop - start)
+    let mut first = 0u64
+    let mut cross = 0u64
+    let mut end = 0u64
+    for i in start .. stop {
+        let col: f64 = float.from_int(i)
+        let x = col + 0.5
+        while cross + 1 < n && float.le(points[cross + 1].u, x) {
+            cross += 1
+        }
+        let left = points[cross]
+        let right = points[cross + 1]
+        let crossing = if float.gt(right.u, left.u) {
+            left.v + (right.v - left.v) * ((x - left.u) / (right.u - left.u))
+        } else {
+            right.v
+        }
+        while first < cross && float.lt(points[first + 1].u, x - reach) {
+            first += 1
+        }
+        while end < n && float.le(points[end].u, x + reach) {
+            end += 1
+        }
+        let mut low = points[first].v
+        let mut high = low
+        for j in first + 1 .. end + 1 {
+            low = std.float.min(low, points[j].v)
+            high = std.float.max(high, points[j].v)
+        }
+        list.push(
+            mut cuts,
+            Cut(crossing: crossing, first: first, end: end, low: low - reach, high: high + reach),
+        )
+    }
+    Curve(
+        side: side,
+        start: start,
+        v_start: center_start(v, scale, rows),
+        v_end: center_start(v + h, scale, rows),
+        reach: reach,
+        points: take points,
+        cuts: take cuts,
+    )
+}
+
+fn segment_square(a: Knot, b: Knot, u: f64, v: f64) -> f64 noalloc {
+    let du = b.u - a.u
+    let dv = b.v - a.v
+    let x = u - a.u
+    let y = v - a.v
+    let len2 = du * du + dv * dv
+    let f = if float.gt(len2, 0.0f64) {
+        std.float.max(0.0, std.float.min(1.0, (du * x + dv * y) / len2))
+    } else {
+        0.0f64
+    }
+    let dx = x - f * du
+    let dy = y - f * dv
+    dx * dx + dy * dy
+}
+
+fn curve_sample(c: Curve, px: u64, py: u64) -> (f32, f32) noalloc {
+    let (i, j) = if c.side <= 2 {
+        (py, px)
+    } else {
+        (px, py)
+    }
+    if i < c.start || i - c.start >= list.len(c.cuts) || j < c.v_start || j >= c.v_end {
+        return (0.0f32, float.narrow(c.reach))
+    }
+    let cut = c.cuts[i - c.start]
+    let row: f64 = float.from_int(j)
+    let v = row + 0.5
+    let inside = if c.side == 1 || c.side == 3 {
+        float.le(v, cut.crossing)
+    } else {
+        float.ge(v, cut.crossing)
+    }
+    if float.lt(v, cut.low) || float.gt(v, cut.high) {
+        return (
+            if inside {
+                1.0f32
+            } else {
+                0.0f32
+            },
+            float.narrow(c.reach),
+        )
+    }
+    let col: f64 = float.from_int(i)
+    let mut square = c.reach * c.reach
+    for k in cut.first .. cut.end {
+        square = std.float.min(square, segment_square(c.points[k], c.points[k + 1], col + 0.5, v))
+    }
+    let d: f32 = float.narrow(float.sqrt(square))
+    let signed = if inside {
+        d
+    } else {
+        -d
+    }
+    (std.float.clamp(0.5f32 + signed, 0.0f32, 1.0f32), d)
+}
+
+fn over(top: ui_core.geom.Color, base: ui_core.geom.Color) -> ui_core.geom.Color noalloc {
+    let t = 1.0 - top.a
+    ui_core.geom.Color(
+        r: top.r + t * base.r,
+        g: top.g + t * base.g,
+        b: top.b + t * base.b,
+        a: top.a + t * base.a,
+    )
+}
+
+fn edge_color(
+    colors: Inline[ui_core.geom.Color, 4],
+    c: Curve,
+    px: u64,
+    py: u64,
+    half: f32,
+    falloff: f32,
+) -> ui_core.geom.Color noalloc {
+    let (mask, d) = curve_sample(c, px, py)
+    let mut color = ui_core.geom.color_scale_alpha(colors[0], mask)
+    if float.gt(falloff, 0.0f32) {
+        let f = std.float.clamp(1.0 - std.float.max_f32(d - half, 0.0f32) / falloff, 0.0f32, 1.0f32)
+        color = over(ui_core.geom.color_scale_alpha(colors[2], f * f), color)
+    }
+    if float.gt(half, 0.0f32) {
+        let k = std.float.clamp(0.5f32 + (half - d), 0.0f32, 1.0f32)
+        color = over(ui_core.geom.color_scale_alpha(colors[1], k), color)
+    }
+    color
+}
+
+fn channels(words: List[u32], at: u64) -> ui_core.geom.Color noalloc {
+    ui_core.geom.Color(
+        r: float.from_bits32(words[at]),
+        g: float.from_bits32(words[at + 1]),
+        b: float.from_bits32(words[at + 2]),
+        a: float.from_bits32(words[at + 3]),
+    )
+}
+
+fn palette(words: List[u32], at: u64, kind: u32) -> Inline[ui_core.geom.Color, 4] noalloc {
+    let clear = ui_core.geom.transparent()
+    if kind == ui_core.scene.KIND_LINEAR || kind == ui_core.scene.KIND_EDGE {
+        [
+            packed_color(words, at),
+            packed_color(words, at + 2),
+            packed_color(words, at + 4),
+            if kind == ui_core.scene.KIND_LINEAR {
+                packed_color(words, at + 6)
+            } else {
+                clear
+            },
+        ]
+    } else {
+        [channels(words, at), channels(words, at + 4), clear, clear]
+    }
+}
+
+fn composite_layer_over(
+    mut dst: FrameBuffer,
+    src: FrameBuffer,
+    opacity: f32,
+    clip: Option[Curve],
+    parent_layer: bool,
+    precision: BlendPrecision,
+) noalloc {
     let op = std.float.clamp(opacity, 0.0f32, 1.0f32)
     let inv = 1.0f32 / 255.0
-    let n = list.len(src.owners)
-    for i in 0 .. n {
-        let o = i * 4
-        let sa_u8 = src.pixels[o + 3]
-        if sa_u8 == 0 {
-            continue
-        }
-        let sa_f: f32 = float.from_int(sa_u8)
-        let sr_f: f32 = float.from_int(src.pixels[o])
-        let sg_f: f32 = float.from_int(src.pixels[o + 1])
-        let sb_f: f32 = float.from_int(src.pixels[o + 2])
-        let sa = sa_f * inv * op
-        let sr = sr_f * inv * sa
-        let sg = sg_f * inv * sa
-        let sb = sb_f * inv * sa
-        let (
-            nr,
-            ng,
-            nb,
-            na,
-        ) = blend_premul(
-            dst.pixels[o],
-            dst.pixels[o + 1],
-            dst.pixels[o + 2],
-            dst.pixels[o + 3],
-            sr,
-            sg,
-            sb,
-            sa,
-        )
-        dst.pixels[o] = nr
-        dst.pixels[o + 1] = ng
-        dst.pixels[o + 2] = nb
-        dst.pixels[o + 3] = na
-        if src.owners[i] != ui_core.arena.NONE_NODE {
-            dst.owners[i] = src.owners[i]
+    let width: u64 = int.widen(src.width)
+    let height: u64 = int.widen(src.height)
+    let (x0, y0, x1, y1) = match clip {
+        None => (0u64, 0u64, width, height),
+        Some(c) => {
+            let end = c.start + list.len(c.cuts)
+            if c.side <= 2 {
+                (c.v_start, c.start, c.v_end, end)
+            } else {
+                (c.start, c.v_start, end, c.v_end)
+            }
+        },
+    }
+    for py in y0 .. y1 {
+        for px in x0 .. x1 {
+            let i = py * width + px
+            let o = i * 4
+            let sa_u8 = src.pixels[o + 3]
+            if sa_u8 == 0 {
+                continue
+            }
+            let coverage = match clip {
+                None => op,
+                Some(c) => {
+                    let (mask, _) = curve_sample(c, px, py)
+                    op * mask
+                },
+            }
+            if float.le(coverage, 0.0f32) {
+                continue
+            }
+            let sa_f: f32 = float.from_int(sa_u8)
+            let sr_f: f32 = float.from_int(src.pixels[o])
+            let sg_f: f32 = float.from_int(src.pixels[o + 1])
+            let sb_f: f32 = float.from_int(src.pixels[o + 2])
+            let sa = sa_f * inv * coverage
+            let sr = sr_f * inv * coverage
+            let sg = sg_f * inv * coverage
+            let sb = sb_f * inv * coverage
+            let (
+                nr,
+                ng,
+                nb,
+                na,
+            ) = blend_premul(
+                precision,
+                parent_layer,
+                dst.pixels[o],
+                dst.pixels[o + 1],
+                dst.pixels[o + 2],
+                dst.pixels[o + 3],
+                sr,
+                sg,
+                sb,
+                sa,
+            )
+            dst.pixels[o] = nr
+            dst.pixels[o + 1] = ng
+            dst.pixels[o + 2] = nb
+            dst.pixels[o + 3] = na
+            if src.owners[i] != ui_core.arena.NONE_NODE {
+                dst.owners[i] = src.owners[i]
+            }
         }
     }
 }
@@ -539,6 +882,19 @@ pub fn render_scene_with_images(
     height: u32,
     scale: f32,
     bg: ui_core.geom.Color,
+) -> FrameBuffer {
+    render_scene_with_precision(sc, outlines, images, width, height, scale, bg, FloatSource)
+}
+
+pub fn render_scene_with_precision(
+    sc: ui_core.scene.Scene,
+    outlines: ui_text.outline.OutlineStore,
+    images: ui_core.image.ImageStore,
+    width: u32,
+    height: u32,
+    scale: f32,
+    bg: ui_core.geom.Color,
+    precision: BlendPrecision,
 ) -> FrameBuffer {
     let mut fb = fb_new(width, height, bg)
     let mut layer_stack: List[LayerFrame] = list.new()
@@ -561,16 +917,17 @@ pub fn render_scene_with_images(
         let rtr = float.from_bits32(sc.words[base + 5])
         let rbr = float.from_bits32(sc.words[base + 6])
         let rbl = float.from_bits32(sc.words[base + 7])
-        let fr = float.from_bits32(sc.words[base + 8])
-        let fg = float.from_bits32(sc.words[base + 9])
-        let fbl = float.from_bits32(sc.words[base + 10])
-        let fa = float.from_bits32(sc.words[base + 11])
-        let br = float.from_bits32(sc.words[base + 12])
-        let bg_c = float.from_bits32(sc.words[base + 13])
-        let bb = float.from_bits32(sc.words[base + 14])
-        let ba = float.from_bits32(sc.words[base + 15])
-        let border_w = float.from_bits32(sc.words[base + 16])
         let kind = sc.words[base + 17]
+        let colors = palette(sc.words, base + 8, kind)
+        let fr = colors[0].r
+        let fg = colors[0].g
+        let fbl = colors[0].b
+        let fa = colors[0].a
+        let br = colors[1].r
+        let bg_c = colors[1].g
+        let bb = colors[1].b
+        let ba = colors[1].a
+        let border_w = float.from_bits32(sc.words[base + 16])
         let sigma = float.from_bits32(sc.words[base + 18])
         // The uv of these is a place, which moves with the rect.
         let placed = kind == ui_core.scene.KIND_SHADOW
@@ -603,7 +960,13 @@ pub fn render_scene_with_images(
             if let Some(take lf) = list.pop(mut layer_stack) {
                 let LayerFrame(fb: take parent_fb, opacity: op) = take lf
                 let child_fb = replace(mut fb, take parent_fb)
-                composite_layer_over(mut fb, child_fb, op)
+                let clip = if aux0 == 0 {
+                    None
+                } else {
+                    let window = ui_core.geom.rect(rx, ry, rw, rh)
+                    Some(prepare_curve(sc.words, base, window, width, height, scale, 0.5))
+                }
+                composite_layer_over(mut fb, child_fb, op, clip, !list.is_empty(layer_stack), precision)
             }
             continue
         }
@@ -676,6 +1039,17 @@ pub fn render_scene_with_images(
             continue
         }
 
+        let layer = !list.is_empty(layer_stack)
+        let rect = ui_core.geom.rect(rx, ry, rw, rh)
+        let half = border_w * scale * 0.5
+        let falloff = sigma * scale
+        let edge = if kind == ui_core.scene.KIND_EDGE {
+            let reach = half + std.float.max_f32(0.5, falloff)
+            Some(prepare_curve(sc.words, base, rect, width, height, scale, reach))
+        } else {
+            None
+        }
+
         for py in py0 .. py1 {
             let py_f: f32 = float.from_int(py)
             let ly = (py_f + 0.5) * inv_scale
@@ -709,20 +1083,27 @@ pub fn render_scene_with_images(
                             sa = fa * cov
                         }
                     }
-                } else if kind == ui_core.scene.KIND_GRADIENT {
+                } else if kind == ui_core.scene.KIND_LINEAR || kind == ui_core.scene.KIND_EDGE {
                     let d = rounded_box_sdf(lx - mid_x, ly - mid_y, hx, hy, rtl, rtr, rbr, rbl)
                     let cov = std.float.clamp(0.5f32 - d * scale, 0.0f32, 1.0f32)
                     if float.gt(cov, 0.0f32) {
-                        let t = std.float.clamp(
-                            (ly - ry) / std.float.max_f32(rh, 1.0e-4f32),
-                            0.0f32,
-                            1.0f32,
-                        )
-                        let u = 1.0 - t
-                        sr = (fr * u + br * t) * cov
-                        sg = (fg * u + bg_c * t) * cov
-                        sb = (fbl * u + bb * t) * cov
-                        sa = (fa * u + ba * t) * cov
+                        let ink = match edge {
+                            Some(c) => edge_color(colors, c, px, py, half, falloff),
+                            None => linear(
+                                colors,
+                                [u0, v0, u1, v1],
+                                int.widen(aux0),
+                                rect,
+                                border_w,
+                                sigma,
+                                lx,
+                                ly,
+                            ),
+                        }
+                        sr = ink.r * cov
+                        sg = ink.g * cov
+                        sb = ink.b * cov
+                        sa = ink.a * cov
                     }
                 } else if kind == ui_core.scene.KIND_SHADOW {
                     // Gaussian blur of the caster (u0,v0..u1,v1) with its rounded corners.
@@ -888,6 +1269,8 @@ pub fn render_scene_with_images(
                         nb,
                         na,
                     ) = blend_premul(
+                        precision,
+                        layer,
                         fb.pixels[o],
                         fb.pixels[o + 1],
                         fb.pixels[o + 2],

@@ -147,3 +147,97 @@ pub fn shadow(x: f32, y: f32, bounds: gpu.F4, sigma: f32, radii: gpu.F4) -> f32 
     }
     gpu.saturate(sum)
 }
+
+fn stop_color(instances: gpu.Read, at: u32) -> gpu.F4 {
+    let rg = gpu.load(instances, at)
+    let ba = gpu.load(instances, int.wrapping_add(at, 1u32))
+    let k = 1.0f32 / 65535.0f32
+    gpu.vec4(
+        gpu.to_float(rg & 65535u32) * k,
+        gpu.to_float(gpu.field(rg, 16u32, 16u32)) * k,
+        gpu.to_float(ba & 65535u32) * k,
+        gpu.to_float(gpu.field(ba, 16u32, 16u32)) * k,
+    )
+}
+
+pub fn linear(
+    instances: gpu.Read,
+    base: u32,
+    p: gpu.F2,
+    rect: gpu.F4,
+    dx: f32,
+    dy: f32,
+    stops: gpu.F4,
+) -> gpu.F4 {
+    // Measure from the first corner. Subtracting and adding half the span
+    // can move a pixel centre to the wrong side of a repeated stop.
+    let span = gpu.abs(dx) * rect.z + gpu.abs(dy) * rect.w
+    let x = p.x - rect.x
+    let y = p.y - rect.y
+    let u = if dx < 0.0f32 { rect.z - x } else { x }
+    let v = if dy < 0.0f32 { rect.w - y } else { y }
+    let t = (u * gpu.abs(dx) + v * gpu.abs(dy)) / span
+    if t < stops.x {
+        return stop_color(instances, int.wrapping_add(base, 8u32))
+    }
+    if t >= stops.w {
+        return stop_color(instances, int.wrapping_add(base, 14u32))
+    }
+    let mut start = stops.x
+    let mut end = stops.y
+    let mut offset = 8u32
+    if t >= stops.z {
+        start = stops.z
+        end = stops.w
+        offset = 12u32
+    } else if t >= stops.y {
+        start = stops.y
+        end = stops.z
+        offset = 10u32
+    }
+    let at = int.wrapping_add(base, offset)
+    gpu.mix4(
+        stop_color(instances, at),
+        stop_color(instances, int.wrapping_add(at, 2u32)),
+        (t - start) / (end - start),
+    )
+}
+
+fn over(top: gpu.F4, bottom: gpu.F4) -> gpu.F4 {
+    let k = 1.0f32 - top.w
+    gpu.vec4(top.x + bottom.x * k, top.y + bottom.y * k, top.z + bottom.z * k, top.w + bottom.w * k)
+}
+
+pub fn edge(
+    instances: gpu.Read,
+    base: u32,
+    p: gpu.F2,
+    rect: gpu.F4,
+    controls: gpu.F2,
+    values: gpu.F4,
+    side: u32,
+    count: u32,
+    scale: f32,
+    width: f32,
+    falloff: f32,
+) -> gpu.F4 {
+    if geometry.curve_outside(p, rect) {
+        return gpu.vec4(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    }
+    let half = 0.5f32 * width
+    let reach = half + gpu.max(falloff, 0.5f32 / scale)
+    let d = geometry.curve_distance(p, rect, controls, values, side, count, scale, reach)
+    let fill = stop_color(instances, int.wrapping_add(base, 8u32))
+    let mut color = scaled(fill, gpu.saturate(0.5f32 + d * scale))
+    let outside = gpu.abs(d) - half
+    if falloff > 0.0f32 && outside < falloff {
+        let glow = stop_color(instances, int.wrapping_add(base, 12u32))
+        let k = gpu.saturate(1.0f32 - outside / falloff)
+        color = over(scaled(glow, k * k), color)
+    }
+    if width > 0.0f32 {
+        let stroke = stop_color(instances, int.wrapping_add(base, 10u32))
+        color = over(scaled(stroke, gpu.saturate(0.5f32 - outside * scale)), color)
+    }
+    color
+}

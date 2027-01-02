@@ -158,8 +158,50 @@ pub fn ready(mut h: Hits) noalloc {
     }
 }
 
+// Read ancestors at the time of the hit. Moving a curve can reuse every child hitbox.
+// The innermost cut counts itself and the groups above it, including opacity alone.
+fn inside_cuts[Msg](t: arena.RetainedTree[Msg], node: u32, p: geom.Point) -> bool noalloc {
+    if !t.curve_seen {
+        return true
+    }
+    let mut id = node
+    let mut groups = 0u64
+    while id != arena.NONE_NODE {
+        let idx: u64 = int.widen(id)
+        if let Some(cut) = arena.shown_curve(t, idx) {
+            let wr = t.window_rects[idx]
+            if !brush.contains(cut, wr, p)
+                || !geom.clip_contains(
+                    geom.clip_inset(wr, arena.shown_edge(t, idx).radii, 0.0),
+                    p,
+                ) {
+                return false
+            }
+            groups += 1
+        } else if groups > 0
+            && t.links[idx].first_child != arena.NONE_NODE
+            && float.lt(arena.shown_edge(t, idx).opacity, 0.999f32) {
+            groups += 1
+        }
+        if groups > scene.MAX_LAYERS {
+            return false
+        }
+        if arena.in_top_layer(t, id) {
+            break
+        }
+        id = t.links[idx].parent
+    }
+    true
+}
+
 // The topmost of the hitboxes from `floor` up to `top` that `p` is in.
-pub fn below(h: Hits, floor: u64, top: u64, p: geom.Point) -> Option[u64] noalloc {
+pub fn below[Msg](
+    t: arena.RetainedTree[Msg],
+    h: Hits,
+    floor: u64,
+    top: u64,
+    p: geom.Point,
+) -> Option[u64] noalloc {
     let mut i = top
     while i > floor {
         let stretch = (i - 1) / STRETCH
@@ -179,7 +221,8 @@ pub fn below(h: Hits, floor: u64, top: u64, p: geom.Point) -> Option[u64] noallo
             }
             if geom.rect_contains(h.boxes[i].bounds, p)
                 && h.boxes[i].behavior != HitChildren
-                && geom.clip_contains(h.boxes[i].clip, p) {
+                && geom.clip_contains(h.boxes[i].clip, p)
+                && inside_cuts(t, h.boxes[i].node_id, p) {
                 return Some(i)
             }
         }

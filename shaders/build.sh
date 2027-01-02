@@ -24,3 +24,4 @@ done
 node shaders/check.mjs "$tmp"
 mv "$tmp"/*.{vulkan,metal}.json shaders/
 mv "$tmp"/{scene,opaque,post}.json ui_host_web/web/shaders/
+node shaders/vulkan.mjs "$tmp/shader_spv_embedded.h" ui_host_linux/vulkan/shaders.hirsel

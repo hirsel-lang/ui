@@ -1446,6 +1446,16 @@ static void record_scene_passes(
             begin_pass(st, cmd, st->load_pass, stack_frame[stack_top], extent, 0);
 
             PostParams pp = {.opacity = layer_op, .mode = 2u};
+            if (w[28]) {
+                pp.mode = 5u;
+                memcpy(pp.rect, w, sizeof(pp.rect));
+                memcpy(pp.radii, w + 20, sizeof(pp.radii));
+                pp.origin_x = bits_to_f32(w[14]);
+                pp.origin_y = bits_to_f32(w[15]);
+                pp.scale = scale_factor;
+                pp.clip_flags = w[28];
+                pp.radius = w[29];
+            }
             draw_post(st, cmd, st->pipe_post_blend, lt, &pp);
         }
     }

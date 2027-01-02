@@ -46,3 +46,105 @@ pub fn clip_coverage(clip: gpu.F4, flags: u32, x: f32, y: f32, scale: f32) -> f3
         gpu.saturate(0.5f32 - d * scale)
     }
 }
+
+fn cubic_u(t: f32, controls: gpu.F2) -> f32 {
+    let q = 1.0f32 - t
+    t * (3.0f32 * q * (q * controls.x + t * controls.y) + t * t)
+}
+
+fn cubic_v(t: f32, controls: gpu.F4) -> f32 {
+    let q = 1.0f32 - t
+    q * q * (q * controls.x + 3.0f32 * t * controls.y)
+        + t * t * (3.0f32 * q * controls.z + t * controls.w)
+}
+
+// u increases along the edge. Binary search to the first chord whose
+// distance could affect this pixel, then test only chords in reach.
+fn chord_distance(
+    u: f32,
+    v: f32,
+    length: f32,
+    breadth: f32,
+    controls: gpu.F2,
+    values: gpu.F4,
+    segments: u32,
+    reach: f32,
+) -> f32 {
+    let least = gpu.min(gpu.min(values.x, values.y), gpu.min(values.z, values.w))
+    let most = gpu.max(gpu.max(values.x, values.y), gpu.max(values.z, values.w))
+    if v < least * breadth - reach {
+        return reach
+    }
+    if v > most * breadth + reach {
+        return -reach
+    }
+    let inv = 1.0f32 / gpu.to_float(segments)
+    let mut lo = 0u32
+    let mut hi = segments
+    while int.wrapping_add(lo, 1u32) < hi {
+        let mid = gpu.field(int.wrapping_add(lo, hi), 1u32, 31u32)
+        if cubic_u(gpu.to_float(mid) * inv, controls) * length < u - reach {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    let t0 = gpu.to_float(lo) * inv
+    let mut a = cubic_u(t0, controls) * length
+    let mut b = cubic_v(t0, values) * breadth
+    let mut best = reach * reach
+    let mut inside = false
+    while lo < segments {
+        lo = int.wrapping_add(lo, 1u32)
+        let t = gpu.to_float(lo) * inv
+        let x = cubic_u(t, controls) * length
+        let y = cubic_v(t, values) * breadth
+        let dx = x - a
+        let dy = y - b
+        let px = u - a
+        let py = v - b
+        if a <= u && x >= u {
+            inside = py * dx <= px * dy
+        }
+        let along = gpu.saturate((px * dx + py * dy) / gpu.max(dx * dx + dy * dy, 0.000000000001f32))
+        let ex = px - along * dx
+        let ey = py - along * dy
+        best = gpu.min(best, ex * ex + ey * ey)
+        if x >= u + reach {
+            break
+        }
+        a = x
+        b = y
+    }
+    let d = float.sqrt(best)
+    if inside { d } else { -d }
+}
+
+// The open edge and its clip end at the same half-open node rectangle.
+// The antialias fringe of a quad can still cover a center on the far edge.
+pub fn curve_outside(p: gpu.F2, rect: gpu.F4) -> bool {
+    p.x < rect.x || p.x >= rect.x + rect.z || p.y < rect.y || p.y >= rect.y + rect.w
+}
+
+pub fn curve_distance(
+    p: gpu.F2,
+    rect: gpu.F4,
+    controls: gpu.F2,
+    values: gpu.F4,
+    side: u32,
+    count: u32,
+    scale: f32,
+    reach: f32,
+) -> f32 {
+    let n = float.ceil(gpu.to_float(count) * float.sqrt(scale))
+    let segments = gpu.bounded_index(gpu.max(1.0f32, n), 4096u32)
+    let x = p.x - rect.x
+    let y = p.y - rect.y
+    let vertical = side <= 2u32
+    let u = if vertical { y } else { x }
+    let v = if vertical { x } else { y }
+    let length = if vertical { rect.w } else { rect.z }
+    let breadth = if vertical { rect.z } else { rect.w }
+    let d = chord_distance(u, v, length, breadth, controls, values, segments, reach)
+    if side & 1u32 != 0u32 { d } else { -d }
+}

@@ -30,7 +30,7 @@ embed_metal() {
     python3 "$ROOT/native/embed-metal.py" "$ROOT/../shaders" "$stage" "$@" > "$stage/uber_metal_src.h"
 }
 if command -v xcrun >/dev/null 2>&1 && xcrun -sdk macosx metal --version >/dev/null 2>&1; then
-    embed_metal xcrun -sdk macosx metal -c "$stage/uber.metal" -o "$stage/uber.air"
+    embed_metal xcrun -sdk macosx metal -mmacosx-version-min=26.0 -c "$stage/uber.metal" -o "$stage/uber.air"
 else
     embed_metal
 fi

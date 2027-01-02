@@ -11,18 +11,11 @@
 // colour. Typing a whole hex code (3, 4, 6 or 8 digits, `#` optional) changes the colour at
 // once and leaves the text as typed; Enter rewrites it in full.
 //
-// The square is drawn as columns, each a gradient from its saturation at full value down to
-// black, and the strips as stacked gradients: the styles have a vertical two-colour gradient
-// and nothing else, which is why the strips stand upright.
-//
 // Ported from anomalyco/rune (MIT, Copyright (c) 2026 Anomaly):
 // crates/rune-kit/src/controls/color_picker/{hsv,mod}.rs. Alpha is this module's own.
 
 // One keyboard step of saturation, value and alpha.
 pub const STEP: f32 = 0.01
-
-// Columns the square is drawn in.
-const COLUMNS: u32 = 32
 
 pub type Hsv: codec {
     // Hue in degrees: 0 red, 120 green, 240 blue, 360 red again.
@@ -594,12 +587,6 @@ pub fn hex_key(key: u64) -> u64 noalloc {
     ui_core.vnode.key_indexed("color_hex", key)
 }
 
-// The width the square is drawn at for a wanted `width`: a whole number of pixels per column.
-pub fn square_width(width: f32) -> f32 noalloc {
-    let cols: f32 = float.from_int(COLUMNS)
-    std.float.max_f32(float.floor(width / cols), 1.0f32) * cols
-}
-
 const STRIP_W: f32 = 16.0
 
 // The thumbs are white with a thin dark outline round them, so they show on any colour under
@@ -759,8 +746,7 @@ fn focus_ring(th: ui_widgets.theme.Theme, focused: bool) -> ui_core.geom.Color n
     }
 }
 
-// The picker. `width` and `height` size the square (the width is rounded as `square_width`
-// says). The swatches and text field are part of the same colour control.
+// The swatches and text field are part of the same colour control.
 fn color_picker_view[Msg: shareable](
     th: ui_widgets.theme.Theme,
     key: u64,
@@ -771,9 +757,7 @@ fn color_picker_view[Msg: shareable](
     swatches: List[Hsv],
     id: u64,
 ) -> ui_core.vnode.Element[Msg] {
-    let sq_w = square_width(width)
-    let cols: f32 = float.from_int(COLUMNS)
-    let col_w = sq_w / cols
+    let sq_w = std.float.max_f32(width, 1.0f32)
     let black = ui_core.geom.hex(0x000000)
     let on_square = match focus {
         Some(f) => f == PartSquare,
@@ -788,35 +772,24 @@ fn color_picker_view[Msg: shareable](
         None => false
     }
 
-    // The square: saturation across, value upwards.
-    let mut columns: List[ui_core.vnode.Element[Msg]] = list.new()
-    for i in 0 .. COLUMNS {
-        let fi: f32 = float.from_int(i)
-        let sat = fi / (cols - 1.0)
-        let none: List[ui_core.vnode.Element[Msg]] = list.new()
-        list.push(
-            mut columns,
-            ui_core.vnode.box_v(
-                [
-                    W(col_w),
-                    H(height),
-                    BgGradient(
-                        top: to_color(Hsv(h: p.hsv.h, s: sat, v: 1.0f32), 1.0),
-                        bottom: black,
-                    ),
-                ],
-                take none,
-            ),
-        )
-    }
+    // White to the pure hue gives every saturation at full value. Black over it
+    // multiplies all three channels by the value at that height.
+    let hue_color = to_color(Hsv(h: p.hsv.h, s: 1.0, v: 1.0), 1.0)
+    let saturation = ui_core.brush.linear(1.0, 0.0, ui_core.geom.hex(0xffffff), hue_color)
+    let value = ui_core.brush.linear(0.0, 1.0, ui_core.geom.transparent(), black)
     // The frame is drawn over the gradients, and the thumb is a sibling after the framed box so
     // the frame does not cross it.
     let mut sq_kids: List[
         ui_core.vnode.Element[Msg],
     ] = [
         ui_core.vnode.box_v(
-            [W(sq_w), H(height), Row, Border(width: 1.0, color: focus_ring(th, on_square))],
-            take columns,
+            [
+                W(sq_w),
+                H(height),
+                BgLinear(saturation),
+                Border(width: 1.0, color: focus_ring(th, on_square)),
+            ],
+            [ui_core.vnode.box_v([W(sq_w), H(height), BgLinear(value)], [])],
         ),
         ring(
             p.hsv.s * sq_w,
@@ -852,9 +825,11 @@ fn color_picker_view[Msg: shareable](
                 [
                     W(STRIP_W),
                     H(height / 6.0),
-                    BgGradient(
-                        top: to_color(Hsv(h: fi * 60.0, s: 1.0f32, v: 1.0f32), 1.0),
-                        bottom: to_color(
+                    BgLinear(ui_core.brush.linear(
+                        0.0,
+                        1.0,
+                        to_color(Hsv(h: fi * 60.0, s: 1.0f32, v: 1.0f32), 1.0),
+                        to_color(
                             Hsv(
                                 h: std.float.min_f32(fi * 60.0 + 60.0, 359.999f32),
                                 s: 1.0f32,
@@ -862,7 +837,7 @@ fn color_picker_view[Msg: shareable](
                             ),
                             1.0,
                         ),
-                    ),
+                    )),
                 ],
                 take none,
             ),
@@ -907,7 +882,14 @@ fn color_picker_view[Msg: shareable](
             cover(
                 STRIP_W,
                 height,
-                [BgGradient(top: to_color(p.hsv, 1.0), bottom: to_color(p.hsv, 0.0))],
+                [
+                    BgLinear(ui_core.brush.linear(
+                        0.0,
+                        1.0,
+                        to_color(p.hsv, 1.0),
+                        to_color(p.hsv, 0.0),
+                    )),
+                ],
                 ui_core.vnode.key_indexed("color_alpha_fade", key),
             ),
         ]

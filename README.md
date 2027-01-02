@@ -71,6 +71,18 @@ cd my_app
 pyra run
 ```
 
+## Fills and masks
+
+Use `BgLinear` for two to four colours along any direction. `ClipCurve` reveals one side of a cubic, and `CurveEdge` draws a fill, stroke or glow along it. A chart can use the same curve for both. See the [chart test](ui_test/tests.hirsel), [drawing rules and limits](docs/retained-interactions.md#fills-edges-and-clipping) and [renderer examples](examples/gpu_scene/brush.hirsel).
+
+```hirsel
+let cut = ui_core.brush.Curve(
+    side: Below, u1: 0.3, u2: 0.7, v0: 0.5, v1: 0.9, v2: 0.1, v3: 0.5,
+)
+let wash = ui_core.brush.linear(0.0, 1.0, ui_core.geom.hex(0x44FFE2), ui_core.geom.transparent())
+ui_core.vnode.box_v([W(240.0), H(80.0), BgLinear(wash), ClipCurve(cut)], [])
+```
+
 ## Test
 
 ```bash
@@ -84,7 +96,7 @@ The [Vulkan 1.1 renderer](native/vulkan_renderer.h) owns the pipelines, render p
 
 The Linux window and offscreen hosts embed all eight modules. An app using the built-in shaders passes two empty byte lists to `open_window` or `open_offscreen` and needs no shader directory grant. The [Hirsel offscreen reference](ui_host_linux/vulkan/service.hirsel) uses the Vulkan 1.3 system interface for dynamic rendering and synchronization. It runs the same shaders in `gpu_diff` and `bench_gpu`. For a custom alpha shader pair, match the entries and layout in [the scene product](shaders/scene.vulkan.json). The UI, paint and full scene passes share its vertex stage. The paint pass handles effects and images without paying for the field of animated cards.
 
-To package the same Vulkan shaders for another host, run `node shaders/vulkan.mjs out/shader_spv_embedded.h` with `spirv-val` on your path. It reads the five checked-in pairs, validates them for Vulkan 1.1 and shares the common vertex module. No Linux build or device is needed. The Linux native build also generates the Hirsel offscreen module from those same bytes.
+To package the same Vulkan shaders for another host, run `node shaders/vulkan.mjs out/shader_spv_embedded.h` with `spirv-val` on your path. It reads the five checked-in pairs, validates them for Vulkan 1.1 and shares the common vertex module. No Linux build or device is needed. The shader build and the Linux native build generate the Hirsel offscreen module from those same bytes.
 
 The [Metal renderer](native/metal_renderer.h) embeds generated source for opaque shapes, translucent scenes, live frames and post-processing. Apps can supply a precompiled library for their platform to skip source compilation on launch. The [live frame fragment](ui_host_web/video.hirsel) reads up to eight BGRA or NV12 surfaces. The renderer retains both planes until completion and uses the ordinary image when no matching surface is available. The [macOS adapter](ui_host_darwin/native/darwin_gpu.c) owns AppKit resize tracking and window lookup. See [Metal surfaces](hosts/PROTOCOL.md#metal-surfaces) for the shared host contract.
 

@@ -1034,6 +1034,72 @@ static void capability_fallbacks_preserve_pixels(void) {
     probe.hide_driver = VK_FALSE;
 }
 
+static struct {
+    PFN_vkCmdPushConstants push;
+    PFN_vkCmdBindPipeline bind;
+    VkPipeline bound, blend;
+    VkPipelineLayout layout;
+    uint32_t count, words[5][24];
+} layer_push;
+
+static void observe_layer_pipeline(VkCommandBuffer cmd, VkPipelineBindPoint point, VkPipeline pipe) {
+    layer_push.bound = pipe;
+    layer_push.bind(cmd, point, pipe);
+}
+
+static void observe_layer_push(VkCommandBuffer cmd, VkPipelineLayout layout, VkShaderStageFlags stages,
+                               uint32_t offset, uint32_t size, const void *bytes) {
+    if (layout == layer_push.layout) {
+        CHECK(stages == VK_SHADER_STAGE_FRAGMENT_BIT && layer_push.bound == layer_push.blend);
+        CHECK(offset == 0 && size == 96 && layer_push.count < 5);
+        if (layer_push.count < 5 && size == 96) memcpy(layer_push.words[layer_push.count], bytes, size);
+        ++layer_push.count;
+    }
+    layer_push.push(cmd, layout, stages, offset, size, bytes);
+}
+
+static void layer_composites_use_the_matching_begin_and_end(void) {
+    HuiVulkan *st = open_without_window(64, 48);
+    layer_push.push = st->pfn_cmd_push;
+    layer_push.bind = st->pfn_cmd_bind_pipe;
+    layer_push.blend = st->pipe_post_blend;
+    layer_push.layout = st->post_pl;
+    st->pfn_cmd_push = observe_layer_push;
+    st->pfn_cmd_bind_pipe = observe_layer_pipeline;
+    uint32_t rows[10][INSTANCE_WORDS] = {0};
+    for (uint32_t i = 0; i < 4; ++i) {
+        rows[i][17] = KIND_LAYER;
+        rows[i][18] = bits(0.125f * (i + 1));
+        uint32_t *end = rows[4 + i];
+        rect(end, 2 + i, 3, 27, 19, 0, 0, 0);
+        end[14] = bits(0.25f);
+        end[15] = bits(0.75f);
+        end[17] = KIND_LAYER_END;
+        end[18] = bits(0.875f);
+        end[20] = bits(-0.25f);
+        end[21] = bits(0.5f);
+        end[22] = bits(1.25f);
+        end[23] = bits(0.375f);
+        end[28] = i + 1;
+        end[29] = i + 11;
+    }
+    rows[8][17] = KIND_LAYER;
+    rows[8][18] = bits(0.625f);
+    rows[9][17] = KIND_LAYER_END;
+    CHECK(hui_vulkan_submit_frame(st, rows[0], 10 * INSTANCE_WORDS, 32, 24, 2, 0xff) == HUI_VULKAN_SHOWN);
+    CHECK(layer_push.count == 5);
+    for (uint32_t i = 0; i < 4; ++i) {
+        const uint32_t *got = layer_push.words[i], *end = rows[4 + i];
+        CHECK(got[2] == bits(64) && got[3] == bits(48));
+        CHECK(!memcmp(got + 4, end, 16) && !memcmp(got + 8, end + 20, 16));
+        CHECK(got[12] == end[14] && got[13] == end[15] && got[14] == bits(2));
+        CHECK(got[15] == rows[3 - i][18] && got[16] == 5);
+        CHECK(got[18] == i + 1 && got[19] == i + 11);
+    }
+    CHECK(layer_push.words[4][15] == bits(0.625f) && layer_push.words[4][16] == 2);
+    hui_vulkan_destroy(st);
+}
+
 static void failed_framebuffers_are_released(void) {
     uint32_t rows[2][INSTANCE_WORDS] = {0};
     rows[0][17] = KIND_LAYER;
@@ -1074,6 +1140,7 @@ int main(void) {
     failed_surface_rebind_stays_detached();
     capability_fallbacks_preserve_pixels();
     failed_framebuffers_are_released();
+    layer_composites_use_the_matching_begin_and_end();
     frames_in_flight_keep_their_scene();
     unchanged_instances_are_not_sent();
     stores_send_what_was_added();

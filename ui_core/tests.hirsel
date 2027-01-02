@@ -4671,7 +4671,7 @@ fn ellipsis_keeps_the_whole_label_and_refits_it_after_a_resize() -> Result[(), (
     let i: u64 = int.widen(root.node_of_key(rr, field))
     assert(rr.tree.visuals[i].font_id == face)
     if let Some(focused) = rr.tree.focus_visuals[i] {
-        assert(focused.font_id == face)
+        assert(focused.visual.font_id == face)
     } else {
         return Error(())
     }
@@ -5386,24 +5386,21 @@ fn edge_alpha(rr: root.RenderRoot[TestMsg], bottom: bool) -> f32 {
     let mut alpha = 0.0f32
     for i in 0u64 .. int.widen(scene.scene_instance_count(rr.scene)) {
         let base = i * scene.INSTANCE_WORDS
-        if rr.scene.words[base + 17] != scene.KIND_GRADIENT {
+        if rr.scene.words[base + 17] != scene.KIND_LINEAR {
             continue
         }
         let y = float.from_bits32(rr.scene.words[base + 1])
         if float.gt(y, 50.0f32) == bottom {
-            alpha = std.float.max_f32(
-                alpha,
-                float.from_bits32(
-                    rr.scene.words[
-                        base
-                            + if bottom {
-                                15
-                            } else {
-                                11
-                            }
-                    ],
-                ),
-            )
+            let word = rr.scene.words[
+                base
+                    + if bottom {
+                        11
+                    } else {
+                        9
+                    }
+            ]
+            let value: f32 = float.from_int(word >> 16)
+            alpha = std.float.max_f32(alpha, value / 65535.0)
         }
     }
     alpha
@@ -5932,6 +5929,7 @@ fn topmost(boxes: List[hits.Hitbox], floor: u64, top: u64, p: geom.Point) -> Opt
 // Builds list after list the way composing does, each from new hitboxes and stretches of the
 // one before, and asks what is under points all over the window.
 fn found_as_by_looking_at_each(steps: List[u64]) -> Result[(), String] {
+    let tree: arena.RetainedTree[TestMsg] = arena.tree_new()
     let mut was = hits.none()
     let mut now = hits.none()
     let mut all: List[hits.Hitbox] = list.new()
@@ -5981,7 +5979,7 @@ fn found_as_by_looking_at_each(steps: List[u64]) -> Result[(), String] {
                     )
                     let floor = (step >> 16) % 3 * (i % (len + 1)) / 2
                     let top = len - (step >> 24) % 2 * ((len - floor) / 3)
-                    if hits.below(now, floor, top, p) != topmost(all, floor, top, p) {
+                    if hits.below(tree, now, floor, top, p) != topmost(all, floor, top, p) {
                         return Error("another at \(p.x), \(p.y) from \(floor) to \(top)")
                     }
                 }

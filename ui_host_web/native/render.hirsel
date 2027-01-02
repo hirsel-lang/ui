@@ -80,6 +80,7 @@ fn library(
 fn renderer(mut ctx: gpu.Context, out: Stdout, metal: bool) -> Result[Renderer, gpu.GfxError] {
     let solid_vs = depth_pass.shader_vs_main(metal)
     let solid_fs = depth_pass.shader_fs_opaque(metal)
+    assert(depth_pass.push_bytes_fs_opaque() == 0)
     if metal {
         library(mut ctx, out, "opaque", depth_pass.msl_vs_main(), depth_pass.msl_fs_opaque())?
     } else {
@@ -90,7 +91,7 @@ fn renderer(mut ctx: gpu.Context, out: Stdout, metal: bool) -> Result[Renderer, 
         mut ctx,
         solid_vs,
         solid_fs,
-        depth_pass.push_bytes_fs_opaque(),
+        depth_pass.push_bytes_vs_main(),
         gpu.PSO_DEPTH_TEST | gpu.PSO_DEPTH_WRITE,
     )?
     let scene_vs = scene.shader_vs_main(metal)
@@ -122,7 +123,7 @@ fn renderer(mut ctx: gpu.Context, out: Stdout, metal: bool) -> Result[Renderer, 
     let indices = gpu.create_buffer(mut ctx, 24, gpu.USAGE_INDEX)?
     gpu.upload_u32(mut ctx, indices, 0, [0, 1, 2, 2, 1, 3])?
     let mut targets: List[gpu.Texture] = []
-    for _i in 0u32 .. 3 {
+    for _i in 0u32 .. 5 {
         list.push(mut targets, texture(mut ctx, false)?)
     }
     Ok(Renderer(
@@ -195,21 +196,9 @@ fn draw_params(
 ) -> DrawParams {
     let width = 64.0f32 / scale
     let height = 48.0f32 / scale
-    let mut solid: Bytes = list.with_capacity(int.widen(depth_pass.push_bytes_fs_opaque()))
-    assert(depth_pass.pack_fs_opaque(
-        mut solid,
-        depth_pass.Args_fs_opaque(
-            width: width,
-            height: height,
-            scale: scale,
-            depth_scale: depth_scale,
-            opaque_pass: 1,
-            instances: depth_pass.ReadBuffer_fs_opaque(slot: instances),
-        ),
-    ))
-    let mut solid_vertex: Bytes = list.with_capacity(int.widen(depth_pass.push_bytes_vs_main()))
+    let mut solid: Bytes = list.with_capacity(int.widen(depth_pass.push_bytes_vs_main()))
     assert(depth_pass.pack_vs_main(
-        mut solid_vertex,
+        mut solid,
         depth_pass.Args_vs_main(
             width: width,
             height: height,
@@ -219,8 +208,7 @@ fn draw_params(
             instances: depth_pass.ReadBuffer_vs_main(slot: instances),
         ),
     ))
-    assert(solid == solid_vertex)
-    assert(list.len(solid) == int.widen(depth_pass.push_bytes_fs_opaque()))
+    assert(list.len(solid) == int.widen(depth_pass.push_bytes_vs_main()))
     let mut blend: Bytes = list.with_capacity(int.widen(scene.push_bytes_fs_main()))
     assert(scene.pack_fs_main(
         mut blend,
@@ -289,6 +277,7 @@ fn composite(
     dst: gpu.Texture,
     record: Bytes,
     mode: u32,
+    amount: f32,
     scale: f32,
 ) {
     gpu.gfx_core_cmd.barrier(mut enc, gpu.gfx_core_cmd.BARRIER_RENDER_TO_SAMPLED, 0, 0, 0, 0)
@@ -299,8 +288,16 @@ fn composite(
         gpu.pipeline_id(r.composite)
     }
     gpu.gfx_core_cmd.bind_graphics(mut enc, pipe)
-    let amount = scalar(record, 18)
-    let radius = if mode == 2 {
+    let curve = mode == 5
+    let layer = mode == 2 || curve
+    let radii = if curve {
+        20u64
+    } else {
+        4u64
+    }
+    let radius: u32 = if curve {
+        list.word_le(record, 4 * 29)
+    } else if layer {
         0u32
     } else {
         result.unwrap(float.to_int(amount * scale))
@@ -311,7 +308,7 @@ fn composite(
         post.Args_fs_main(
             src: post.Texture_fs_main(slot: gpu.texture_id(src)),
             taps: post.Sampler_fs_main(
-                slot: if mode == 2 {
+                slot: if layer {
                     0
                 } else {
                     1
@@ -323,21 +320,36 @@ fn composite(
             y: scalar(record, 1),
             width: scalar(record, 2),
             height: scalar(record, 3),
-            tl: scalar(record, 4),
-            tr: scalar(record, 5),
-            br: scalar(record, 6),
-            bl: scalar(record, 7),
+            tl: scalar(record, radii),
+            tr: scalar(record, radii + 1),
+            br: scalar(record, radii + 2),
+            bl: scalar(record, radii + 3),
             clip_l: scalar(record, 24),
             clip_t: scalar(record, 25),
             clip_r: scalar(record, 26),
             clip_b: scalar(record, 27),
-            origin_x: 0.0,
-            origin_y: 0.0,
+            origin_x: if curve {
+                scalar(record, 14)
+            } else {
+                0.0
+            },
+            origin_y: if curve {
+                scalar(record, 15)
+            } else {
+                0.0
+            },
             scale: scale,
             opacity: amount,
             mode: mode,
             radius: radius,
-            clip_flags: list.word_le(record, 120),
+            clip_flags: list.word_le(
+                record,
+                if curve {
+                    4 * 28
+                } else {
+                    4 * 30
+                },
+            ),
         ),
     ))
     assert(list.len(data) == int.widen(post.push_bytes_fs_main()))
@@ -346,15 +358,10 @@ fn composite(
     gpu.gfx_core_cmd.end_render(mut enc)
 }
 
-fn encode(
-    mut enc: gpu.gfx_core_cmd.Encoder,
-    r: Renderer,
-    args: DrawParams,
-    records: Bytes,
-) {
+fn encode(mut enc: gpu.gfx_core_cmd.Encoder, r: Renderer, args: DrawParams, records: Bytes) {
     let count = list.len(records) / 128
     let mut layer = 0u64
-    let mut starts: Inline[u64, 3] = [0, 0, 0]
+    let mut opacity: Inline[f32, 4] = [0.0, 0.0, 0.0, 0.0]
     let mut first = 0u64
     let mut clear = true
     for i in 0u64 .. count {
@@ -367,26 +374,32 @@ fn encode(
         }
         clear = false
         if kind == 8 {
+            opacity[layer] = scalar(records, i * 32 + 18)
             layer += 1
-            starts[layer] = i
             clear = true
         } else if kind == 9 {
             assert(layer > 0)
-            let off = starts[layer] * 128
+            let record = list.slice(records, i * 128, i * 128 + 128)
             composite(
                 mut enc,
                 r,
                 r.targets[layer],
                 r.targets[layer - 1],
-                list.slice(records, off, off + 128),
-                2,
+                record,
+                if list.word_le(record, 4 * 28) != 0u32 {
+                    5
+                } else {
+                    2
+                },
+                opacity[layer - 1],
                 args.scale,
             )
             layer -= 1
         } else {
             let record = list.slice(records, i * 128, i * 128 + 128)
-            composite(mut enc, r, r.targets[layer], r.intermediate, record, 0, args.scale)
-            composite(mut enc, r, r.intermediate, r.targets[layer], record, 1, args.scale)
+            let amount = scalar(record, 18)
+            composite(mut enc, r, r.targets[layer], r.intermediate, record, 0, amount, args.scale)
+            composite(mut enc, r, r.intermediate, r.targets[layer], record, 1, amount, args.scale)
         }
         first = i + 1
     }

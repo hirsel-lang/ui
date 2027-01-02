@@ -24,6 +24,25 @@ export async function launchWebGpu() {
   });
 }
 
+const software = /swiftshader|lavapipe|llvmpipe|software|basic render|warp\b|\bcpu\b/i;
+
+// ANGLE can select a different adapter from Dawn in the same browser.
+export async function glRendererInfo(handle) {
+  try {
+    const name = await handle.evaluate(({ canvas }) => {
+      const gl = canvas.getContext('webgl2');
+      const ext = gl.getExtension('WEBGL_debug_renderer_info');
+      return ext && gl.getParameter(ext.UNMASKED_RENDERER_WEBGL);
+    });
+    if (!name || (mode === 'hardware' ? software.test(name) : !/swiftshader/i.test(name))) {
+      throw Error(`Expected ${mode} WebGL2, got ${name}`);
+    }
+    return name;
+  } finally {
+    await handle.dispose();
+  }
+}
+
 // The handle returned by page.evaluateHandle contains the configured canvas
 // and any scalar measurements. A second requestAdapter could choose another GPU.
 export async function rendererInfo(handle) {
@@ -37,7 +56,7 @@ export async function rendererInfo(handle) {
     const name = [vendor, architecture, id, description, backend, type, driver].join(' ');
     if (mode === 'hardware') {
       if (isFallbackAdapter !== false || !vendor || !backend || !['integrated GPU', 'discrete GPU'].includes(type) ||
-          /swiftshader|lavapipe|llvmpipe|software|basic render|warp\b|\bcpu\b/i.test(name)) {
+          software.test(name)) {
         throw Error(`Expected a physical WebGPU adapter, got ${JSON.stringify(report)}`);
       }
     } else if (!/swiftshader/i.test(name)) {

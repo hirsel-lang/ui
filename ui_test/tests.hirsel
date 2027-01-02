@@ -56,7 +56,12 @@ fn demo_app(count: u64) -> ui_core.vnode.Element[DemoMsg] {
                 W(260.0),
                 Pad(16.0),
                 Gap(12.0),
-                BgGradient(top: ui_core.geom.hex(0x1E1E2E), bottom: ui_core.geom.hex(0x181825)),
+                BgLinear(ui_core.brush.linear(
+                    0.0,
+                    1.0,
+                    ui_core.geom.hex(0x1E1E2E),
+                    ui_core.geom.hex(0x181825),
+                )),
                 Radius(12.0),
                 Border(width: 1.0, color: ui_core.geom.hex(0x313244)),
                 Shadow(blur: 8.0, dy: 4.0, color: ui_core.geom.rgba(0.0, 0.0, 0.0, 0.45)),
@@ -577,4 +582,159 @@ fn a11y_audit_and_wire_packing_verify_labels_focus_and_encoding() -> Result[(), 
         fail("expected UnlabeledControl(RoleButton)")
     }
     Ok(())
+}
+
+fn seam(at: f32) -> ui_core.brush.Curve {
+    ui_core.brush.Curve(side: Left, u1: 0.3, u2: 0.7, v0: at, v1: at + 0.2, v2: at - 0.2, v3: at)
+}
+
+// Reveal the original photo over a blue backing. Only the reveal moves.
+fn picture(image: u32, cut: ui_core.brush.Curve) -> ui_core.vnode.Element[DemoMsg] {
+    ui_core.vnode.box_v(
+        [W(80.0), H(60.0), Bg(ui_core.geom.hex(0x0000ff))],
+        [
+            ui_core.vnode.keyed_box(
+                41,
+                [W(80.0), H(60.0), Radius(12.0), ClipCurve(cut)],
+                [
+                    ui_core.vnode.clickable(
+                        42,
+                        [W(80.0), H(60.0)],
+                        [],
+                        Increment,
+                        [ui_core.vnode.image(43, image, [W(80.0), H(60.0)])],
+                    ),
+                ],
+            ),
+        ],
+    )
+}
+
+@test
+fn moving_picture_mask_filters_hits_and_recovers_cached_children() {
+    let mut h: harness.TestHarness[DemoMsg] = harness.harness_new(80.0, 60.0, 1.0)
+    let photo = raster.fb_new(4, 4, ui_core.geom.hex(0xff0000))
+    let image = result.unwrap(ui_core.image.register_png(mut h.root.images, png.encode_rgba(photo)))
+    harness.set_view(mut h, picture(image, seam(0.25)))
+    let before = harness.render(mut h)
+    let (left, _, _, _) = raster.fb_pixel_at(before, 10, 30)
+    let (_, _, right, _) = raster.fb_pixel_at(before, 40, 30)
+    let (_, _, corner, _) = raster.fb_pixel_at(before, 1, 1)
+    assert(left > 245 && right > 245 && corner > 245)
+    assert(list.len(harness.click(mut h, 10.0, 30.0)) == 1)
+    assert(list.len(harness.click(mut h, 40.0, 30.0)) == 0)
+    assert(list.len(harness.click(mut h, 1.0, 1.0)) == 0)
+
+    let mut bad = seam(0.75)
+    bad.u1 = 0.9
+    harness.set_view(mut h, picture(image, bad))
+    let owner = ui_core.root.node_of_key(h.root, 41)
+    let Error(reason) = ui_core.root.try_redraw(mut h.root) else {
+        fail("accepted a reversed curve")
+    }
+    assert(reason == "Invalid ClipCurve on node \(owner)")
+    assert(list.len(harness.click(mut h, 10.0, 30.0)) == 0)
+
+    ui_core.root.reset_stats(mut h.root)
+    harness.set_view(mut h, picture(image, seam(0.75)))
+    let after = harness.render(mut h)
+    let (shown, _, _, _) = raster.fb_pixel_at(after, 40, 30)
+    assert(shown > 245)
+    assert(h.root.stats.reused_fragments >= 2)
+    assert(list.len(harness.click(mut h, 40.0, 30.0)) == 1)
+}
+
+@test
+fn a_chart_masks_its_gradient_and_strokes_the_open_edge() {
+    let cut = ui_core.brush.Curve(side: Below, u1: 0.3, u2: 0.7, v0: 0.5, v1: 0.9, v2: 0.1, v3: 0.5)
+    let red = ui_core.geom.hex(0xff0000)
+    let green = ui_core.geom.hex(0x00ff00)
+    let fill = ui_core.brush.linear(1.0, 0.0, red, green)
+    let edge = ui_core.brush.Edge(
+        curve: cut,
+        fill: ui_core.geom.transparent(),
+        stroke: ui_core.geom.hex(0xffffff),
+        width: 4.0,
+        glow: green,
+        falloff: 3.0,
+    )
+    let mut h: harness.TestHarness[DemoMsg] = harness.harness_new(80.0, 60.0, 1.0)
+    h.bg = ui_core.geom.hex(0x000000)
+    harness.set_view(
+        mut h,
+        ui_core.vnode.box_v(
+            [W(80.0), H(60.0), ClipCurve(cut), Opacity(0.5)],
+            [ui_core.vnode.box_v([W(80.0), H(60.0), BgLinear(fill), CurveEdge(edge)], [])],
+        ),
+    )
+    let frame = harness.render(mut h)
+    let (r, g, _, _) = raster.fb_pixel_at(frame, 10, 52)
+    let (r2, g2, _, _) = raster.fb_pixel_at(frame, 69, 52)
+    let (_, _, stroke, _) = raster.fb_pixel_at(frame, 40, 30)
+    let (above, _, _, _) = raster.fb_pixel_at(frame, 10, 3)
+    assert(r > 100 && r < 120 && g < 25 && r2 < 25 && g2 > 100 && g2 < 120)
+    assert(stroke > 110 && stroke < 140 && above == 0)
+}
+
+@test
+fn the_fifth_group_refuses_a_curve_on_a_leaf_and_its_hit() {
+    let mut h: harness.TestHarness[DemoMsg] = harness.harness_new(80.0, 60.0, 1.0)
+    for count in [3u64, 4u64, 3u64] {
+        let mut pane = ui_core.vnode.clickable(
+            49,
+            [W(80.0), H(60.0), ClipCurve(seam(0.5)), Bg(ui_core.geom.hex(0xffffff))],
+            [],
+            Reset,
+            [],
+        )
+        for _ in 0 .. count {
+            pane = ui_core.vnode.box_v([W(80.0), H(60.0), Opacity(0.8)], [take pane])
+        }
+        harness.set_view(mut h, take pane)
+        let node = ui_core.root.node_of_key(h.root, 49)
+        let status = ui_core.root.try_redraw(mut h.root)
+        if count == 4 {
+            let Error(reason) = status else {
+                fail("accepted a fifth group")
+            }
+            assert(
+                reason == "ClipCurve on node \(node) exceeds four nested opacity or curve groups",
+            )
+            assert(list.len(harness.click(mut h, 10.0, 30.0)) == 0)
+        } else {
+            assert(option.is_none(h.root.scene.refused_curve))
+            assert(list.len(harness.click(mut h, 10.0, 30.0)) == 1)
+        }
+    }
+}
+
+@test
+fn a_scrolling_cut_moves_the_pixels_and_the_press_together() {
+    let mut h: harness.TestHarness[DemoMsg] = harness.harness_new(80.0, 60.0, 1.0)
+    h.bg = ui_core.geom.hex(0x000000)
+    let cut = ui_core.brush.Curve(side: Below, u1: 0.3, u2: 0.7, v0: 0.5, v1: 0.5, v2: 0.5, v3: 0.5)
+    harness.set_view(
+        mut h,
+        ui_core.vnode.scroll_free(
+            12,
+            [W(80.0), H(60.0)],
+            ui_core.vnode.clickable(
+                13,
+                [W(80.0), H(100.0), ClipCurve(cut), Bg(ui_core.geom.hex(0xffffff))],
+                [],
+                Reset,
+                [],
+            ),
+        ),
+    )
+    let before = harness.render(mut h)
+    let (a, _, _, _) = raster.fb_pixel_at(before, 42, 30)
+    assert(a == 0 && list.len(harness.click(mut h, 42.0, 30.0)) == 0)
+    ui_core.root.set_scroll(mut h.root, h.root.tree.root, 0.0, 32.0)
+    let after = harness.render(mut h)
+    let (b, _, _, _) = raster.fb_pixel_at(after, 42, 30)
+    let (c, _, _, _) = raster.fb_pixel_at(after, 42, 12)
+    assert(b == 255 && c == 0)
+    assert(list.len(harness.click(mut h, 42.0, 30.0)) == 1)
+    assert(list.len(harness.click(mut h, 42.0, 12.0)) == 0)
 }

@@ -3,7 +3,7 @@
 // same PNGs and status files as the Vulkan harness into out/.
 //
 // Fails when fewer than 99% of the golden scene's pixels agree (within 14 per channel), or any
-// pixel of the scenes with edges between device pixels differs.
+// pixel exceeds the tolerance for edges (14) or brushes (2).
 
 pub fn main(
     gpu_cap: Foreign[ui_host_darwin.host.DarwinGpu],
@@ -11,7 +11,16 @@ pub fn main(
     out_dir: Dir,
     argv: Args,
 ) -> Result[(), ui_host_darwin.host.HostError] {
+    let mut library: Bytes = list.new()
     for i in 0 .. args.len(argv) {
+        if let Some("--metallib") = args.get(argv, i) {
+            let Ok(()) = std.file.read(out_dir, mut library, "uber.metallib") else {
+                return Error(GpuInitFailed)
+            }
+            if list.is_empty(library) {
+                return Error(GpuInitFailed)
+            }
+        }
         if let Some("--notes") = args.get(argv, i) {
             return notes.compare(gpu_cap, text_cap, out_dir, false)
         }
@@ -19,14 +28,17 @@ pub fn main(
             return notes.compare(gpu_cap, text_cap, out_dir, true)
         }
     }
-    let mut gpu = ui_host_darwin.host.open_offscreen(gpu_cap, [])?
+    let mut gpu = ui_host_darwin.host.open_offscreen(gpu_cap, library)?
     let golden = gpu_scene.scene.build_golden_root()
-    let off = compare(mut gpu, out_dir, "gpu_diff", golden)?
+    let off = compare(mut gpu, out_dir, "gpu_diff", golden, Ordinary)?
     let mut edges_off: u64 = 0
     for scale in gpu_scene.scene.EDGE_SCALES {
         let rr = gpu_scene.scene.build_edges_root(scale)
         let name = "gpu_diff_edges_\(float.round(scale * 100.0))"
-        edges_off += compare(mut gpu, out_dir, name, rr)?
+        edges_off += compare(mut gpu, out_dir, name, rr, Ordinary)?
+        let brush = gpu_scene.brush.build_root(scale)
+        let label = "gpu_diff_brush_\(float.round(scale * 100.0))"
+        edges_off += compare(mut gpu, out_dir, label, brush, Brush)?
     }
     // Queue more than three frames without a readback. Resize in flight, then
     // switch between equal-sized roots with different images at the same offset.
@@ -35,7 +47,7 @@ pub fn main(
     submit(mut gpu, large)?
     submit(mut gpu, small)?
     submit(mut gpu, golden)?
-    edges_off += compare(mut gpu, out_dir, "gpu_diff_reused", small)?
+    edges_off += compare(mut gpu, out_dir, "gpu_diff_reused", small, Ordinary)?
     if off > gpu_scene.scene.PIXELS / 100 || edges_off > 0 {
         return Error(FrameSubmitFailed(-99i32))
     }
@@ -56,21 +68,14 @@ fn compare(
     out_dir: Dir,
     name: String,
     rr: ui_core.root.RenderRoot[gpu_scene.scene.DiffMsg],
+    check: gpu_scene.scene.Check,
 ) -> Result[u64, ui_host_darwin.host.HostError] {
     submit(mut gpu, rr)?
     let bg = ui_core.geom.hex(0x11111B)
     let (width, height) = gpu_scene.scene.size_at(rr.scale_factor)
-    let cpu_fb = ui_test.raster.render_scene_with_images(
-        rr.scene,
-        rr.fonts.outlines,
-        rr.images,
-        width,
-        height,
-        rr.scale_factor,
-        bg,
-    )
+    let cpu = gpu_scene.scene.reference(rr, check, bg)
     let gpu_pixels = ui_host_darwin.host.read_back(mut gpu)?
-    Ok(gpu_scene.scene.write_report(out_dir, name, cpu_fb, take gpu_pixels))
+    Ok(gpu_scene.scene.write_report(out_dir, name, take cpu, take gpu_pixels))
 }
 
 @test

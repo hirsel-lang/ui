@@ -8,21 +8,19 @@ const TYPES = { js: 'text/javascript', json: 'application/json' };
 // A Playwright channel, or the path of a Chromium.
 const chrome = process.env.STUDIO_CHROME || 'chrome';
 
-export async function createCapture({ backend = 'webgl2' } = {}) {
+export async function createCapture() {
   const { chromium } = await import('playwright-core');
   const browser = await chromium.launch({
     ...(chrome.includes('/') ? { executablePath: chrome } : { channel: chrome }),
     headless: true,
     chromiumSandbox: true,
-    args: [
-      '--disable-background-networking', '--enable-gpu', '--no-first-run',
-      // Without Vulkan under the compositor too, a software WebGPU canvas reads back empty.
-      ...(backend === 'webgpu' ? [
-        '--enable-unsafe-webgpu', '--use-webgpu-adapter=swiftshader', '--enable-features=Vulkan',
-        '--use-vulkan=swiftshader', '--use-angle=swiftshader'
-      ] : [])
-    ]
+    args: ['--disable-background-networking', '--enable-gpu', '--no-first-run']
   });
+  return captureWithBrowser(browser, 'webgl2');
+}
+
+// Tests can supply the same browser and adapter policy as the shader checks.
+export async function captureWithBrowser(browser, backend) {
   try {
     const page = await browser.newPage();
     // The page is these files and nothing else: no request leaves the browser.
@@ -36,7 +34,7 @@ export async function createCapture({ backend = 'webgl2' } = {}) {
       });
     });
     await page.goto('http://localhost/');
-    await page.evaluate(async backend => {
+    const surface = await page.evaluateHandle(async backend => {
       const { Scene } = await import('/presenter.js');
       const canvas = document.createElement('canvas');
       const renderer = backend === 'webgpu'
@@ -53,10 +51,12 @@ export async function createCapture({ backend = 'webgl2' } = {}) {
         renderer.render(scene, canvas.width, canvas.height);
         return canvas.toDataURL('image/png');
       };
+      return { canvas };
     }, backend);
     const encode = bytes => Buffer.from(bytes).toString('base64');
     return {
       page,
+      surface,
       async render({ frame, outlines, images }) {
         const { width, height, scale, bg_r, bg_g, bg_b } = frame;
         const png = await page.evaluate(p => window.render(p), {

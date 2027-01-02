@@ -1,0 +1,225 @@
+fn bend(side: brush.Side) -> brush.Curve noalloc {
+    brush.Curve(side: side, u1: 0.0, u2: 1.0, v0: 0.8, v1: 0.4, v2: 0.6, v3: 0.2)
+}
+
+fn panel(mut sc: scene.Scene, r: geom.Rect, id: u32) {
+    scene.scene_push_rect(
+        mut sc, r, geom.corners_zero(), false, geom.hex(0xFFFFFF), geom.transparent(), 0.0, id,
+    )
+}
+
+@test
+fn linear_records_preserve_premultiplied_stops_and_treat_packed_colors_as_words() {
+    let r = geom.rect(0.0, 0.0, 80.0, 40.0)
+    let mut sc = scene.scene_new(r)
+    let a = brush.Stop(at: -0.5, color: geom.hex(0xFFFFFF))
+    let b = brush.Stop(at: 0.6, color: geom.rgba(1.0, 0.0, 0.0, 0.5))
+    let c = brush.Stop(at: 0.4, color: geom.transparent())
+    let d = brush.Stop(at: 1.4, color: geom.hex(0x0000FF))
+    let four = brush.linear4(4.0, -2.0, a, b, c, d)
+    let plain = geom.corners_zero()
+    scene.scene_push_linear(mut sc, r, plain, false, four, 1.0, 93)
+    assert(sc.end == scene.INSTANCE_WORDS && sc.opaque_count == 0)
+    assert(sc.words[8] == 0xffffffff && sc.words[9] == 0xffffffff)
+    assert(sc.words[10] == 32768 && sc.words[11] == 0x80000000)
+    assert(sc.words[12] == 0 && sc.words[13] == 0)
+    assert(sc.words[14] == 0 && sc.words[15] == 0xffffffff)
+    assert(sc.words[16] == float.to_bits32(1.0) && sc.words[18] == float.to_bits32(-0.5))
+    assert(sc.words[20] == 0 && sc.words[21] == float.to_bits32(0.6))
+    assert(sc.words[22] == sc.words[21] && sc.words[23] == float.to_bits32(1.0))
+    assert(sc.words[28] == 4 && sc.words[30] == 0 && sc.words[31] == 93)
+    let three = brush.linear3(1.0, 0.0, a, b, d)
+    scene.scene_push_linear(mut sc, r, plain, false, three, 0.5, 94)
+    assert(sc.words[40] == 0x80008000 && sc.words[41] == 0x80008000)
+    assert(sc.words[44] == sc.words[46] && sc.words[45] == sc.words[47])
+    assert(sc.words[60] == 3 && sc.words[54] == sc.words[55])
+    let two = brush.linear(0.0, 1.0, a.color, b.color)
+    scene.scene_push_linear(mut sc, r, plain, false, two, 1.0, 95)
+    assert(sc.words[74] == sc.words[78] && sc.words[75] == sc.words[79])
+    assert(sc.words[92] == 2 && !brush.same_linear(two, three))
+    assert(brush.same_linear(four, four))
+}
+
+@test
+fn invalid_input_cannot_turn_into_an_unmasked_fill_or_hit() {
+    let r = geom.rect(1.0, 2.0, 20.0, 24.0)
+    let mut sc = scene.scene_new(r)
+    let fill = brush.linear(1.0, 0.0, geom.hex(0xFFFFFF), geom.transparent())
+    for count in [0u32, 1u32, 5u32, 0xffffffffu32] {
+        let mut bad = fill
+        bad.count = count
+        assert(!option.is_some(brush.normalized(bad)))
+    }
+    let mut zero = fill
+    zero.dx = 0.0
+    assert(!option.is_some(brush.normalized(zero)))
+    for bits in [0x7f800000u32, 0xff800000u32, 0x7fc00000u32] {
+        let v = float.from_bits32(bits)
+        let mut bad = fill
+        bad.dy = v
+        scene.scene_push_linear(mut sc, r, geom.corners_zero(), false, bad, 1.0, 91)
+        bad = fill
+        bad.stops[1].at = v
+        scene.scene_push_linear(mut sc, r, geom.corners_zero(), false, bad, 1.0, 91)
+        bad = fill
+        bad.stops[0].color.a = v
+        scene.scene_push_linear(mut sc, r, geom.corners_zero(), false, bad, 1.0, 91)
+        let mut cut = bend(Left)
+        cut.v2 = v
+        assert(!brush.contains(cut, r, geom.pt(2.0, 4.0)))
+        cut = bend(Left)
+        cut.u2 = v
+        assert(!brush.valid_curve(cut))
+    }
+    assert(sc.end == 0)
+    let mut cut = bend(Left)
+    cut.u1 = 0.8
+    cut.u2 = 0.1
+    assert(!brush.contains(cut, r, geom.pt(2.0, 4.0)))
+    scene.scene_push_layer_begin(mut sc, r, 1.0, 73)
+    panel(mut sc, r, 74)
+    scene.scene_push_curve_end(mut sc, r, cut, 73)
+    panel(mut sc, r, 75)
+    scene.scene_finalize_layers(mut sc, r)
+    assert(sc.refused_curve == Some(73u32) && sc.invalid_curve)
+    assert(sc.opaque_count == 1 && sc.words[113] == scene.KIND_RECT)
+    for i in 0u64 .. 3 {
+        assert(sc.words[i * scene.INSTANCE_WORDS + 17] == scene.KIND_FIELD_DATA)
+    }
+}
+
+@test
+fn curve_hits_track_points_on_both_axes_and_ignore_degenerate_rectangles() {
+    let r = geom.rect(-30.0, 50.0, 100.0, 200.0)
+    let sides: List[brush.Side] = [Left, Right, Above, Below]
+    for side in sides {
+        let c = bend(side)
+        assert(!brush.contains(c, geom.rect_zero(), geom.pt(0.0, 0.0)))
+        assert(!brush.contains(c, r, geom.pt(70.0, 150.0)))
+        assert(!brush.contains(c, r, geom.pt(20.0, 250.0)))
+        assert(brush.contains(c, r, geom.pt(19.0, 150.0)) == (side == Left || side == Above))
+        if side == Left || side == Right {
+            assert(brush.contains(c, r, geom.pt(55.0, 50.0)) == (side == Right))
+            assert(brush.contains(c, r, geom.pt(21.0, 150.0)) == (side == Right))
+            assert(brush.contains(c, r, geom.pt(0.0, 249.0)) == (side == Right))
+        } else {
+            assert(brush.contains(c, r, geom.pt(-30.0, 220.0)) == (side == Below))
+            assert(brush.contains(c, r, geom.pt(20.0, 151.0)) == (side == Below))
+            assert(brush.contains(c, r, geom.pt(69.0, 130.0)) == (side == Below))
+        }
+    }
+}
+
+@test
+fn edge_keeps_corners_and_clip_flags_separate_from_paint_and_curve() {
+    let r = geom.rect(4.0, 9.0, 120.0, 140.0)
+    let mut sc = scene.scene_new(r)
+    let cut = bend(Above)
+    let edge = brush.Edge(
+        curve: cut,
+        fill: geom.hex(0xFF0000),
+        stroke: geom.hex(0x00FF00),
+        width: 3.5,
+        glow: geom.hex(0x0000FF),
+        falloff: 6.25,
+    )
+    let radii = geom.corners_all(7.5)
+    scene.scene_push_clip(mut sc, geom.Clip(rect: r, radii: radii))
+    for bad in [-1.0f32, float.from_bits32(0x7f800000u32), float.from_bits32(0x7fc00000u32)] {
+        let mut broken = edge
+        broken.width = bad
+        scene.scene_push_edge(mut sc, r, radii, true, broken, 1.0, 42)
+        broken = edge
+        broken.falloff = bad
+        scene.scene_push_edge(mut sc, r, radii, true, broken, 1.0, 42)
+        scene.scene_push_edge(mut sc, r, radii, true, edge, bad, 42)
+    }
+    assert(sc.end == 0)
+    scene.scene_push_edge(mut sc, r, radii, true, edge, 0.5, 43)
+    scene.scene_pop(mut sc)
+    assert(sc.end == scene.INSTANCE_WORDS && sc.opaque_count == 0)
+    assert(sc.words[4] == float.to_bits32(-7.5) && sc.words[7] == sc.words[4])
+    assert(sc.words[8] == 32768 && sc.words[9] == 0x80000000)
+    assert(sc.words[10] == 0x80000000 && sc.words[11] == 0x80000000)
+    assert(sc.words[12] == 0 && sc.words[13] == 0x80008000)
+    assert(sc.words[14] == float.to_bits32(cut.u1) && sc.words[15] == float.to_bits32(cut.u2))
+    assert(sc.words[16] == float.to_bits32(3.5) && sc.words[17] == scene.KIND_EDGE)
+    assert(sc.words[18] == float.to_bits32(6.25) && sc.words[19] == 0)
+    assert(sc.words[20] == float.to_bits32(cut.v0) && sc.words[23] == float.to_bits32(cut.v3))
+    assert(sc.words[28] == 3 && sc.words[29] == brush.subdivisions(cut, r))
+    assert(sc.words[30] == scene.clip_radii_pack(radii) && sc.words[31] == 43)
+}
+
+@test
+fn translated_group_uses_window_coordinates_and_keeps_children_local() {
+    let r = geom.rect(4.0, 9.0, 120.0, 140.0)
+    let mut src = scene.scene_new(r)
+    scene.scene_push_layer_begin(mut src, r, 0.5, 80)
+    panel(mut src, r, 81)
+    scene.scene_push_curve_end(mut src, r, bend(Right), 80)
+    let vp = geom.rect(0.0, 0.0, 256.0, 256.0)
+    let mut dst = scene.scene_new(vp)
+    scene.scene_enter_space(mut dst, 21.0, 13.0, vp)
+    scene.scene_append_translated(mut dst, src.words, 0, 3, 2.0, -1.0)
+    scene.scene_pop(mut dst)
+    scene.scene_finalize_layers(mut dst, vp)
+    assert(dst.open_layers == 0 && !dst.needs_layer_filter && !option.is_some(dst.unfiltered))
+    assert(dst.end == 4 * scene.INSTANCE_WORDS && dst.opaque_count == 1)
+    for base in [32u64, 96u64] {
+        assert(dst.words[base] == float.to_bits32(27.0))
+        assert(dst.words[base + 1] == float.to_bits32(21.0))
+        assert(dst.words[base + 19] == 0 && dst.words[base + 31] == 80)
+    }
+    assert(dst.words[49] == scene.KIND_LAYER && dst.words[113] == scene.KIND_LAYER_END)
+    assert(dst.words[124] == 2 && dst.words[125] == src.words[93])
+    assert(dst.words[64] == float.to_bits32(6.0) && dst.words[65] == float.to_bits32(8.0))
+    assert(dst.words[83] == 1 && dst.words[95] == 81)
+}
+
+@test
+fn layer_limit_suppresses_only_the_refused_group_and_recovers_cached_children() {
+    let r = geom.rect(4.0, 9.0, 120.0, 140.0)
+    let mut child = scene.scene_new(r)
+    let cut = bend(Below)
+    scene.scene_push_layer_begin(mut child, r, 0.75, 12)
+    panel(mut child, r, 13)
+    scene.scene_push_curve_end(mut child, r, cut, 12)
+    scene.scene_finalize_layers(mut child, r)
+    let mut dst = scene.scene_new(r)
+    for n in 0u32 .. 7 {
+        scene.scene_reset(mut dst, r)
+        for i in 0u32 .. n {
+            scene.scene_push_layer_begin(mut dst, r, 0.75, i)
+        }
+        let start = dst.end
+        scene.scene_append_scene(mut dst, child.words, 2.0, -1.0)
+        panel(mut dst, r, 14)
+        for i in 0u32 .. n {
+            scene.scene_push_layer_end(mut dst, r, n - i - 1)
+        }
+        scene.scene_finalize_layers(mut dst, r)
+        assert(dst.open_layers == 0 && dst.needs_layer_filter == (n >= 4))
+        assert(dst.words[start + 3 * scene.INSTANCE_WORDS + 17] == scene.KIND_RECT)
+        assert(!dst.invalid_curve)
+        if n < 4 {
+            assert(!option.is_some(dst.refused_curve))
+            assert(dst.words[start + 17] == scene.KIND_LAYER)
+            assert(dst.words[start + 64] == float.to_bits32(6.0))
+            assert(dst.words[start + 65] == float.to_bits32(8.0))
+            assert(dst.words[start + 92] == 4)
+            assert(dst.opaque_count == 2)
+        } else {
+            assert(dst.refused_curve == Some(12u32) && dst.opaque_count == 1)
+            assert(dst.words[start + 49] == scene.KIND_FIELD_DATA)
+            let mut active = 0u32
+            for i in 0u64 .. int.widen(scene.scene_instance_count(dst)) {
+                if dst.words[32 * i + 17] == scene.KIND_LAYER {
+                    active += 1
+                }
+            }
+            assert(active == 4)
+            scene.scene_restore_runs(mut dst)
+            assert(dst.words[start + 49] == scene.KIND_RECT)
+        }
+    }
+}

@@ -110,6 +110,11 @@ in_stage() { (cd "$stage" && "$@"); }
 if [ "$HIRSEL_TEST_NO_METAL" = 0 ]; then
     notes="Notes Metal comparison"
     macos_check --needs "Build visual fixtures" "Metal renderer" in_stage ./render
+    mkdir -p "$stage/offline/out"
+    cp ui_host_darwin/native/aarch64-apple-darwin/uber.metallib "$stage/offline/out/"
+    offline_render() { (cd "$stage/offline" && ../render --metallib); }
+    macos_check --needs "Build visual fixtures" "Packaged Metal library" offline_render
+    find "$stage/offline/out" -name '*_status.txt' -exec cat {} +
     macos_check --needs "Build visual fixtures" "$notes" in_stage ./render --notes
     find "$stage/out" -name '*_status.txt' -exec cat {} +
 else

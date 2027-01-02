@@ -195,11 +195,13 @@ pub type RetainedTree[Msg] {
     surfaces: List[(u32, vnode.Surface)],
     links: List[TreeLinks],
     styles: List[style.CompactStyle],
+    curve_seen: bool,
+    drawings: List[Option[Box[style.Drawing]]],
     visuals: List[style.VisualStyle],
-    hover_visuals: List[Option[Box[style.VisualStyle]]],
+    hover_visuals: List[Option[Box[style.Look]]],
     // The look while the primary button is held down on the node (`flags.active`).
-    pressed_visuals: List[Option[Box[style.VisualStyle]]],
-    focus_visuals: List[Option[Box[style.VisualStyle]]],
+    pressed_visuals: List[Option[Box[style.Look]]],
+    focus_visuals: List[Option[Box[style.Look]]],
     texts: List[String],
     riches: List[vnode.RichText],
     placeholders: List[String],
@@ -324,9 +326,9 @@ pub fn tree_new[Msg]() -> RetainedTree[Msg] {
     let links: List[TreeLinks] = list.new()
     let styles: List[style.CompactStyle] = list.new()
     let visuals: List[style.VisualStyle] = list.new()
-    let hover_visuals: List[Option[Box[style.VisualStyle]]] = list.new()
-    let pressed_visuals: List[Option[Box[style.VisualStyle]]] = list.new()
-    let focus_visuals: List[Option[Box[style.VisualStyle]]] = list.new()
+    let hover_visuals: List[Option[Box[style.Look]]] = list.new()
+    let pressed_visuals: List[Option[Box[style.Look]]] = list.new()
+    let focus_visuals: List[Option[Box[style.Look]]] = list.new()
     let texts: List[String] = list.new()
     let riches: List[vnode.RichText] = list.new()
     let placeholders: List[String] = list.new()
@@ -363,6 +365,8 @@ pub fn tree_new[Msg]() -> RetainedTree[Msg] {
         surfaces: list.new(),
         links: take links,
         styles: take styles,
+        curve_seen: false,
+        drawings: list.new(),
         visuals: take visuals,
         hover_visuals: take hover_visuals,
         pressed_visuals: take pressed_visuals,
@@ -517,6 +521,7 @@ fn add_slots[Msg](mut t: RetainedTree[Msg], n: u64) {
     list.fill(mut t.runs, n, run_none())
     list.fill(mut t.ports, n, port_none())
     list.fill(mut t.same_key, n, NONE_NODE)
+    add_none(mut t.drawings, n)
     add_none(mut t.hover_visuals, n)
     add_none(mut t.pressed_visuals, n)
     add_none(mut t.focus_visuals, n)
@@ -565,6 +570,7 @@ fn reset_slot[Msg](mut t: RetainedTree[Msg], idx: u64) {
     t.frag_ranges[idx] = frag_range_empty()
     t.runs[idx] = run_none()
     t.ports[idx] = port_none()
+    t.drawings[idx] = None
     t.hover_visuals[idx] = None
     t.pressed_visuals[idx] = None
     t.focus_visuals[idx] = None
@@ -892,7 +898,7 @@ pub fn effective_visual[Msg](t: RetainedTree[Msg], idx: u64) -> style.VisualStyl
         ShownFocus => t.focus_visuals[idx],
     }
     match special {
-        Some(v) => v,
+        Some(v) => v.visual,
         None => t.visuals[idx],
     }
 }
@@ -921,18 +927,54 @@ pub fn shown_edge[Msg](t: RetainedTree[Msg], idx: u64) -> Edge noalloc {
     match shown_look(t, idx) {
         ShownRest => edge_of(t.visuals[idx]),
         ShownHover => match t.hover_visuals[idx] {
-            Some(v) => edge_of(v),
+            Some(v) => edge_of(v.visual),
             None => edge_of(t.visuals[idx]),
         },
         ShownPressed => match t.pressed_visuals[idx] {
-            Some(v) => edge_of(v),
+            Some(v) => edge_of(v.visual),
             None => edge_of(t.visuals[idx]),
         },
         ShownFocus => match t.focus_visuals[idx] {
-            Some(v) => edge_of(v),
+            Some(v) => edge_of(v.visual),
             None => edge_of(t.visuals[idx]),
         },
     }
+}
+
+fn unbox_drawing(d: Option[Box[style.Drawing]]) -> Option[style.Drawing] noalloc {
+    match d {
+        Some(v) => Some(v),
+        None => None,
+    }
+}
+
+pub fn shown_drawing[Msg](t: RetainedTree[Msg], idx: u64) -> Option[style.Drawing] noalloc {
+    let special = match shown_look(t, idx) {
+        ShownRest => {
+            return unbox_drawing(t.drawings[idx])
+        },
+        ShownHover => t.hover_visuals[idx],
+        ShownPressed => t.pressed_visuals[idx],
+        ShownFocus => t.focus_visuals[idx],
+    }
+    match special {
+        Some(v) => unbox_drawing(v.drawing),
+        None => None,
+    }
+}
+
+fn curve(d: Option[style.Drawing]) -> Option[brush.Curve] noalloc {
+    match d {
+        Some(v) => v.cut,
+        None => None,
+    }
+}
+
+pub fn shown_curve[Msg](t: RetainedTree[Msg], idx: u64) -> Option[brush.Curve] noalloc {
+    if !t.curve_seen {
+        return None
+    }
+    curve(shown_drawing(t, idx))
 }
 
 // What is inside the node is cut to it.
@@ -940,6 +982,7 @@ pub fn clips[Msg](t: RetainedTree[Msg], idx: u64) -> bool noalloc {
     t.styles[idx].overflow_x != OverflowVisible
         || t.styles[idx].overflow_y != OverflowVisible
         || t.links[idx].kind == KindTextInput
+        || option.is_some(shown_curve(t, idx))
 }
 
 // The shape a node that clips cuts its content to when it is at `wr` and has `edge`: the
@@ -1018,22 +1061,25 @@ pub fn mark_dirty_paint_only[Msg](mut t: RetainedTree[Msg], id: u32) noalloc {
 // The pointer came to rest on the node, or left it.
 pub fn set_hovered[Msg](mut t: RetainedTree[Msg], id: u32, on: bool) noalloc {
     let was = effective_visual(t, int.widen(id))
+    let before = shown_drawing(t, int.widen(id))
     t.flags[int.widen(id)].hovered = on
-    look_changed(mut t, id, was)
+    look_changed(mut t, id, was, before)
 }
 
 // The primary button went down on the node, or it is over.
 pub fn set_active[Msg](mut t: RetainedTree[Msg], id: u32, on: bool) noalloc {
     let was = effective_visual(t, int.widen(id))
+    let before = shown_drawing(t, int.widen(id))
     t.flags[int.widen(id)].active = on
-    look_changed(mut t, id, was)
+    look_changed(mut t, id, was, before)
 }
 
 // The node took the keyboard focus, or gave it up. Its caret shows it even without a look for it.
 pub fn set_focused[Msg](mut t: RetainedTree[Msg], id: u32, on: bool) noalloc {
     let was = effective_visual(t, int.widen(id))
+    let before = shown_drawing(t, int.widen(id))
     t.flags[int.widen(id)].focused = on
-    look_changed(mut t, id, was)
+    look_changed(mut t, id, was, before)
     mark_dirty_paint_only(mut t, id)
 }
 
@@ -1053,13 +1099,23 @@ fn shadow_reach_eq(a: style.VisualStyle, b: style.VisualStyle) -> bool noalloc {
 // The node looked like `was` until now. A look with another border or other corners cuts what
 // is inside the node differently, for the pointer as well, and one with another shadow reaches
 // another distance out of it.
-fn look_changed[Msg](mut t: RetainedTree[Msg], id: u32, was: style.VisualStyle) noalloc {
+fn look_changed[Msg](
+    mut t: RetainedTree[Msg],
+    id: u32,
+    was: style.VisualStyle,
+    before: Option[style.Drawing],
+) noalloc {
     let idx: u64 = int.widen(id)
     let now = effective_visual(t, idx)
-    if visual_style_eq(was, now) {
+    let after = shown_drawing(t, idx)
+    if visual_style_eq(was, now) && drawing_eq(before, after) {
         return
     }
-    if !shadow_reach_eq(was, now)
+    if option.is_some(curve(after)) {
+        t.curve_seen = true
+    }
+    if !same_cut(curve(before), curve(after))
+        || !shadow_reach_eq(was, now)
         || clips(t, idx)
             && !geom.clip_eq(
                 clip_of(t, idx, t.window_rects[idx], edge_of(was)),
@@ -1075,9 +1131,9 @@ fn set_looks[Msg](
     mut t: RetainedTree[Msg],
     id: u32,
     rest: style.VisualStyle,
-    take hover: Option[Box[style.VisualStyle]],
-    take pressed: Option[Box[style.VisualStyle]],
-    take focus: Option[Box[style.VisualStyle]],
+    take hover: Option[Box[style.Look]],
+    take pressed: Option[Box[style.Look]],
+    take focus: Option[Box[style.Look]],
 ) noalloc {
     let idx: u64 = int.widen(id)
     // What the pointer rests on is a node with a hover look, so gaining or losing one can
@@ -1087,47 +1143,61 @@ fn set_looks[Msg](
     }
     let state = t.flags[idx]
     let resting = !state.active && !state.focused && !state.hovered
-    if resting && visual_style_eq(t.visuals[idx], rest) {
+    if resting && option.is_none(t.drawings[idx]) && visual_style_eq(t.visuals[idx], rest) {
         t.hover_visuals[idx] = take hover
         t.pressed_visuals[idx] = take pressed
         t.focus_visuals[idx] = take focus
         return
     }
     let was = effective_visual(t, idx)
+    let before = shown_drawing(t, idx)
+    t.drawings[idx] = None
     t.visuals[idx] = rest
     t.hover_visuals[idx] = take hover
     t.pressed_visuals[idx] = take pressed
     t.focus_visuals[idx] = take focus
-    look_changed(mut t, id, was)
+    look_changed(mut t, id, was, before)
 }
 
-// Same as `set_looks`, reading `rs.visual` in place without copying when unchanged.
+// Compare a resting drawing in place before retaining it.
+fn retained_eq(old: Option[Box[style.Drawing]], d: style.Drawing) -> bool noalloc {
+    match old {
+        Some(v) => drawing_eq(Some(v), Some(d)),
+        None => option.is_none(d.linear) && option.is_none(d.edge) && option.is_none(d.cut),
+    }
+}
+
 fn set_looks_rs[Msg](
     mut t: RetainedTree[Msg],
     id: u32,
     rs: Box[style.ResolvedStyle],
-    take hover: Option[Box[style.VisualStyle]],
-    take pressed: Option[Box[style.VisualStyle]],
-    take focus: Option[Box[style.VisualStyle]],
-) noalloc {
+    take hover: Option[Box[style.Look]],
+    take pressed: Option[Box[style.Look]],
+    take focus: Option[Box[style.Look]],
+) {
     let idx: u64 = int.widen(id)
     if option.is_some(hover) != option.is_some(t.hover_visuals[idx]) {
         mark_dirty_compose_only(mut t, id)
     }
     let state = t.flags[idx]
     let resting = !state.active && !state.focused && !state.hovered
-    if resting && visual_style_eq_rs(t.visuals, idx, rs) {
+    let same_drawing = retained_eq(t.drawings[idx], rs.drawing)
+    if resting && same_drawing && visual_style_eq_rs(t.visuals, idx, rs) {
         t.hover_visuals[idx] = take hover
         t.pressed_visuals[idx] = take pressed
         t.focus_visuals[idx] = take focus
         return
     }
     let was = effective_visual(t, idx)
+    let before = shown_drawing(t, idx)
+    if !same_drawing {
+        t.drawings[idx] = style.retain_drawing(rs.drawing)
+    }
     t.visuals[idx] = rs.visual
     t.hover_visuals[idx] = take hover
     t.pressed_visuals[idx] = take pressed
     t.focus_visuals[idx] = take focus
-    look_changed(mut t, id, was)
+    look_changed(mut t, id, was, before)
 }
 
 pub fn mark_dirty_a11y[Msg](mut t: RetainedTree[Msg], id: u32) noalloc {
@@ -1345,18 +1415,41 @@ pub fn color_eq(a: geom.Color, b: geom.Color) -> bool noalloc {
         && float.to_bits32(a.a) == float.to_bits32(b.a)
 }
 
+fn same_cut(a: Option[brush.Curve], b: Option[brush.Curve]) -> bool noalloc {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => brush.same_curve(x, y),
+        _ => false,
+    }
+}
+
+fn drawing_eq(a: Option[style.Drawing], b: Option[style.Drawing]) -> bool noalloc {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => {
+            let linear = match (x.linear, y.linear) {
+                (None, None) => true,
+                (Some(l), Some(r)) => brush.same_linear(l, r),
+                _ => false,
+            }
+            let edge = match (x.edge, y.edge) {
+                (None, None) => true,
+                (Some(l), Some(r)) => brush.same_edge(l, r),
+                _ => false,
+            }
+            linear && edge && same_cut(x.cut, y.cut)
+        },
+        _ => false,
+    }
+}
+
 fn visual_style_eq(a: style.VisualStyle, b: style.VisualStyle) -> bool noalloc {
     let m = a.touched | b.touched
     if m == 0 {
         return true
     }
     if (m & style.VIS_BG) != 0 {
-        let grad_eq = match (a.bg_bottom, b.bg_bottom) {
-            (None, None) => true,
-            (Some(x), Some(y)) => color_eq(x, y),
-            _ => false,
-        }
-        if !color_eq(a.bg, b.bg) || !grad_eq {
+        if !color_eq(a.bg, b.bg) {
             return false
         }
     }
@@ -1456,12 +1549,7 @@ fn visual_style_eq_rs(
         return true
     }
     if (m & style.VIS_BG) != 0 {
-        let grad_eq = match (visuals[idx].bg_bottom, rs.visual.bg_bottom) {
-            (None, None) => true,
-            (Some(x), Some(y)) => color_eq(x, y),
-            _ => false,
-        }
-        if !color_eq(visuals[idx].bg, rs.visual.bg) || !grad_eq {
+        if !color_eq(visuals[idx].bg, rs.visual.bg) {
             return false
         }
     }
@@ -2001,6 +2089,7 @@ fn reconcile_node[Msg](
             let simple_state = !st_flags.active
                 && !st_flags.focused
                 && !st_flags.hovered
+                && option.is_none(t.drawings[idx])
                 && option.is_none(t.hover_visuals[idx])
                 && option.is_none(t.pressed_visuals[idx])
                 && option.is_none(t.focus_visuals[idx])
@@ -2011,8 +2100,7 @@ fn reconcile_node[Msg](
                 let mut vis_dirty = extra_vis
                 if !vis_dirty && vm != 0 {
                     if (vm & style.VIS_BG) != 0 {
-                        if !color_eq(t.visuals[idx].bg, bg)
-                            || option.is_some(t.visuals[idx].bg_bottom) {
+                        if !color_eq(t.visuals[idx].bg, bg) {
                             vis_dirty = true
                         }
                     }
@@ -2039,7 +2127,6 @@ fn reconcile_node[Msg](
                     }
                     t.visuals[idx].touched = vis_touched
                     t.visuals[idx].bg = bg
-                    t.visuals[idx].bg_bottom = None
                     t.visuals[idx].radii = geom.corners_all(radius)
                     t.visuals[idx].squircle = false
                     if does_clip
@@ -2174,6 +2261,7 @@ fn reconcile_node[Msg](
             let simple_state = !st_flags.active
                 && !st_flags.focused
                 && !st_flags.hovered
+                && option.is_none(t.drawings[idx])
                 && option.is_none(t.hover_visuals[idx])
                 && option.is_none(t.pressed_visuals[idx])
                 && option.is_none(t.focus_visuals[idx])
@@ -2324,13 +2412,13 @@ fn reconcile_node[Msg](
             let mut focus_look = take focus
             if let Some(take f) = replace(mut focus_look, None) {
                 let mut look = take f
-                if (look.touched & style.VIS_FACE) == 0 {
-                    look.font_id = t.ui_font
+                if (look.visual.touched & style.VIS_FACE) == 0 {
+                    look.visual.font_id = t.ui_font
                     if t.ui_font != 0 {
-                        look.touched |= style.VIS_TEXT
+                        look.visual.touched |= style.VIS_TEXT
                     }
                 } else {
-                    require_face(t.registered_faces, look.font_id)
+                    require_face(t.registered_faces, look.visual.font_id)
                 }
                 focus_look = Some(take look)
             }
@@ -2394,8 +2482,8 @@ fn reconcile_node[Msg](
                 t.image_ids[idx] = image_id
                 mark_restyled(mut t, id)
             }
-            if !visual_style_eq_rs(t.visuals, idx, rs) || img_changed {
-                t.visuals[idx] = rs.visual
+            set_looks_rs(mut t, id, rs, None, None, None)
+            if img_changed {
                 mark_dirty_paint_only(mut t, id)
             }
         },
@@ -2409,8 +2497,8 @@ fn reconcile_node[Msg](
                 t.icon_sizes[idx] = size
                 mark_restyled(mut t, id)
             }
-            if !visual_style_eq_rs(t.visuals, idx, rs) || id_changed || sz_changed {
-                t.visuals[idx] = rs.visual
+            set_looks_rs(mut t, id, rs, None, None, None)
+            if id_changed || sz_changed {
                 mark_dirty_paint_only(mut t, id)
             }
         },

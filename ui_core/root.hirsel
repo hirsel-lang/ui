@@ -1839,7 +1839,7 @@ fn run_hit_test[Msg](mut rr: RenderRoot[Msg]) {
         let floor = modal_floor(rr)
         let mut top = hits.count(rr.hitboxes)
         hits.ready(mut rr.hitboxes)
-        while let Some(i) = hits.below(rr.hitboxes, floor, top, rr.mouse_pos) {
+        while let Some(i) = hits.below(rr.tree, rr.hitboxes, floor, top, rr.mouse_pos) {
             top = i
             if new_hover == arena.NONE_NODE {
                 new_hover = rr.hitboxes.boxes[i].node_id
@@ -2035,7 +2035,7 @@ fn find_scroll_ancestor[Msg](rr: RenderRoot[Msg], start: u32) -> u32 noalloc {
 }
 
 fn hit_above[Msg](rr: RenderRoot[Msg], p: geom.Point, floor: u64) -> Option[u64] noalloc {
-    hits.below(rr.hitboxes, floor, hits.count(rr.hitboxes), p)
+    hits.below(rr.tree, rr.hitboxes, floor, hits.count(rr.hitboxes), p)
 }
 
 // The node a press at `p` would land on, or NONE_NODE.
@@ -2091,7 +2091,7 @@ pub fn geometry_at[Msg](
 fn hit_test_scroll_target[Msg](rr: RenderRoot[Msg], p: geom.Point) -> u32 noalloc {
     let floor = modal_floor(rr)
     let mut top = hits.count(rr.hitboxes)
-    while let Some(i) = hits.below(rr.hitboxes, floor, top, p) {
+    while let Some(i) = hits.below(rr.tree, rr.hitboxes, floor, top, p) {
         top = i
         let hb = rr.hitboxes.boxes[i]
         let scroll_id = find_scroll_ancestor(rr, hb.node_id)
@@ -3471,7 +3471,7 @@ fn wheel_taker[Msg](rr: RenderRoot[Msg], first: u32, delta: f32, sideways: bool)
 fn text_under[Msg](rr: RenderRoot[Msg], p: geom.Point) -> u32 noalloc {
     let floor = modal_floor(rr)
     let mut top = hits.count(rr.hitboxes)
-    while let Some(i) = hits.below(rr.hitboxes, floor, top, p) {
+    while let Some(i) = hits.below(rr.tree, rr.hitboxes, floor, top, p) {
         top = i
         let hb = rr.hitboxes.boxes[i]
         if float.gt(text_room(rr, hb.node_id), 0.0f32) {
@@ -5107,7 +5107,11 @@ fn paint_text_input_content[Msg](
 ) {
     let idx: u64 = int.widen(id)
     let vis = arena.effective_visual(t, idx)
-    let eff_opacity = vis.opacity
+    let eff_opacity = if option.is_some(arena.shown_curve(t, idx)) {
+        1.0f32
+    } else {
+        vis.opacity
+    }
     let pad_l = t.styles[idx].pad.left
     let pad_t = t.styles[idx].pad.top
     let pad_b = t.styles[idx].pad.bottom
@@ -5300,7 +5304,11 @@ fn paint_long_text[Msg](
         oy: oy,
         scale: scale,
         color: vis.text_color,
-        opacity: vis.opacity,
+        opacity: if option.is_some(arena.shown_curve(t, idx)) {
+            1.0f32
+        } else {
+            vis.opacity
+        },
         smoothing: fonts.smoothings,
     )
     let mut was = match map.remove(mut t.drawn_texts, id) {
@@ -5316,7 +5324,19 @@ fn paint_long_text[Msg](
         }
         let (first, end) = visible_lines(lay, size, oy, near)
         let text = view t.riches[idx]
-        paint_text_back(mut sc, mut t.selected, lay, text, first, end, vis, ox, oy, vis.opacity, id)
+        paint_text_back(
+            mut sc,
+            mut t.selected,
+            lay,
+            text,
+            first,
+            end,
+            vis,
+            ox,
+            oy,
+            look.opacity,
+            id,
+        )
         paint_lines(
             mut sc,
             last_words,
@@ -5332,7 +5352,7 @@ fn paint_long_text[Msg](
             end,
             id,
         )
-        paint_text_front(mut sc, lay, rich, text, first, end, vis, ox, oy, vis.opacity, id)
+        paint_text_front(mut sc, lay, rich, text, first, end, vis, ox, oy, look.opacity, id)
     }
     map.insert(mut t.drawn_texts, id, take was)
     if list.len(t.selected) > KEPT_ROWS {
@@ -5445,8 +5465,8 @@ fn paint_node_into_fragment[Msg](
     let idx: u64 = int.widen(id)
     let wr = t.window_rects[idx]
     let vis = arena.effective_visual(t, idx)
-    let is_group_layer = t.links[idx].first_child != arena.NONE_NODE
-        && float.lt(vis.opacity, 0.999f32)
+    let is_group_layer = option.is_some(arena.shown_curve(t, idx))
+        || t.links[idx].first_child != arena.NONE_NODE && float.lt(vis.opacity, 0.999f32)
     let eff_opacity = if is_group_layer {
         1.0f32
     } else {
@@ -5493,58 +5513,54 @@ fn paint_node_into_fragment[Msg](
 
     // Pre-paint 2: background fill or gradient. The border waits for the post-paint, over the
     // children, so a child's fill cannot cover the frame.
-    match vis.bg_bottom {
-        Some(bot) => {
-            scene.scene_push_gradient(
+    if geom.color_is_visible(vis.bg) {
+        scene.scene_push_rect(
+            mut t.fragments,
+            wr,
+            vis.radii,
+            vis.squircle,
+            geom.color_scale_alpha(vis.bg, eff_opacity),
+            geom.transparent(),
+            0.0,
+            id,
+        )
+    }
+    if let Some(draw) = arena.shown_drawing(t, idx) {
+        if let Some(fill) = draw.linear {
+            scene.scene_push_linear(
                 mut t.fragments,
                 wr,
                 vis.radii,
                 vis.squircle,
-                geom.color_scale_alpha(vis.bg, eff_opacity),
-                geom.color_scale_alpha(bot, eff_opacity),
+                fill,
+                eff_opacity,
                 id,
             )
-            if has_inset_shadow {
-                scene.scene_push_shadow(
-                    mut t.fragments,
-                    wr,
-                    vis.radii,
-                    geom.color_scale_alpha(vis.shadow_color, eff_opacity),
-                    vis.shadow_blur,
-                    vis.shadow_offset_x,
-                    vis.shadow_offset_y,
-                    true,
-                    id,
-                )
-            }
-        },
-        None => {
-            if geom.color_is_visible(vis.bg) {
-                scene.scene_push_rect(
-                    mut t.fragments,
-                    wr,
-                    vis.radii,
-                    vis.squircle,
-                    geom.color_scale_alpha(vis.bg, eff_opacity),
-                    geom.transparent(),
-                    0.0,
-                    id,
-                )
-            }
-            if has_inset_shadow {
-                scene.scene_push_shadow(
-                    mut t.fragments,
-                    wr,
-                    vis.radii,
-                    geom.color_scale_alpha(vis.shadow_color, eff_opacity),
-                    vis.shadow_blur,
-                    vis.shadow_offset_x,
-                    vis.shadow_offset_y,
-                    true,
-                    id,
-                )
-            }
-        },
+        }
+        if let Some(edge) = draw.edge {
+            scene.scene_push_edge(
+                mut t.fragments,
+                wr,
+                vis.radii,
+                vis.squircle,
+                edge,
+                eff_opacity,
+                id,
+            )
+        }
+    }
+    if has_inset_shadow {
+        scene.scene_push_shadow(
+            mut t.fragments,
+            wr,
+            vis.radii,
+            geom.color_scale_alpha(vis.shadow_color, eff_opacity),
+            vis.shadow_blur,
+            vis.shadow_offset_x,
+            vis.shadow_offset_y,
+            true,
+            id,
+        )
     }
 
     // Pre-paint 3: the node's line, over its background.
@@ -5807,21 +5823,18 @@ fn scroll_edge(
         } else {
             bounds.y + start
         }
-        scene.scene_push_gradient(
+        let fade = if bottom {
+            brush.linear(0.0, 1.0, inner, outer)
+        } else {
+            brush.linear(0.0, 1.0, outer, inner)
+        }
+        scene.scene_push_linear(
             mut canvas,
             geom.rect(bounds.x, y, bounds.w, end - start),
             geom.corners_zero(),
             false,
-            if bottom {
-                inner
-            } else {
-                outer
-            },
-            if bottom {
-                outer
-            } else {
-                inner
-            },
+            fade,
+            1.0,
             id,
         )
         outer = inner
@@ -5929,9 +5942,16 @@ fn stitch_paint_tree[Msg](mut rr: RenderRoot[Msg], id: u32, x: f32, y: f32, arou
     let dy = y - fr.cached_origin_y
 
     let edge = arena.shown_edge(rr.tree, idx)
-    let is_group_layer = rr.tree.links[idx].first_child != arena.NONE_NODE
-        && float.lt(edge.opacity, 0.999f32)
-    let layer_bounds = rr.tree.bounding_boxes[idx]
+    let cut = arena.shown_curve(rr.tree, idx)
+    let is_group_layer = option.is_some(cut)
+        || rr.tree.links[idx].first_child != arena.NONE_NODE && float.lt(edge.opacity, 0.999f32)
+    let layer_bounds = if option.is_some(cut) {
+        // The group is composited in the window, even when its draws use a scroll space.
+        let space = rr.scene.frame.space
+        geom.rect(here.x + space.dx, here.y + space.dy, here.w, here.h)
+    } else {
+        rr.tree.bounding_boxes[idx]
+    }
     if is_group_layer {
         scene.scene_push_layer_begin(mut rr.scene, layer_bounds, edge.opacity, id)
     }
@@ -6136,7 +6156,10 @@ fn stitch_paint_tree[Msg](mut rr: RenderRoot[Msg], id: u32, x: f32, y: f32, arou
         rr.scene.bound += 1
     }
 
-    if is_group_layer {
+    if let Some(curve) = cut {
+        flush_focus_ring(mut rr)
+        scene.scene_push_curve_end(mut rr.scene, layer_bounds, curve, id)
+    } else if is_group_layer {
         scene.scene_push_layer_end(mut rr.scene, layer_bounds, id)
     }
 
@@ -6354,6 +6377,13 @@ fn replay_frame(mut sc: scene.Scene, frame: Transition) {
 }
 
 pub fn redraw[Msg](mut rr: RenderRoot[Msg]) {
+    if let Error(message) = try_redraw(mut rr) {
+        fail(message)
+    }
+}
+
+// A refused clip leaves its group invisible. Repair the style and redraw to recover.
+pub fn try_redraw[Msg](mut rr: RenderRoot[Msg]) -> Result[(), String] {
     // Focus moves without a new view, and fonts arrive without one.
     if unsettled(rr) {
         run_rewrite_passes(mut rr)
@@ -6372,6 +6402,7 @@ pub fn redraw[Msg](mut rr: RenderRoot[Msg]) {
         Some(take words) => take words,
         None => list.new(),
     }
+    scene.scene_restore_runs(mut rr.scene)
     rr.last_words = Some(replace(mut rr.scene.words, take spare))
     rr.frames += 1
     if rr.focused_via_keyboard && rr.focused_node != arena.NONE_NODE {
@@ -6430,6 +6461,13 @@ pub fn redraw[Msg](mut rr: RenderRoot[Msg]) {
     scene.scene_finalize_layers(mut rr.scene, vp)
     rr.needs_redraw = false
     rr.drawn_images = rr.images.version
+    if let Some(node) = rr.scene.refused_curve {
+        if rr.scene.invalid_curve {
+            return Error("Invalid ClipCurve on node \(node)")
+        }
+        return Error("ClipCurve on node \(node) exceeds four nested opacity or curve groups")
+    }
+    Ok(())
 }
 
 // Toolbar commands address the editor by key, even when the press

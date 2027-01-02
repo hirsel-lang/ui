@@ -247,7 +247,7 @@ static void build_pipelines(HuiMetal *st, const uint8_t *metallib_ptr, uint64_t 
     if (!st->library) return;
     st->pipe_opaque = make_pipeline(st, "vs_opaque", "fs_opaque", 0, 1);
     st->pipe_alpha = make_pipeline(st, "vs_scene", "fs_scene", 1, 1);
-    // The post passes are optional: without them blur and layer markers are skipped.
+    // A frame with a mask or blur must acquire its post passes before drawing.
     st->pipe_post_copy = make_pipeline(st, "vs_main", "fs_main", 0, 0);
     st->pipe_post_blend = make_pipeline(st, "vs_main", "fs_main", 1, 0);
     st->post_sampler = make_sampler(st, SAMPLER_FILTER_NEAREST);
@@ -284,6 +284,7 @@ static BOOL ensure_post_targets(HuiMetal *st, id color_tex, const uint32_t *word
         release_post_targets(st);
         return 1;
     }
+    if (!st->pipe_post_blend || !st->post_sampler || (n && !st->pipe_post_copy)) return 0;
     uint64_t w = MSG0(uint64_t, color_tex, SEL_("width"));
     uint64_t h = MSG0(uint64_t, color_tex, SEL_("height"));
     if (st->post_w != w || st->post_h != h || st->panel_count != n) {
@@ -474,16 +475,15 @@ typedef struct {
 // Core Video requires the CVMetalTexture itself, in addition to its
 // MTLTexture, to remain live through completion. A single immutable
 // snapshot covers every batch, including layers and backdrop blurs.
-static BOOL capture_frames(HuiMetal *st, id cmd, FrameBindings *out) {
+static BOOL capture_frames(HuiMetal *st, FrameBindings *out, RetainedFrames *held) {
     if (!atomic_load(&st->uses_frames)) return 0;
-    RetainedFrames held = {0};
     uint32_t n = 0;
     lock_bindings(st);
     for (uint32_t i = 0; i < FRAME_SLOTS; ++i) {
         DirectFrame *f = st->frames[i];
         if (!f) continue;
         atomic_fetch_add(&f->refs, 1);
-        held.frames[n] = f;
+        held->frames[n] = f;
         out->posters[n][0] = f->base;
         out->posters[n][1] = f->dims;
         out->posters[n][2] = f->range;
@@ -497,12 +497,11 @@ static BOOL capture_frames(HuiMetal *st, id cmd, FrameBindings *out) {
     // Valid resources in all shader slots, zero dimensions in unused keys.
     for (uint32_t i = n; i < FRAME_SLOTS; ++i)
         out->textures[i] = out->textures[FRAME_SLOTS + i] = out->textures[0];
-    void (^done)(id) = ^(id command) {
-        (void)command;
-        for (uint32_t i = 0; i < n; ++i) release_frame(held.frames[i]);
-    };
-    MSG1(void, cmd, SEL_("addCompletedHandler:"), id, (id)done);
     return 1;
+}
+
+static void release_retained_frames(const RetainedFrames *held) {
+    for (uint32_t i = 0; i < FRAME_SLOTS && held->frames[i]; ++i) release_frame(held->frames[i]);
 }
 
 typedef struct {
@@ -516,7 +515,7 @@ typedef struct {
 // One render pass over instances [base, base + count) into `target`: the early-Z opaque
 // pre-pass, then the premultiplied alpha pass in instance order. Depth starts fresh in every
 // pass; the passes themselves run in stream order.
-static void encode_batch(
+static BOOL encode_batch(
     HuiMetal *st, id cmd, id target, id depth_tex,
     BOOL clear_first, MTLClearColor clear,
     Globals *g, const FrameBuffers *bufs,
@@ -535,7 +534,7 @@ static void encode_batch(
     MSG1(void, depth, SEL_("setClearDepth:"), double, 1.0);
 
     id enc = MSG1(id, cmd, SEL_("renderCommandEncoderWithDescriptor:"), id, pass);
-    if (!enc) return;
+    if (!enc) return 0;
     if (count > 0u && bufs->instances && bufs->outlines && bufs->images) {
         g->reverse_base = (uint32_t)(base + base + count - 1u);
         MSG3(void, enc, SEL_("setVertexBytes:length:atIndex:"), const void *, g, size_t, offsetof(Globals, posters), uint64_t, 0ull);
@@ -564,9 +563,10 @@ static void encode_batch(
              uint64_t, (uint64_t)PRIMITIVE_TRIANGLE_STRIP, uint64_t, 0ull, uint64_t, 4ull, uint64_t, count, uint64_t, base);
     }
     MSG0(void, enc, SEL_("endEncoding"));
+    return 1;
 }
 
-static void encode_post(HuiMetal *st, id cmd, id target, id src, Scissor sc, PostParams *pp) {
+static BOOL encode_post(HuiMetal *st, id cmd, id target, id src, Scissor sc, PostParams *pp) {
     BOOL blend = pp->mode != 0;
     id pass = MSG0(id, (id)objc_getClass("MTLRenderPassDescriptor"), SEL_("renderPassDescriptor"));
     id color = MSG1(id, MSG0(id, pass, SEL_("colorAttachments")), SEL_("objectAtIndexedSubscript:"), uint64_t, 0ull);
@@ -576,7 +576,7 @@ static void encode_post(HuiMetal *st, id cmd, id target, id src, Scissor sc, Pos
     MSG1(void, color, SEL_("setStoreAction:"), uint64_t, (uint64_t)STORE_STORE);
     MSG1(void, color, SEL_("setClearColor:"), MTLClearColor, none);
     id enc = MSG1(id, cmd, SEL_("renderCommandEncoderWithDescriptor:"), id, pass);
-    if (!enc) return;
+    if (!enc) return 0;
     if (sc.w) MSG1(void, enc, SEL_("setScissorRect:"), Scissor, sc);
     MSG1(void, enc, SEL_("setRenderPipelineState:"), id, blend ? st->pipe_post_blend : st->pipe_post_copy);
     pp->src_w = MSG0(uint64_t, src, SEL_("width"));
@@ -587,20 +587,23 @@ static void encode_post(HuiMetal *st, id cmd, id target, id src, Scissor sc, Pos
     MSG3(void, enc, SEL_("drawPrimitives:vertexStart:vertexCount:"),
          uint64_t, 3ull /* MTLPrimitiveTypeTriangle */, uint64_t, 0ull, uint64_t, 3ull);
     MSG0(void, enc, SEL_("endEncoding"));
+    return 1;
 }
 
 // Once vertical blending finishes the horizontal texture is dead. Keep
 // the exact composited RGBA in its top rows until a contributor changes.
-static void copy_panel(id cmd, id target, id crop, BlurBox b, BOOL restore) {
+static BOOL copy_panel(id cmd, id target, id crop, BlurBox b, BOOL restore) {
     typedef struct { uint64_t x, y, z; } Triple;
     typedef void (*Copy)(id, SEL, id, uint64_t, uint64_t, Triple, Triple, id, uint64_t, uint64_t, Triple);
     Triple at = {b.x, b.y, 0}, zero = {0}, size = {b.w, b.h, 1};
     id blit = MSG0(id, cmd, SEL_("blitCommandEncoder"));
+    if (!blit) return 0;
     ((Copy)(void *)objc_msgSend)(blit,
         SEL_("copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:"),
         restore ? crop : target, 0, 0, restore ? zero : at, size,
         restore ? target : crop, 0, 0, restore ? at : zero);
     MSG0(void, blit, SEL_("endEncoding"));
+    return 1;
 }
 
 static float word_f32(uint32_t bits) {
@@ -946,7 +949,7 @@ HUI_METAL_API uint32_t hui_metal_take_lost(HuiMetal *st) {
 }
 
 // Encodes one whole frame of the instance stream into `color_tex`.
-static void encode_frame(
+static BOOL encode_frame(
     HuiMetal *st, id cmd, id color_tex, id depth_tex, id instances,
     const uint32_t *instances_ptr, uint64_t instances_len,
     float viewport_w, float viewport_h, float scale_factor,
@@ -960,19 +963,15 @@ static void encode_frame(
     };
     uint64_t inst_count = instances_len / INSTANCE_WORDS;
 
-    FrameBuffers bufs = {.outlines = st->outlines.buf, .images = st->images.buf, .instances = instances};
-    if (inst_count > 0u) {
-        bufs.has_frames = capture_frames(st, cmd, &bufs.frames);
-    }
-    Globals g = { .viewport_w = viewport_w, .viewport_h = viewport_h, .scale_factor = scale_factor };
-
-    // Blur and layer markers cut the stream into batches. Without the post pipelines or their
-    // targets the markers are skipped and everything draws straight into the drawable.
     if (atomic_exchange(&st->frames_out->invalidate, 0)) {
         for (uint64_t i = 0; i < st->panel_count; ++i) st->panels[i].valid = 0;
     }
-    BOOL post_ok = st->pipe_post_copy && st->pipe_post_blend && st->post_sampler;
-    if (post_ok) post_ok = ensure_post_targets(st, color_tex, instances_ptr, inst_count, scale_factor);
+    if (!ensure_post_targets(st, color_tex, instances_ptr, inst_count, scale_factor)) return 0;
+
+    FrameBuffers bufs = {.outlines = st->outlines.buf, .images = st->images.buf, .instances = instances};
+    RetainedFrames held = {0};
+    if (inst_count > 0u) bufs.has_frames = capture_frames(st, &bufs.frames, &held);
+    Globals g = { .viewport_w = viewport_w, .viewport_h = viewport_h, .scale_factor = scale_factor };
 
     // The render-target stack: the drawable, then one offscreen target per open layer.
     id stack_tex[MAX_LAYER_DEPTH + 1u];
@@ -987,7 +986,7 @@ static void encode_frame(
     uint64_t starts[MAX_LAYER_DEPTH + 1u] = {0};
     uint64_t panel_index = 0;
     BlurResources resources = {0};
-    if (post_ok && st->panel_count) {
+    if (st->panel_count) {
         resources = (BlurResources){ MSG0(const uint32_t *, bufs.outlines, SEL_("contents")),
             MSG0(const uint32_t *, bufs.images, SEL_("contents")), st->outlines.held, st->images.held,
             bufs.has_frames };
@@ -999,15 +998,14 @@ static void encode_frame(
         if (i < inst_count) {
             w = instances_ptr + i * 32u;
             kind = w[17];
-            BOOL marker = post_ok
-                && (kind == KIND_BACKDROP_BLUR || kind == KIND_LAYER || kind == KIND_LAYER_END);
-            if (!marker) continue;
+            if (kind != KIND_BACKDROP_BLUR && kind != KIND_LAYER && kind != KIND_LAYER_END) continue;
         }
         // Flush what came before this marker (or the tail of the stream). A target that has not
         // been drawn into yet gets its clear even when the batch is empty.
         if (i > batch_start || stack_fresh[top]) {
-            encode_batch(st, cmd, stack_tex[top], depth_tex, stack_fresh[top],
-                         top == 0u ? clear : transparent, &g, &bufs, batch_start, i - batch_start);
+            if (!encode_batch(st, cmd, stack_tex[top], depth_tex, stack_fresh[top],
+                              top == 0u ? clear : transparent, &g, &bufs, batch_start, i - batch_start))
+                goto failed;
             stack_fresh[top] = 0;
         }
         batch_start = i + 1u;
@@ -1027,37 +1025,52 @@ static void encode_frame(
                 memcpy(pp.rect, w, 16);
                 memcpy(pp.radii, w + 4, 16);
                 memcpy(pp.clip, w + 24, 16);
-                encode_post(st, cmd, texture, stack_tex[top], (Scissor){0, 0, box.w, box.sh}, &pp);
+                if (!encode_post(st, cmd, texture, stack_tex[top], (Scissor){0, 0, box.w, box.sh}, &pp))
+                    goto failed;
                 pp.mode = 1;
-                encode_post(st, cmd, stack_tex[top], texture, (Scissor){box.x, box.y, box.w, box.h}, &pp);
+                if (!encode_post(st, cmd, stack_tex[top], texture, (Scissor){box.x, box.y, box.w, box.h}, &pp))
+                    goto failed;
             }
-            copy_panel(cmd, stack_tex[top], texture, box, panel->hit);
+            if (!copy_panel(cmd, stack_tex[top], texture, box, panel->hit)) goto failed;
         } else if (kind == KIND_LAYER) {
-            if (top < MAX_LAYER_DEPTH) {
-                stack_tex[top + 1u] = st->post_tex[top];
-                stack_opacity[top + 1u] = word_f32(w[18]);
-                stack_fresh[top + 1u] = 1;
-                top += 1u;
-                starts[top] = i + 1;
-            }
-        } else if (top > 0u) { // KIND_LAYER_END
-            if (stack_fresh[top]) {
-                // An empty layer still has to be cleared before it is composited.
-                encode_batch(st, cmd, stack_tex[top], depth_tex, 1, transparent, &g, &bufs, 0u, 0u);
-            }
+            if (top >= st->post_count) goto failed;
+            stack_tex[top + 1u] = st->post_tex[top];
+            stack_opacity[top + 1u] = word_f32(w[18]);
+            stack_fresh[top + 1u] = 1;
+            top += 1u;
+            starts[top] = i + 1;
+        } else {
+            if (!top) goto failed;
             PostParams pp = {.opacity = stack_opacity[top], .mode = 2u};
+            if (w[28]) {
+                pp.mode = 5u;
+                memcpy(pp.rect, w, sizeof(pp.rect));
+                memcpy(pp.radii, w + 20, sizeof(pp.radii));
+                pp.origin_x = word_f32(w[14]);
+                pp.origin_y = word_f32(w[15]);
+                pp.scale = scale_factor;
+                pp.clip_flags = w[28];
+                pp.radius = w[29];
+            }
             id layer = stack_tex[top];
             top -= 1u;
-            encode_post(st, cmd, stack_tex[top], layer, (Scissor){0}, &pp);
+            if (!encode_post(st, cmd, stack_tex[top], layer, (Scissor){0}, &pp)) goto failed;
         }
     }
-    // Composite any layers left open at the end of the stream.
-    while (top > 0u) {
-        PostParams pp = {.opacity = stack_opacity[top], .mode = 2u};
-        id layer = stack_tex[top];
-        top -= 1u;
-        if (!stack_fresh[top + 1u]) encode_post(st, cmd, stack_tex[top], layer, (Scissor){0}, &pp);
+    if (top) goto failed;
+    if (bufs.has_frames) {
+        void (^done)(id) = ^(id command) {
+            (void)command;
+            release_retained_frames(&held);
+        };
+        MSG1(void, cmd, SEL_("addCompletedHandler:"), id, (id)done);
     }
+    return 1;
+
+failed:
+    release_retained_frames(&held);
+    atomic_store(&st->frames_out->invalidate, 1);
+    return 0;
 }
 
 static BOOL responds(id object, SEL selector) {
@@ -1140,11 +1153,12 @@ HUI_METAL_API int32_t hui_metal_submit_frame(
     id color_tex = drawable ? SEND0(id, drawable, "texture") : NULL;
     id depth_tex = color_tex ? depth_texture_for(st, color_tex) : NULL;
     id cmd = depth_tex ? SEND0(id, st->queue, "commandBuffer") : NULL;
-    if (!cmd) {
+    if (!cmd || !encode_frame(st, cmd, color_tex, depth_tex, copy->buf, instances_ptr, instances_len,
+                              viewport_w, viewport_h, scale_factor, bg_rgba)) {
         put_back(st->frames_out, copy);
         if (slot) trace_detect(history, slot->row[SEQ], slot->start, trace_us());
         objc_autoreleasePoolPop(pool);
-        return HUI_METAL_NOT_SHOWN;
+        return cmd ? HUI_METAL_FAILED : HUI_METAL_NOT_SHOWN;
     }
 
     Presentation p = {.drawable = drawable};
@@ -1161,8 +1175,6 @@ HUI_METAL_API int32_t hui_metal_submit_frame(
     }
 
     return_copy_when_done(st, copy, cmd, 1);
-    encode_frame(st, cmd, color_tex, depth_tex, copy->buf, instances_ptr, instances_len,
-                 viewport_w, viewport_h, scale_factor, bg_rgba);
     if (!transaction) {
         trace_presentation(p);
         SEND1(void, cmd, "presentDrawable:", id, drawable);
@@ -1207,15 +1219,15 @@ HUI_METAL_API int32_t hui_metal_submit_offscreen(
     id depth = target ? depth_texture_for(st, target) : NULL;
     id cmd = depth ? MSG0(id, st->queue, SEL_("commandBuffer")) : NULL;
     FrameCopy *copy = cmd ? take_copy(st, instances_ptr, instances_len) : NULL;
-    if (!copy) {
+    float scale = scale_factor > 0.0f ? scale_factor : 1.0f;
+    if (!copy || !encode_frame(st, cmd, target, depth, copy->buf, instances_ptr, instances_len,
+                               (float)width / scale, (float)height / scale, scale, bg_rgba)) {
+        if (copy) put_back(st->frames_out, copy);
         if (target != st->offscreen_tex) release(&target);
         objc_autoreleasePoolPop(pool);
         return HUI_METAL_FAILED;
     }
     return_copy_when_done(st, copy, cmd, 0);
-    float scale = scale_factor > 0.0f ? scale_factor : 1.0f;
-    encode_frame(st, cmd, target, depth, copy->buf, instances_ptr, instances_len,
-                 (float)width / scale, (float)height / scale, scale, bg_rgba);
     commit(st, cmd);
 
     // One queue orders writes. Each command buffer retains the textures it uses

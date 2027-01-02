@@ -172,11 +172,34 @@ pub type CompactStyle {
     tab_skip: bool,
 }
 
+// Resolved by value while building a view. Retained separately so that a plain
+// node's VisualStyle never carries stops or control points.
+pub type Drawing {
+    linear: Option[brush.Linear],
+    edge: Option[brush.Edge],
+    cut: Option[brush.Curve],
+}
+
+pub type Look {
+    visual: VisualStyle,
+    drawing: Option[Box[Drawing]],
+}
+
+pub fn retain_drawing(d: Drawing) -> Option[Box[Drawing]] {
+    if option.is_some(d.linear) || option.is_some(d.edge) || option.is_some(d.cut) {
+        return Some(box.new(d))
+    }
+    None
+}
+
+pub fn look(s: ResolvedStyle) -> Look {
+    Look(visual: s.visual, drawing: retain_drawing(s.drawing))
+}
+
 // Visual/paint properties stored in a parallel cold SoA table.
 pub type VisualStyle {
     touched: u32,
     bg: geom.Color,
-    bg_bottom: Option[geom.Color],
     scroll_fade: f32,
     scroll_surface: geom.Color,
     scroll_margin: f32,
@@ -330,6 +353,7 @@ pub fn sem_eq(a: SemStyle, b: SemStyle) -> bool noalloc {
 
 pub type ResolvedStyle {
     layout: CompactStyle,
+    drawing: Drawing,
     visual: VisualStyle,
     sem: SemStyle,
 }
@@ -375,7 +399,11 @@ pub type StyleOp =
     | ScrollEdgeFade(points: f32, surface: geom.Color)
     | ScrollMargin(f32)
     | Bg(geom.Color)
-    | BgGradient(top: geom.Color, bottom: geom.Color)
+    | BgLinear(brush.Linear)
+    // Draw the fill, glow and stroke over the background, under the children.
+    | CurveEdge(brush.Edge)
+    // Mask this node and its children together. Up to four groups, including opacity.
+    | ClipCurve(brush.Curve)
     | Border(width: f32, color: geom.Color)
     | DashedBorder(width: f32, dash: f32, gap: f32, color: geom.Color)
     // A round-capped line across the node, from its left edge `y0` pixels below its top to its
@@ -578,7 +606,6 @@ pub fn compact_default() -> CompactStyle noalloc {
 const RESTING_LOOK: VisualStyle = VisualStyle(
     touched: 0u32,
     bg: TRANSPARENT_COLOR,
-    bg_bottom: None,
     scroll_fade: 0.0,
     scroll_surface: TRANSPARENT_COLOR,
     scroll_margin: 0.0,
@@ -628,6 +655,7 @@ pub fn visual_default() -> VisualStyle noalloc {
 const RESTING: ResolvedStyle = ResolvedStyle(
     layout: RESTING_LAYOUT,
     visual: RESTING_LOOK,
+    drawing: Drawing(linear: None, edge: None, cut: None),
     sem: RESTING_SEM,
 )
 
@@ -770,12 +798,19 @@ pub fn apply_op(mut s: ResolvedStyle, op: StyleOp) noalloc {
         },
         Bg(c) => {
             s.visual.bg = c
+            s.drawing.linear = None
             s.visual.touched |= VIS_BG
         },
-        BgGradient(top, bottom) => {
-            s.visual.bg = top
-            s.visual.bg_bottom = Some(bottom)
+        BgLinear(fill) => {
+            s.drawing.linear = Some(fill)
+            s.visual.bg = TRANSPARENT_COLOR
             s.visual.touched |= VIS_BG
+        },
+        CurveEdge(edge) => {
+            s.drawing.edge = Some(edge)
+        },
+        ClipCurve(cut) => {
+            s.drawing.cut = Some(cut)
         },
         Border(width, color) => {
             s.visual.border_width = width
@@ -1068,215 +1103,4 @@ pub fn resolve_ops_base(base: ResolvedStyle, ops: List[StyleOp]) -> ResolvedStyl
         apply_op(mut s, op)
     }
     s
-}
-
-fn apply_visual_op(mut v: VisualStyle, op: StyleOp) noalloc {
-    match op {
-        ScrollEdgeFade(points, surface) => {
-            v.scroll_fade = std.float.max_f32(0.0f32, points)
-            v.scroll_surface = surface
-            v.touched |= VIS_SCROLL
-        },
-        ScrollMargin(size) => {
-            v.scroll_margin = std.float.max_f32(0.0f32, size)
-            v.touched |= VIS_SCROLL
-        },
-        Bg(c) => {
-            v.bg = c
-            v.touched |= VIS_BG
-        },
-        BgGradient(top, bottom) => {
-            v.bg = top
-            v.bg_bottom = Some(bottom)
-            v.touched |= VIS_BG
-        },
-        Border(width, color) => {
-            v.border_width = width
-            v.border_color = color
-            v.border_dash = 0.0
-            v.border_gap = 0.0
-            v.touched |= VIS_BORDER
-        },
-        DashedBorder(width, dash, gap, color) => {
-            v.border_width = width
-            v.border_color = color
-            v.border_dash = dash
-            v.border_gap = gap
-            v.touched |= VIS_BORDER
-        },
-        Stroke(y0, y1, width, color) => {
-            v.stroke_y0 = y0
-            v.stroke_y1 = y1
-            v.stroke_width = width
-            v.stroke_color = color
-            v.touched |= VIS_STROKE
-        },
-        Arc(from, sweep, width, color) => {
-            v.arc_from = from
-            v.arc_sweep = sweep
-            v.arc_width = width
-            v.arc_color = color
-            v.touched |= VIS_ARC
-        },
-        Radius(r) => {
-            v.radii = geom.corners_all(r)
-            v.squircle = false
-            v.touched |= VIS_RADII
-        },
-        Squircle(r) => {
-            v.radii = geom.corners_all(r)
-            v.squircle = true
-            v.touched |= VIS_RADII
-        },
-        Radii(c) => {
-            v.radii = c
-            v.touched |= VIS_RADII
-        },
-        Shadow(blur, dy, color) => {
-            v.shadow_blur = blur
-            v.shadow_offset_y = dy
-            v.shadow_color = color
-            v.shadow_inset = false
-            v.touched |= VIS_SHADOW
-        },
-        InsetShadow(blur, color) => {
-            v.shadow_blur = blur
-            v.shadow_color = color
-            v.shadow_inset = true
-            v.touched |= VIS_SHADOW
-        },
-        BackdropBlur(sigma) => {
-            v.backdrop_blur = sigma
-            v.touched |= VIS_EFFECT
-        },
-        Opacity(a) => {
-            v.opacity = std.float.clamp(a, 0.0f32, 1.0f32)
-            v.touched |= VIS_EFFECT
-        },
-        TextColor(c) => {
-            v.text_color = c
-            v.touched |= VIS_TEXT
-        },
-        FontSize(sz) => {
-            v.font_size = sz
-            v.touched |= VIS_TEXT
-        },
-        FontId(id) => {
-            v.font_id = id
-            v.touched |= VIS_TEXT | VIS_FACE
-        },
-        LineHeight(h) => {
-            v.line_height = h
-            v.touched |= VIS_TEXT
-        },
-        NoWrap => {
-            v.no_wrap = true
-            v.touched |= VIS_TEXT
-        },
-        Ellipsis => {
-            v.no_wrap = true
-            v.ellipsis = true
-            v.touched |= VIS_TEXT
-        },
-        TextCaret(at, affinity, color) => {
-            v.caret = true
-            v.caret_at = at
-            v.caret_affinity = affinity
-            v.caret_color = color
-            v.touched |= VIS_EDIT
-        },
-        TextSel(lo, hi, color) => {
-            v.sel_lo = lo
-            v.sel_hi = hi
-            v.sel_color = color
-            v.touched |= VIS_EDIT
-        },
-        FocusRingInset => {
-            v.focus_ring_inset = true
-            v.touched |= VIS_CHROME
-        },
-        Scrim(color) => {
-            v.scrim = color
-            v.touched |= VIS_CHROME
-        },
-        FocusRingGap(gap) => {
-            v.focus_ring_gap = std.float.max_f32(gap, 0.0f32)
-            v.touched |= VIS_CHROME
-        },
-        Row
-            | Col
-            | AlignItems(..)
-            | JustifyContent(..)
-            | W(..)
-            | H(..)
-            | WPct(..)
-            | HPct(..)
-            | WGrow(..)
-            | HGrow(..)
-            | Grow
-            | MinW(..)
-            | MinH(..)
-            | MaxW(..)
-            | MaxH(..)
-            | Pad(..)
-            | PadXY(..)
-            | PadEdges(..)
-            | Gap(..)
-            | GapXY(..)
-            | FlexGrow(..)
-            | FlexBasis(..)
-            | FlexBasisPct(..)
-            | Shrink(..)
-            | Wrap
-            | GridCols(..)
-            | Clip
-            | ScrollY
-            | ScrollXY
-            | BlockMouse
-            | BlockExceptScroll
-            | NoPointer
-            | NoPointerSelf
-            | HitSlop(..)
-            | Cursor(..)
-            | Draggable
-            | LongPress
-            | Pinch
-            | TakesWheel
-            | Offset(..)
-            | StickyTop(..)
-            | ThumbOf(..)
-            | ScrollSpan(..)
-            | Raise
-            | WindowDrag
-            | Multiline
-            | EnterSubmits
-            | CompositorLayer
-            | NoTabStop
-            | SemRole(..)
-            | SemChecked(..)
-            | SemMixed
-            | SemSelected(..)
-            | SemExpanded(..)
-            | SemPressed(..)
-            | SemDisabled
-            | SemPopup
-            | SemModal
-            | SemReadOnly
-            | SemHidden
-            | SemActive
-            | SemVertical
-            | SemRange(..)
-            | SemAdjustable
-            | SemLevel(..)
-            | SemPos(..)
-            | SemRevision(..) => {},
-    }
-}
-
-pub fn resolve_visual_base(base: VisualStyle, ops: List[StyleOp]) -> VisualStyle noalloc {
-    let mut v = base
-    for op in ops {
-        apply_visual_op(mut v, op)
-    }
-    v
 }

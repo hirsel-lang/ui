@@ -1,0 +1,203 @@
+pub type Stop {
+    at: f32,
+    color: geom.Color,
+}
+
+pub type Linear {
+    dx: f32,
+    dy: f32,
+    stops: Inline[Stop, 4],
+    count: u32,
+}
+
+pub fn linear(dx: f32, dy: f32, start: geom.Color, end: geom.Color) -> Linear noalloc {
+    let a = Stop(at: 0.0, color: start)
+    let b = Stop(at: 1.0, color: end)
+    Linear(dx: dx, dy: dy, stops: [a, b, b, b], count: 2)
+}
+
+pub fn linear3(dx: f32, dy: f32, a: Stop, b: Stop, c: Stop) -> Linear noalloc {
+    Linear(dx: dx, dy: dy, stops: [a, b, c, c], count: 3)
+}
+
+pub fn linear4(dx: f32, dy: f32, a: Stop, b: Stop, c: Stop, d: Stop) -> Linear noalloc {
+    Linear(dx: dx, dy: dy, stops: [a, b, c, d], count: 4)
+}
+
+pub type Side: key = Left | Right | Above | Below
+
+// For Left/Right the curve runs from the top to the bottom. For Above/Below it
+// runs from left to right. u is progress along that axis, v across the other.
+pub type Curve {
+    side: Side,
+    u1: f32,
+    u2: f32,
+    v0: f32,
+    v1: f32,
+    v2: f32,
+    v3: f32,
+}
+
+pub type Edge {
+    curve: Curve,
+    fill: geom.Color,
+    stroke: geom.Color,
+    width: f32,
+    glow: geom.Color,
+    falloff: f32,
+}
+
+pub fn same_linear(a: Linear, b: Linear) -> bool noalloc {
+    if !float.eq(a.dx, b.dx) || !float.eq(a.dy, b.dy) || a.count != b.count {
+        return false
+    }
+    for i in 0u64 .. 4 {
+        if i >= int.widen(a.count) {
+            break
+        }
+        let x = a.stops[i]
+        let y = b.stops[i]
+        if !float.eq(x.at, y.at) || !arena.color_eq(x.color, y.color) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn same_curve(a: Curve, b: Curve) -> bool noalloc {
+    a.side == b.side
+        && float.eq(a.u1, b.u1)
+        && float.eq(a.u2, b.u2)
+        && float.eq(a.v0, b.v0)
+        && float.eq(a.v1, b.v1)
+        && float.eq(a.v2, b.v2)
+        && float.eq(a.v3, b.v3)
+}
+
+pub fn same_edge(a: Edge, b: Edge) -> bool noalloc {
+    same_curve(a.curve, b.curve)
+        && arena.color_eq(a.fill, b.fill)
+        && arena.color_eq(a.stroke, b.stroke)
+        && arena.color_eq(a.glow, b.glow)
+        && float.eq(a.width, b.width)
+        && float.eq(a.falloff, b.falloff)
+}
+
+fn finite_color(c: geom.Color) -> bool noalloc {
+    float.is_finite(c.r) && float.is_finite(c.g) && float.is_finite(c.b) && float.is_finite(c.a)
+}
+
+// Invalid fills paint nothing. Stops advance in source order. The last of a
+// run of coincident stops supplies the colour at that position.
+pub fn normalized(l: Linear) -> Option[Linear] noalloc {
+    if l.count < 2 || l.count > 4 || !float.is_finite(l.dx) || !float.is_finite(l.dy) {
+        return None
+    }
+    let length = geom.larger(float.abs(l.dx), float.abs(l.dy))
+    if !float.gt(length, 0.0f32) {
+        return None
+    }
+    let mut out = l
+    out.dx = l.dx / length
+    out.dy = l.dy / length
+    let mut last = l.stops[0]
+    let mut at = 0.0f32
+    for i in 0u64 .. 4 {
+        if i < int.widen(l.count) {
+            last = l.stops[i]
+            if !float.is_finite(last.at) || !finite_color(last.color) {
+                return None
+            }
+            at = std.float.clamp(last.at, at, 1.0f32)
+            last.at = at
+        }
+        out.stops[i] = last
+    }
+    Some(out)
+}
+
+pub fn valid_curve(c: Curve) -> bool noalloc {
+    float.is_finite(c.u1)
+        && float.is_finite(c.u2)
+        && float.ge(c.u1, 0.0f32)
+        && float.le(c.u1, c.u2)
+        && float.le(c.u2, 1.0f32)
+        && float.is_finite(c.v0)
+        && float.is_finite(c.v1)
+        && float.is_finite(c.v2)
+        && float.is_finite(c.v3)
+}
+
+pub fn valid_edge(e: Edge) -> bool noalloc {
+    valid_curve(e.curve)
+        && finite_color(e.fill)
+        && finite_color(e.stroke)
+        && finite_color(e.glow)
+        && float.is_finite(e.width)
+        && float.is_finite(e.falloff)
+        && float.ge(e.width, 0.0f32)
+        && float.ge(e.falloff, 0.0f32)
+}
+
+fn vertical(c: Curve) -> bool noalloc {
+    c.side == Left || c.side == Right
+}
+
+pub fn side_code(c: Curve) -> u32 noalloc {
+    match c.side {
+        Left => 1,
+        Right => 2,
+        Above => 3,
+        Below => 4,
+    }
+}
+
+// The maximum chord error is bounded by max |B''| / (8 n²). Bound each
+// second difference by its L1 length. The renderer scales n by sqrt(scale).
+pub fn subdivisions(c: Curve, r: geom.Rect) -> u32 noalloc {
+    let (a, b) = if vertical(c) { (r.h, r.w) } else { (r.w, r.h) }
+    let d0 = float.abs(c.u2 - 2.0 * c.u1) * a + float.abs(c.v0 - 2.0 * c.v1 + c.v2) * b
+    let d1 = float.abs(1.0 - 2.0 * c.u2 + c.u1) * a + float.abs(c.v1 - 2.0 * c.v2 + c.v3) * b
+    let n = float.ceil(float.sqrt(12.0 * geom.larger(d0, d1)))
+    let result: Result[u32, FloatError] = float.to_int(std.float.clamp(n, 1.0f32, 4096.0f32))
+    match result {
+        Ok(count) => count,
+        Error(_) => 4096,
+    }
+}
+
+fn cubic(a: f32, b: f32, c: f32, d: f32, t: f32) -> f32 noalloc {
+    let s = 1.0f32 - t
+    s * s * (s * a + 3.0 * t * b) + t * t * (3.0 * s * c + t * d)
+}
+
+// The rounded clip is tested separately by geom.clip_contains. Invalid
+// curves and empty rectangles have neither visible content nor pointer hits.
+pub fn contains(c: Curve, r: geom.Rect, p: geom.Point) -> bool noalloc {
+    if !valid_curve(c) || !geom.rect_contains(r, p) {
+        return false
+    }
+    let x = (p.x - r.x) / r.w
+    let y = (p.y - r.y) / r.h
+    let (u, v) = if vertical(c) { (y, x) } else { (x, y) }
+    let mut lo = 0.0f32
+    let mut hi = 1.0f32
+    for _ in 0u64 .. 24 {
+        let t = (lo + hi) * 0.5
+        if float.lt(cubic(0.0, c.u1, c.u2, 1.0, t), u) {
+            lo = t
+        } else {
+            hi = t
+        }
+    }
+    let limit = if float.eq(u, 0.0f32) {
+        c.v0
+    } else {
+        cubic(c.v0, c.v1, c.v2, c.v3, (lo + hi) * 0.5)
+    }
+    if c.side == Left || c.side == Above {
+        float.le(v, limit)
+    } else {
+        float.ge(v, limit)
+    }
+}

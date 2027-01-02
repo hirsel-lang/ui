@@ -77,6 +77,16 @@ Replace displaced paths and update callers in the same change. The independent C
 
 `ui_test.fresh` is the fresh-evaluation oracle. It drives one retained view through changes, pointer moves, wheels and Tab, builds the same view from nothing with the same colours, scroll offsets, carets, focus, unfinished composition and pointer, and compares tree, rectangles, commands, hits, semantics and pixels.
 
+### Fills, edges and clipping
+
+Use `BgLinear(brush.linear(0.0, 1.0, top, bottom))` for a vertical fill. The first two arguments give the direction in points. Use `brush.linear3` or `brush.linear4` for positioned stops. Stops are clamped to the unit interval in order and the last colour at a shared position wins. The last `Bg` or `BgLinear` sets the background.
+
+`CurveEdge(edge)` draws over that background. A `brush.Curve` runs from top to bottom for `Left` and `Right`, or left to right for `Above` and `Below`. Its progress coordinates are 0, `u1`, `u2`, 1 in increasing order. The four offsets `v0` through `v3` across the box can extend beyond its sides. The named side gets the fill. The stroke and glow follow just the open curve.
+
+`ClipCurve(curve)` masks the node and its children together. Hits follow the curve and the rounded corners, including when a scroll moves the group. Clipping leaves accessibility intact. Give decorative content `NoPointer` and `SemHidden` when appropriate.
+
+At most four groups can nest, counting opacity groups too. There is no limit on siblings. An invalid or over-depth curve hides its group and blocks its hits. `root.try_redraw` returns the cause and node, so a caller can repair the style and redraw. `root.redraw` fails on that error.
+
 ## Acceptance workload
 
 Use the real toolkit and a reusable review inbox example. Drive 1,000 and 100,000 variable-height rows with pinned headers, a scrollbar, highlighted text, an editor and a blurred toolbar. Include an idle period, wheel and momentum through resident rows, page crossings, changes above the anchor, responsive reparenting mid-composition, reordering between press and release, a new revision and a delayed assistive action. Feed identical timed events at 60 and 120 Hz and one recorded 50 ms gap. At equal timestamps with identical measurements require agreement of motion, drawing, hits and semantic bounds. Fail on blank rows, lost edits, duplicate effects or wrong actions.

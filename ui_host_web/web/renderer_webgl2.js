@@ -18,14 +18,13 @@ precision highp float;
 precision highp int;
 precision highp usampler2D;
 
-uniform vec2 u_viewport;
+uniform vec3 u_viewport;
 uniform float u_scale;
 uniform float u_depth_scale;
 uniform int u_opaque_pass;
 uniform uint u_inst_base;
 uniform usampler2D u_instances;
 
-out vec2 v_local_pos;
 flat out uint v_inst_id;
 
 uvec4 load_inst_vec(uint iid, uint slot) {
@@ -54,7 +53,6 @@ void main() {
   if (space != 0u) rect.xy += uintBitsToFloat(load_inst_vec(space - 1u, 0u)).xy;
   if ((u_opaque_pass != 0) != opaque_quad(rect, load_inst_vec(iid, 7u).z)) {
     gl_Position = vec4(-2.0, -2.0, 0.0, 1.0);
-    v_local_pos = vec2(0.0);
     v_inst_id = iid;
     return;
   }
@@ -68,8 +66,81 @@ void main() {
   );
   float z = 1.0 - float(iid + 1u) * u_depth_scale * 2.0;
   gl_Position = vec4(ndc, z, 1.0);
-  v_local_pos = pos;
   v_inst_id = iid;
+}
+`;
+
+const GEOMETRY_SRC = `
+float rounded_box_sdf(vec2 p, vec2 half_sz, vec4 radii) {
+  float raw_r = (p.x < 0.0) ? ((p.y < 0.0) ? radii.x : radii.w)
+                            : ((p.y < 0.0) ? radii.y : radii.z);
+  bool squircle = raw_r < 0.0;
+  float r = min(abs(raw_r), min(half_sz.x, half_sz.y));
+  vec2 q = abs(p) - half_sz + r;
+  vec2 o = max(q, vec2(0.0));
+  float outside = (squircle && r > 0.0)
+    ? pow(o.x * o.x * o.x + o.y * o.y * o.y, 1.0 / 3.0)
+    : length(o);
+  float inside = min(max(q.x, q.y), 0.0);
+  return outside + inside - r;
+}
+
+bool in_rect(vec2 p, vec4 rect) {
+  return all(greaterThanEqual(p, rect.xy)) && all(lessThan(p, rect.xy + rect.zw));
+}
+
+float curve_u(vec2 u, float t) {
+  return t * (t * t + 3.0 * (1.0 - t) * mix(u.x, u.y, t));
+}
+
+vec2 curve_point(vec2 u, vec4 v, float width, float t) {
+  float s = 1.0 - t;
+  float y = s * s * s * v.x + 3.0 * s * t * mix(v.y, v.z, t) + t * t * t * v.w;
+  return vec2(curve_u(u, t) * width, y);
+}
+
+// Positive on the visible side, saturated beyond the furthest effect of the edge.
+float edge_distance(vec2 p, vec4 rect, vec2 u, vec4 v, uint side, uint steps, float reach) {
+  vec2 q = p - rect.xy;
+  vec2 size = rect.zw;
+  if (side <= 2u) {
+    q = q.yx;
+    size = size.yx;
+  }
+  v *= size.y;
+  float sign_v = (side == 1u || side == 3u) ? 1.0 : -1.0;
+  if (q.y + reach < min(min(v.x, v.y), min(v.z, v.w))) return sign_v * reach;
+  if (q.y - reach > max(max(v.x, v.y), max(v.z, v.w))) return -sign_v * reach;
+
+  int n = int(clamp(ceil(float(steps) * sqrt(u_scale)), 1.0, 4096.0));
+  int lo = 0;
+  int hi = n;
+  if (q.x > reach) {
+    while (lo + 1 < hi) {
+      int mid = (lo + hi) / 2;
+      if (curve_u(u, float(mid) / float(n)) * size.x < q.x - reach) lo = mid;
+      else hi = mid;
+    }
+  }
+
+  vec2 a = curve_point(u, v, size.x, float(lo) / float(n));
+  float best = reach * reach;
+  bool low = q.y <= v.w;
+  for (int i = lo + 1; i <= n; ++i) {
+    vec2 b = curve_point(u, v, size.x, float(i) / float(n));
+    vec2 ab = b - a;
+    vec2 aq = q - a;
+    // The crossing fixes the side even when the nearest chord is elsewhere.
+    if (a.x <= q.x && q.x < b.x) low = aq.y * ab.x <= aq.x * ab.y;
+    float len2 = dot(ab, ab);
+    float h = len2 > 0.0 ? clamp(dot(aq, ab) / len2, 0.0, 1.0) : 0.0;
+    vec2 delta = aq - ab * h;
+    best = min(best, dot(delta, delta));
+    float past = b.x - q.x;
+    if (past > 0.0 && past * past >= best) break;
+    a = b;
+  }
+  return (low ? sign_v : -sign_v) * sqrt(best);
 }
 `;
 
@@ -82,7 +153,7 @@ const uint KIND_RECT = 0u;
 const uint KIND_SHADOW = 1u;
 const uint KIND_GLYPH = 2u;
 const uint KIND_INSET_SHADOW = 3u;
-const uint KIND_GRADIENT = 4u;
+const uint KIND_LINEAR = 4u;
 const uint KIND_SEGMENT = 5u;
 const uint KIND_IMAGE = 7u;
 const uint KIND_LAYER = 8u;
@@ -92,14 +163,15 @@ const uint KIND_BACKDROP_BLUR = 11u;
 const uint KIND_CARD_FIELD = 12u;
 const uint KIND_FIELD_DATA = 13u;
 const uint KIND_ARC = 14u;
+const uint KIND_EDGE = 16u;
 
+uniform vec3 u_viewport;
 uniform float u_scale;
 uniform int u_opaque_pass;
 uniform usampler2D u_instances;
 uniform usampler2D u_outlines;
 uniform usampler2D u_images;
 
-in vec2 v_local_pos;
 flat in uint v_inst_id;
 out vec4 out_color;
 
@@ -116,19 +188,7 @@ uint load_image_word(uint idx) {
   return texelFetch(u_images, ivec2(int(idx & 1023u), int(idx >> 10u)), 0).r;
 }
 
-float rounded_box_sdf(vec2 p, vec2 half_sz, vec4 radii) {
-  float raw_r = (p.x < 0.0) ? ((p.y < 0.0) ? radii.x : radii.w)
-                            : ((p.y < 0.0) ? radii.y : radii.z);
-  bool squircle = raw_r < 0.0;
-  float r = min(abs(raw_r), min(half_sz.x, half_sz.y));
-  vec2 q = abs(p) - half_sz + r;
-  vec2 o = max(q, vec2(0.0));
-  float outside = (squircle && r > 0.0)
-    ? pow(o.x * o.x * o.x + o.y * o.y * o.y, 1.0 / 3.0)
-    : length(o);
-  float inside = min(max(q.x, q.y), 0.0);
-  return outside + inside - r;
-}
+${GEOMETRY_SRC}
 
 // Signed distance to a round-capped arc of radius ra around the origin, hw half thick,
 // from from_t through sweep turns clockwise from 12 o'clock on a y-down screen.
@@ -459,14 +519,66 @@ vec4 eval_card_field(uint field_id, vec4 rect, vec4 radii, vec4 fill, vec4 uv, u
   return acc * fill.a;
 }
 
+vec4 brush_color(uvec2 words) {
+  return vec4(unpackUnorm2x16(words.x), unpackUnorm2x16(words.y));
+}
+
+vec4 linear_fill(vec2 p, vec4 rect, uvec4 ab, uvec4 cd, vec2 dir, vec4 stops, uint count) {
+  vec2 local = p - rect.xy;
+  vec2 from = mix(local, rect.zw - local, lessThan(dir, vec2(0.0)));
+  float t = dot(from, abs(dir)) / dot(rect.zw, abs(dir));
+
+  vec4 a = brush_color(ab.xy);
+  if (t < stops.x) return a;
+  vec4 b = brush_color(ab.zw);
+  if (t < stops.y) return mix(a, b, (t - stops.x) / (stops.y - stops.x));
+  if (count == 2u) return b;
+  vec4 c = brush_color(cd.xy);
+  if (t < stops.z) return mix(b, c, (t - stops.y) / (stops.z - stops.y));
+  if (count == 3u) return c;
+  vec4 d = brush_color(cd.zw);
+  if (t < stops.w) return mix(c, d, (t - stops.z) / (stops.w - stops.z));
+  return d;
+}
+
+vec4 edge_fill(vec2 p, vec4 rect, uvec4 colors, uvec4 glow_u, vec4 v, uvec2 curve, float width, float falloff) {
+  if (!in_rect(p, rect)) return vec4(0.0);
+  float hw = width * 0.5;
+  float reach = hw + max(0.5 / u_scale, falloff);
+  float sd = edge_distance(p, rect, uintBitsToFloat(glow_u.zw), v, curve.x, curve.y, reach);
+  float d = abs(sd);
+  vec4 color = brush_color(colors.xy) * clamp(0.5 + sd * u_scale, 0.0, 1.0);
+  if (falloff > 0.0) {
+    float a = clamp(1.0 - max(d - hw, 0.0) / falloff, 0.0, 1.0);
+    vec4 glow = brush_color(glow_u.xy) * (a * a);
+    color = glow + color * (1.0 - glow.a);
+  }
+  if (width > 0.0) {
+    vec4 stroke = brush_color(colors.zw) * clamp(0.5 + (hw - d) * u_scale, 0.0, 1.0);
+    color = stroke + color * (1.0 - stroke.a);
+  }
+  return color;
+}
+
 // The premultiplied colour of instance iid at p, before its clip.
-vec4 shade(uint iid, vec4 rect, vec4 radii, vec4 fill, vec4 border, uvec4 params, vec4 uv, uvec4 aux, vec2 p) {
+vec4 shade(uint iid, vec4 rect, vec4 radii, uvec4 raw0, uvec4 raw1, uvec4 params, vec4 uv, uvec4 aux, vec2 p) {
   uint kind = params.y;
   float border_w = uintBitsToFloat(params.x);
   float sigma = uintBitsToFloat(params.z);
   vec2 half_sz = rect.zw * 0.5;
   vec2 center = rect.xy + half_sz;
 
+  if (kind == KIND_LINEAR || kind == KIND_EDGE) {
+    float d = rounded_box_sdf(p - center, half_sz, radii);
+    float cov = clamp(0.5 - d * u_scale, 0.0, 1.0);
+    if (kind == KIND_LINEAR) {
+      return linear_fill(p, rect, raw0, raw1, vec2(border_w, sigma), uv, aux.x) * cov;
+    }
+    return edge_fill(p, rect, raw0, raw1, uv, aux.xy, border_w, sigma) * cov;
+  }
+
+  vec4 fill = uintBitsToFloat(raw0);
+  vec4 border = uintBitsToFloat(raw1);
   if (kind == KIND_RECT) {
     float d = rounded_box_sdf(p - center, half_sz, radii);
     float cov = clamp(0.5 - d * u_scale, 0.0, 1.0);
@@ -476,11 +588,6 @@ vec4 shade(uint iid, vec4 rect, vec4 radii, vec4 fill, vec4 border, uvec4 params
       return fill * inner + border * ring;
     }
     return fill * cov;
-  } else if (kind == KIND_GRADIENT) {
-    float d = rounded_box_sdf(p - center, half_sz, radii);
-    float cov = clamp(0.5 - d * u_scale, 0.0, 1.0);
-    float t = clamp((p.y - rect.y) / max(rect.w, 1e-4), 0.0, 1.0);
-    return mix(fill, border, t) * cov;
   } else if (kind == KIND_SHADOW) {
     return fill * box_shadow(p, uv.xy, uv.zw, sigma, radii);
   } else if (kind == KIND_INSET_SHADOW) {
@@ -558,15 +665,16 @@ void main() {
   uint iid = v_inst_id;
   vec4 rect = uintBitsToFloat(load_inst_vec(iid, 0u));
   vec4 radii = uintBitsToFloat(load_inst_vec(iid, 1u));
-  vec4 fill = uintBitsToFloat(load_inst_vec(iid, 2u));
-  vec4 border = uintBitsToFloat(load_inst_vec(iid, 3u));
+  uvec4 raw0 = load_inst_vec(iid, 2u);
+  uvec4 raw1 = load_inst_vec(iid, 3u);
   uvec4 params = load_inst_vec(iid, 4u);
   vec4 uv = uintBitsToFloat(load_inst_vec(iid, 5u));
   vec4 clip = uintBitsToFloat(load_inst_vec(iid, 6u));
   uvec4 aux = load_inst_vec(iid, 7u);
 
-  vec2 p = v_local_pos;
   uint kind = params.y;
+  // A varying can round a center exactly on a clip to the other side.
+  vec2 p = vec2(gl_FragCoord.x, u_viewport.z - gl_FragCoord.y) / u_scale;
   float cov = 1.0;
   if (params.w != 0u) {
     vec4 shift = uintBitsToFloat(load_inst_vec(params.w - 1u, 0u)).xyxy;
@@ -580,17 +688,17 @@ void main() {
   if (outside(clip, p)) discard;
   cov *= clip_coverage(clip, aux.z, p);
   if (u_opaque_pass != 0) {
-    out_color = fill;
+    out_color = uintBitsToFloat(raw0);
     return;
   }
   // Layers and backdrop blur are the post passes' work (POST_FS_SRC); field data is never drawn.
   if (kind == KIND_LAYER || kind == KIND_LAYER_END || kind == KIND_BACKDROP_BLUR || kind == KIND_FIELD_DATA) discard;
-  out_color = shade(iid, rect, radii, fill, border, params, uv, aux, p) * cov;
+  out_color = shade(iid, rect, radii, raw0, raw1, params, uv, aux, p) * cov;
 }
 `;
 
 // Full-screen post passes, matching ui_host_web/web/shaders/post.hirsel: mode 0 blurs across,
-// mode 1 blurs down inside the rounded rect, mode 2 composites a layer at its opacity.
+// mode 1 blurs down inside the rounded rect, modes 2 and 5 composite plain and curve-clipped layers.
 const POST_VS_SRC = `#version 300 es
 precision highp float;
 
@@ -607,8 +715,8 @@ precision highp int;
 uniform highp sampler2D u_src;
 uniform vec4 u_rect;
 uniform vec4 u_radii;
-uniform ivec2 u_origin;
-uniform int u_radius;
+uniform vec2 u_origin;
+uniform uint u_radius;
 uniform float u_height;
 uniform vec4 u_clip;
 uniform uint u_clip_flags;
@@ -618,30 +726,26 @@ uniform int u_mode;
 
 out vec4 out_color;
 
-float rounded_box_sdf(vec2 p, vec2 half_sz, vec4 radii) {
-  float raw_r = (p.x < 0.0) ? ((p.y < 0.0) ? radii.x : radii.w)
-                            : ((p.y < 0.0) ? radii.y : radii.z);
-  bool squircle = raw_r < 0.0;
-  float r = min(abs(raw_r), min(half_sz.x, half_sz.y));
-  vec2 q = abs(p) - half_sz + r;
-  vec2 o = max(q, vec2(0.0));
-  float outside = (squircle && r > 0.0)
-    ? pow(o.x * o.x * o.x + o.y * o.y * o.y, 1.0 / 3.0)
-    : length(o);
-  float inside = min(max(q.x, q.y), 0.0);
-  return outside + inside - r;
-}
+${GEOMETRY_SRC}
 
 void main() {
   vec2 tex_sz = vec2(textureSize(u_src, 0));
   vec2 uv = gl_FragCoord.xy / tex_sz;
-  if (u_mode == 2) {
-    out_color = texture(u_src, uv) * clamp(u_sigma, 0.0, 1.0);
+  if (u_mode == 2 || u_mode == 5) {
+    float opacity = clamp(u_sigma, 0.0, 1.0);
+    if (u_mode == 5) {
+      vec2 p = vec2(gl_FragCoord.x, u_height - gl_FragCoord.y) / u_scale;
+      if (!in_rect(p, u_rect)) discard;
+      float sd = edge_distance(p, u_rect, u_origin, u_radii, u_clip_flags, u_radius, 0.5 / u_scale);
+      opacity *= clamp(0.5 + sd * u_scale, 0.0, 1.0);
+    }
+    out_color = texture(u_src, uv) * opacity;
     return;
   }
   bool horizontal = u_mode == 0;
   ivec2 pixel = ivec2(gl_FragCoord.xy);
-  ivec2 center = horizontal ? pixel + u_origin : pixel - u_origin;
+  ivec2 origin = ivec2(u_origin);
+  ivec2 center = horizontal ? pixel + origin : pixel - origin;
   ivec2 last = textureSize(u_src, 0) - 1;
   float cov = 1.0;
   if (!horizontal) {
@@ -658,11 +762,12 @@ void main() {
     if (cov <= 1e-4) discard;
   }
   vec3 acc = vec3(0.0);
-  for (int i = -u_radius; i <= u_radius; ++i) {
+  int radius = int(u_radius);
+  for (int i = -radius; i <= radius; ++i) {
     ivec2 tap = center + (horizontal ? ivec2(i, 0) : ivec2(0, i));
     acc += texelFetch(u_src, clamp(tap, ivec2(0), last), 0).rgb;
   }
-  out_color = vec4(acc / float(2 * u_radius + 1) * cov, cov);
+  out_color = vec4(acc / float(2 * radius + 1) * cov, cov);
 }
 `;
 
@@ -875,7 +980,7 @@ export function createWebGl2Renderer(canvas) {
           gl.clear(gl.DEPTH_BUFFER_BIT);
           gl.useProgram(prog);
           gl.bindVertexArray(vao);
-          gl.uniform2f(uViewport, frame.width, frame.height);
+          gl.uniform3f(uViewport, frame.width, frame.height, texH);
           gl.uniform1f(uScale, frame.scale);
           gl.uniform1f(uDepthScale, depthScale);
           gl.uniform1ui(uInstBase, start);
@@ -897,20 +1002,27 @@ export function createWebGl2Renderer(canvas) {
           gl.disable(gl.DEPTH_TEST);
         };
 
-        const postPass = (src, dst, mode, sigma, panel) => {
+        const postPass = (src, dst, mode, sigma, at, panel) => {
           gl.bindFramebuffer(gl.FRAMEBUFFER, dst.fbo);
           gl.useProgram(postProg);
           gl.activeTexture(gl.TEXTURE3);
           gl.bindTexture(gl.TEXTURE_2D, src.tex);
-          if (panel) {
-            const { at, x, y, w, h, sy, ey, radius } = panel;
+          if (panel || mode === 5) {
             gl.uniform4fv(post.rect, fwords, at, 4);
+            gl.uniform1f(post.height, texH);
+          }
+          if (mode === 5) {
+            gl.uniform4fv(post.radii, fwords, at + 20, 4);
+            gl.uniform2fv(post.origin, fwords, at + 14, 2);
+            gl.uniform1ui(post.clipFlags, words[at + 28]);
+            gl.uniform1ui(post.radius, words[at + 29]);
+          } else if (panel) {
+            const { x, y, w, h, sy, ey, radius } = panel;
             gl.uniform4fv(post.radii, fwords, at + 4, 4);
             gl.uniform4fv(post.clip, fwords, at + 24, 4);
             gl.uniform1ui(post.clipFlags, (words[at + 30] & ~15) >>> 0);
-            gl.uniform2i(post.origin, x, texH - ey);
-            gl.uniform1i(post.radius, radius);
-            gl.uniform1f(post.height, texH);
+            gl.uniform2f(post.origin, x, texH - ey);
+            gl.uniform1ui(post.radius, radius);
             gl.enable(gl.SCISSOR_TEST);
             if (mode === 0) {
               gl.viewport(0, 0, w, ey - sy);
@@ -952,8 +1064,8 @@ export function createWebGl2Renderer(canvas) {
                 gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, active.fbo);
                 gl.blitFramebuffer(0, 0, w, h, x, bottom, x + w, bottom + h, gl.COLOR_BUFFER_BIT, gl.NEAREST);
               } else {
-                postPass(active, texture, 0, 0, panel);
-                postPass(texture, active, 1, 0, panel);
+                postPass(active, texture, 0, 0, base, panel);
+                postPass(texture, active, 1, 0, base, panel);
                 gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, 0, 0, x, bottom, w, h);
               }
             }
@@ -971,7 +1083,8 @@ export function createWebGl2Renderer(canvas) {
             flattened -= 1;
           } else if (stack.length > 1) {
             const done = stack.pop();
-            postPass(done.target, stack[stack.length - 1].target, 2, done.opacity);
+            const mode = words[base + 28] ? 5 : 2;
+            postPass(done.target, stack[stack.length - 1].target, mode, done.opacity, base);
           }
         }
         drawRange(batchStart, count);

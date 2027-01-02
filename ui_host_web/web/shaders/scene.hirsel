@@ -1,5 +1,5 @@
-// The native hosts interpolate these coordinates from the clipped quad. The browser
-// evaluates them at the fragment, where it also tests the unclipped instance bounds.
+// Native hosts interpolate these coordinates from the clipped quad.
+// WebGPU computes them at the fragment.
 pub fn sample_at(kind: u32, p: gpu.F2, rect: gpu.F4, uv: gpu.F4) -> gpu.F2 {
     if kind == GLYPH {
         let tx = (p.x - rect.x) / gpu.max(rect.z, 0.00001f32)
@@ -170,9 +170,15 @@ pub fn shade_primitive(
         let dash = paint.dashed(x, y, rect.z, rect.w, sigma, uv.x, scale)
         return paint.scaled(fill, ring * dash)
     }
-    if kind == GRADIENT {
-        let t = gpu.saturate((p.y - rect.y) / gpu.max(rect.w, 0.0001f32))
-        return paint.scaled(gpu.mix4(fill, border, t), coverage)
+    if kind == LINEAR || kind == EDGE {
+        let pixel = gpu.position()
+        let center = gpu.vec2(pixel.x / scale, pixel.y / scale)
+        if kind == LINEAR {
+            return paint.scaled(paint.linear(instances, base, center, rect, stroke, sigma, uv), coverage)
+        }
+        let controls = gpu.vec2(border.z, border.w)
+        let color = paint.edge(instances, base, center, rect, controls, uv, a, b, scale, stroke, sigma)
+        return paint.scaled(color, coverage)
     }
     if kind == SHADOW || kind == INSET_SHADOW {
         let blur = paint.shadow(p.x, p.y, uv, sigma, radii)
@@ -227,13 +233,7 @@ pub fn fs_main(
         let slot = int.wrapping_mul(int.wrapping_sub(space, 1u32), 32u32)
         let shown = gpu.load4(instances, int.wrapping_add(slot, 24u32))
         let shown_flags = gpu.load(instances, int.wrapping_add(slot, 30u32))
-        if outside(shown, p) {
-            gpu.discard()
-        }
         coverage = geometry.clip_coverage(shown, shown_flags, p.x, p.y, scale)
-    }
-    if outside(clip, p) {
-        gpu.discard()
     }
     if kind == LAYER || kind == LAYER_END || kind == FIELD_DATA {
         gpu.discard()

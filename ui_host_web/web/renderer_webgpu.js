@@ -17,21 +17,27 @@ function align16(n) {
 
 function sceneBindings(device, { vertex, fragment }, opaque) {
   const { VERTEX, FRAGMENT } = GPUShaderStage;
-  const both = VERTEX | FRAGMENT;
+  const stages = opaque ? VERTEX : VERTEX | FRAGMENT;
+  // The opaque fragment consumes only the interpolator. Both pipelines
+  // still share the same first six words of the draw parameters.
+  const paramsStage = opaque ? vertex : fragment;
+  if (opaque && (fragment.fields.length || fragment.uses.length || fragment.push_bytes)) {
+    throw Error('Opaque fragment must not access draw buffers');
+  }
   const resources = opaque ? ['instances'] : ['instances', 'outlines', 'images'];
   const required = new Map([
     ['width', 'f32'], ['height', 'f32'], ['scale', 'f32'], ['depth_scale', 'f32'],
     ['opaque_pass', 'u32'], ...resources.map(name => [name, 'ReadBuffer']),
   ]);
   const word = Object.create(null);
-  for (const [i, [name, type]] of fragment.fields.entries()) {
+  for (const [i, [name, type]] of paramsStage.fields.entries()) {
     if (required.get(name) !== type) throw Error(`Unexpected scene binding ${name} (${type}) at word ${i}`);
     word[name] = i;
     required.delete(name);
   }
   if (required.size) throw Error(`Missing scene bindings: ${[...required.keys()].join(', ')}`);
-  if (vertex.fields.length > fragment.fields.length ||
-      vertex.fields.some(([name, type], i) => word[name] !== i || fragment.fields[i][1] !== type)) {
+  if (vertex.fields.length > paramsStage.fields.length ||
+      vertex.fields.some(([name, type], i) => word[name] !== i || paramsStage.fields[i][1] !== type)) {
     throw Error('Scene stages disagree on shared parameters');
   }
   const uses = new Map();
@@ -41,18 +47,18 @@ function sceneBindings(device, { vertex, fragment }, opaque) {
       uses.set(i, (uses.get(i) ?? 0) | visibility);
     }
   }
-  if (uses.get(word.instances) !== both || resources.some(name => !uses.has(word[name]))) {
+  if (uses.get(word.instances) !== stages || resources.some(name => !uses.has(word[name]))) {
     throw Error('Missing scene buffer access');
   }
   const buffers = device.createBindGroupLayout({
     entries: [...uses].map(([binding, visibility]) => ({ binding, visibility, buffer: { type: 'read-only-storage' } })),
   });
   const params = device.createBindGroupLayout({
-    entries: [{ binding: 0, visibility: both,
-      buffer: { type: 'read-only-storage', minBindingSize: fragment.push_bytes } }],
+    entries: [{ binding: 0, visibility: stages,
+      buffer: { type: 'read-only-storage', minBindingSize: paramsStage.push_bytes } }],
   });
   const layout = device.createPipelineLayout({ bindGroupLayouts: [buffers, params] });
-  return { word, bytes: fragment.push_bytes, buffers, params, layout };
+  return { word, bytes: paramsStage.push_bytes, buffers, params, layout };
 }
 
 function sceneShader(format, blend) {
@@ -306,27 +312,35 @@ async function configure(canvas, shaderBaseUrl, device, signal) {
       let mainCleared = false;
       let postSlot = 0;
 
-      function post(src, dst, mode, opacity, panel) {
+      function post(src, dst, mode, opacity, at, panel) {
         const offset = postSlot++ * postStride;
         postF32[POST.src_w] = src.width;
         postF32[POST.src_h] = src.height;
-        if (panel) {
-          postU32[POST.x] = words[panel.at + 0];
-          postU32[POST.y] = words[panel.at + 1];
-          postU32[POST.width] = words[panel.at + 2];
-          postU32[POST.height] = words[panel.at + 3];
-          postU32[POST.tl] = words[panel.at + 4];
-          postU32[POST.tr] = words[panel.at + 5];
-          postU32[POST.br] = words[panel.at + 6];
-          postU32[POST.bl] = words[panel.at + 7];
-          postU32[POST.clip_l] = words[panel.at + 24];
-          postU32[POST.clip_t] = words[panel.at + 25];
-          postU32[POST.clip_r] = words[panel.at + 26];
-          postU32[POST.clip_b] = words[panel.at + 27];
+        if (panel || mode === 5) {
+          postU32[POST.x] = words[at];
+          postU32[POST.y] = words[at + 1];
+          postU32[POST.width] = words[at + 2];
+          postU32[POST.height] = words[at + 3];
+          const radii = at + (mode === 5 ? 20 : 4);
+          postU32[POST.tl] = words[radii];
+          postU32[POST.tr] = words[radii + 1];
+          postU32[POST.br] = words[radii + 2];
+          postU32[POST.bl] = words[radii + 3];
+        }
+        if (mode === 5) {
+          postU32[POST.origin_x] = words[at + 14];
+          postU32[POST.origin_y] = words[at + 15];
+          postU32[POST.clip_flags] = words[at + 28];
+          postU32[POST.radius] = words[at + 29];
+        } else if (panel) {
+          postU32[POST.clip_l] = words[at + 24];
+          postU32[POST.clip_t] = words[at + 25];
+          postU32[POST.clip_r] = words[at + 26];
+          postU32[POST.clip_b] = words[at + 27];
           postF32[POST.origin_x] = panel.x;
           postF32[POST.origin_y] = panel.sy;
           postU32[POST.radius] = panel.radius;
-          postU32[POST.clip_flags] = words[panel.at + 30] & ~15;
+          postU32[POST.clip_flags] = words[at + 30] & ~15;
         }
         postF32[POST.scale] = frame.scale;
         postF32[POST.opacity] = opacity;
@@ -336,7 +350,7 @@ async function configure(canvas, shaderBaseUrl, device, signal) {
           layout: postPass.source,
           entries: [
             { binding: POST.src, resource: src.createView() },
-            { binding: POST.taps, resource: mode === 2 ? layerSampler : blurSampler },
+            { binding: POST.taps, resource: mode === 2 || mode === 5 ? layerSampler : blurSampler },
           ],
         });
         const pass = encoder.beginRenderPass({
@@ -411,8 +425,8 @@ async function configure(canvas, shaderBaseUrl, device, signal) {
             if (panel.hit) {
               encoder.copyTextureToTexture(crop, region, size);
             } else {
-              post(active.tex, panel.texture, 0, 0, panel);
-              post(panel.texture, active.tex, 1, 0, panel);
+              post(active.tex, panel.texture, 0, 0, base, panel);
+              post(panel.texture, active.tex, 1, 0, base, panel);
               encoder.copyTextureToTexture(region, crop, size);
             }
             if (traffic) {
@@ -432,7 +446,8 @@ async function configure(canvas, shaderBaseUrl, device, signal) {
           flattened--;
         } else if (targetStack.length > 1) {
           const finished = targetStack.pop();
-          post(finished.tex, targetStack[targetStack.length - 1].tex, 2, finished.opacity);
+          const mode = words[base + 28] ? 5 : 2;
+          post(finished.tex, targetStack[targetStack.length - 1].tex, mode, finished.opacity, base);
         }
         batchStart = i + 1;
       }

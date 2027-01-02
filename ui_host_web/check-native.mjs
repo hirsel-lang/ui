@@ -14,6 +14,7 @@ const law = 'local/ui_headless_law@0/native/scene_and_post';
 const passes = ['opaque', 'scene', 'post'];
 
 function panel(fixture) {
+  if (fixture.records) return fixture;
   const { words, scale } = scene(fixture);
   const records = Array.from({ length: words.length / 32 }, (_, i) => words.slice(i * 32, (i + 1) * 32));
   return {

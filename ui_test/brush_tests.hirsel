@@ -1,0 +1,269 @@
+// Write the wire fields independently of the brush encoder. The high halves
+// of saturated channels deliberately include NaN bit patterns.
+fn draw(
+    mut sc: ui_core.scene.Scene,
+    r: ui_core.geom.Rect,
+    kind: u32,
+    x: f32,
+    y: f32,
+    values: Inline[f32, 4],
+    side_or_count: u32,
+    chords: u32,
+) {
+    ui_core.scene.scene_push_raw(
+        mut sc,
+        r,
+        ui_core.geom.corners_zero(),
+        false,
+        ui_core.geom.transparent(),
+        ui_core.geom.transparent(),
+        x,
+        kind,
+        y,
+        values[0],
+        values[1],
+        values[2],
+        values[3],
+        side_or_count,
+        chords,
+        0,
+        7,
+    )
+}
+
+fn ink(mut sc: ui_core.scene.Scene, index: u64, rg: u32, ba: u32) {
+    let at = sc.end - ui_core.scene.INSTANCE_WORDS + 8 + index * 2
+    sc.words[at] = rg
+    sc.words[at + 1] = ba
+}
+
+fn controls(mut sc: ui_core.scene.Scene, u1: f32, u2: f32) {
+    let at = sc.end - ui_core.scene.INSTANCE_WORDS
+    sc.words[at + 14] = float.to_bits32(u1)
+    sc.words[at + 15] = float.to_bits32(u2)
+}
+
+fn render(sc: ui_core.scene.Scene, scale: f32) -> raster.FrameBuffer {
+    raster.render_scene(sc, ui_text.outline.store_new(), 20, 20, scale, ui_core.geom.hex(0))
+}
+
+@test
+fn source_precision_applies_before_blending_with_the_destination() {
+    let r = ui_core.geom.rect(0.0, 0.0, 1.0, 1.0)
+    let mut sc = ui_core.scene.scene_new(r)
+    ui_core.scene.scene_push_rect(
+        mut sc, r, ui_core.geom.corners_zero(), false,
+        ui_core.geom.rgba(0.45, 0.45, 0.45, 6.0 / 255.0),
+        ui_core.geom.transparent(), 0.0, 1,
+    )
+    let bg = ui_core.geom.hex(0x111111)
+    let outlines = ui_text.outline.store_new()
+    let full = raster.render_scene(sc, outlines, 1, 1, 1.0, bg)
+    let fixed = raster.render_scene_with_precision(
+        sc, outlines, ui_core.image.store_new(), 1, 1, 1.0, bg, Unorm8Source,
+    )
+    // The destination contributes 16.6 units. The source contributes 2.7
+    // in floating point or 3 after conversion to UNORM8.
+    assert(raster.fb_pixel_at(full, 0, 0) == (19, 19, 19, 255))
+    assert(raster.fb_pixel_at(fixed, 0, 0) == (20, 20, 20, 255))
+}
+
+@test
+fn linear_stops_extend_and_last_equal_stop_wins() {
+    let r = ui_core.geom.rect(0.0, 0.0, 9.0, 9.0)
+    let mut sc = ui_core.scene.scene_new(r)
+    draw(mut sc, r, 4, 1.0, 0.0, [0.25, 0.5, 0.5, 0.75], 4, 0)
+    ink(mut sc, 0, 0x0000FFFF, 0xFFFF0000)
+    ink(mut sc, 1, 0xFFFF0000, 0xFFFF0000)
+    ink(mut sc, 2, 0, 0xFFFFFFFF)
+    ink(mut sc, 3, 0xFFFFFFFF, 0xFFFFFFFF)
+    let fb = render(sc, 1.0)
+    assert(raster.fb_pixel_at(fb, 0, 4) == (255, 0, 0, 255))
+    assert(raster.fb_pixel_at(fb, 3, 4) == (113, 142, 0, 255))
+    assert(raster.fb_pixel_at(fb, 4, 4) == (0, 0, 255, 255))
+    assert(raster.fb_pixel_at(fb, 5, 4) == (113, 113, 255, 255))
+    assert(raster.fb_pixel_at(fb, 8, 4) == (255, 255, 255, 255))
+
+    // One tenth at the first pixel center loses a bit if evaluated about 0.5.
+    let small = ui_core.geom.rect(0.0, 0.0, 5.0, 5.0)
+    let mut reverse = ui_core.scene.scene_new(small)
+    draw(mut reverse, small, 4, 0.0, -1.0, [0.0, 0.1, 0.1, 1.0], 4, 0)
+    ink(mut reverse, 0, 0x0000FFFF, 0xFFFF0000)
+    ink(mut reverse, 1, 0xFFFF0000, 0xFFFF0000)
+    ink(mut reverse, 2, 0, 0xFFFFFFFF)
+    ink(mut reverse, 3, 0xFFFFFFFF, 0xFFFFFFFF)
+    let up = render(reverse, 1.0)
+    assert(raster.fb_pixel_at(up, 2, 4) == (0, 0, 255, 255))
+}
+
+@test
+fn diagonal_projection_uses_both_dimensions_and_three_colors() {
+    let r = ui_core.geom.rect(1.0, 1.0, 6.0, 2.0)
+    let mut sc = ui_core.scene.scene_new(r)
+    draw(mut sc, r, 4, 1.0, -0.5, [0.0, 0.5, 1.0, 1.0], 3, 0)
+    ink(mut sc, 0, 0x0000FFFF, 0xFFFF0000)
+    ink(mut sc, 1, 0xFFFF0000, 0xFFFF0000)
+    ink(mut sc, 2, 0, 0xFFFFFFFF)
+    ink(mut sc, 3, 0, 0xFFFFFFFF)
+    let fb = render(sc, 1.0)
+    assert(raster.fb_pixel_at(fb, 1, 1) == (164, 91, 0, 255))
+    assert(raster.fb_pixel_at(fb, 6, 2) == (0, 91, 164, 255))
+}
+
+@test
+fn chart_clips_a_premultiplied_linear_child() {
+    let r = ui_core.geom.rect(0.0, 0.0, 9.0, 8.0)
+    let mut sc = ui_core.scene.scene_new(r)
+    ui_core.scene.scene_push_layer_begin(mut sc, r, 1.0, 2)
+    draw(mut sc, r, 4, 0.0, 1.0, [0.0, 1.0, 1.0, 1.0], 2, 0)
+    ink(mut sc, 0, 0x0000FFFF, 0xFFFF0000)
+    ink(mut sc, 1, 0, 0x80008000)
+    ink(mut sc, 2, 0, 0x80008000)
+    ink(mut sc, 3, 0, 0x80008000)
+    draw(mut sc, r, 9, 0.0, 0.0, [0.25, 0.75, 0.75, 0.25], 3, 16)
+    controls(mut sc, 1.0 / 3.0, 2.0 / 3.0)
+    let fb = render(sc, 1.0)
+    assert(raster.fb_pixel_at(fb, 4, 3) == (143, 0, 56, 255))
+    assert(raster.fb_pixel_at(fb, 4, 5) == (0, 0, 0, 255))
+    assert(raster.fb_pixel_at(fb, 0, 4) == (0, 0, 0, 255))
+    assert(raster.fb_owner_at(fb, 4, 3) == 7)
+    assert(raster.fb_owner_at(fb, 4, 5) == ui_core.arena.NONE_NODE)
+}
+
+@test
+fn crossing_masks_the_completed_layer_once_and_excludes_the_far_edge() {
+    let screen = ui_core.geom.rect(0.0, 0.0, 16.0, 16.0)
+    for offset in [2.5f32, 5.5f32] {
+        let r = ui_core.geom.rect(offset, 1.5, 8.0, 8.0)
+        let mut sc = ui_core.scene.scene_new(screen)
+        ui_core.scene.scene_push_layer_begin(mut sc, r, 0.5, 3)
+        for id in [1u32, 2u32] {
+            let paint = if id == 1 {
+                0xFF0000u32
+            } else {
+                0x00FF00u32
+            }
+            ui_core.scene.scene_push_rect(
+                mut sc,
+                screen,
+                ui_core.geom.corners_zero(),
+                false,
+                ui_core.geom.hex(paint),
+                ui_core.geom.transparent(),
+                0.0,
+                id,
+            )
+        }
+        draw(mut sc, r, 9, 0.0, 0.0, [0.0, 0.0, 1.0, 1.0], 1, 1)
+        controls(mut sc, 0.0, 1.0)
+        let fb = render(sc, 1.0)
+        let x: u32 = result.unwrap(float.to_int(float.floor(offset)))
+        assert(raster.fb_pixel_at(fb, x + 1, 3) == (0, 128, 0, 255))
+        assert(raster.fb_pixel_at(fb, x + 2, 3) == (0, 64, 0, 255))
+        assert(raster.fb_pixel_at(fb, x + 3, 3) == (0, 0, 0, 255))
+        assert(raster.fb_owner_at(fb, x + 2, 3) == 2)
+        assert(raster.fb_owner_at(fb, x + 3, 3) == ui_core.arena.NONE_NODE)
+        assert(raster.fb_owner_at(fb, x, 9) == ui_core.arena.NONE_NODE)
+    }
+}
+
+@test
+fn stroke_and_glow_follow_finite_endpoints_without_a_closing_edge() {
+    let r = ui_core.geom.rect(0.0, 0.0, 12.0, 16.0)
+    let mut sc = ui_core.scene.scene_new(r)
+    draw(mut sc, r, 16, 3.0, 3.0, [0.25, 0.5, 0.75, 1.0], 3, 1)
+    controls(mut sc, 1.0 / 3.0, 2.0 / 3.0)
+    ink(mut sc, 0, 0xFFFF0000, 0xFFFF0000)
+    ink(mut sc, 1, 0x0000FFFF, 0xFFFF0000)
+    ink(mut sc, 2, 0, 0xFFFFFFFF)
+    let fb = render(sc, 1.0)
+    // The nearest point to (0.5, 2.5) is the cap at (0, 4), at distance sqrt(2.5).
+    assert(raster.fb_pixel_at(fb, 0, 2) == (107, 8, 140, 255))
+    assert(raster.fb_pixel_at(fb, 0, 3) == (255, 0, 0, 255))
+    ink(mut sc, 0, 0, 0)
+    let hollow = render(sc, 1.0)
+    assert(raster.fb_pixel_at(hollow, 0, 1) == (0, 0, 108, 255))
+    assert(raster.fb_pixel_at(hollow, 0, 2) == (107, 0, 140, 255))
+    assert(raster.fb_pixel_at(hollow, 0, 14) == (0, 0, 0, 255))
+}
+
+@test
+fn nonuniform_curve_uses_scaled_chords_and_perpendicular_distance() {
+    let r = ui_core.geom.rect(0.0, 0.0, 8.0, 8.0)
+    let mut sc = ui_core.scene.scene_new(r)
+    draw(mut sc, r, 16, 0.0, 0.0, [0.0, 1.0, 1.0, 0.0], 3, 1)
+    controls(mut sc, 0.0, 0.5)
+    ink(mut sc, 0, 0xFFFFFFFF, 0xFFFFFFFF)
+    let fb = render(sc, 2.0)
+    // At 2x the two chords join at (5,12). The first has length 13.
+    assert(raster.fb_pixel_at(fb, 1, 3) == (137, 137, 137, 255))
+    assert(raster.fb_pixel_at(fb, 4, 11) == (59, 59, 59, 255))
+    assert(raster.fb_pixel_at(fb, 5, 11) == (120, 120, 120, 255))
+    assert(raster.fb_pixel_at(fb, 10, 5) == (214, 214, 214, 255))
+
+    // The sample at (5.5, 5.5) crosses the second chord but lies closer
+    // to the first, at distance 38.5/13. The full stroke is six pixels wide.
+    ink(mut sc, 0, 0, 0)
+    ink(mut sc, 1, 0xFFFF0000, 0xFFFF0000)
+    sc.words[16] = float.to_bits32(3.0f32)
+    let stroked = render(sc, 2.0)
+    assert(raster.fb_pixel_at(stroked, 5, 5) == (0, 137, 0, 255))
+}
+
+@test
+fn all_edge_sides_respect_translation_and_rounded_geometry() {
+    let r = ui_core.geom.rect(0.0, 0.0, 9.0, 9.0)
+    for side in 1u32 .. 5 {
+        let mut sc = ui_core.scene.scene_new(ui_core.geom.rect(0.0, 0.0, 16.0, 16.0))
+        ui_core.scene.scene_enter_space(mut sc, 1.0, 1.0, r)
+        draw(mut sc, r, 16, 0.0, 0.0, [0.5, 0.5, 0.5, 0.5], side, 32)
+        controls(mut sc, 0.2, 0.8)
+        ink(mut sc, 0, 0xFFFFFFFF, 0xFFFFFFFF)
+        for i in 4u64 .. 8 {
+            sc.words[ui_core.scene.INSTANCE_WORDS + i] = float.to_bits32(3.0f32)
+        }
+        ui_core.scene.scene_pop(mut sc)
+        let fb = render(sc, 1.0)
+        let (x, y) = match side {
+            1 => (3u32, 5u32),
+            2 => (7u32, 5u32),
+            3 => (5u32, 3u32),
+            _ => (5u32, 7u32),
+        }
+        assert(raster.fb_pixel_at(fb, 5, 5) == (128, 128, 128, 255))
+        assert(raster.fb_pixel_at(fb, x, y) == (255, 255, 255, 255))
+        assert(raster.fb_pixel_at(fb, 10 - x, 10 - y) == (0, 0, 0, 255))
+        assert(raster.fb_pixel_at(fb, 1, 1) == (0, 0, 0, 255))
+    }
+}
+
+@test
+fn nested_chart_preserves_premultiplied_color_and_parent_opacity() {
+    let r = ui_core.geom.rect(0.0, 0.0, 9.0, 9.0)
+    let mut sc = ui_core.scene.scene_new(r)
+    ui_core.scene.scene_push_layer_begin(mut sc, r, 0.5, 1)
+    ui_core.scene.scene_push_rect(
+        mut sc,
+        r,
+        ui_core.geom.corners_zero(),
+        false,
+        ui_core.geom.rgba(1.0, 0.0, 0.0, 0.5),
+        ui_core.geom.transparent(),
+        0.0,
+        3,
+    )
+    ui_core.scene.scene_push_layer_begin(mut sc, r, 0.5, 4)
+    draw(mut sc, r, 4, 1.0, 0.0, [0.0, 1.0, 1.0, 1.0], 2, 0)
+    for i in 0u64 .. 4 {
+        ink(mut sc, i, 0, 0x80008000)
+    }
+    draw(mut sc, r, 9, 0.0, 0.0, [0.5, 0.5, 0.5, 0.5], 1, 1)
+    controls(mut sc, 0.0, 1.0)
+    ui_core.scene.scene_push_layer_end(mut sc, r, 1)
+    let fb = render(sc, 1.0)
+    assert(raster.fb_pixel_at(fb, 3, 4) == (48, 0, 32, 255))
+    assert(raster.fb_pixel_at(fb, 4, 4) == (56, 0, 16, 255))
+    assert(raster.fb_pixel_at(fb, 5, 4) == (64, 0, 0, 255))
+    assert(raster.fb_owner_at(fb, 4, 4) == 7)
+    assert(raster.fb_owner_at(fb, 5, 4) == 3)
+}

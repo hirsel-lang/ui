@@ -167,14 +167,6 @@ fixtures.push(
     },
   },
   {
-    name: 'gradient at double scale',
-    records: [record(4, [4, 4, 20, 16], red, { border: green })], scale: 2, tolerance: 1,
-    expected(x, y) {
-      const g = (y + 0.5 - 8) / 32;
-      return edge(x, y) < 0 ? black : rgb(1 - g, g);
-    },
-  },
-  {
     name: 'translated segment',
     records: [record(15, [6, 2, 0, 0]),
       record(5, [-6, -2, width, height], red, { uv: [8, 10, 40, 34], stroke: 2.75, space: 1 })],
@@ -224,6 +216,140 @@ fixtures.push(
     expected(x, y) { const g = coverage(x, y) / 4; return rgb(1 - g, g); },
   },
 );
+
+// Geometry for the oracle is in device pixels. Only the records use UI points.
+const points = (v, scale) => v.map(x => x / scale);
+const over = (src, dst, amount = 1) => src.map((v, i) => v * amount + dst[i] * (1 - src[3] * amount));
+const pixel = (color, z) => [...color.map(v => Math.round(unit(v) * 255)), z];
+function packed(color) {
+  const [r, g, b, a] = color.map(v => Math.round(v * 65535));
+  return [(r | (g << 16)) >>> 0, (b | (a << 16)) >>> 0];
+}
+
+function linear(rect, [dx, dy], stops, scale) {
+  const slots = Array.from({ length: 4 }, (_, i) => stops[Math.min(i, stops.length - 1)]);
+  const row = record(4, points(rect, scale), null, {
+    stroke: dx, sigma: dy, uv: slots.map(s => s[0]), aux: [stops.length],
+  });
+  row.splice(8, 8, ...slots.flatMap(s => packed(s[1])));
+
+  // Project the four corners to get the interval, then search from the last stop.
+  const [l, t, w, h] = rect;
+  const corners = [0, dx * w, dy * h, dx * w + dy * h];
+  const low = Math.min(...corners), span = Math.max(...corners) - low;
+  function sample(x, y) {
+    if (x < l || y < t || x >= l + w || y >= t + h) return [0, 0, 0, 0];
+    const u = ((x - l) * dx + (y - t) * dy - low) / span;
+    const i = stops.findLastIndex(([at]) => at <= u);
+    if (i < 0) return stops[0][1];
+    const [a, from] = stops[i];
+    if (i === stops.length - 1) return from;
+    const [b, to] = stops[i + 1];
+    return from.map((v, j) => ((b - u) * v + (u - a) * to[j]) / (b - a));
+  }
+  return { row, sample };
+}
+
+const ink = [20 / 255, 40 / 255, 80 / 255, 1];
+const clear = [0, 0, 0, 0];
+const cyan = [0, 1, 1, 1];
+const amber = [0.75, 0.375, 0, 0.75];
+function gradient(name, scale, direction, stops) {
+  const ramp = linear([7, 4, 50, 40], direction, stops, scale);
+  return {
+    name, scale, tolerance: 1,
+    records: [record(0, points(full, scale), ink, { aux: [0, 0, 1] }), ramp.row],
+    expected(x, y) { return pixel(over(ramp.sample(x + 0.5, y + 0.5), ink), opaque(0)); },
+  };
+}
+
+function boundary(kind, rect, scale, side, controls, opts = {}) {
+  const [u1, u2, ...v] = controls;
+  const [l, t, w, h] = rect;
+  const vertical = side <= 2;
+  const length = vertical ? h : w, span = vertical ? w : h;
+  const axis = [0, u1, u2, 1];
+  // The maximum second difference bounds the chord error at 1x by 3D / (4N²).
+  const delta = (a, i) => a[i] - 2 * a[i + 1] + a[i + 2];
+  const bound = Math.max(...[0, 1].map(i => Math.hypot(length * delta(axis, i), span * delta(v, i))));
+  const count = Math.max(1, Math.ceil(Math.sqrt(12 * bound / scale)));
+  const row = record(kind, points(rect, scale), null, {
+    ...opts, border: [0, 0, u1, u2], uv: v, aux: [side, count],
+  });
+  const steps = Math.ceil(count * Math.sqrt(scale));
+  const path = Array.from({ length: steps + 1 }, (_, i) => {
+    const s = i / steps, q = 1 - s;
+    const cubic = (a, b, c, d) => q ** 3 * a + 3 * s * q * (q * b + s * c) + s ** 3 * d;
+    return [cubic(...axis) * length, cubic(...v) * span];
+  });
+  // Exhaustively measure the open path. The crossing sets the sign independently
+  // of which finite segment or endpoint happens to be nearest.
+  function distance(x, y) {
+    if (x < l || y < t || x >= l + w || y >= t + h) return -Infinity;
+    const [u, v] = vertical ? [y - t, x - l] : [x - l, y - t];
+    let best = Infinity, lesser;
+    for (let i = 1; i < path.length; ++i) {
+      const [a, b] = path[i - 1], [c, d] = path[i];
+      const du = c - a, dv = d - b;
+      if (u >= a && u <= c) lesser = (v - b) * du <= (u - a) * dv;
+      const along = unit(((u - a) * du + (v - b) * dv) / (du ** 2 + dv ** 2));
+      best = Math.min(best, Math.hypot(u - a - along * du, v - b - along * dv));
+    }
+    return lesser === (side === 1 || side === 3) ? best : -best;
+  }
+  return { row, distance };
+}
+
+const bend = [0.125, 0.6875, 0.75, -0.625, 1.25, 0.1875];
+function edgePaint(name, scale, side, fill, stroke, glow, line = false) {
+  const rect = [6, 6, 52, 36], clip = line ? [6, 6, 58, 42] : [7, 6, 58, 39];
+  const radii = line ? [0, 0, 0, 0] : [11, -9, 6, -12];
+  const controls = line ? [1 / 3, 2 / 3, 0.125, 0.375, 0.625, 0.875] : bend;
+  const { row, distance } = boundary(16, rect, scale, side, controls, {
+    radii: points(radii, scale), clip: points(clip, scale), stroke: stroke / scale, sigma: glow / scale,
+  });
+  const halo = [0.125, 0.5, 0.75, 0.75];
+  row.splice(8, 6, ...packed(fill), ...packed(amber), ...packed(halo));
+  return {
+    name, scale, tolerance: 1,
+    records: [record(0, points(full, scale), ink, { aux: [0, 0, 1] }), row],
+    expected(x, y) {
+      x += 0.5;
+      y += 0.5;
+      if (x < clip[0] || y < clip[1] || x >= clip[2] || y >= clip[3]) return pixel(ink, opaque(0));
+      const d = distance(x, y), outside = Math.abs(d) - stroke / 2;
+      const body = over(fill, clear, unit(0.5 + d));
+      const lit = over(halo, body, glow ? unit(1 - outside / glow) ** 2 : 0);
+      const paint = over(amber, lit, stroke ? unit(0.5 - outside) : 0);
+      const mask = unit(0.5 + rounded(x, y, [6, 6, 58, 42], radii));
+      return pixel(over(paint, ink, mask), opaque(0));
+    },
+  };
+}
+
+const brushes = [
+  {
+    name: 'gradient at double scale',
+    records: [linear(square, [0, 1], [[0, red], [1, green]], 2).row], scale: 2, tolerance: 1,
+    expected(x, y) {
+      const g = (y + 0.5 - 8) / 32;
+      return edge(x, y) < 0 ? black : rgb(1 - g, g);
+    },
+  },
+  gradient('three positioned stops down the diagonal', 1, [1, 0.5], [[0.125, cyan], [0.375, amber], [0.875, clear]]),
+  gradient('four stops up the diagonal', 2, [-0.5, -1], [[0, white], [0.25, clear], [0.625, amber], [1, green]]),
+  gradient('rightward hard stop on a pixel center', 1, [1, 0], [[0.07, red], [0.07, cyan], [0.8, amber]]),
+  gradient('leftward interior hard stop', 2, [-1, 0], [[0, red], [0.25, green], [0.25, white], [1, clear]]),
+  gradient('upward repeated last stop', 1, [0, -1], [[0.2, green], [0.6875, amber], [0.6875, cyan]]),
+  gradient('angled interior hard stop', 2, [1, -1], [[0.125, amber], [0.375, red], [0.375, cyan], [0.875, white]]),
+  edgePaint('rounded left fill with stroke and glow', 1, 1, [0, 0.25, 0, 0.5], 2.75, 6),
+  edgePaint('rounded right fill without stroke', 2, 2, cyan, 0, 0),
+  edgePaint('rounded above with stroke', 2, 3, green, 3, 0),
+  edgePaint('rounded below with glow', 1, 4, red, 0, 4.5),
+  edgePaint('open line with round endpoints', 1, 3, clear, 4.5, 0, true),
+  edgePaint('glow only at double scale', 2, 4, clear, 0, 5, true),
+];
+fixtures.push(...brushes);
 
 function cards(pitch, ticks, dx, dy, waves, digits, shift = 0) {
   const pulse = record(13, [0, 0, 0, 0], red,
@@ -329,4 +455,5 @@ fixtures.push({
   expected: (x, y) => x >= 8 && x < 55 && y >= 9 && y < 43 ? microCard(x - 5, y - 6, 0x80000007) : black,
 });
 
+export { bend, boundary, brushes, ink, linear, over, pixel, points };
 export { width, height, red, green, white, full, record, curve, cards, controls, fixtures, opaque };

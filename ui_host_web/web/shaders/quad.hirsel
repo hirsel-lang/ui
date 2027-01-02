@@ -7,7 +7,7 @@ const GLYPH: u32 = 2
 
 const INSET_SHADOW: u32 = 3
 
-const GRADIENT: u32 = 4
+const LINEAR: u32 = 4
 
 const SEGMENT: u32 = 5
 
@@ -27,6 +27,8 @@ const FIELD_DATA: u32 = 13
 
 const ARC: u32 = 14
 
+const EDGE: u32 = 16
+
 const EDGE_SLACK: f32 = 0.001953125
 
 fn aligned(x: f32) -> bool {
@@ -41,12 +43,26 @@ pub fn solid(rect: gpu.F4, scale: f32, flags: u32) -> bool {
         && aligned((rect.y + rect.w) * scale)
 }
 
-fn extent(start: f32, size: f32, last: bool, scale: f32) -> f32 {
-    if last {
-        float.ceil((start + size) * scale - EDGE_SLACK) / scale
-    } else {
-        float.floor(start * scale + EDGE_SLACK) / scale
-    }
+// Snap to the device pixel centers accepted by the clip. This is shared
+// with native hosts so a boundary never depends on interpolating a quad.
+pub fn raster_bounds(rect: gpu.F4, bounds: gpu.F4, scale: f32) -> gpu.F4 {
+    let l = gpu.max(
+        float.floor(rect.x * scale + EDGE_SLACK),
+        float.ceil(bounds.x * scale - 0.5f32),
+    )
+    let t = gpu.max(
+        float.floor(rect.y * scale + EDGE_SLACK),
+        float.ceil(bounds.y * scale - 0.5f32),
+    )
+    let r = gpu.min(
+        float.ceil((rect.x + rect.z) * scale - EDGE_SLACK),
+        float.floor(bounds.z * scale - 0.5f32) + 1.0f32,
+    )
+    let b = gpu.min(
+        float.ceil((rect.y + rect.w) * scale - EDGE_SLACK),
+        float.floor(bounds.w * scale - 0.5f32) + 1.0f32,
+    )
+    gpu.vec4(l, t, r, b)
 }
 
 pub fn placement(instances: gpu.Read, space: u32) -> gpu.F2 {
@@ -85,22 +101,22 @@ pub fn vs_main(
     let offset = placement(instances, space)
     let rect = placed(gpu.load4(instances, base), offset)
     let flags = gpu.load(instances, int.wrapping_add(base, 30u32))
-    // Two rectangular clips are exactly their intersection. Rounded masks still need
-    // both original bounds and their separate coverage in the fragment stage.
-    let mut clip = shifted(gpu.load4(instances, int.wrapping_add(base, 24u32)), offset)
-    let mut outer = space
-    if space != 0u32 && geometry.square_clip(flags) {
+    // Rectangular clips need no fragment work. Retain the original masks
+    // for coverage only at rounded corners.
+    let clip = shifted(gpu.load4(instances, int.wrapping_add(base, 24u32)), offset)
+    let mut bounds = clip
+    let mut outer = 0u32
+    if space != 0u32 {
         let slot = int.wrapping_mul(int.wrapping_sub(space, 1u32), 32u32)
-        let outer_flags = gpu.load(instances, int.wrapping_add(slot, 30u32))
-        if geometry.square_clip(outer_flags) {
-            let shown = gpu.load4(instances, int.wrapping_add(slot, 24u32))
-            clip = gpu.vec4(
-                gpu.max(clip.x, shown.x),
-                gpu.max(clip.y, shown.y),
-                gpu.min(clip.z, shown.z),
-                gpu.min(clip.w, shown.w),
-            )
-            outer = 0u32
+        let shown = gpu.load4(instances, int.wrapping_add(slot, 24u32))
+        bounds = gpu.vec4(
+            gpu.max(clip.x, shown.x),
+            gpu.max(clip.y, shown.y),
+            gpu.min(clip.z, shown.z),
+            gpu.min(clip.w, shown.w),
+        )
+        if !geometry.square_clip(gpu.load(instances, int.wrapping_add(slot, 30u32))) {
+            outer = space
         }
     }
     // Only shadows and line segments store positions in their UV words.
@@ -110,9 +126,11 @@ pub fn vs_main(
     } else {
         local_uv
     }
-    let draw = (opaque_pass != 0u32) == solid(rect, scale, flags)
-    let x = extent(rect.x, rect.z, vertex_id & 1u32 != 0u32, scale)
-    let y = extent(rect.y, rect.w, vertex_id & 2u32 != 0u32, scale)
+    let is_solid = outer == 0u32 && geometry.square_clip(flags) && solid(rect, scale, flags)
+    let draw = (opaque_pass != 0u32) == is_solid
+    let box = raster_bounds(rect, bounds, scale)
+    let x = if vertex_id & 1u32 == 0u32 { box.x / scale } else { box.z / scale }
+    let y = if vertex_id & 2u32 == 0u32 { box.y / scale } else { box.w / scale }
     gpu.uv_out(gpu.vec2(x, y))
     // These are constant across each quad. Fetch them once per vertex.
     gpu.flat_u_out(1u32, id)
@@ -123,14 +141,10 @@ pub fn vs_main(
     gpu.flat_u_out(6u32, flags)
     gpu.flat4_out(7u32, rect)
     gpu.flat4_out(8u32, uv)
-    if draw {
+    if draw && box.x < box.z && box.y < box.w {
         let depth = 1.0f32 - gpu.to_float(int.wrapping_add(id, 1u32)) * depth_scale
         gpu.vec4(x / width * 2.0f32 - 1.0f32, 1.0f32 - y / height * 2.0f32, depth, 1.0f32)
     } else {
         gpu.vec4(-2.0f32, -2.0f32, 0.0f32, 1.0f32)
     }
-}
-
-fn outside(clip: gpu.F4, p: gpu.F2) -> bool {
-    p.x < clip.x || p.y < clip.y || p.x > clip.z || p.y > clip.w
 }
