@@ -49,9 +49,54 @@ static PFN_vkQueueSubmit real_submit;
 static PFN_vkQueuePresentKHR real_present;
 static PFN_vkCreateGraphicsPipelines real_create_pipes;
 static PFN_vkDestroyPipeline real_destroy_pipe;
+static PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR real_surf_caps;
+static PFN_vkCreateSwapchainKHR real_create_swapchain;
+static struct {
+    VkBool32 active;
+    VkExtent2D min_ext;
+    VkExtent2D max_ext;
+    VkFlags alpha_mask;
+    VkBool32 force_alpha_mask;
+    VkFlags real_alpha;
+    VkExtent2D last_ext;
+    uint32_t last_alpha;
+} caps_override;
 static struct { uint32_t batch, seen, missing, live; } pipes;
 static uint32_t presented;
 static uint64_t messenger_handle;
+
+static VkResult test_surf_caps(VkPhysicalDevice phys, VkSurfaceKHR surf, VkSurfaceCapabilitiesKHR *out) {
+    VkResult r = real_surf_caps(phys, surf, out);
+    if (r == VK_SUCCESS && caps_override.active) {
+        caps_override.real_alpha = out->supportedCompositeAlpha;
+        if (caps_override.min_ext.width) out->minImageExtent.width = caps_override.min_ext.width;
+        if (caps_override.min_ext.height) out->minImageExtent.height = caps_override.min_ext.height;
+        if (caps_override.max_ext.width && caps_override.max_ext.width < out->maxImageExtent.width) {
+            out->maxImageExtent.width = caps_override.max_ext.width;
+        }
+        if (caps_override.max_ext.height && caps_override.max_ext.height < out->maxImageExtent.height) {
+            out->maxImageExtent.height = caps_override.max_ext.height;
+        }
+        if (caps_override.force_alpha_mask) {
+            out->supportedCompositeAlpha = caps_override.alpha_mask;
+        }
+    }
+    return r;
+}
+
+static VkResult test_create_swapchain(
+    VkDevice dev, const VkSwapchainCreateInfoKHR *info, const void *alloc, VkSwapchainKHR *out)
+{
+    caps_override.last_ext = info->imageExtent;
+    caps_override.last_alpha = info->compositeAlpha;
+    if (caps_override.active && caps_override.force_alpha_mask &&
+        !(caps_override.real_alpha & info->compositeAlpha)) {
+        VkSwapchainCreateInfoKHR adjusted = *info;
+        adjusted.compositeAlpha = choose_composite_alpha(caps_override.real_alpha);
+        return real_create_swapchain(dev, &adjusted, alloc, out);
+    }
+    return real_create_swapchain(dev, info, alloc, out);
+}
 
 static VkResult test_acquire(VkDevice d, VkSwapchainKHR s, uint64_t ns, VkSemaphore sem, VkFence f, uint32_t *i) {
     return faulted(AT_ACQUIRE) ? fault.result : real_acquire(d, s, ns, sem, f, i);
@@ -169,11 +214,20 @@ static VkResult test_create_surface(
 PFN_vkVoidFunction test_instance_proc(VkInstance inst, const char *name) {
     if (strcmp(name, "vkDestroyInstance") == 0) return (PFN_vkVoidFunction)test_destroy_instance;
     if (strcmp(name, "vkCreateWaylandSurfaceKHR") == 0) return (PFN_vkVoidFunction)test_create_surface;
-    return real_instance_proc(inst, name);
+    PFN_vkVoidFunction fn = real_instance_proc(inst, name);
+    if (strcmp(name, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR") == 0) {
+        real_surf_caps = (PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR)fn;
+        return (PFN_vkVoidFunction)test_surf_caps;
+    }
+    return fn;
 }
 
 PFN_vkVoidFunction test_device_proc(VkDevice dev, const char *name) {
     PFN_vkVoidFunction fn = real_device_proc(dev, name);
+    if (strcmp(name, "vkCreateSwapchainKHR") == 0) {
+        real_create_swapchain = (PFN_vkCreateSwapchainKHR)fn;
+        return (PFN_vkVoidFunction)test_create_swapchain;
+    }
     if (strcmp(name, "vkCreateGraphicsPipelines") == 0) {
         real_create_pipes = (PFN_vkCreateGraphicsPipelines)fn;
         return (PFN_vkVoidFunction)test_create_pipes;
@@ -631,6 +685,39 @@ static void partial_pipeline_batches_are_released(void) {
     pipes.batch = 0;
 }
 
+static void swapchain_respects_surface_capabilities(void) {
+    LinuxGpuState *st = open_renderer();
+    VkSurfaceCapabilitiesKHR real_caps = {0};
+    CHECK(real_surf_caps(st->phys, st->surface, &real_caps) == VK_SUCCESS);
+
+    // Driver limit: requesting wider than maxImageExtent clamps instead of violating VUID.
+    hling_resize(st, real_caps.maxImageExtent.width + 1024u, H);
+    CHECK(show(st, 0) == HLING_SHOWN);
+    CHECK(caps_override.last_ext.width == real_caps.maxImageExtent.width);
+    CHECK(caps_override.last_ext.height == H);
+
+    // Synthetic min/max extent and non-opaque composite alpha.
+    caps_override.active = VK_TRUE;
+    caps_override.min_ext = (VkExtent2D){ 64u, 48u };
+    caps_override.max_ext = (VkExtent2D){ 256u, 128u };
+    caps_override.force_alpha_mask = VK_TRUE;
+    caps_override.alpha_mask = VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR;
+
+    hling_resize(st, 512u, 400u);
+    CHECK(show(st, 0) == HLING_SHOWN);
+    CHECK(caps_override.last_ext.width == 256u && caps_override.last_ext.height == 128u);
+    CHECK(caps_override.last_alpha == VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR);
+
+    caps_override.alpha_mask = VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR;
+    hling_resize(st, 16u, 12u);
+    CHECK(show(st, 0) == HLING_SHOWN);
+    CHECK(caps_override.last_ext.width == 64u && caps_override.last_ext.height == 48u);
+    CHECK(caps_override.last_alpha == VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR);
+
+    memset(&caps_override, 0, sizeof(caps_override));
+    hling_destroy(st);
+}
+
 int main(void) {
     void *lib = dlopen("libvulkan.so.1", RTLD_NOW);
     if (!lib) {
@@ -641,6 +728,7 @@ int main(void) {
     *(void **)&real_instance_proc = dlsym(lib, "vkGetInstanceProcAddr");
     *(void **)&real_device_proc = dlsym(lib, "vkGetDeviceProcAddr");
     partial_pipeline_batches_are_released();
+    swapchain_respects_surface_capabilities();
     frames_in_flight_keep_their_scene();
     unchanged_instances_are_not_sent();
     stores_send_what_was_added();

@@ -181,7 +181,10 @@ typedef void   (*PFN_vkVoidFunction)(void);
 #define VK_ATTACHMENT_LOAD_OP_CLEAR 1u
 #define VK_ATTACHMENT_STORE_OP_STORE 0u
 #define VK_ATTACHMENT_STORE_OP_DONT_CARE 1u
-#define VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR 0x00000001u
+#define VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR          0x00000001u
+#define VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR  0x00000002u
+#define VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR 0x00000004u
+#define VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR         0x00000008u
 #define VK_PRESENT_MODE_FIFO_KHR 2u
 #define VK_PRESENT_MODE_MAILBOX_KHR 1u
 #define VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT 0x00000400u
@@ -1393,6 +1396,25 @@ static VkResult pick_format(LinuxGpuState *st) {
     return VK_SUCCESS;
 }
 
+static uint32_t clamp_u32(uint32_t v, uint32_t lo, uint32_t hi) {
+    if (v < lo) v = lo;
+    if (hi > 0u && v > hi) v = hi;
+    return v;
+}
+
+static uint32_t choose_composite_alpha(VkFlags supported) {
+    static const uint32_t order[4] = {
+        VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
+        VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR,
+        VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR,
+        VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR,
+    };
+    for (uint32_t i = 0; i < 4u; i++) {
+        if (supported & order[i]) return order[i];
+    }
+    return 0u;
+}
+
 // Replaces the swapchain. No submission may still use the old one.
 static VkResult create_swapchain_resources(LinuxGpuState *st) {
     destroy_swapchain_resources(st);
@@ -1411,8 +1433,20 @@ static VkResult create_swapchain_resources(LinuxGpuState *st) {
     }
 
     VkExtent2D ext = { st->width, st->height };
-    if (caps.currentExtent.width != 0xFFFFFFFFu && caps.currentExtent.width > 0) {
+    if (caps.currentExtent.width != 0xFFFFFFFFu && caps.currentExtent.height != 0xFFFFFFFFu) {
         ext = caps.currentExtent;
+    }
+    if (caps.maxImageExtent.width == 0u || caps.maxImageExtent.height == 0u) {
+        return VK_ERROR_OUT_OF_DATE_KHR;
+    }
+    ext.width = clamp_u32(ext.width, caps.minImageExtent.width, caps.maxImageExtent.width);
+    ext.height = clamp_u32(ext.height, caps.minImageExtent.height, caps.maxImageExtent.height);
+    if (ext.width == 0u || ext.height == 0u) {
+        return VK_ERROR_OUT_OF_DATE_KHR;
+    }
+    uint32_t composite_alpha = choose_composite_alpha(caps.supportedCompositeAlpha);
+    if (composite_alpha == 0u) {
+        return VK_ERROR_INITIALIZATION_FAILED;
     }
     st->swap_extent = ext;
     st->present_mode = present_mode;
@@ -1434,7 +1468,7 @@ static VkResult create_swapchain_resources(LinuxGpuState *st) {
     }
     sci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
     sci.preTransform = caps.currentTransform;
-    sci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+    sci.compositeAlpha = composite_alpha;
     sci.presentMode = present_mode;
     sci.clipped = VK_TRUE;
     r = st->pfn_create_swapchain(st->device, &sci, NULL, &st->swapchain);
