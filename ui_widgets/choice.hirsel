@@ -4,10 +4,8 @@
 // chosen). With focus inside, the arrow keys move to the next enabled option, going round at
 // the ends, and choose it; Space chooses the focused one. A click chooses too.
 //
-// The app keeps a `Choice`, sends clicks to `choice_pick`, hands key presses to
-// `choice_key_pressed` with the root's focused key, calls `choice_sync` after each layout,
-// and shows it with `radio_group_view` or `segmented_view`. The segmented control's thumb
-// slides to the chosen segment; `choice_moving` says when it still needs frames.
+// The choice widget owns keyboard handling, focus and animation.
+// These primitives lay out its radio buttons and segmented thumb.
 //
 // Looks and the segment geometry follow anomalyco/rune (MIT, Copyright (c) 2026 Anomaly):
 // crates/rune-kit/src/controls/radio.rs and controls/segmented.rs.
@@ -19,18 +17,6 @@ pub type ChoiceOption: codec {
 
 pub fn choice_option(take label: String, disabled: bool) -> ChoiceOption noalloc {
     ChoiceOption(label: take label, disabled: disabled)
-}
-
-pub type Choice {
-    selected: Option[u64],
-    // An option to focus once the next layout is in.
-    focus_want: Option[u64],
-    // The segmented control's thumb: offset from the control's left edge and width.
-    thumb: slide.Slide,
-}
-
-pub fn choice_new(selected: Option[u64]) -> Choice noalloc {
-    Choice(selected: selected, focus_want: None, thumb: slide.slide_new())
 }
 
 // Key of option `i` of the control with `key`: the node that takes focus and clicks.
@@ -51,11 +37,6 @@ pub fn focused_option(key: u64, focus_key: u64, count: u64) -> Option[u64] noall
     None
 }
 
-// An option was clicked.
-pub fn choice_pick(mut c: Choice, i: u64) noalloc {
-    c.selected = Some(i)
-}
-
 fn disabled_of(options: List[ChoiceOption]) -> List[bool] {
     let n = list.len(options)
     let mut out: List[bool] = list.with_capacity(n)
@@ -63,29 +44,6 @@ fn disabled_of(options: List[ChoiceOption]) -> List[bool] {
         list.push(mut out, options[i].disabled)
     }
     out
-}
-
-// A key press while `focus_key` holds keyboard focus. Returns the option it chose, or None
-// when the key was not the control's.
-pub fn choice_key_pressed(
-    mut c: Choice,
-    key: u64,
-    focus_key: u64,
-    key_code: u32,
-    mods: u32,
-    options: List[ChoiceOption],
-) -> Option[u64] {
-    let n = list.len(options)
-    let at = match focused_option(key, focus_key, n) {
-        Some(i) => i,
-        None => {
-            return None
-        },
-    }
-    let i = next_index(options, at, key_code, mods)?
-    c.selected = Some(i)
-    c.focus_want = Some(i)
-    Some(i)
 }
 
 pub fn next_index(options: List[ChoiceOption], at: u64, key_code: u32, mods: u32) -> Option[u64] {
@@ -124,19 +82,10 @@ pub fn next_index(options: List[ChoiceOption], at: u64, key_code: u32, mods: u32
     list_nav.step_target(s, Some(at), n, true, disabled_of(options))
 }
 
-// Call after each layout: moves focus to the option a key press chose. True when it did.
-pub fn choice_sync[Msg](mut c: Choice, mut rr: ui_core.root.RenderRoot[Msg], key: u64) -> bool {
-    if let Some(i) = replace(mut c.focus_want, None) {
-        let _ = ui_core.root.focus_key(mut rr, option_key(key, i))
-        return true
-    }
-    false
-}
-
 // The option that holds the control's tab stop.
-fn tab_stop(c: Choice, options: List[ChoiceOption]) -> Option[u64] noalloc {
+fn tab_stop(selected: Option[u64], options: List[ChoiceOption]) -> Option[u64] noalloc {
     let n = list.len(options)
-    match c.selected {
+    match selected {
         Some(i) => {
             if i < n && !options[i].disabled {
                 return Some(i)
@@ -168,17 +117,17 @@ fn is_at(at: Option[u64], i: u64) -> bool noalloc {
 pub fn radio_group_view[Msg](
     th: theme.Theme,
     key: u64,
-    c: Choice,
+    selected: Option[u64],
     take name: String,
     options: List[ChoiceOption],
     vertical: bool,
     on_pick: scoped fn(u64) -> ui_core.vnode.Activation[Msg],
 ) -> ui_core.vnode.Element[Msg] {
     let n = list.len(options)
-    let stop = tab_stop(c, options)
+    let stop = tab_stop(selected, options)
     let mut kids: List[ui_core.vnode.Element[Msg]] = list.with_capacity(n)
     for i in 0 .. n {
-        let on = is_at(c.selected, i)
+        let on = is_at(selected, i)
         let off = options[i].disabled
         let mut ring_kids: List[ui_core.vnode.Element[Msg]] = list.new()
         if on {
@@ -313,66 +262,34 @@ pub fn segment_x(width: f32, n: u64, i: u64) -> f32 noalloc {
     SEGMENT_INSET + (segment_width(width, n) + SEGMENT_GAP) * k
 }
 
-// Sends the thumb to the chosen segment of a control `width` wide with `n` segments. Call
-// whenever the choice or the width may have changed (each frame is fine). True when the
-// thumb has a new place to go or is still on its way. With `still` it goes there at once.
-pub fn segmented_settle(mut c: Choice, width: f32, n: u64, now: f64, still: bool) -> bool noalloc {
-    let fresh = match c.selected {
-        Some(i) => if i < n {
-            slide.slide_to(mut c.thumb, segment_x(width, n, i), segment_width(width, n), now, still)
-        } else {
-            false
-        },
-        None => false,
-    }
-    fresh || choice_moving(c, now)
-}
-
-pub fn choice_moving(c: Choice, now: f64) -> bool noalloc {
-    slide.slide_moving(c.thumb, now)
-}
-
 // The control, `width` wide, its segments equal. `on_pick` makes the message for a click on
 // segment `i`. `name` is what is being chosen ("View"). It is a radio group to assistive
 // technology: one of the segments is on.
 pub fn segmented_view[Msg](
     th: theme.Theme,
     key: u64,
-    c: Choice,
+    selected: Option[u64],
     take name: String,
     options: List[ChoiceOption],
     width: f32,
-    now: f64,
+    thumb: Option[f32],
     on_pick: scoped fn(u64) -> ui_core.vnode.Activation[Msg],
 ) -> ui_core.vnode.Element[Msg] {
     let n = list.len(options)
     let seg_w = segment_width(width, n)
     let inner_h = SEGMENT_HEIGHT - 2.0 * SEGMENT_INSET
-    let stop = tab_stop(c, options)
+    let stop = tab_stop(selected, options)
     let mut kids: List[ui_core.vnode.Element[Msg]] = list.with_capacity(n + 1)
     // The thumb goes in first so the labels are drawn over it.
-    let has_choice = match c.selected {
-        Some(i) => i < n,
-        None => false,
-    }
-    if has_choice {
-        let at = if c.thumb.placed {
-            slide.slide_at(c.thumb, now)
-        } else {
-            let i = match c.selected {
-                Some(v) => v,
-                None => 0u64,
-            }
-            slide.SlideAt(pos: segment_x(width, n, i), len: seg_w)
-        }
+    if let Some(pos) = thumb {
         let none: List[ui_core.vnode.Element[Msg]] = list.new()
         list.push(
             mut kids,
             ui_core.vnode.overlay(
                 ui_core.vnode.key_indexed("choice_thumb", key),
-                ui_core.vnode.spec_inline(AnchorTopLeft, AnchorTopLeft, at.pos, SEGMENT_INSET),
+                ui_core.vnode.spec_inline(AnchorTopLeft, AnchorTopLeft, pos, SEGMENT_INSET),
                 [
-                    W(at.len),
+                    W(seg_w),
                     H(inner_h),
                     Radius(th.radius_sm - 1.0),
                     Bg(th.surface_lifted),
@@ -385,7 +302,7 @@ pub fn segmented_view[Msg](
         )
     }
     for i in 0 .. n {
-        let on = is_at(c.selected, i)
+        let on = is_at(selected, i)
         let off = options[i].disabled
         let label: ui_core.vnode.Element[
             Msg,

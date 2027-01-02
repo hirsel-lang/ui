@@ -1,0 +1,331 @@
+type CMsg: codec + shareable = Nop | PickOption(u64)
+
+type Model: codec {
+    selected: Option[u64],
+    segmented: bool,
+    accessible: bool,
+}
+
+fn rect_of(rr: ui_core.root.RenderRoot[CMsg], key: u64) -> ui_core.geom.Rect {
+    match ui_core.root.rect_of_key(rr, key) {
+        Some(r) => r,
+        None => ui_core.geom.Rect(x: -1.0f32, y: -1.0f32, w: 0.0f32, h: 0.0f32),
+    }
+}
+
+fn mid_x(r: ui_core.geom.Rect) -> f32 {
+    r.x + r.w / 2.0
+}
+
+fn mid_y(r: ui_core.geom.Rect) -> f32 {
+    r.y + r.h / 2.0
+}
+
+fn near(a: f32, b: f32) -> bool {
+    float.lt(float.abs(a - b), 0.6f32)
+}
+
+fn press(mut rr: ui_core.root.RenderRoot[CMsg], x: f32, y: f32) {
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: x, y: y))
+    ui_core.root.handle_pointer_event(
+        mut rr,
+        PointerDown(x: x, y: y, button: 0u32, mods: 0u32, clicks: 1u32),
+    )
+    ui_core.root.handle_pointer_event(mut rr, PointerUp(x: x, y: y, button: 0u32, mods: 0u32))
+}
+
+fn key_down(mut rr: ui_core.root.RenderRoot[CMsg], key_code: u32) {
+    ui_core.root.handle_key_event(mut rr, KeyDown(codepoint: 0u32, key_code: key_code, mods: 0u32))
+}
+
+fn options() -> List[ui_widgets.choice.ChoiceOption] {
+    [
+        ui_widgets.choice.choice_option("Small", false),
+        ui_widgets.choice.choice_option("Medium", true),
+        ui_widgets.choice.choice_option("Large", false),
+    ]
+}
+
+fn picked(got: Option[u64]) -> u64 {
+    match got {
+        Some(i) => i,
+        None => 999,
+    }
+}
+
+fn am_sizes() -> List[ui_widgets.choice.ChoiceOption] {
+    [
+        ui_widgets.choice.choice_option("Small", false),
+        ui_widgets.choice.choice_option("Medium", false),
+        ui_widgets.choice.choice_option("Large", true),
+    ]
+}
+
+fn scene(mut cx: ui_app.Cx, m: Model) -> ui_app.Element[CMsg] {
+    let opts = if m.accessible {
+        am_sizes()
+    } else {
+        options()
+    }
+    let look: Look = if m.segmented {
+        Segments(
+            width: if m.accessible {
+                240.0f32
+            } else {
+                242.0f32
+            },
+        )
+    } else {
+        Radios(vertical: true)
+    }
+    let group: ui_app.Element[CMsg] = show(mut cx, "size", "Size", m.selected, take opts, look)
+    if m.accessible {
+        return ui_core.vnode.col([W(400.0), H(300.0), AlignItems(AlignStart)], [take group])
+    }
+    if m.segmented {
+        return ui_core.vnode.col([Pad(10.0), AlignItems(AlignStart)], [take group])
+    }
+    let before = ui_core.vnode.button(
+        ui_core.vnode.key_str("rg_before"),
+        "Before",
+        [W(60.0), H(24.0)],
+        [],
+        Nop,
+    )
+    let after = ui_core.vnode.button(
+        ui_core.vnode.key_str("rg_after"),
+        "After",
+        [W(60.0), H(24.0)],
+        [],
+        Nop,
+    )
+    ui_core.vnode.col(
+        [Pad(10.0), Gap(10.0), AlignItems(AlignStart)],
+        [take before, take group, take after],
+    )
+}
+
+fn frame(mut rr: ui_app.Root[CMsg], mut m: Model, now: f64) {
+    let p: ui_app.Program[Model, CMsg] = ui_app.Program(
+        init: fn() -> Model {
+            Model(selected: None, segmented: false, accessible: false)
+        },
+        update: fn(mut state: Model, take msg: CMsg) {
+            if let PickOption(at) = msg {
+                state.selected = Some(at)
+            }
+        },
+        view: scene,
+        widgets: [
+            bind(
+                fn(_, take n) {
+                    PickOption(n)
+                },
+            ),
+        ],
+    )
+    let mut session = ui_app.open(p, rr.viewport.w, rr.viewport.h, 1.0)
+    session.cx.theme = ui_widgets.theme.theme_dark()
+    session.state = clone(m)
+    session.root = replace(mut rr, ui_core.root.root_checked(1.0, 1.0, 1.0))
+    let _ = ui_app.turn(mut session, p, [], now)
+    m.selected = session.state.selected
+    rr = replace(mut session.root, ui_core.root.root_checked(1.0, 1.0, 1.0))
+    ui_core.root.redraw(mut rr)
+    if m.accessible {
+        let _ = ui_core.root.sync_a11y(mut rr)
+    }
+}
+
+@test
+fn choice_arrows_choose_the_next_enabled_option_and_go_round() -> Result[(), ()] {
+    let opts = options()
+    assert(picked(ui_widgets.choice.next_index(opts, 3, ui_core.root.KEY_DOWN, 0)) == 999)
+    assert(picked(ui_widgets.choice.next_index(opts, 0, ui_core.root.KEY_DOWN, 0)) == 2)
+    assert(picked(ui_widgets.choice.next_index(opts, 2, ui_core.root.KEY_RIGHT, 0)) == 0)
+    assert(picked(ui_widgets.choice.next_index(opts, 0, ui_core.root.KEY_UP, 0)) == 2)
+    assert(picked(ui_widgets.choice.next_index(opts, 2, ui_core.root.KEY_LEFT, 0)) == 0)
+    assert(picked(ui_widgets.choice.next_index(opts, 0, ui_core.root.KEY_END, 0)) == 2)
+    assert(picked(ui_widgets.choice.next_index(opts, 2, ui_core.root.KEY_SPACE, 0)) == 2)
+    assert(picked(ui_widgets.choice.next_index(opts, 2, ui_core.root.KEY_A, 0)) == 999)
+    assert(
+        picked(ui_widgets.choice.next_index(opts, 2, ui_core.root.KEY_DOWN, ui_core.root.MOD_ALT))
+            == 999,
+    )
+    Ok(())
+}
+
+@test
+fn radio_group_is_one_tab_stop_and_arrows_move_focus_with_the_choice() -> Result[(), ()] {
+    let mut c = Model(selected: None, segmented: false, accessible: false)
+    let mut rr: ui_core.root.RenderRoot[
+        CMsg,
+    ] = ui_core.root.root_checked(300.0f32, 240.0f32, 1.0f32)
+    frame(mut rr, mut c, 1.0)
+
+    let key = option.unwrap(ui_app.lookup(rr, ["size"]))
+    key_down(mut rr, ui_core.root.KEY_DOWN)
+    frame(mut rr, mut c, 1.0)
+    assert(picked(c.selected) == 999)
+    // Nothing chosen: Tab lands on the first enabled option, and the next Tab leaves.
+    key_down(mut rr, ui_core.root.KEY_TAB)
+    assert(ui_core.root.focused_key(rr) == ui_core.vnode.key_str("rg_before"))
+    key_down(mut rr, ui_core.root.KEY_TAB)
+    assert(ui_core.root.focused_key(rr) == ui_widgets.choice.option_key(key, 0))
+    key_down(mut rr, ui_core.root.KEY_TAB)
+    assert(ui_core.root.focused_key(rr) == ui_core.vnode.key_str("rg_after"))
+    key_down(mut rr, ui_core.root.KEY_TAB)
+    key_down(mut rr, ui_core.root.KEY_TAB)
+    assert(ui_core.root.focused_key(rr) == ui_widgets.choice.option_key(key, 0))
+
+    // Space chooses it (the root turns it into the option's click).
+    ui_core.root.handle_key_event(
+        mut rr,
+        KeyDown(codepoint: 32u32, key_code: ui_core.root.KEY_SPACE, mods: 0u32),
+    )
+    frame(mut rr, mut c, 1.0)
+    assert(picked(c.selected) == 0)
+
+    // Down skips the disabled option, chooses the third and takes focus there.
+    key_down(mut rr, ui_core.root.KEY_DOWN)
+    frame(mut rr, mut c, 1.0)
+    assert(picked(c.selected) == 2)
+    assert(ui_core.root.focused_key(rr) == ui_widgets.choice.option_key(key, 2))
+    // Now the third option is the tab stop.
+    key_down(mut rr, ui_core.root.KEY_TAB)
+    assert(ui_core.root.focused_key(rr) == ui_core.vnode.key_str("rg_after"))
+    ui_core.root.handle_key_event(
+        mut rr,
+        KeyDown(codepoint: 0u32, key_code: ui_core.root.KEY_TAB, mods: ui_core.root.MOD_SHIFT),
+    )
+    assert(ui_core.root.focused_key(rr) == ui_widgets.choice.option_key(key, 2))
+
+    // A click chooses; a click on the disabled option does not.
+    let first = rect_of(rr, ui_widgets.choice.option_key(key, 0))
+    press(mut rr, first.x + 8.0, mid_y(first))
+    frame(mut rr, mut c, 1.0)
+    assert(picked(c.selected) == 0)
+    let second = rect_of(rr, ui_widgets.choice.option_key(key, 1))
+    press(mut rr, second.x + 8.0, mid_y(second))
+    frame(mut rr, mut c, 1.0)
+    assert(picked(c.selected) == 0)
+    Ok(())
+}
+
+@test
+fn segmented_thumb_slides_to_the_chosen_segment_and_arrows_skip_the_disabled_one() -> Result[
+    (),
+    (),
+] {
+    // 242 wide: three segments of 78 with a 2px groove and 2px gaps.
+    assert(near(ui_widgets.choice.segment_width(242.0, 3), 78.0))
+    assert(near(ui_widgets.choice.segment_x(242.0, 3, 0), 2.0))
+    assert(near(ui_widgets.choice.segment_x(242.0, 3, 2), 162.0))
+    assert(near(ui_widgets.choice.segment_width(10.0, 0), 0.0))
+
+    let mut c = Model(selected: Some(0), segmented: true, accessible: false)
+    let mut rr: ui_core.root.RenderRoot[
+        CMsg,
+    ] = ui_core.root.root_checked(400.0f32, 120.0f32, 1.0f32)
+    frame(mut rr, mut c, 1.0)
+    let key = option.unwrap(ui_app.lookup(rr, ["size"]))
+    let thumb = ui_core.vnode.key_indexed("choice_thumb", key)
+    let bounds = rect_of(rr, key)
+    assert(near(bounds.w, 242.0) && near(bounds.h, ui_widgets.choice.SEGMENT_HEIGHT))
+    let s0 = rect_of(rr, ui_widgets.choice.option_key(key, 0))
+    let s2 = rect_of(rr, ui_widgets.choice.option_key(key, 2))
+    assert(near(s0.w, 78.0) && near(s2.x - bounds.x, 162.0))
+    let t0 = rect_of(rr, thumb)
+    assert(near(t0.x, s0.x) && near(t0.w, s0.w) && near(t0.y, s0.y))
+
+    // A click on the third segment: the thumb is between the two halfway through, then there.
+    press(mut rr, mid_x(s2), mid_y(s2))
+    frame(mut rr, mut c, 2.0)
+    assert(picked(c.selected) == 2)
+    assert(ui_core.root.in_motion(rr))
+    frame(mut rr, mut c, 2.0f64 + ui_widgets.slide.SLIDE_SECS / 2.0)
+    let half = rect_of(rr, thumb)
+    assert(float.gt(half.x, s0.x + 1.0) && float.lt(half.x, s2.x - 1.0))
+    frame(mut rr, mut c, 3.0)
+    assert(near(rect_of(rr, thumb).x, s2.x))
+    assert(!ui_core.root.in_motion(rr))
+
+    // Left from the third segment skips the disabled middle one; focus follows.
+    key_down(mut rr, ui_core.root.KEY_LEFT)
+    frame(mut rr, mut c, 4.0)
+    assert(picked(c.selected) == 0)
+    assert(ui_core.root.focused_key(rr) == ui_widgets.choice.option_key(key, 0))
+    // A click on the disabled segment changes nothing.
+    let s1 = rect_of(rr, ui_widgets.choice.option_key(key, 1))
+    press(mut rr, mid_x(s1), mid_y(s1))
+    frame(mut rr, mut c, 5.0)
+    assert(picked(c.selected) == 0)
+    Ok(())
+}
+
+type Rr = ui_app.Root[CMsg]
+
+fn node_at(rr: Rr, role: ui_core.a11y.A11yRole, label: String) -> u64 {
+    for i in 0u64 .. list.len(rr.a11y.nodes) {
+        if rr.a11y.nodes[i].role == role && rr.a11y.nodes[i].label == label {
+            return i
+        }
+    }
+    9999
+}
+
+fn focus_is(rr: Rr, role: ui_core.a11y.A11yRole, label: String) -> bool {
+    let i = node_at(rr, role, label)
+    i != 9999 && rr.a11y.nodes[i].node_id == rr.a11y.focused_id && rr.a11y.nodes[i].focused
+}
+
+fn clean(rr: Rr) -> bool {
+    list.len(ui_core.a11y.audit(rr.a11y)) == 0
+}
+
+fn click_node(mut rr: Rr, role: ui_core.a11y.A11yRole, label: String) {
+    let i = node_at(rr, role, label)
+    assert(i != 9999)
+    let r = rr.a11y.nodes[i].bounds
+    press(mut rr, mid_x(r), mid_y(r))
+}
+
+fn choice_checks(segmented: bool) {
+    let mut c = Model(selected: Some(0), segmented, accessible: true)
+    let mut rr: Rr = ui_core.root.root_checked(400.0f32, 300.0f32, 1.0f32)
+    frame(mut rr, mut c, 1.0)
+    let group = node_at(rr, RoleRadioGroup, "Size")
+    assert(group != 9999 && list.len(rr.a11y.nodes[group].children) == 3)
+    assert(rr.a11y.nodes[group].sem.vertical == !segmented)
+    assert(rr.a11y.nodes[node_at(rr, RoleRadio, "Small")].sem.checked == SemOn)
+    assert(rr.a11y.nodes[node_at(rr, RoleRadio, "Medium")].sem.checked == SemOff)
+    let large = node_at(rr, RoleRadio, "Large")
+    assert(rr.a11y.nodes[large].disabled && rr.a11y.nodes[large].sem.checked == SemOff)
+    // Rings, dots and the sliding thumb are not listed.
+    assert(list.len(rr.a11y.nodes) == 5 && clean(rr))
+
+    click_node(mut rr, RoleRadio, "Medium")
+    frame(mut rr, mut c, 1.0)
+    assert(rr.a11y.nodes[node_at(rr, RoleRadio, "Medium")].sem.checked == SemOn)
+    assert(rr.a11y.nodes[node_at(rr, RoleRadio, "Small")].sem.checked == SemOff)
+    assert(focus_is(rr, RoleRadio, "Medium"))
+
+    // Down from Medium passes the disabled Large and wraps to Small.
+    key_down(mut rr, ui_core.root.KEY_DOWN)
+    frame(mut rr, mut c, 1.1)
+    assert(rr.a11y.nodes[node_at(rr, RoleRadio, "Small")].sem.checked == SemOn)
+    assert(focus_is(rr, RoleRadio, "Small"))
+    assert(clean(rr))
+}
+
+@test
+fn radio_group_is_named_and_its_radios_follow_the_choice() -> Result[(), ()] {
+    choice_checks(false)
+    Ok(())
+}
+
+@test
+fn segmented_control_reads_as_a_radio_group() -> Result[(), ()] {
+    choice_checks(true)
+    Ok(())
+}

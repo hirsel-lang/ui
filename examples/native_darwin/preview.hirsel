@@ -1,8 +1,6 @@
 // Hirsel owns every control and the layout. Only the guide, map and
 // player need an OS view. Keep the player mounted while it is paused.
 
-const TABS: u32 = 1
-
 const VERIFY: u32 = 2
 
 const PHOTO: u32 = 3
@@ -13,7 +11,9 @@ const REOPEN: u32 = 5
 
 const COPY: u32 = 6
 
-const REMEMBER: u32 = 7
+const REMEMBER_ON: u32 = 7
+
+const REMEMBER_OFF: u32 = 15
 
 const PAGE: u32 = 8
 
@@ -39,9 +39,12 @@ pub type Services {
     printing: Foreign[mac.print.DarwinPrint],
 }
 
-type Preview {
-    window: mac.host.DarwinWindow,
-    root: ui_core.root.RenderRoot[u32],
+type Preview = mac.runner.Window[Model, u32]
+
+type Model: codec {
+    actions: List[u32],
+    photo_width: u32,
+    photo_height: u32,
     fonts: mac.host.UiFonts,
     status: String,
     locale: String,
@@ -66,34 +69,67 @@ fn tab_options() -> List[ui_widgets.choice.ChoiceOption] {
     ]
 }
 
-fn pick_tab(index: u64) -> u32 noalloc {
-    VIEW_FIRST + int.narrow(index)
+fn init() -> Model {
+    Model(
+        actions: list.new(),
+        fonts: mac.host.UiFonts(regular: 0, bold: 0, italic: 0, mono: 0),
+        status: "",
+        locale: "",
+        tab: 0,
+        icon: 0,
+        image: 0,
+        generation: 0,
+        photo_width: 0,
+        photo_height: 0,
+        guide_html: "",
+        aerial: false,
+        remember: false,
+        bundled: false,
+        movie: false,
+        available: mac.host.services_from_bits(0),
+    )
 }
 
-fn tabs(th: ui_widgets.theme.Theme, tab: u32) -> ui_core.vnode.Element[u32] {
-    let choice = ui_widgets.choice.choice_new(Some(int.widen(tab)))
-    ui_widgets.choice.segmented_view(
-        th,
-        int.widen(TABS),
-        choice,
-        "View",
-        tab_options(),
-        308.0,
-        0.0,
-        scoped fn(i: u64) -> ui_core.vnode.Activation[u32] {
-            Send(pick_tab(i))
-        },
+// A service request is data. The window consumes it before the next event.
+fn update(mut m: Model, take id: u32) {
+    list.push(mut m.actions, id)
+}
+
+fn program() -> ui.Program[Model, u32] {
+    ui.Program(
+        init,
+        update,
+        view: scene,
+        widgets: [
+            ui.choice.bind(
+                fn(_, take i) {
+                    VIEW_FIRST + int.narrow(i)
+                },
+            ),
+            ui.toggle.bind(
+                fn(_, take on) {
+                    if on {
+                        REMEMBER_ON
+                    } else {
+                        REMEMBER_OFF
+                    }
+                },
+            ),
+        ],
     )
 }
 
 fn button(
-    th: ui_widgets.theme.Theme,
+    mut cx: ui.Cx,
+    name: String,
     id: u32,
     take title: String,
     primary: bool,
 ) -> ui_core.vnode.Element[u32] {
-    ui_core.vnode.button(
-        int.widen(id),
+    let th = cx.theme
+    ui.styled_button(
+        mut cx,
+        name,
         take title,
         [
             H(30.0),
@@ -136,7 +172,7 @@ fn button(
                 },
             ),
         ],
-        id,
+        Send(id),
     )
 }
 
@@ -191,18 +227,34 @@ fn fit_photo(width: u32, height: u32, w: f32, h: f32) -> (f32, f32) noalloc {
     (x * scale, y * scale)
 }
 
-fn photo(p: Preview, w: f32, h: f32, ink: ui_core.geom.Color) -> ui_core.vnode.Element[u32] {
-    let Some(image) = ui_core.image.lookup(p.root.images, p.image) else {
+fn photo(
+    mut cx: ui.Cx,
+    p: Model,
+    w: f32,
+    h: f32,
+    ink: ui_core.geom.Color,
+) -> ui_core.vnode.Element[u32] {
+    if p.photo_width == 0 || p.photo_height == 0 {
         return label("Open a photo to preview it here", p.fonts.regular, 16.0, ink)
     }
-    let (width, height) = fit_photo(image.width, image.height, w, h)
+    let (width, height) = fit_photo(p.photo_width, p.photo_height, w, h)
     ui_core.vnode.named(
-        ui_core.vnode.image(1000 + p.generation, p.image, [W(width), H(height)]),
+        ui_core.vnode.image(
+            ui.key(mut cx, "photo-\(p.generation)"),
+            p.image,
+            [W(width), H(height)],
+        ),
         "Photo preview",
     )
 }
 
-fn content(p: Preview, w: f32, h: f32, th: ui_widgets.theme.Theme) -> ui_core.vnode.Element[u32] {
+fn content(
+    mut cx: ui.Cx,
+    p: Model,
+    w: f32,
+    h: f32,
+    th: ui_widgets.theme.Theme,
+) -> ui_core.vnode.Element[u32] {
     if p.tab == 0 {
         if p.available.web_view {
             return ui_widgets.media.web(
@@ -230,30 +282,24 @@ fn content(p: Preview, w: f32, h: f32, th: ui_widgets.theme.Theme) -> ui_core.vn
     let mut bar: List[ui_core.vnode.Element[u32]] = list.new()
     let mut body: List[ui_core.vnode.Element[u32]] = list.new()
     if p.tab == 1 {
-        list.push(mut bar, button(th, PHOTO, "Open photo…", true))
+        list.push(mut bar, button(mut cx, "photo", PHOTO, "Open photo…", true))
         if p.bundled {
-            list.push(mut bar, button(th, REOPEN, "Reopen", false))
+            list.push(mut bar, button(mut cx, "reopen", REOPEN, "Reopen", false))
             list.push(
                 mut bar,
-                ui_widgets.controls.checkbox(
-                    th,
-                    int.widen(REMEMBER),
-                    "Remember last photo",
-                    p.remember,
-                    REMEMBER,
-                ),
+                ui.toggle.check(mut cx, "remember", "Remember last photo", p.remember),
             )
         }
         if p.image != 0 {
-            list.push(mut bar, button(th, COPY, "Copy PNG", false))
+            list.push(mut bar, button(mut cx, "copy", COPY, "Copy PNG", false))
             if p.available.pdf {
-                list.push(mut bar, button(th, PRINT, "Print…", false))
+                list.push(mut bar, button(mut cx, "print", PRINT, "Print…", false))
             }
         }
-        list.push(mut body, photo(p, w - 24.0, h - 78.0, th.text_muted))
+        list.push(mut body, photo(mut cx, p, w - 24.0, h - 78.0, th.text_muted))
     } else if p.tab == 2 {
         if p.available.video_view {
-            list.push(mut bar, button(th, MOVIE, "Open movie…", true))
+            list.push(mut bar, button(mut cx, "movie", MOVIE, "Open movie…", true))
         }
         if !p.available.video_view {
             list.push(
@@ -274,11 +320,12 @@ fn content(p: Preview, w: f32, h: f32, th: ui_widgets.theme.Theme) -> ui_core.vn
             )
         }
     } else if p.available.map_view {
-        list.push(mut bar, button(th, RECENTER, "Recenter", true))
+        list.push(mut bar, button(mut cx, "recenter", RECENTER, "Recenter", true))
         list.push(
             mut bar,
             button(
-                th,
+                mut cx,
+                "style",
                 STYLE,
                 if p.aerial {
                     "Street map"
@@ -308,11 +355,12 @@ fn content(p: Preview, w: f32, h: f32, th: ui_widgets.theme.Theme) -> ui_core.vn
     )
 }
 
-fn preview_view(p: Preview, th: ui_widgets.theme.Theme) -> ui_core.vnode.Element[u32] {
-    let w = p.root.viewport.w
-    let h = p.root.viewport.h
+fn scene(mut cx: ui.Cx, p: Model) -> ui.Element[u32] {
+    let th = cx.theme
+    let w = cx.limits.width
+    let h = cx.limits.height
     let verify = if p.available.local_auth {
-        button(th, VERIFY, "Verify…", false)
+        button(mut cx, "verify", VERIFY, "Verify…", false)
     } else {
         Empty
     }
@@ -336,16 +384,26 @@ fn preview_view(p: Preview, th: ui_widgets.theme.Theme) -> ui_core.vnode.Element
                     ui_core.vnode.row(
                         [W(130.0), Gap(9.0), AlignItems(AlignCenter)],
                         [
-                            ui_core.vnode.image(100, p.icon, [W(23.0), H(23.0)]),
+                            ui_core.vnode.image(ui.key(mut cx, "icon"), p.icon, [W(23.0), H(23.0)]),
                             label("Preview", p.fonts.bold, 17.0, th.text),
                         ],
                     ),
-                    tabs(th, p.tab),
+                    ui.choice.show(
+                        mut cx,
+                        "view",
+                        "View",
+                        Some(int.widen(p.tab)),
+                        tab_options(),
+                        Segments(width: 308.0),
+                    ),
                     ui_core.vnode.row([W(130.0), JustifyContent(JustifyEnd)], [take verify]),
                 ],
             ),
             ui_core.vnode.row([W(w), H(1.0), Bg(th.border)], []),
-            ui_core.vnode.col([W(w), H(h - 94.0), Bg(th.bg)], [content(p, w, h - 94.0, th)]),
+            ui_core.vnode.col(
+                [W(w), H(h - 94.0), Bg(th.bg)],
+                [content(mut cx, p, w, h - 94.0, th)],
+            ),
             ui_core.vnode.row([W(w), H(1.0), Bg(th.border)], []),
             ui_core.vnode.row(
                 [
@@ -365,13 +423,22 @@ fn preview_view(p: Preview, th: ui_widgets.theme.Theme) -> ui_core.vnode.Element
     )
 }
 
-fn paint(mut p: Preview) -> Result[(), smoke.Failure] {
+fn settings(mut p: Preview) {
     let settings = mac.host.system_settings(p.window)
-    let th = ui_widgets.theme.desktop(settings, p.fonts.regular, p.fonts.mono)
-    let _ = ui_core.root.set_focus_look(mut p.root, ui_widgets.theme.focus_look(th))
-    let tree = preview_view(p, th)
-    ui_core.root.set_view(mut p.root, take tree)
-    if let Error(_) = mac.host.present_root(mut p.window, mut p.root, th.surface) {
+    let th = ui_widgets.theme.desktop(settings, p.app.state.fonts.regular, p.app.state.fonts.mono)
+    ui_core.root.set_reduce_motion(mut p.app.root, settings.reduce_motion)
+    ui_core.root.set_text_scale(mut p.app.root, settings.text_scale)
+    let _ = ui_core.root.set_focus_look(mut p.app.root, ui_widgets.theme.focus_look(th))
+    p.app.cx.theme = th
+}
+
+fn paint(mut p: Preview) -> Result[(), smoke.Failure] {
+    p.app.changed = true
+    let out = ui.turn(mut p.app, program(), [], 0.0)
+    for cmd in out.commands {
+        mac.host.perform_command(mut p.window, mut p.app.root, cmd)
+    }
+    if let Error(_) = mac.host.present_root(mut p.window, mut p.app.root, p.app.cx.theme.surface) {
         return Error(Window)
     }
     Ok(())
@@ -382,17 +449,17 @@ fn menus(p: Preview) -> bool {
     let mut file: List[
         ui_core.desktop.MenuItem,
     ] = [ui_core.desktop.shortcut(PHOTO, "Open Photo…", "o", cmd)]
-    if p.available.video_view {
+    if p.app.state.available.video_view {
         list.push(
             mut file,
             ui_core.desktop.shortcut(MOVIE, "Open Movie…", "o", cmd | ui_core.root.MOD_SHIFT),
         )
     }
-    if p.available.pdf {
+    if p.app.state.available.pdf {
         let mut print = ui_core.desktop.menu_command(PRINT, "Print Photo…")
         print.key = "p"
         print.mods = cmd
-        print.enabled = p.image != 0 && p.tab == 1
+        print.enabled = p.app.state.image != 0 && p.app.state.tab == 1
         list.push(mut file, Separator)
         list.push(mut file, Command(take print))
     }
@@ -402,7 +469,7 @@ fn menus(p: Preview) -> bool {
         let mut tab = ui_core.desktop.menu_command(VIEW_FIRST + i, tabs[int.widen(i)])
         tab.key = "\(i + 1)"
         tab.mods = cmd
-        tab.checked = i == p.tab
+        tab.checked = i == p.app.state.tab
         list.push(mut views, Command(take tab))
     }
     mac.host.set_menu(
@@ -421,16 +488,16 @@ fn install(
     video: Foreign[mac.video.DarwinVideo],
     auth: Foreign[mac.auth.DarwinAuthentication],
 ) -> Result[(), smoke.Failure] {
-    if p.available.web_view && !mac.webview.enable(web, mut p.window) {
+    if p.app.state.available.web_view && !mac.webview.enable(web, mut p.window) {
         return Error(Browser)
     }
-    if p.available.video_view && !mac.video.enable(video, mut p.window) {
+    if p.app.state.available.video_view && !mac.video.enable(video, mut p.window) {
         return Error(Player)
     }
-    if p.available.map_view && !mac.maps.enable(maps, mut p.window) {
+    if p.app.state.available.map_view && !mac.maps.enable(maps, mut p.window) {
         return Error(MapView)
     }
-    if p.available.local_auth && !mac.auth.install(auth, p.window, AUTH) {
+    if p.app.state.available.local_auth && !mac.auth.install(auth, p.window, AUTH) {
         return Error(Auth)
     }
     Ok(())
@@ -451,31 +518,31 @@ fn guide(assets: Foreign[mac.system.DarwinResources]) -> String {
 }
 
 fn switch_tab(mut p: Preview, tab: u32) {
-    if tab == p.tab || tab > 3 {
+    if tab == p.app.state.tab || tab > 3 {
         return
     }
-    if p.tab == 2 && p.movie {
+    if p.app.state.tab == 2 && p.app.state.movie {
         let _ = mac.video.command_in(p.window, int.widen(PLAYER), Pause)
     }
-    p.tab = tab
+    p.app.state.tab = tab
     let _ = menus(p)
-    p.status = match tab {
-        1 => if p.bundled {
+    p.app.state.status = match tab {
+        1 => if p.app.state.bundled {
             "Core Image   ·   Open a photo or reopen the remembered photo"
         } else {
             "Core Image   ·   Open a photo up to 32 MiB"
         },
-        2 => if p.available.video_view {
+        2 => if p.app.state.available.video_view {
             "AVKit   ·   Use the player controls to start playback"
         } else {
             "AVKit unavailable"
         },
-        3 => if p.available.map_view {
+        3 => if p.app.state.available.map_view {
             "MapKit   ·   Explore Amsterdam without sharing your location"
         } else {
             "MapKit unavailable"
         },
-        _ => if p.available.web_view {
+        _ => if p.app.state.available.web_view {
             "WebKit   ·   Offline guide"
         } else {
             "Hirsel   ·   Basic preview"
@@ -483,27 +550,18 @@ fn switch_tab(mut p: Preview, tab: u32) {
     }
 }
 
-fn tab_key(mut p: Preview, key: u32, mods: u32) {
-    let mut choice = ui_widgets.choice.choice_new(Some(int.widen(p.tab)))
-    let focus = ui_core.root.focused_key(p.root)
-    if let Some(
-        i,
-    ) = ui_widgets.choice.choice_key_pressed(
-        mut choice,
-        int.widen(TABS),
-        focus,
-        key,
-        mods,
-        tab_options(),
-    ) {
-        switch_tab(mut p, int.narrow(i))
-        let _ = ui_widgets.choice.choice_sync(mut choice, mut p.root, int.widen(TABS))
+fn use_photo(mut p: Preview, image: u32) {
+    p.app.state.image = image
+    if let Some(size) = ui_core.image.lookup(p.app.root.images, image) {
+        p.app.state.photo_width = size.width
+        p.app.state.photo_height = size.height
     }
+    p.app.state.generation += 1
 }
 
 fn display(mut p: Preview, services: Services, doc: mac.document.Document, selected: bool) {
     let Ok(data) = mac.document.read(doc, 33554432) else {
-        p.status = "Choose a readable photo up to 32 MiB"
+        p.app.state.status = "Choose a readable photo up to 32 MiB"
         return
     }
     // A replacement gets a fresh atlas and a fresh layout key. Repeated
@@ -521,21 +579,20 @@ fn display(mut p: Preview, services: Services, doc: mac.document.Document, selec
         return
     }
     let Ok(image) = mac.images.register(services.images, mut store, data, 2048) else {
-        p.status = "This image could not be decoded"
+        p.app.state.status = "This image could not be decoded"
         return
     }
-    ui_core.image.store_replace(mut p.root.images, take store)
-    p.icon = icon
-    p.image = image
-    p.generation += 1
+    ui_core.image.store_replace(mut p.app.root.images, take store)
+    p.app.state.icon = icon
+    use_photo(mut p, image)
     let _ = menus(p)
-    p.status = if selected {
+    p.app.state.status = if selected {
         "Preview ready"
     } else {
         "Reopened the remembered photo"
     }
-    if selected && p.remember {
-        p.status = match mac.document.remember(services.bookmarks, "last-photo", doc) {
+    if selected && p.app.state.remember {
+        p.app.state.status = match mac.document.remember(services.bookmarks, "last-photo", doc) {
             Ok(()) => "Preview ready   ·   Remembered for next time",
             Error(_) => "Preview ready   ·   Could not save a bookmark",
         }
@@ -545,12 +602,14 @@ fn display(mut p: Preview, services: Services, doc: mac.document.Document, selec
 fn action(mut p: Preview, services: Services, channel: u32) {
     if channel >= VIEW_FIRST && channel < VIEW_FIRST + 4 {
         switch_tab(mut p, channel - VIEW_FIRST)
-    } else if channel == RECENTER && p.tab == 3 {
+    } else if channel == RECENTER && p.app.state.tab == 3 {
         let _ = mac.maps.recenter(p.window, int.widen(MAP))
-    } else if channel == STYLE && p.tab == 3 {
-        p.aerial = !p.aerial
-    } else if channel == VERIFY && p.available.local_auth {
+    } else if channel == STYLE && p.app.state.tab == 3 {
+        p.app.state.aerial = !p.app.state.aerial
+    } else if channel == VERIFY && p.app.state.available.local_auth {
         p
+            .app
+            .state
             .status = if mac.auth.authenticate(
             p.window,
             AUTH,
@@ -577,50 +636,50 @@ fn action(mut p: Preview, services: Services, channel: u32) {
             Movies
         }
         if !mac.host.pick_media(p.window, channel, media, false) {
-            p.status = "A panel is already open"
+            p.app.state.status = "A panel is already open"
         }
-    } else if channel == COPY && p.image != 0 {
-        let Ok(png) = mac.images.png(services.images, p.root.images, p.image) else {
-            p.status = "Could not encode the preview"
+    } else if channel == COPY && p.app.state.image != 0 {
+        let Ok(png) = mac.images.png(services.images, p.app.root.images, p.app.state.image) else {
+            p.app.state.status = "Could not encode the preview"
             return
         }
-        p.status = if mac.host.clipboard_set_png(p.window, png) {
+        p.app.state.status = if mac.host.clipboard_set_png(p.window, png) {
             "Copied the preview as PNG"
         } else {
             "Could not copy the preview"
         }
-    } else if channel == PRINT && p.image != 0 && p.tab == 1 {
+    } else if channel == PRINT && p.app.state.image != 0 && p.app.state.tab == 1 {
         if !mac.print.image(
             services.printing,
             p.window,
             PRINT,
             "Photo Preview",
-            p.root.images,
-            p.image,
+            p.app.root.images,
+            p.app.state.image,
         ) {
-            p.status = "Could not open the print sheet"
+            p.app.state.status = "Could not open the print sheet"
         }
-    } else if channel == REMEMBER && p.bundled {
-        let on = !p.remember
-        p.remember = on
-        p.status = if on {
+    } else if (channel == REMEMBER_ON || channel == REMEMBER_OFF) && p.app.state.bundled {
+        let on = channel == REMEMBER_ON
+        p.app.state.remember = on
+        p.app.state.status = if on {
             "The next photo you open will be remembered"
         } else {
             "Photo bookmark removed"
         }
         if !on {
             if let Error(_) = mac.document.forget(services.bookmarks, "last-photo") {
-                p.status = "Could not remove the bookmark"
+                p.app.state.status = "Could not remove the bookmark"
             }
         }
         if let Error(_) = mac.preferences.set(services.prefs, "remember", PrefBool(on)) {
-            p.status = "Could not save your preference"
+            p.app.state.status = "Could not save your preference"
         }
-    } else if channel == REOPEN && p.bundled {
+    } else if channel == REOPEN && p.app.state.bundled {
         match mac.document.reopen(services.bookmarks, services.docs, "last-photo") {
             Ok(take doc) => display(mut p, services, doc, false),
             Error(NotFound) => {
-                p.status = "Enable Remember last photo before opening a photo"
+                p.app.state.status = "Enable Remember last photo before opening a photo"
             },
             Error(
                 mac.document.InvalidName
@@ -628,7 +687,7 @@ fn action(mut p: Preview, services: Services, channel: u32) {
                     | mac.document.CannotRemember
                     | mac.document.CannotReopen,
             ) => {
-                p.status = "Open the photo again to renew access"
+                p.app.state.status = "Open the photo again to renew access"
             },
         }
     }
@@ -638,39 +697,39 @@ fn handle(mut p: Preview, services: Services, take event: ui_core.desktop.Event)
     match take event {
         MenuAction(id) => action(mut p, services, id),
         SurfaceEvent(key, topic, data: take data) => {
-            if key == int.widen(PLAYER) && p.tab == 2 {
+            if key == int.widen(PLAYER) && p.app.state.tab == 2 {
                 match mac.video.event(topic, data) {
                     Some(Failed(_)) => {
-                        p.status = "Cannot play this movie"
+                        p.app.state.status = "Cannot play this movie"
                     },
                     Some(Ended(_)) => {
-                        p.status = "Playback ended"
+                        p.app.state.status = "Playback ended"
                     },
                     Some(Changed(state)) => {
                         if state.transport == Playing {
-                            p.status = "AVKit   ·   Playing"
+                            p.app.state.status = "AVKit   ·   Playing"
                         } else if state.state == Ready {
-                            p.status = "AVKit   ·   Ready"
+                            p.app.state.status = "AVKit   ·   Ready"
                         }
                     },
                     None => {},
                 }
-            } else if key == int.widen(PAGE) && p.tab == 0 {
+            } else if key == int.widen(PAGE) && p.app.state.tab == 0 {
                 if let Some(Failed(..))
                     | Some(ProcessTerminated) = mac.webview.navigation(topic, take data) {
-                    p.status = "Could not display the guide"
+                    p.app.state.status = "Could not display the guide"
                 }
-            } else if key == int.widen(MAP) && p.tab == 3 {
+            } else if key == int.widen(MAP) && p.app.state.tab == 3 {
                 match mac.maps.event(topic, data) {
                     Some(PinSelected(id)) => {
-                        p.status = match id {
+                        p.app.state.status = match id {
                             1 => "Dam Square",
                             2 => "Westerkerk",
                             _ => "The Amstel"
                         }
                     },
                     Some(MapFailed) => {
-                        p.status = "Map tiles could not be loaded"
+                        p.app.state.status = "Map tiles could not be loaded"
                     },
                     None
                         | Some(
@@ -684,18 +743,18 @@ fn handle(mut p: Preview, services: Services, take event: ui_core.desktop.Event)
         SurfaceReply(key, method, result: take result) => {
             if key == int.widen(PLAYER) && method == 2 {
                 if let PlatformSuccess(_) = result {
-                    p.movie = true
+                    p.app.state.movie = true
                 } else {
-                    p.status = "Could not open this movie"
+                    p.app.state.status = "Could not open this movie"
                 }
             } else if method == 0 {
-                p.status = "This view is unavailable"
+                p.app.state.status = "This view is unavailable"
             }
         },
 
         PlatformReply(channel, id: _, result: take result) => {
             if channel == AUTH {
-                p.status = match mac.auth.outcome(result) {
+                p.app.state.status = match mac.auth.outcome(result) {
                     Authenticated => "macOS verified the device owner",
                     AuthCancelled | AuthInterrupted => "Verification cancelled",
                     mac.auth.AuthFailed
@@ -708,32 +767,32 @@ fn handle(mut p: Preview, services: Services, take event: ui_core.desktop.Event)
                         | mac.auth.AuthBusy
                         | mac.auth.InvalidReason => "Verification was unavailable or unsuccessful",
                 }
-                let _ = mac.host.announce(p.window, p.status, Polite)
+                let _ = mac.host.announce(p.window, p.app.state.status, Polite)
             }
         },
         DialogFinished(id, result: FilesChosen(_)) => {
             if id == MOVIE {
                 if !mac.video.open_in(p.window, int.widen(PLAYER), id, 0) {
-                    p.status = "Could not open the movie"
+                    p.app.state.status = "Could not open the movie"
                 }
             } else if id == PHOTO {
                 match mac.document.selected(services.docs, p.window, id, 0) {
                     Ok(take doc) => display(mut p, services, doc, true),
                     Error(_) => {
-                        p.status = "Could not access the photo"
+                        p.app.state.status = "Could not access the photo"
                     },
                 }
             }
         },
         DialogFinished(id: id, result: PrintFinished(completed)) if id == PRINT => {
-            p.status = if completed {
+            p.app.state.status = if completed {
                 "Print job completed"
             } else {
                 "Printing stopped"
             }
         },
         DialogFinished(id: _, result: DialogFailed) => {
-            p.status = "Could not open the picker"
+            p.app.state.status = "Could not open the picker"
         },
         ui_core.desktop.CloseRequested(..)
             | ui_core.desktop.WindowChanged
@@ -767,8 +826,15 @@ fn handle(mut p: Preview, services: Services, take event: ui_core.desktop.Event)
     }
 }
 
-fn visible(p: Preview, channel: u32) -> bool {
-    let Some((frame, clip, _)) = ui_core.root.native_placement(p.root, int.widen(channel)) else {
+fn shown(p: Preview, name: String) -> bool {
+    let Some(k) = ui.lookup(p.app.root, [string.from(name)]) else {
+        return false
+    }
+    visible(p, k)
+}
+
+fn visible(p: Preview, channel: u64) -> bool {
+    let Some((frame, clip, _)) = ui_core.root.native_placement(p.app.root, channel) else {
         return false
     }
     float.eq(frame.w, clip.w)
@@ -778,16 +844,16 @@ fn visible(p: Preview, channel: u32) -> bool {
 }
 
 fn check_layout(mut p: Preview) -> Result[(), smoke.Failure] {
-    if visible(p, PAGE) != p.available.web_view
-        || !visible(p, TABS)
-        || visible(p, VERIFY) != p.available.local_auth
-        || visible(p, PHOTO) {
+    if visible(p, int.widen(PAGE)) != p.app.state.available.web_view
+        || !shown(p, "view")
+        || shown(p, "verify") != p.app.state.available.local_auth
+        || shown(p, "photo") {
         return Error(Browser)
     }
-    if p.available.web_view {
+    if p.app.state.available.web_view {
         let mut ready = false
         for _ in 0u64 .. 120u64 {
-            let (_, take signals) = mac.host.pump_app(mut p.window, mut p.root, 50)
+            let (_, take signals) = mac.host.pump_app(mut p.window, mut p.app.root, 50)
             for take signal in take signals {
                 if let SigDesktop(SurfaceEvent(key: 8, topic, data: take data)) = take signal {
                     match mac.webview.navigation(topic, take data) {
@@ -815,33 +881,52 @@ fn check_layout(mut p: Preview) -> Result[(), smoke.Failure] {
             return Error(Navigation)
         }
     }
+    let Some(strip) = ui.lookup(p.app.root, ["view"]) else {
+        return Error(Controls)
+    }
+    if !ui_core.root.focus_key(mut p.app.root, ui_widgets.choice.option_key(strip, 0)) {
+        return Error(Controls)
+    }
+    let _ = ui.turn(
+        mut p.app,
+        program(),
+        [Keyboard(KeyDown(codepoint: 0, key_code: ui_core.root.KEY_RIGHT, mods: 0))],
+        0.0,
+    )
+    let requests = replace(mut p.app.state.actions, list.new())
+    if list.len(requests) != 1 || requests[0] != VIEW_FIRST + 1 {
+        return Error(Controls)
+    }
     switch_tab(mut p, 1)
     paint(mut p)?
-    if visible(p, PAGE)
-        || visible(p, PLAYER)
-        || !visible(p, PHOTO)
-        || visible(p, REMEMBER) != p.bundled {
+    if visible(p, int.widen(PAGE))
+        || visible(p, int.widen(PLAYER))
+        || !shown(p, "photo")
+        || shown(p, "remember") != p.app.state.bundled {
         return Error(Controls)
     }
     // Reuse a known image to check every photo control without a panel.
-    p.image = p.icon
+    let icon = p.app.state.icon
+    use_photo(mut p, icon)
     paint(mut p)?
-    if !visible(p, COPY) || visible(p, PRINT) != p.available.pdf {
+    if !shown(p, "copy") || shown(p, "print") != p.app.state.available.pdf {
         return Error(Controls)
     }
     switch_tab(mut p, 2)
-    p.movie = p.available.video_view
+    p.app.state.movie = p.app.state.available.video_view
     paint(mut p)?
-    if visible(p, PLAYER) != p.movie || visible(p, MOVIE) != p.movie || visible(p, PHOTO) {
+    if visible(p, int.widen(PLAYER)) != p.app.state.movie
+        || shown(p, "movie") != p.app.state.movie
+        || shown(p, "photo") {
         return Error(Player)
     }
     switch_tab(mut p, 3)
     paint(mut p)?
-    if visible(p, MAP) != p.available.map_view
-        || mac.host.surface_mounted(p.window, int.widen(MAP)) != p.available.map_view {
+    if visible(p, int.widen(MAP)) != p.app.state.available.map_view
+        || mac.host.surface_mounted(p.window, int.widen(MAP)) != p.app.state.available.map_view {
         return Error(MapView)
     }
-    if p.available.video_view && !mac.host.surface_mounted(p.window, int.widen(PLAYER)) {
+    if p.app.state.available.video_view && !mac.host.surface_mounted(p.window, int.widen(PLAYER)) {
         return Error(Player)
     }
     switch_tab(mut p, 0)
@@ -849,7 +934,8 @@ fn check_layout(mut p: Preview) -> Result[(), smoke.Failure] {
     if mac.host.surface_mounted(p.window, int.widen(MAP)) {
         return Error(MapView)
     }
-    if visible(p, PLAYER) || visible(p, PAGE) != p.available.web_view {
+    if visible(p, int.widen(PLAYER))
+        || visible(p, int.widen(PAGE)) != p.app.state.available.web_view {
         return Error(Browser)
     }
     Ok(())
@@ -904,6 +990,7 @@ pub fn run(
     web: Foreign[mac.webview.DarwinWebView],
     video: Foreign[mac.video.DarwinVideo],
     auth: Foreign[mac.auth.DarwinAuthentication],
+    clock: Clock,
     hidden: bool,
 ) -> Result[(), smoke.Failure] {
     let mut options = mac.host.window_options(820, 560)
@@ -915,16 +1002,15 @@ pub fn run(
     }
     mac.host.set_frame_ticks(window, false)
     mac.host.set_min_size(window, 680, 420)
-    let mut rr: ui_core.root.RenderRoot[
-        u32,
-    ] = ui_core.root.root_new(820.0, 560.0, mac.host.scale_factor(window))
-    ui_core.root.set_mac_keys(mut rr, true)
-    let fonts = mac.host.register_ui_fonts(text, mut rr.fonts)
+    let mut session = ui.open(program(), 820.0, 560.0, mac.host.scale_factor(window))
+    ui_core.root.set_mac_keys(mut session.root, true)
+    let fonts = mac.host.register_ui_fonts(text, mut session.root.fonts)
+    ui_text.text.enable_emoji(mut session.root.fonts)
     let Some(
         icon,
     ) = mac.host.register_symbol(
         window,
-        mut rr.images,
+        mut session.root.images,
         "square.stack.3d.up.fill",
         64,
         ui_core.geom.hex(0x108e89),
@@ -948,9 +1034,11 @@ pub fn run(
     } else {
         "Hirsel   ·   Basic preview"
     }
-    let mut p = Preview(
-        window: take window,
-        root: take rr,
+    session
+        .state = Model(
+        actions: list.new(),
+        photo_width: 0,
+        photo_height: 0,
         fonts,
         status: take status,
         available,
@@ -965,52 +1053,43 @@ pub fn run(
         bundled,
         movie: false,
     )
+    let mut p = mac.runner.Window(window: take window, app: take session)
+    settings(mut p)
     install(maps, mut p, web, video, auth)?
     if !menus(p) {
         return Error(Controls)
     }
-    paint(mut p)?
     if hidden {
+        paint(mut p)?
         return check_layout(mut p)
     }
-    while !mac.host.should_close(p.window) {
-        let (redraw, take signals) = mac.host.pump_app(mut p.window, mut p.root, 1000)
-        let mut dirty = redraw
-        for take signal in take signals {
-            match take signal {
-                SigDesktop(take event) => {
-                    if let SettingsChanged = event {
-                        p.locale = region_label(sys)
-                    }
-                    handle(mut p, services, take event)
-                    dirty = true
-                },
-                SigAction(id) => {
-                    action(mut p, services, id);
-                    dirty = true
-                },
-                SigKey(key_code, mods, ..) => {
-                    tab_key(mut p, key_code, mods);
-                    dirty = true
-                },
-                ui_core.root.SigKeyAction(..)
-                    | ui_core.root.SigEscape
-                    | ui_core.root.SigRightClick(..)
-                    | ui_core.root.SigTextChanged(..)
-                    | ui_core.root.SigPointerDrag(..)
-                    | ui_core.root.SigPointerDragEnd(..)
-                    | ui_core.root.SigWheel(..)
-                    | ui_core.root.SigImeInput(..)
-                    | ui_core.root.SigPaste(..)
-                    | ui_core.root.SigDoubleClick(..)
-                    | ui_core.root.SigMiddleClick(..)
-                    | ui_core.root.SigNotifyClick(..)
-                    | ui_core.root.SigNotifyPermissionIs(..) => {},
+    let result = mac.runner.drive(
+        mut p,
+        program(),
+        scoped fn() -> u64 {
+            host.mono_ns(clock)
+        },
+        text,
+        scoped fn(mut current: Preview, take events: List[ui_core.desktop.Event]) -> bool {
+            let actions = replace(mut current.app.state.actions, list.new())
+            let changed = !list.is_empty(events) || !list.is_empty(actions)
+            for id in actions {
+                action(mut current, services, id)
             }
-        }
-        if dirty && !mac.host.should_close(p.window) {
-            paint(mut p)?
-        }
+            for take event in take events {
+                if let SettingsChanged = event {
+                    current.app.state.locale = region_label(sys)
+                    settings(mut current)
+                }
+                handle(mut current, services, take event)
+            }
+            changed
+        },
+    )
+    let mac.runner.Window(window: take native, ..) = take p
+    mac.host.close_window(take native)
+    if let Error(_) = result {
+        return Error(Window)
     }
     Ok(())
 }

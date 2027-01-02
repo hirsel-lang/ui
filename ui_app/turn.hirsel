@@ -26,6 +26,7 @@ pub type Input[
     | Scroll(key: u64, x: f32, y: f32)
 
 pub type Output {
+    desktop: List[ui_core.desktop.Event],
     windows: List[String],
     commands: List[ui_core.root.Command],
     deadline: Option[f64],
@@ -334,22 +335,24 @@ pub fn measure[M](mut rr: Root[M], defs: List[Definition[M]]) -> bool {
     changed || (was && !rr.widgets.moving)
 }
 
-fn drain[S: codec, M: codec + shareable](mut s: Session[S, M], p: Program[S, M]) {
+fn drain[S: codec, M: codec + shareable](mut s: Session[S, M], p: Program[S, M], mut out: Output) {
     dispatch(mut s.root, p.widgets)
     for take sig in ui_core.root.drain_signals(mut s.root) {
         if let SigAction(m) = sig {
             apply(mut s, p, clone(m))
         } else if let SigKeyAction(id) = sig {
             let _ = ui_core.root.handle_builtin_key_action(mut s.root, id)
+        } else if let SigDesktop(take event) = take sig {
+            list.push(mut out.desktop, take event)
         }
     }
 }
 
-fn settle[S: codec, M: codec + shareable](mut s: Session[S, M], p: Program[S, M]) {
+fn settle[S: codec, M: codec + shareable](mut s: Session[S, M], p: Program[S, M], mut out: Output) {
     let mut layouts = 0u32
     loop {
         if !list.is_empty(s.root.signals) || !list.is_empty(s.root.controls) {
-            drain(mut s, p)
+            drain(mut s, p, mut out)
         }
         if !list.is_empty(s.root.signals) {
             continue
@@ -377,9 +380,14 @@ pub fn turn[S: codec, M: codec + shareable](
     take events: List[Input[M]],
     now: f64,
 ) -> Output {
-    let mut out: Output = Output(windows: list.new(), commands: list.new(), deadline: None)
+    let mut out: Output = Output(
+        desktop: list.new(),
+        windows: list.new(),
+        commands: list.new(),
+        deadline: None,
+    )
     ui_core.root.tick(mut s.root, now)
-    settle(mut s, p)
+    settle(mut s, p, mut out)
     for take event in take events {
         match take event {
             Message(take m) => apply(mut s, p, take m),
@@ -411,7 +419,7 @@ pub fn turn[S: codec, M: codec + shareable](
                 ui_core.root.set_scroll(mut s.root, n, x, y)
             },
         }
-        settle(mut s, p)
+        settle(mut s, p, mut out)
     }
     if s.root.meter.visible {
         s.root.needs_redraw = true
@@ -427,6 +435,19 @@ pub fn turn[S: codec, M: codec + shareable](
     }
     out.commands = ui_core.root.drain_commands(mut s.root)
     take out
+}
+
+// Immediate deadlines request a display frame. Delayed wakes such as a hold
+// or tooltip let an idle host sleep until the timer is actually due.
+pub fn wait_ms(deadline: Option[f64], now: f64) -> u32 {
+    let Some(at) = deadline else {
+        return 0xffffffff
+    }
+    if float.le(at, now) {
+        return 16
+    }
+    let ms = float.ceil((at - now) * 1000.0)
+    result.unwrap_or(float.to_int(ms), 0xfffffffeu32)
 }
 
 type Saved[S]: codec {

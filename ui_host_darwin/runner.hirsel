@@ -1,18 +1,83 @@
+// Platform resources stay on the host. A window owns one pure session.
+// The native service hook runs after each event, including synchronous replies.
+pub type Window[S, M] {
+    window: host.DarwinWindow,
+    app: ui.Session[S, M],
+}
+
 fn settle[S: codec, M: codec + shareable](
-    mut w: host.DarwinWindow,
-    mut s: ui.Session[S, M],
+    mut w: Window[S, M],
     p: ui.Program[S, M],
     now: f64,
-) -> bool {
+    services: scoped fn(mut Window[S, M], take List[ui_core.desktop.Event]) -> bool,
+) -> Option[f64] {
     loop {
-        let out = ui.turn(mut s, p, [], now)
-        for command in out.commands {
-            host.perform_command(mut w, mut s.root, command)
+        let ui.Output(
+            commands: take commands,
+            desktop: take events,
+            deadline,
+            ..,
+        ) = ui.turn(mut w.app, p, [], now)
+        for command in commands {
+            host.perform_command(mut w.window, mut w.app.root, command)
         }
-        if list.is_empty(s.root.signals) {
-            return option.is_some(out.deadline)
+        for e in events {
+            if let SettingsChanged = e {
+                let settings = host.system_settings(w.window)
+                ui_core.root.set_reduce_motion(mut w.app.root, settings.reduce_motion)
+                ui_core.root.set_text_scale(mut w.app.root, settings.text_scale)
+            }
+        }
+        if services(mut w, take events) {
+            w.app.changed = true
+        }
+        if !w.app.changed
+            && list.is_empty(w.app.root.signals)
+            && list.is_empty(w.app.root.controls) {
+            return deadline
         }
     }
+}
+
+pub fn drive[S: codec, M: codec + shareable](
+    mut w: Window[S, M],
+    p: ui.Program[S, M],
+    time: scoped fn() -> u64 nowait,
+    text: Foreign[host.DarwinText],
+    services: scoped fn(mut Window[S, M], take List[ui_core.desktop.Event]) -> bool,
+) -> Result[(), host.HostError] {
+    let ns: f64 = float.from_int(time())
+    let mut now = ns / 1000000000.0
+    let mut next = settle(mut w, p, now, services)
+    let mut present = true
+    while !host.should_close(w.window) {
+        if present || ui_core.root.wants_frame(w.app.root) || !host.frame_shown(w.window) {
+            host.present_root_with_emoji(mut w.window, text, mut w.app.root, w.app.cx.theme.bg)?
+            let _ = ui_core.root.record_presented_frame(mut w.app.root, time())
+        }
+        host.set_frame_ticks(
+            w.window,
+            if let Some(at) = next {
+                float.le(at, now)
+            } else {
+                false
+            },
+        )
+        let n = host.poll(mut w.window, ui.wait_ms(next, now))
+        let timestamp: f64 = float.from_int(time())
+        now = timestamp / 1000000000.0
+        ui_core.root.reset_stats(mut w.app.root)
+        ui_core.root.tick(mut w.app.root, now)
+        present = false
+        for i in 0 .. n {
+            if host.dispatch(mut w.window, mut w.app.root, i) {
+                present = true
+            }
+            let _ = settle(mut w, p, now, services)
+        }
+        next = settle(mut w, p, now, services)
+    }
+    Ok(())
 }
 
 pub fn run[S: codec, M: codec + shareable](
@@ -23,7 +88,7 @@ pub fn run[S: codec, M: codec + shareable](
     title: String,
     p: ui.Program[S, M],
 ) -> Result[(), host.HostError] {
-    let mut w = host.open_window(win, gpu, title, 720, 420, [])?
+    let w = host.open_window(win, gpu, title, 720, 420, [])?
     let mut s = ui.open(p, 720.0, 420.0, host.scale_factor(w))
     let fonts = host.register_ui_fonts(text, mut s.root.fonts)
     s.cx.theme.font_ui = fonts.regular
@@ -33,35 +98,17 @@ pub fn run[S: codec, M: codec + shareable](
     let settings = host.system_settings(w)
     ui_core.root.set_reduce_motion(mut s.root, settings.reduce_motion)
     ui_core.root.set_text_scale(mut s.root, settings.text_scale)
-    let mut moving = settle(mut w, mut s, p, 0.0)
-    let mut present = true
-    while !host.should_close(w) {
-        if present || ui_core.root.wants_frame(s.root) || !host.frame_shown(w) {
-            host.present_root_with_emoji(mut w, text, mut s.root, s.cx.theme.bg)?
-            let _ = ui_core.root.record_presented_frame(mut s.root, time())
-        }
-        host.set_frame_ticks(w, moving)
-        let n = host.poll(
-            mut w,
-            if moving {
-                16
-            } else {
-                0xffffffff
-            },
-        )
-        let ns: f64 = float.from_int(time())
-        let now = ns / 1000000000.0
-        ui_core.root.reset_stats(mut s.root)
-        ui_core.root.tick(mut s.root, now)
-        present = false
-        for i in 0 .. n {
-            if host.dispatch(mut w, mut s.root, i) {
-                present = true
-            }
-            let _ = settle(mut w, mut s, p, now)
-        }
-        moving = settle(mut w, mut s, p, now)
-    }
-    host.close_window(take w)
-    Ok(())
+    let mut window = Window(window: take w, app: take s)
+    let result = drive(
+        mut window,
+        p,
+        time,
+        text,
+        fn(mut _: Window[S, M], take _: List[ui_core.desktop.Event]) -> bool {
+            false
+        },
+    )
+    let Window(window: take native, ..) = take window
+    host.close_window(take native)
+    result
 }
