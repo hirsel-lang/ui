@@ -124,7 +124,7 @@ pub fn icon_button[Msg](
     color: ui_core.geom.Color,
     take msg: Msg,
 ) -> ui_core.vnode.Element[Msg] {
-    icon_target(th,key,take name,icon_id,icon_size,color,Send(take msg))
+    icon_target(th, key, take name, icon_id, icon_size, color, Send(take msg))
 }
 
 pub fn icon_target[Msg](
@@ -318,6 +318,27 @@ pub fn track[M](
     high: f32,
     width: f32,
 ) -> ui_core.vnode.Element[M] {
+    track_target(id, label, now, low, high, track_face(th, now, low, high, width))
+}
+
+pub fn track_target[M](
+    id: u64,
+    label: String,
+    now: f32,
+    low: f32,
+    high: f32,
+    take face: Face[M],
+) -> ui_core.vnode.Element[M] {
+    target(
+        id,
+        label,
+        take face,
+        [Draggable, SemRole(RoleSlider), SemRange(now, min: low, max: high), SemAdjustable],
+        None,
+    )
+}
+
+pub fn track_face[M](th: theme.Theme, now: f32, low: f32, high: f32, width: f32) -> Face[M] {
     let ratio = if float.gt(high, low) {
         float.narrow((float.widen(now) - float.widen(low)) / (float.widen(high) - float.widen(low)))
     } else {
@@ -348,30 +369,21 @@ pub fn track[M](
             ),
         ),
     ]
-    ui_core.vnode.named(
-        ui_core.vnode.pressable(
-            id,
-            [
-                Row,
-                W(width),
-                H(14.0),
-                Radius(7.0),
-                Bg(th.surface_raised),
-                AlignItems(AlignCenter),
-                Cursor(CursorPointer),
-                Draggable,
-                Clip,
-                HitSlop(x: 3.0, y: 9.0),
-                SemRole(RoleSlider),
-                SemRange(now, min: low, max: high),
-                SemAdjustable,
-            ],
-            [Bg(th.hover)],
-            [],
-            None,
-            take kids,
-        ),
-        string.from(label),
+    Face(
+        ops: [
+            Row,
+            W(width),
+            H(14.0),
+            Radius(7.0),
+            Bg(th.surface_raised),
+            AlignItems(AlignCenter),
+            Cursor(CursorPointer),
+            Clip,
+            HitSlop(x: 3.0, y: 9.0),
+        ],
+        hover: [Bg(th.hover)],
+        pressed: [],
+        children: take kids,
     )
 }
 
@@ -496,14 +508,38 @@ pub fn push_button_ops(th: theme.Theme, primary: bool) -> List[ui_core.style.Sty
     ]
 }
 
-pub fn tool[Msg](
+// Application drawing for a mounted control. The widget adds the command,
+// accessible name and state after these visual and layout choices.
+pub type Face[M] {
+    ops: List[ui_core.style.StyleOp],
+    hover: List[ui_core.style.StyleOp],
+    pressed: List[ui_core.style.StyleOp],
+    children: List[ui_core.vnode.Element[M]],
+}
+
+pub fn target[M](
     key: u64,
-    th: theme.Theme,
     name: String,
-    glyph: u32,
-    on: bool,
-    take action: ui_core.vnode.Activation[Msg],
-) -> ui_core.vnode.Element[Msg] {
+    take face: Face[M],
+    semantics: List[ui_core.style.StyleOp],
+    take action: Option[ui_core.vnode.Activation[M]],
+) -> ui_core.vnode.Element[M] {
+    let Face(
+        ops: mut ops,
+        hover: take hover,
+        pressed: take pressed,
+        children: take children,
+    ) = take face
+    for op in semantics {
+        list.push(mut ops, op)
+    }
+    ui_core.vnode.named(
+        ui_core.vnode.press_target(key, ops, hover, pressed, take action, take children),
+        string.from(name),
+    )
+}
+
+pub fn tool_face[Msg](th: theme.Theme, glyph: u32, on: bool) -> Face[Msg] {
     let mut ops: List[
         ui_core.style.StyleOp,
     ] = [
@@ -517,41 +553,25 @@ pub fn tool[Msg](
     if on {
         list.push(mut ops, Bg(th.selected))
     }
-    if let Invoke(_) = action {
-        list.push(mut ops, SemPopup)
-        list.push(mut ops, SemExpanded(on))
-    }
-    ui_core.vnode.named(
-        ui_core.vnode.press_target(
-            key,
-            ops,
-            [Bg(th.hover)],
-            [Bg(th.pressed)],
-            Some(take action),
-            [
-                ui_core.vnode.icon(
-                    glyph,
-                    16.0,
-                    if on {
-                        th.accent
-                    } else {
-                        th.text
-                    },
-                ),
-            ],
-        ),
-        string.from(name),
+    Face(
+        ops: take ops,
+        hover: [Bg(th.hover)],
+        pressed: [Bg(th.pressed)],
+        children: [
+            ui_core.vnode.icon(
+                glyph,
+                16.0,
+                if on {
+                    th.accent
+                } else {
+                    th.text
+                },
+            ),
+        ],
     )
 }
 
-pub fn entry[Msg](
-    th: theme.Theme,
-    id: u64,
-    title: String,
-    glyph: u32,
-    selected: bool,
-    take action: ui_core.vnode.Activation[Msg],
-) -> ui_core.vnode.Element[Msg] {
+pub fn entry_face[Msg](th: theme.Theme, title: String, glyph: u32, selected: bool) -> Face[Msg] {
     let mut ops: List[
         ui_core.style.StyleOp,
     ] = [
@@ -568,29 +588,52 @@ pub fn entry[Msg](
     if selected {
         list.push(mut ops, Bg(th.selected))
     }
-    ui_core.vnode.named(
-        ui_core.vnode.press_target(
-            id,
-            ops,
-            [Bg(th.hover)],
-            [Bg(th.pressed)],
-            Some(take action),
-            [
-                ui_core.vnode.icon(
-                    glyph,
-                    15.0,
-                    if selected {
-                        th.accent
-                    } else {
-                        th.text_muted
-                    },
-                ),
-                ui_core.vnode.text_v(
-                    string.from(title),
-                    [FontId(th.font_ui), FontSize(13.0), TextColor(th.text), Ellipsis],
-                ),
-            ],
-        ),
-        string.from(title),
+    Face(
+        ops: take ops,
+        hover: [Bg(th.hover)],
+        pressed: [Bg(th.pressed)],
+        children: [
+            ui_core.vnode.icon(
+                glyph,
+                15.0,
+                if selected {
+                    th.accent
+                } else {
+                    th.text_muted
+                },
+            ),
+            ui_core.vnode.text_v(
+                string.from(title),
+                [FontId(th.font_ui), FontSize(13.0), TextColor(th.text), Ellipsis],
+            ),
+        ],
+    )
+}
+
+pub fn tool[Msg](
+    key: u64,
+    th: theme.Theme,
+    name: String,
+    glyph: u32,
+    on: bool,
+    take action: ui_core.vnode.Activation[Msg],
+) -> ui_core.vnode.Element[Msg] {
+    target(key, name, tool_face(th, glyph, on), [], Some(take action))
+}
+
+pub fn entry[Msg](
+    th: theme.Theme,
+    id: u64,
+    title: String,
+    glyph: u32,
+    selected: bool,
+    take action: ui_core.vnode.Activation[Msg],
+) -> ui_core.vnode.Element[Msg] {
+    target(
+        id,
+        title,
+        entry_face(th, title, glyph, selected),
+        [SemSelected(selected)],
+        Some(take action),
     )
 }

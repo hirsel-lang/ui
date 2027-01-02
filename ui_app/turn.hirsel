@@ -64,7 +64,7 @@ fn run[M](
 ) -> Option[M] {
     for d in defs {
         if d.name == slot.kind {
-            return d.deliver(mut rr, key, mut slot.state, slot.input, slot.owner, take event)
+            return d.deliver(mut rr, key, mut slot.state, slot.input, take event)
         }
     }
     fail("Widget not registered: \(slot.kind)")
@@ -76,6 +76,29 @@ fn apply[S: codec, M: codec + shareable](mut s: Session[S, M], p: Program[S, M],
     s.changed = true
 }
 
+// Move the payload out while handling it. The path remains available to
+// identify a typed result, including one emitted during removal.
+fn detach(mut tree: Tree, key: u64) -> Option[(u64, Option[Slot])] {
+    map.update(
+        mut tree.nodes,
+        key,
+        fn(mut e: Entry) -> (u64, Option[Slot]) {
+            (e.parent, replace(mut e.slot, None))
+        },
+    )
+}
+
+fn put_back(mut tree: Tree, key: u64, take slot: Slot) {
+    let mut held = Some(take slot)
+    let _ = option.unwrap(map.update(
+        mut tree.nodes,
+        key,
+        scoped fn(mut e: Entry) {
+            e.slot = replace(mut held, None)
+        },
+    ))
+}
+
 fn deliver[M](
     mut rr: ui_core.root.RenderRoot[M],
     defs: List[Definition[M]],
@@ -83,12 +106,7 @@ fn deliver[M](
     take ev: Event,
 ) -> bool {
     let target = ui_core.widget.owner(rr.widgets, key)
-    let Some(take node) = map.remove(mut rr.widgets.nodes, target) else {
-        return false
-    }
-    let mut entry = take node
-    let Some(take part) = replace(mut entry.slot, None) else {
-        map.insert(mut rr.widgets.nodes, target, take entry)
+    let Some((parent, Some(take part))) = detach(mut rr.widgets, target) else {
         return false
     }
     let mut slot = take part
@@ -102,11 +120,10 @@ fn deliver[M](
     let old = clone(slot.state)
     let out = run(mut rr, target, defs, mut slot, take ev)
     if edited || old != slot.state {
-        mark(mut rr.widgets, entry.parent)
+        mark(mut rr.widgets, parent)
         rr.view_due = true
     }
-    entry.slot = Some(take slot)
-    map.insert(mut rr.widgets.nodes, target, take entry)
+    put_back(mut rr.widgets, target, take slot)
     if let Some(take msg) = take out {
         list.push(mut rr.signals, SigAction(take msg))
     }
@@ -156,8 +173,11 @@ pub fn finish[M: shareable](
     }
     rr.widgets = replace(mut cx.tree, ui_core.widget.tree_new())
     let gone = replace(mut cx.removed, list.new())
-    for take removed in take gone {
-        let (key, take saved) = take removed
+    for key in gone {
+        let (_, take slot) = option.unwrap(detach(mut rr.widgets, key))
+        let Some(take saved) = take slot else {
+            continue
+        }
         let mut cancelled = ui_core.root.retire_capture(mut rr, key)
         for part in saved.parts {
             if ui_core.root.retire_capture(mut rr, part) {
@@ -171,6 +191,9 @@ pub fn finish[M: shareable](
             }
         }
         let _ = map.remove(mut rr.widgets.documents, key)
+    }
+    for key in gone {
+        let _ = map.remove(mut rr.widgets.nodes, key)
     }
 }
 
@@ -338,18 +361,11 @@ pub fn watch(mut cx: Cx, key: u64) {
 
 pub fn measured[S: codec, I: codec, O: codec, M: codec + shareable](
     kind: Kind[S, I, O],
-    send: fn(String, take O) -> M nowait,
+    send: fn(Source, take O) -> M nowait,
     sample: fn(mut S, I, mut Root[M], u64) -> Schedule nowait,
 ) -> Definition[M] {
     let mut def = bind(kind, send)
-    def
-        .measure = fn(
-        mut rr: Root[M],
-        id: u64,
-        _: String,
-        mut raw: Bytes,
-        args: Bytes,
-    ) -> (Schedule, bool) {
+    def.measure = fn(mut rr: Root[M], id: u64, mut raw: Bytes, args: Bytes) -> (Schedule, bool) {
         let mut state: S = unpack(raw)
         let input: I = unpack(args)
         let next = sample(mut state, input, mut rr, id)
@@ -364,23 +380,17 @@ pub fn measured[S: codec, I: codec, O: codec, M: codec + shareable](
 // A focus transition can commit a draft without an input event on the field.
 pub fn observed[S: codec, I: codec, O: codec, M: codec + shareable](
     kind: Kind[S, I, O],
-    send: fn(String, take O) -> M nowait,
+    send: fn(Source, take O) -> M nowait,
     sample: fn(mut S, I, mut Root[M], u64) -> (Schedule, Option[O]) nowait,
 ) -> Definition[M] {
     let mut def = bind(kind, send)
-    def
-        .measure = fn(
-        mut rr: Root[M],
-        id: u64,
-        owner: String,
-        mut raw: Bytes,
-        args: Bytes,
-    ) -> (Schedule, bool) {
+    def.measure = fn(mut rr: Root[M], id: u64, mut raw: Bytes, args: Bytes) -> (Schedule, bool) {
         let mut state: S = unpack(raw)
         let input: I = unpack(args)
         let (schedule, take result) = sample(mut state, input, mut rr, id)
         if let Some(take out) = take result {
-            list.push(mut rr.signals, SigAction(send(owner, take out)))
+            let msg = send(source(rr, id), take out)
+            list.push(mut rr.signals, SigAction(take msg))
         }
         let encoded = pack(state)
         let changed = raw != encoded
@@ -397,7 +407,7 @@ pub fn animated[S: codec, I: codec, M: codec + shareable](
     advance: fn(mut S, f64) nowait,
     sample: fn(mut S, I, mut Root[M], u64) -> (Schedule, bool) nowait,
 ) -> Definition[M] {
-    let none: Option[fn(String, take ()) -> M nowait] = None
+    let none: Option[fn(Source, take ()) -> M nowait] = None
     tracking(definition(kind, none, Some(advance)), sample)
 }
 
@@ -412,7 +422,7 @@ pub fn passive[S: codec, I: codec, M: codec + shareable](
 // when several keys arrive between frames.
 pub fn timed[S: codec, I: codec, O: codec, M: codec + shareable](
     kind: Kind[S, I, O],
-    send: fn(String, take O) -> M nowait,
+    send: fn(Source, take O) -> M nowait,
     advance: fn(mut S, f64) nowait,
     sample: fn(mut S, I, mut Root[M], u64) -> (Schedule, bool) nowait,
 ) -> Definition[M] {
@@ -421,7 +431,7 @@ pub fn timed[S: codec, I: codec, O: codec, M: codec + shareable](
 
 pub fn tracked[S: codec, I: codec, O: codec, M: codec + shareable](
     kind: Kind[S, I, O],
-    send: fn(String, take O) -> M nowait,
+    send: fn(Source, take O) -> M nowait,
     sample: fn(mut S, I, mut Root[M], u64) -> (Schedule, bool) nowait,
 ) -> Definition[M] {
     tracking(bind(kind, send), sample)
@@ -432,14 +442,7 @@ fn tracking[S: codec, I: codec, M: codec + shareable](
     sample: fn(mut S, I, mut Root[M], u64) -> (Schedule, bool) nowait,
 ) -> Definition[M] {
     let mut def = take base
-    def
-        .measure = fn(
-        mut rr: Root[M],
-        id: u64,
-        _: String,
-        mut raw: Bytes,
-        args: Bytes,
-    ) -> (Schedule, bool) {
+    def.measure = fn(mut rr: Root[M], id: u64, mut raw: Bytes, args: Bytes) -> (Schedule, bool) {
         let mut state: S = unpack(raw)
         let input: I = unpack(args)
         let next = sample(mut state, input, mut rr, id)
@@ -465,19 +468,19 @@ pub fn measure[M](mut rr: Root[M], defs: List[Definition[M]]) -> bool {
     let ids = replace(mut rr.widgets.measured, list.new())
     let mut changed = false
     for id in ids {
-        let mut e = option.unwrap(map.remove(mut rr.widgets.nodes, id))
-        let mut slot = option.unwrap(replace(mut e.slot, None))
+        let (parent, take held) = option.unwrap(detach(mut rr.widgets, id))
+        let mut slot = option.unwrap(take held)
         for d in defs {
             if d.name == slot.kind {
-                let (next, redraw) = d.measure(mut rr, id, slot.owner, mut slot.state, slot.input)
+                let (next, redraw) = d.measure(mut rr, id, mut slot.state, slot.input)
                 if redraw {
-                    mark(mut rr.widgets, e.parent)
+                    mark(mut rr.widgets, parent)
                     changed = true
                 }
                 match next {
                     Animate => {
                         rr.widgets.moving = true
-                        mark(mut rr.widgets, e.parent)
+                        mark(mut rr.widgets, parent)
                     },
                     Wake(at) => {
                         rr.widgets.wake = earlier(rr.widgets.wake, at)
@@ -487,8 +490,7 @@ pub fn measure[M](mut rr: Root[M], defs: List[Definition[M]]) -> bool {
                 break
             }
         }
-        e.slot = Some(take slot)
-        map.insert(mut rr.widgets.nodes, id, take e)
+        put_back(mut rr.widgets, id, take slot)
     }
     if typing != 0 && rr.widgets.typing == 0 {
         ui_core.root.set_tab_entry(mut rr, false)

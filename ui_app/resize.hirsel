@@ -87,12 +87,73 @@ fn kind() -> ui_app.Kind[Option[Gesture], Size, slider.Out] {
 }
 
 pub fn bind[M: codec + shareable](
-    send: fn(String, take slider.Out) -> M nowait,
+    send: fn(ui_app.Source, take slider.Out) -> M nowait,
 ) -> ui_app.Definition[M] {
     ui_app.bind(kind(), send)
 }
 
+pub type Layout {
+    key: u64,
+    value: f32,
+    low: f32,
+    high: f32,
+    vertical: bool,
+    focused: bool,
+    dragging: bool,
+}
+
 // Return the proposed dimension for layout in this view, never for persistence.
+pub fn layout(
+    mut cx: ui_app.Cx,
+    name: String,
+    accepted: f32,
+    low: f32,
+    high: f32,
+    step: f32,
+    vertical: bool,
+) -> Layout {
+    assert(float.gt(step, 0.0f32) && float.gt(high, low))
+    let (
+        id,
+        gesture,
+    ) = ui_app.mount(mut cx, name, kind(), Size(accepted, low, high, step, vertical))
+    let value = match gesture {
+        Some(g) => std.float.clamp(g.value, low, high),
+        None => accepted
+    }
+    Layout(
+        key: id,
+        value,
+        low,
+        high,
+        vertical,
+        focused: cx.focus == id,
+        dragging: option.is_some(gesture),
+    )
+}
+
+pub fn show[M](part: Layout, label: String, take face: ui_app.Face[M]) -> ui_app.Element[M] {
+    let cursor = if part.vertical {
+        ui_core.style.CursorRowResize
+    } else {
+        ui_core.style.CursorColResize
+    }
+    ui_widgets.controls.target(
+        part.key,
+        label,
+        take face,
+        [
+            Cursor(cursor),
+            Draggable,
+            Pinch,
+            SemRole(RoleSeparator),
+            SemRange(now: part.value, min: part.low, max: part.high),
+            SemAdjustable,
+        ],
+        Some(Invoke(part.key)),
+    )
+}
+
 pub fn handle[M: codec + shareable](
     mut cx: ui_app.Cx,
     name: String,
@@ -104,15 +165,7 @@ pub fn handle[M: codec + shareable](
     vertical: bool,
     length: f32,
 ) -> (f32, ui_app.Element[M]) {
-    assert(float.gt(step, 0.0f32) && float.gt(high, low))
-    let (
-        id,
-        gesture,
-    ) = ui_app.mount(mut cx, name, kind(), Size(accepted, low, high, step, vertical))
-    let value = match gesture {
-        Some(g) => std.float.clamp(g.value, low, high),
-        None => accepted
-    }
+    let part = layout(mut cx, name, accepted, low, high, step, vertical)
     let width = if vertical {
         length
     } else {
@@ -123,35 +176,16 @@ pub fn handle[M: codec + shareable](
     } else {
         length
     }
-    let cursor = if vertical {
-        ui_core.style.CursorRowResize
-    } else {
-        ui_core.style.CursorColResize
-    }
     let th = cx.theme
-    let node: ui_app.Element[
+    let face: ui_app.Face[
         M,
-    ] = ui_core.vnode.press_target(
-        id,
-        [
-            W(width),
-            H(height),
-            HitSlop(x: 5.0, y: 5.0),
-            Radius(3.0),
-            Bg(th.border),
-            Cursor(cursor),
-            Draggable,
-            Pinch,
-            SemRole(RoleSeparator),
-            SemRange(now: value, min: low, max: high),
-            SemAdjustable,
-        ],
+    ] = ui_app.face(
+        [W(width), H(height), HitSlop(x: 5.0, y: 5.0), Radius(3.0), Bg(th.border)],
         [Bg(th.hover)],
         [Bg(th.accent)],
-        Some(Invoke(id)),
         [],
     )
-    (value, ui_core.vnode.named(take node, string.from(label)))
+    (part.value, show(part, label, take face))
 }
 
 fn touch(id: u64, phase: ui_core.root.Phase, x: f32) -> ui_app.Input[slider.Out] {

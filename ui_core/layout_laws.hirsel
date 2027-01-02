@@ -292,3 +292,88 @@ fn retained_labels_and_bars_match_fresh_frames_through_reflow() -> Result[(), ()
     }
     Ok(())
 }
+
+// A long list must leave room for the action beside it, on either axis.
+// The cross-axis grow request works even without AlignStretch.
+@test
+fn the_bar_under_a_scroll_stays_in_the_row() {
+    for across in [true, false] {
+        let mut rr: root.RenderRoot[u32] = root.root_checked(400.0, 300.0, 1.0)
+        for size in [300.0f32, 180.0f32, 300.0f32] {
+            let group: List[style.StyleOp] = if across {
+                [Col, W(200.0), HGrow(1.0)]
+            } else {
+                [Row, H(100.0), WGrow(1.0)]
+            }
+            let viewport: List[style.StyleOp] = if across {
+                [HGrow(1.0), MinH(0.0), Shrink(1.0)]
+            } else {
+                [WGrow(1.0), MinW(0.0), Shrink(1.0)]
+            }
+            let bar: List[style.StyleOp] = if across {
+                [H(40.0), Shrink(0.0)]
+            } else {
+                [W(40.0), Shrink(0.0)]
+            }
+            let content: List[style.StyleOp] = if across {
+                [H(900.0)]
+            } else {
+                [W(900.0)]
+            }
+            let mut parent: List[style.StyleOp] = if across {
+                [Row, W(400.0), H(size)]
+            } else {
+                [Col, H(300.0), W(size)]
+            }
+            list.push(mut parent, AlignItems(AlignStart))
+            let body: vnode.Element[
+                u32,
+            ] = vnode.box_v(
+                group,
+                [
+                    vnode.scroll(1, viewport, 0.0, 0.0, vnode.box_v::[u32](content, [])),
+                    vnode.button(2, "Bar", bar, [], 1u32),
+                ],
+            )
+            root.set_view(
+                mut rr,
+                vnode.col(
+                    [W(400.0), H(300.0), AlignItems(AlignStart)],
+                    [vnode.box_v(parent, [take body])],
+                ),
+            )
+            let r = option.unwrap(root.rect_of_key(rr, 2))
+            let scroller = option.unwrap(root.rect_of_key(rr, 1))
+            assert(float.eq(
+                if across {
+                    r.y + r.h
+                } else {
+                    r.x + r.w
+                },
+                size,
+            ))
+            assert(float.eq(
+                if across {
+                    scroller.h
+                } else {
+                    scroller.w
+                },
+                size - 40.0,
+            ))
+            let _ = root.sync_a11y(mut rr)
+            let mut found = false
+            for n in rr.a11y.nodes {
+                if n.label == "Bar" {
+                    let end = if across {
+                        n.bounds.y + n.bounds.h
+                    } else {
+                        n.bounds.x + n.bounds.w
+                    }
+                    assert(float.eq(end, size))
+                    found = true
+                }
+            }
+            assert(found)
+        }
+    }
+}

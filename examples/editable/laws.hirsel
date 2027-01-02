@@ -326,3 +326,173 @@ fn contacts_arbitrate_before_scroll_and_ignore_late_release() {
     )
     assert(float.eq(s.state[1].level, 25.0f32) && s.root.drag_key == 0)
 }
+
+type State: codec {
+    typed: List[ui.Source],
+    pressed: u32
+}
+
+type Msg: codec + shareable = Typed(ui.Source, String) | Pressed
+
+fn start() -> State {
+    State(typed: [], pressed: 0)
+}
+
+fn update(mut s: State, take m: Msg) {
+    match take m {
+        Typed(take name, _) => list.push(mut s.typed, take name),
+        Pressed => {
+            s.pressed += 1
+        },
+    }
+}
+
+fn widgets() -> List[ui.Definition[Msg]] {
+    [
+        ui.field.bind(
+            fn(name: ui.Source, take text: String) -> Msg {
+                Typed(clone(name), take text)
+            },
+        ),
+    ]
+}
+
+fn click_at(mut s: ui.Session[State, Msg], p: ui.Program[State, Msg], x: f32, y: f32) {
+    let _ = ui.turn(mut s, p, [Pointer(PointerMove(x, y))], 0.0)
+    let _ = ui.turn(mut s, p, [Pointer(PointerDown(x, y, button: 0, mods: 0, clicks: 1))], 0.0)
+    let _ = ui.turn(mut s, p, [Pointer(PointerUp(x, y, button: 0, mods: 0))], 0.0)
+}
+
+fn send_key(mut s: ui.Session[State, Msg], p: ui.Program[State, Msg], c: u32) {
+    let _ = ui.turn(mut s, p, [Keyboard(KeyDown(codepoint: c, key_code: c, mods: 0))], 0.0)
+    let _ = ui.turn(mut s, p, [Keyboard(KeyUp(key_code: c, mods: 0))], 0.0)
+}
+
+fn two_fields(mut cx: ui.Cx, s: State) -> ui.Element[Msg] {
+    let level = ui.group(mut cx, "address")
+    let street: ui.Element[Msg] = ui.field.show(mut cx, "street", "Street", "", 200.0)
+    let city: ui.Element[Msg] = ui.field.show(mut cx, "city", "City", "", 200.0)
+    ui.leave(mut cx, take level)
+    ui_core.vnode.col([], [take street, take city])
+}
+
+@test
+fn typing_in_city_names_city() {
+    let p = ui.Program(init: start, update, view: two_fields, widgets: widgets())
+    let mut s = ui.open(p, 400.0, 300.0, 1.0)
+    let _ = ui.turn(mut s, p, [], 0.0)
+    send_key(mut s, p, 9)
+    send_key(mut s, p, 9)
+    send_key(mut s, p, 97)
+    assert(list.len(s.state.typed) == 1)
+    let src = clone(s.state.typed[0])
+    assert(src.name == "city" && src.row == None && src.parents == [Group("address")])
+    let _ = ui.turn(
+        mut s,
+        p,
+        [Keyboard(KeyDown(codepoint: 0, key_code: 9, mods: ui_core.root.MOD_SHIFT))],
+        0.0,
+    )
+    send_key(mut s, p, 98)
+    assert(s.state.typed[1].name == "street" && s.state.typed[1].parents == src.parents)
+}
+
+fn one_button(mut cx: ui.Cx, _: State) -> ui.Element[Msg] {
+    ui.button(mut cx, "save", "Save", Pressed)
+}
+
+@test
+fn space_presses_a_button_clicked_before() {
+    let p = ui.Program(init: start, update, view: one_button, widgets: widgets())
+    let mut s = ui.open(p, 400.0, 300.0, 1.0)
+    let _ = ui.turn(mut s, p, [], 0.0)
+    click_at(mut s, p, 20.0, 18.0)
+    assert(s.state.pressed == 1, "click \(s.state.pressed)")
+    send_key(mut s, p, 32)
+    assert(s.state.pressed == 2)
+    send_key(mut s, p, 13)
+    assert(s.state.pressed == 3)
+    ui_core.root.set_text_entry(mut s.root, true)
+    send_key(mut s, p, 32)
+    send_key(mut s, p, 13)
+    assert(s.state.pressed == 3)
+}
+
+fn ident(id: String) -> String {
+    string.from(id)
+}
+
+fn nested_fields(mut cx: ui.Cx, s: State) -> ui.Element[Msg] {
+    let a = ui.group(mut cx, "office")
+    let b = ui.group(mut cx, "address")
+    let id = if s.pressed == 0 {
+        "first"
+    } else {
+        "next"
+    }
+    let fields = ui.each(
+        mut cx,
+        [take id],
+        ident,
+        fn(mut c: ui.Cx, _: String) -> ui.Element[Msg] {
+            ui.scope(
+                mut c,
+                "delivery",
+                (),
+                fn(mut ctx: ui.Cx, _: ()) -> ui.Element[Msg] {
+                    let parts = ui.each(
+                        mut ctx,
+                        ["address"],
+                        ident,
+                        fn(mut body: ui.Cx, _: String) -> ui.Element[Msg] {
+                            ui.field.show(mut body, "city", "City", "", 200.0)
+                        },
+                    )
+                    ui_core.vnode.col([], take parts)
+                },
+            )
+        },
+    )
+    ui.leave(mut cx, take b)
+    ui.leave(mut cx, take a)
+    ui_core.vnode.col([], take fields)
+}
+
+@test
+fn names_preserve_nested_rows_and_groups_when_an_outer_row_changes() {
+    let p = ui.Program(init: start, update, view: nested_fields, widgets: widgets())
+    let mut s = ui.open(p, 400.0, 300.0, 1.0)
+    let _ = ui.turn(mut s, p, [], 0.0)
+    for i in 0u64 .. 2 {
+        let row = if i == 0 {
+            "first"
+        } else {
+            "next"
+        }
+        if i == 1 {
+            let _ = ui.turn(mut s, p, [Message(Pressed)], 1.0)
+        }
+        let before = s.cx.builds
+        s.changed = true
+        let _ = ui.turn(mut s, p, [], 1.0)
+        assert(s.cx.builds == before)
+        let id = option
+            .unwrap(ui.lookup(
+            s.root,
+            ["office", "address", string.from(row), "delivery", "address", "city"],
+        ))
+        assert(ui_core.root.focus_key(mut s.root, id))
+        send_key(mut s, p, 97)
+        let src = s.state.typed[i]
+        let path: List[
+            ui.Parent,
+        ] = [
+            Group("office"),
+            Group("address"),
+            Row(string.from(row)),
+            Scope("delivery"),
+            Row("address"),
+        ]
+        assert(src.name == "city" && src.row == Some("address") && src.parents == path)
+    }
+}

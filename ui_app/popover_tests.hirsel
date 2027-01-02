@@ -8,20 +8,54 @@ fn scene() -> ui_app.Program[u32, u32] {
         update: fn(mut value: u32, take msg: u32) {
             value = msg
         },
-        view: fn(mut cx: ui_app.Cx, _: u32) -> ui_app.Element[u32] {
+        view: fn(mut cx: ui_app.Cx, mode: u32) -> ui_app.Element[u32] {
             let item: Item[
                 u32,
-            ] = Item(name: "ok", title: "Apply", icon: 0, selected: false, message: 2)
-            let control = menu(
-                mut cx,
-                "filter",
-                "Filter",
-                0,
-                "Filter rows",
-                PlaceBottomStart,
-                160.0,
-                [take item],
-            )
+            ] = Item(name: "ok", title: "Apply", icon: 0, selected: true, message: 2)
+            let control: ui_app.Element[u32] = if mode == 7 {
+                let m = layout(mut cx, "filter", [take item])
+                let trigger: ui_app.Face[
+                    u32,
+                ] = ui_app.face(
+                    [W(118.0), H(38.0), Radius(18.0), Bg(cx.theme.accent), AlignItems(AlignCenter)],
+                    [Bg(cx.theme.accent_hover)],
+                    [Bg(cx.theme.pressed)],
+                    [ui_core.vnode.text_v("Narrow results", [TextColor(cx.theme.on_accent)])],
+                )
+                let mut faces: List[ui_app.Face[u32]] = list.new()
+                if m.visible {
+                    list.push(
+                        mut faces,
+                        ui_app.face(
+                            [WPct(1.0), H(44.0), Pad(8.0), Bg(cx.theme.surface_alt)],
+                            [Bg(cx.theme.selected)],
+                            [],
+                            [ui_core.vnode.text_v("Use this filter", [TextColor(cx.theme.text)])],
+                        ),
+                    )
+                }
+                show(
+                    cx.theme,
+                    m,
+                    "Filter",
+                    "Filter rows",
+                    PlaceBottomStart,
+                    160.0,
+                    take trigger,
+                    take faces,
+                )
+            } else {
+                menu(
+                    mut cx,
+                    "filter",
+                    "Filter",
+                    0,
+                    "Filter rows",
+                    PlaceBottomStart,
+                    160.0,
+                    [take item],
+                )
+            }
             ui_core.vnode.row(
                 [Pad(20.0), W(400.0), H(300.0), JustifyContent(JustifyEnd), AlignItems(AlignStart)],
                 [ui_app.button(mut cx, "other", "Other", 1u32), take control],
@@ -53,6 +87,7 @@ fn check_dialog(mut s: Scene, open: bool) {
     for node in s.root.a11y.nodes {
         if node.role == RoleButton && node.label == "Filter" {
             trigger = true
+            assert(node.sem.has_popup)
             assert((node.sem.expanded == SemOn) == open)
         }
         if node.role == RoleDialog && node.label == "Filter rows" {
@@ -60,6 +95,7 @@ fn check_dialog(mut s: Scene, open: bool) {
             assert(!node.sem.modal && list.len(node.children) == 1)
         }
         if node.role == RoleButton && node.label == "Apply" {
+            assert(node.sem.selected == SemOn)
             button = true
         }
     }
@@ -69,52 +105,74 @@ fn check_dialog(mut s: Scene, open: bool) {
 
 @test
 fn popover_takes_focus_on_open_and_gives_it_back_on_escape_and_outside_press() {
-    let p = scene()
-    let mut s = ui_app.open(p, 400.0, 300.0, 1.0)
-    let _ = ui_app.turn(mut s, p, [], 0.0)
-    let key = option.unwrap(ui_app.lookup(s.root, ["filter", "panel"]))
-    let trigger = option.unwrap(ui_app.lookup(s.root, ["filter", "trigger"]))
-    let first = option.unwrap(ui_app.lookup(s.root, ["filter", "items", "ok"]))
-    let other = option.unwrap(ui_app.lookup(s.root, ["other"]))
-    let anchor = option.unwrap(ui_core.root.rect_of_key(s.root, trigger))
-    let outside = option.unwrap(ui_core.root.rect_of_key(s.root, other))
-    let panel = ui_widgets.popover.panel_key(key)
-    let leaving = ui_core.vnode.key_indexed("popover_leaving", key)
-    check_dialog(mut s, false)
-    click(mut s, anchor, 1.0)
-    assert(ui_core.root.focused_key(s.root) == first && ui_core.root.in_motion(s.root))
-    let _ = ui_app.turn(mut s, p, [], 1.5)
-    check_dialog(mut s, true)
-    let box_rect = option.unwrap(ui_core.root.rect_of_key(s.root, panel))
-    let inner = option.unwrap(ui_core.root.rect_of_key(s.root, first))
-    assert(float.le(box_rect.x + box_rect.w, 400.0f32))
-    assert(float.lt(float.abs(box_rect.x + box_rect.w - anchor.x - anchor.w), 0.6f32))
-    assert(float.ge(box_rect.y, anchor.y + anchor.h))
-    assert(!ui_core.root.in_motion(s.root))
-    let _ = ui_app.turn(
-        mut s,
-        p,
-        [Keyboard(KeyDown(codepoint: 0, key_code: ui_core.root.KEY_ESCAPE, mods: 0))],
-        1.6,
-    )
-    assert(ui_core.root.focused_key(s.root) == trigger)
-    check_dialog(mut s, false)
-    assert(
-        ui_core.root.in_motion(s.root) && option.is_some(ui_core.root.rect_of_key(s.root, leaving)),
-    )
-    assert(option.is_none(ui_core.root.rect_of_key(s.root, panel)))
-    click(mut s, inner, 1.61)
-    assert(s.state == 0)
-    let _ = ui_app.turn(mut s, p, [], 2.0)
-    assert(
-        !ui_core.root.in_motion(s.root)
-            && option.is_none(ui_core.root.rect_of_key(s.root, leaving)),
-    )
-    for r in [anchor, outside] {
-        click(mut s, anchor, 3.0)
-        check_dialog(mut s, true)
-        click(mut s, r, 3.1)
+    for mode in [0u32, 7u32] {
+        let p = scene()
+        let mut s = ui_app.open(p, 400.0, 300.0, 1.0)
+        s.state = mode
+        let _ = ui_app.turn(mut s, p, [], 0.0)
+        let key = option.unwrap(ui_app.lookup(s.root, ["filter", "panel"]))
+        let trigger = option.unwrap(ui_app.lookup(s.root, ["filter", "trigger"]))
+        let first = option.unwrap(ui_app.lookup(s.root, ["filter", "items", "ok"]))
+        let other = option.unwrap(ui_app.lookup(s.root, ["other"]))
+        let anchor = option.unwrap(ui_core.root.rect_of_key(s.root, trigger))
+        let outside = option.unwrap(ui_core.root.rect_of_key(s.root, other))
+        let panel = ui_widgets.popover.panel_key(key)
+        let leaving = ui_core.vnode.key_indexed("popover_leaving", key)
         check_dialog(mut s, false)
-        assert(s.state == 0)
+        click(mut s, anchor, 1.0)
+        assert(ui_core.root.focused_key(s.root) == first && ui_core.root.in_motion(s.root))
+        let _ = ui_app.turn(mut s, p, [], 1.5)
+        check_dialog(mut s, true)
+        let box_rect = option.unwrap(ui_core.root.rect_of_key(s.root, panel))
+        let inner = option.unwrap(ui_core.root.rect_of_key(s.root, first))
+        assert(float.le(box_rect.x + box_rect.w, 400.0f32))
+        assert(float.lt(float.abs(box_rect.x + box_rect.w - anchor.x - anchor.w), 0.6f32))
+        assert(float.ge(box_rect.y, anchor.y + anchor.h))
+        assert(!ui_core.root.in_motion(s.root))
+        let _ = ui_app.turn(
+            mut s,
+            p,
+            [Keyboard(KeyDown(codepoint: 0, key_code: ui_core.root.KEY_ESCAPE, mods: 0))],
+            1.6,
+        )
+        assert(ui_core.root.focused_key(s.root) == trigger)
+        check_dialog(mut s, false)
+        assert(
+            ui_core.root.in_motion(s.root)
+                && option.is_some(ui_core.root.rect_of_key(s.root, leaving)),
+        )
+        assert(option.is_none(ui_core.root.rect_of_key(s.root, panel)))
+        click(mut s, inner, 1.61)
+        assert(s.state == mode)
+        let _ = ui_app.turn(mut s, p, [], 2.0)
+        assert(
+            !ui_core.root.in_motion(s.root)
+                && option.is_none(ui_core.root.rect_of_key(s.root, leaving)),
+        )
+        for r in [anchor, outside] {
+            click(mut s, anchor, 3.0)
+            check_dialog(mut s, true)
+            click(mut s, r, 3.1)
+            check_dialog(mut s, false)
+            assert(s.state == mode)
+        }
+        let _ = ui_app.turn(mut s, p, [], 4.0)
+        assert(ui_core.root.focus_key(mut s.root, trigger))
+        let _ = ui_app.turn(
+            mut s,
+            p,
+            [Keyboard(KeyDown(codepoint: 0, key_code: ui_core.root.KEY_SPACE, mods: 0))],
+            4.1,
+        )
+        check_dialog(mut s, true)
+        assert(ui_core.root.focused_key(s.root) == first)
+        let _ = ui_app.turn(
+            mut s,
+            p,
+            [Keyboard(KeyDown(codepoint: 0, key_code: ui_core.root.KEY_ENTER, mods: 0))],
+            4.3,
+        )
+        assert(s.state == 2 && ui_core.root.focused_key(s.root) == trigger)
+        check_dialog(mut s, false)
     }
 }

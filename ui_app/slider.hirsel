@@ -77,20 +77,29 @@ fn kind() -> ui_app.Kind[State, Range, Out] {
     )
 }
 
-pub fn bind[M: codec + shareable](send: fn(String, take Out) -> M nowait) -> ui_app.Definition[M] {
+pub fn bind[M: codec + shareable](
+    send: fn(ui_app.Source, take Out) -> M nowait,
+) -> ui_app.Definition[M] {
     ui_app.bind(kind(), send)
 }
 
-pub fn show[M](
+pub type Layout {
+    key: u64,
+    value: f32,
+    low: f32,
+    high: f32,
+    focused: bool,
+    dragging: bool,
+}
+
+pub fn layout(
     mut cx: ui_app.Cx,
     name: String,
-    label: String,
     value: f32,
     low: f32,
     high: f32,
     step: f32,
-    width: f32,
-) -> ui_core.vnode.Element[M] {
+) -> Layout {
     // Share the two-handle slider's rules. A NaN value starts at the lower
     // bound. A non-finite step is continuous, with twenty keyboard steps.
     let i = ui_widgets.range_slider.range_new(
@@ -105,5 +114,34 @@ pub fn show[M](
     let lo = float.narrow(i.min)
     let hi = float.narrow(i.max)
     let now = std.float.clamp(s.preview ?? float.narrow(i.low), lo, hi)
-    ui_widgets.controls.track(cx.theme, id, label, now, lo, hi, width)
+    Layout(
+        key: id,
+        value: now,
+        low: lo,
+        high: hi,
+        focused: cx.focus == id,
+        dragging: option.is_some(s.preview),
+    )
+}
+
+pub fn draw[M](part: Layout, label: String, take face: ui_app.Face[M]) -> ui_app.Element[M] {
+    ui_widgets.controls.track_target(part.key, label, part.value, part.low, part.high, take face)
+}
+
+pub fn show[M](
+    mut cx: ui_app.Cx,
+    name: String,
+    label: String,
+    value: f32,
+    low: f32,
+    high: f32,
+    step: f32,
+    width: f32,
+) -> ui_core.vnode.Element[M] {
+    let part = layout(mut cx, name, value, low, high, step)
+    draw(
+        part,
+        label,
+        ui_widgets.controls.track_face(cx.theme, part.value, part.low, part.high, width),
+    )
 }

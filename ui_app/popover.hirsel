@@ -73,7 +73,7 @@ fn prompt_kind() -> ui_app.Kind[Panel, String, String] {
 }
 
 pub fn bind[M: codec + shareable](
-    send: fn(String, take String) -> M nowait,
+    send: fn(ui_app.Source, take String) -> M nowait,
 ) -> ui_app.Definition[M] {
     ui_app.measured(
         prompt_kind(),
@@ -95,7 +95,7 @@ pub fn prompt[M: codec + shareable](
     width: f32,
 ) -> ui_app.Element[M] {
     let th = cx.theme
-    let level = ui_app.group(mut cx, name)
+    let level = ui_app.component(mut cx, name)
     let (id, s) = ui_app.mount(mut cx, "field", prompt_kind(), value)
     ui_app.watch(mut cx, id)
     let key = ui_app.key(mut cx, "panel")
@@ -226,6 +226,116 @@ pub fn actions[M: codec + shareable]() -> ui_app.Definition[M] {
     )
 }
 
+pub type Target {
+    key: u64,
+    title: String,
+    selected: bool,
+}
+
+pub type Layout {
+    key: u64,
+    panel: u64,
+    trigger: u64,
+    items: List[Target],
+    open: bool,
+    visible: bool,
+    opacity: f32,
+    still: bool,
+}
+
+// Mount the behaviour and obtain just the drawing data for this frame.
+pub fn layout[M: codec + shareable](
+    mut cx: ui_app.Cx,
+    name: String,
+    items: List[Item[M]],
+) -> Layout {
+    let level = ui_app.component(mut cx, name)
+    let key = ui_app.key(mut cx, "panel")
+    let trigger = ui_app.key(mut cx, "trigger")
+    let group = ui_app.group(mut cx, "items")
+    let mut keys: List[Target] = list.new()
+    let mut input: Menu[M] = Menu(first: 0, actions: list.new())
+    for item in items {
+        let k = ui_app.key(mut cx, item.name)
+        if input.first == 0 {
+            input.first = k
+        }
+        list.push(mut keys, Target(key: k, title: string.from(item.title), selected: item.selected))
+        list.push(mut input.actions, clone(item.message))
+    }
+    ui_app.leave(mut cx, take group)
+    let kind: ui_app.Kind[Panel, Menu[M], M] = menu_kind()
+    let (id, s) = ui_app.mount(mut cx, "menu", kind, input)
+    ui_app.watch(mut cx, id)
+    ui_app.leave(mut cx, take level)
+    Layout(
+        key: id,
+        panel: key,
+        trigger,
+        items: take keys,
+        open: s.open,
+        visible: ui_widgets.fade.fade_visible(s.fade, s.open),
+        opacity: s.fade.alpha,
+        still: s.fade.still,
+    )
+}
+
+// The caller supplies the drawing. Keep the names, roles, selected state,
+// release targets and dismissal together for every visual treatment.
+pub fn show[M](
+    th: ui_widgets.theme.Theme,
+    menu: Layout,
+    label: String,
+    title: String,
+    placement: ui_widgets.popover.Placement,
+    width: f32,
+    take trigger: ui_app.Face[M],
+    take items: List[ui_app.Face[M]],
+) -> ui_app.Element[M] {
+    let button: ui_app.Element[
+        M,
+    ] = ui_widgets.controls.target(
+        menu.trigger,
+        label,
+        take trigger,
+        [SemRole(RoleButton), SemPopup, SemExpanded(menu.open)],
+        Some(Invoke(menu.key)),
+    )
+    let mut body: List[ui_app.Element[M]] = list.new()
+    if menu.visible {
+        assert(list.len(menu.items) == list.len(items))
+        for take face in take items {
+            let at = list.len(body)
+            let item = menu.items[at]
+            list.push(
+                mut body,
+                ui_widgets.controls.target(
+                    item.key,
+                    item.title,
+                    take face,
+                    [SemRole(RoleButton), SemSelected(item.selected)],
+                    Some(Select(menu.key, int.narrow(at))),
+                ),
+            )
+        }
+    }
+    let mut fade = ui_widgets.fade.fade_new()
+    fade.alpha = menu.opacity
+    fade.still = menu.still
+    ui_widgets.popover.panel(
+        th,
+        menu.panel,
+        menu.open,
+        fade,
+        placement,
+        width,
+        string.from(title),
+        take button,
+        Dismiss(menu.key),
+        take body,
+    )
+}
+
 pub fn menu[M: codec + shareable](
     mut cx: ui_app.Cx,
     name: String,
@@ -236,52 +346,24 @@ pub fn menu[M: codec + shareable](
     width: f32,
     take items: List[Item[M]],
 ) -> ui_app.Element[M] {
-    let level = ui_app.group(mut cx, name)
-    let key = ui_app.key(mut cx, "panel")
-    let trigger = ui_app.key(mut cx, "trigger")
-    let group = ui_app.group(mut cx, "items")
-    let mut keys: List[u64] = list.new()
-    let mut input: Menu[M] = Menu(first: 0, actions: list.new())
-    for item in items {
-        let k = ui_app.key(mut cx, item.name)
-        if input.first == 0 {
-            input.first = k
-        }
-        list.push(mut keys, k)
-        list.push(mut input.actions, clone(item.message))
-    }
-    ui_app.leave(mut cx, take group)
-    let kind: ui_app.Kind[Panel, Menu[M], M] = menu_kind()
-    let (id, s) = ui_app.mount(mut cx, "menu", kind, input)
-    ui_app.watch(mut cx, id)
-    ui_app.leave(mut cx, take level)
-    let mut body: List[ui_app.Element[M]] = list.new()
-    if s.open || ui_widgets.fade.fade_visible(s.fade, false) {
+    let m = layout(mut cx, name, items)
+    let mut faces: List[ui_app.Face[M]] = list.new()
+    if m.visible {
         for item in items {
-            let at = list.len(body)
             list.push(
-                mut body,
-                ui_widgets.controls.entry(
-                    cx.theme,
-                    keys[at],
-                    item.title,
-                    item.icon,
-                    item.selected,
-                    Select(id, int.narrow(at)),
-                ),
+                mut faces,
+                ui_widgets.controls.entry_face(cx.theme, item.title, item.icon, item.selected),
             )
         }
     }
-    ui_widgets.popover.panel(
+    show(
         cx.theme,
-        key,
-        s.open,
-        s.fade,
+        m,
+        label,
+        title,
         placement,
         width,
-        string.from(title),
-        ui_widgets.controls.tool(trigger, cx.theme, label, icon, s.open, Invoke(id)),
-        Dismiss(id),
-        take body,
+        ui_widgets.controls.tool_face(cx.theme, icon, m.open),
+        take faces,
     )
 }

@@ -1,5 +1,21 @@
 pub type Element[M] = ui_core.vnode.Element[M]
 
+pub type Face[M] = ui_widgets.controls.Face[M]
+
+pub fn face[M](
+    take ops: List[ui_core.style.StyleOp],
+    take hover: List[ui_core.style.StyleOp],
+    take pressed: List[ui_core.style.StyleOp],
+    take children: List[Element[M]],
+) -> Face[M] {
+    ui_widgets.controls.Face(
+        ops: take ops,
+        hover: take hover,
+        pressed: take pressed,
+        children: take children,
+    )
+}
+
 pub type Root[M] = ui_core.root.RenderRoot[M]
 
 pub type Event =
@@ -18,6 +34,49 @@ pub type Event =
     | DoubleTap
     | Pinch(f32)
 
+// An address is assembled only for a result. The id of a retained node
+// already identifies its complete ancestry, including the kind of each step.
+pub type Parent: key + codec + shareable = Group(String) | Row(String) | Scope(String)
+
+pub type Source: codec + shareable {
+    name: String,
+    parents: List[Parent],
+    row: Option[String],
+}
+
+pub fn source[M](rr: Root[M], id: u64) -> Source {
+    let leaf = option.unwrap(map.get(rr.widgets.nodes, id))
+    let mut name = string.from(leaf.name)
+    let mut at = leaf.parent
+    let mut parents: List[Parent] = list.new()
+    let mut row: Option[String] = None
+    while at != 0 {
+        let p = option.unwrap(map.get(rr.widgets.nodes, at))
+        match p.role {
+            RowNode => {
+                if option.is_none(row) {
+                    row = Some(string.from(p.name))
+                }
+                list.push(mut parents, Row(string.from(p.name)))
+            },
+            ScopeNode => list.push(mut parents, Scope(string.from(p.name))),
+            // A compound widget mounts its state under its public name.
+            ComponentNode => {
+                if leaf.parent == at {
+                    name = string.from(p.name)
+                } else {
+                    list.push(mut parents, Group(string.from(p.name)))
+                }
+            },
+            GroupNode => list.push(mut parents, Group(string.from(p.name))),
+            LeafNode => fail("A leaf cannot contain a widget"),
+        }
+        at = p.parent
+    }
+    list.reverse(mut parents)
+    Source(name: take name, parents: take parents, row: take row)
+}
+
 pub type Kind[S, I, O] {
     name: String,
     initial: fn(I) -> S nowait,
@@ -31,9 +90,9 @@ pub type Definition[M] {
     wheel: Option[
         own fn(mut Root[M], u64, mut Bytes, Bytes, ui_core.root.WheelTurn) -> bool nowait,
     ],
-    measure: own fn(mut Root[M], u64, String, mut Bytes, Bytes) -> (Schedule, bool) nowait,
+    measure: own fn(mut Root[M], u64, mut Bytes, Bytes) -> (Schedule, bool) nowait,
     name: String,
-    deliver: own fn(mut Root[M], u64, mut Bytes, Bytes, String, take Event) -> Option[M] nowait,
+    deliver: own fn(mut Root[M], u64, mut Bytes, Bytes, take Event) -> Option[M] nowait,
 }
 
 pub fn pack[T: codec](x: T) -> Bytes {
@@ -57,34 +116,33 @@ fn schema[T: codec](_: T) -> Bytes {
 
 pub fn bind[S: codec, I: codec, O: codec, M: codec + shareable](
     kind: Kind[S, I, O],
-    send: fn(String, take O) -> M nowait,
+    send: fn(Source, take O) -> M nowait,
 ) -> Definition[M] {
     definition(kind, Some(send), None)
 }
 
 pub fn local[S: codec, I: codec, M: codec + shareable](kind: Kind[S, I, ()]) -> Definition[M] {
-    let none: Option[fn(String, take ()) -> M nowait] = None
+    let none: Option[fn(Source, take ()) -> M nowait] = None
     definition(kind, none, None)
 }
 
 fn definition[S: codec, I: codec, O: codec, M: codec + shareable](
     kind: Kind[S, I, O],
-    output: Option[fn(String, take O) -> M nowait],
+    output: Option[fn(Source, take O) -> M nowait],
     advance: Option[fn(mut S, f64) nowait],
 ) -> Definition[M] {
     let update = kind.update
     Definition(
         wheel: None,
-        measure: fn(mut _: Root[M], _: u64, _: String, mut _: Bytes, _: Bytes) -> (Schedule, bool) {
+        measure: fn(mut _: Root[M], _: u64, mut _: Bytes, _: Bytes) -> (Schedule, bool) {
             (Still, false)
         },
         name: string.from(kind.name),
         deliver: fn(
             mut rr: Root[M],
-            _: u64,
+            key: u64,
             mut raw: Bytes,
             args: Bytes,
-            id: String,
             take event: Event,
         ) -> Option[M] {
             let mut s: S = unpack(raw)
@@ -96,7 +154,7 @@ fn definition[S: codec, I: codec, O: codec, M: codec + shareable](
             raw = pack(s)
             let send = output?
             match take out {
-                Some(take o) => Some(send(id, take o)),
+                Some(take o) => Some(send(source(rr, key), take o)),
                 None => None,
             }
         },
@@ -152,9 +210,8 @@ pub type Cx {
     tree: Tree,
     regions: ui_core.reuse.Regions,
     at: u64,
-    item: Option[String],
     children: List[u64],
-    removed: List[(u64, Slot)],
+    removed: List[u64],
     rebuild: bool,
     builds: u64,
     focus: u64,
@@ -176,7 +233,6 @@ fn context(width: f32, height: f32, scale: f32) -> Cx {
         tree: ui_core.widget.tree_new(),
         regions: ui_core.reuse.regions_new(),
         at: 0,
-        item: None,
         children: list.new(),
         removed: list.new(),
         rebuild: false,
@@ -214,18 +270,29 @@ pub fn lookup[M](rr: ui_core.root.RenderRoot[M], path: List[String]) -> Option[u
 }
 
 fn retire(mut cx: Cx, id: u64) {
-    let Entry(
-        name: take name,
+    // Keep parent links until all final cancellations have delivered their results.
+    let (
         parent,
-        children: take kids,
+        take name,
+        take kids,
         measured,
-        slot: take slot,
-        ..,
-    ) = option.unwrap(map.remove(mut cx.tree.nodes, id))
+    ) = option
+        .unwrap(map.update(
+        mut cx.tree.nodes,
+        id,
+        fn(mut e: Entry) -> (u64, String, List[u64], Option[u64]) {
+            (e.parent, string.from(e.name), replace(mut e.children, list.new()), e.measured)
+        },
+    ))
+    list.push(mut cx.removed, id)
     let _ = map.remove(mut cx.tree.rows, id)
     let _ = map.remove(mut cx.tree.names, (parent, take name))
-    if let Some(take s) = take slot {
-        clear_shortcuts(mut cx, id, s.shortcuts)
+    if let Some(s) = option.unwrap(map.get(cx.tree.nodes, id)).slot {
+        for stroke in s.shortcuts {
+            if std.map.get_or(cx.tree.shortcuts, stroke, 0u64) == id {
+                let _ = map.remove(mut cx.tree.shortcuts, stroke)
+            }
+        }
         for part in s.parts {
             let _ = map.remove(mut cx.tree.parts, part)
         }
@@ -248,7 +315,6 @@ fn retire(mut cx: Cx, id: u64) {
                 break
             }
         }
-        list.push(mut cx.removed, (id, take s))
     }
     for k in kids {
         retire(mut cx, k)
@@ -267,7 +333,7 @@ fn sweep(mut cx: Cx, old: List[u64]) {
     }
 }
 
-fn identify(mut cx: Cx, name: String, kind: String, container: bool) -> u64 {
+fn identify(mut cx: Cx, name: String, kind: String, role: ui_core.widget.Role) -> u64 {
     let path = (cx.at, string.from(name))
     let pass = cx.tree.pass
     if let Some(found) = map.get(cx.tree.names, path) {
@@ -282,7 +348,7 @@ fn identify(mut cx: Cx, name: String, kind: String, container: bool) -> u64 {
                 e.seen = pass
                 match e.slot {
                     Some(slot) => slot.kind == kind,
-                    None => kind == "" && e.container == container
+                    None => kind == "" && e.role == role
                 }
             },
         ))
@@ -302,7 +368,7 @@ fn identify(mut cx: Cx, name: String, kind: String, container: bool) -> u64 {
             name: string.from(name),
             parent: cx.at,
             seen: pass,
-            container,
+            role,
             children: list.new(),
             dirty: true,
             measured: None,
@@ -339,12 +405,11 @@ fn mounted[S: codec, I: codec, O: codec](
     input: I,
     derived: bool,
 ) -> (u64, S) {
-    let k = identify(mut cx, name, kind.name, false)
+    let k = identify(mut cx, name, kind.name, LeafNode)
     if kind.name == "" {
         fail("A widget kind needs a name")
     }
     let initial = kind.initial
-    let item = clone(cx.item)
     let shown = map.update(
         mut cx.tree.nodes,
         k,
@@ -358,11 +423,6 @@ fn mounted[S: codec, I: codec, O: codec](
                     slot.schema = schema(fresh)
                 }
                 slot.input = take args
-                slot.owner = if let Some(id) = item {
-                    string.from(id)
-                } else {
-                    string.from(name)
-                }
                 let value: S = unpack(slot.state)
                 if schema(value) != slot.schema {
                     fail("Widget state type changed for \(kind.name)")
@@ -376,11 +436,6 @@ fn mounted[S: codec, I: codec, O: codec](
             e
                 .slot = Some(ui_core.widget.Slot(
                 kind: string.from(kind.name),
-                owner: if let Some(id) = item {
-                    string.from(id)
-                } else {
-                    string.from(name)
-                },
                 schema: schema(value),
                 state: pack(value),
                 input: take args,
@@ -460,33 +515,31 @@ type Level {
     key: u64,
     parent: u64,
     outer: List[u64],
-    assigned: bool,
 }
 
 fn enter(mut cx: Cx, key: u64) -> Level {
-    Level(
-        key,
-        assigned: false,
-        parent: replace(mut cx.at, key),
-        outer: replace(mut cx.children, list.new()),
-    )
+    Level(key, parent: replace(mut cx.at, key), outer: replace(mut cx.children, list.new()))
 }
 
 pub fn group(mut cx: Cx, name: String) -> Level {
-    let key = identify(mut cx, name, "", true)
-    let mut level = enter(mut cx, key)
-    if option.is_none(cx.item) {
-        level.assigned = true
-        cx.item = Some(string.from(name))
-    }
-    take level
+    let key = identify(mut cx, name, "", GroupNode)
+    enter(mut cx, key)
+}
+
+// Distinguish public compound names from implementation details such as
+// the rail and the two thumbs of a range.
+pub fn component(mut cx: Cx, name: String) -> Level {
+    let key = identify(mut cx, name, "", ComponentNode)
+    enter(mut cx, key)
+}
+
+pub fn row(mut cx: Cx, name: String) -> Level {
+    let key = identify(mut cx, name, "", RowNode)
+    enter(mut cx, key)
 }
 
 pub fn leave(mut cx: Cx, take level: Level) {
-    let Level(key: k, parent, outer: take outer, assigned) = take level
-    if assigned {
-        cx.item = None
-    }
+    let Level(key: k, parent, outer: take outer) = take level
     cx.at = parent
     let mut children = replace(mut cx.children, take outer)
     let _ = map.update(
@@ -505,12 +558,23 @@ pub fn scope[T: codec, M: codec + shareable](
     input: T,
     build: fn(mut Cx, T) -> Element[M] nowait,
 ) -> Element[M] {
-    let k = identify(mut cx, name, "", true)
+    section(mut cx, name, input, build, ScopeNode)
+}
+
+fn section[T: codec, M: codec + shareable](
+    mut cx: Cx,
+    name: String,
+    input: T,
+    build: fn(mut Cx, T) -> Element[M] nowait,
+    role: ui_core.widget.Role,
+) -> Element[M] {
+    let k = identify(mut cx, name, "", role)
     let mut arg = ui_core.reuse.of(mut cx.regions, schema(input))
     ui_core.reuse.add(mut arg, input)
     ui_core.reuse.add(mut arg, cx.theme)
     ui_core.reuse.add(mut arg, cx.limits)
-    ui_core.reuse.add(mut arg, cx.item)
+    // A changed ancestor name or role creates a new interned path.
+    ui_core.reuse.add(mut arg, k)
     ui_core.reuse.add(mut arg, (cx.focus, cx.reduce_motion))
     let dirty = option.unwrap(map.update(
         mut cx.tree.nodes,
@@ -533,8 +597,7 @@ pub fn scope[T: codec, M: codec + shareable](
     RegionNode(key: k, input: take arg, child: box.new(take child))
 }
 
-// A binding receives the innermost row name within each, otherwise
-// the control name. Nested scopes preserve the current row.
+// Every row is part of the address, even in a list inside another row.
 pub fn each[T: codec, M: codec + shareable](
     mut cx: Cx,
     rows: List[T],
@@ -544,16 +607,14 @@ pub fn each[T: codec, M: codec + shareable](
     let mut nodes: List[Element[M]] = list.with_capacity(list.len(rows))
     for row in rows {
         let id = name(row)
-        let outer = replace(mut cx.item, Some(string.from(id)))
-        list.push(mut nodes, scope(mut cx, id, row, build))
-        cx.item = take outer
+        list.push(mut nodes, section(mut cx, id, row, build, RowNode))
     }
     nodes
 }
 
 // Name an image, native surface or other leaf under the current parent.
 pub fn key(mut cx: Cx, name: String) -> u64 {
-    identify(mut cx, name, "", false)
+    identify(mut cx, name, "", LeafNode)
 }
 
 pub fn styled_button[M: codec + shareable](
@@ -564,7 +625,7 @@ pub fn styled_button[M: codec + shareable](
     hover: List[ui_core.style.StyleOp],
     take action: ui_core.vnode.Activation[M],
 ) -> Element[M] {
-    let id = identify(mut cx, name, "", false)
+    let id = identify(mut cx, name, "", LeafNode)
     ui_core.vnode.trigger(id, take title, ops, hover, take action)
 }
 
@@ -574,7 +635,7 @@ pub fn button[M: codec + shareable](
     title: String,
     take message: M,
 ) -> Element[M] {
-    let id = identify(mut cx, name, "", false)
+    let id = identify(mut cx, name, "", LeafNode)
     let th = cx.theme
     ui_core.vnode.button(
         id,
@@ -598,7 +659,7 @@ pub fn list_view[M: codec + shareable](
     name: String,
     take rows: List[Element[M]],
 ) -> Element[M] {
-    let k = identify(mut cx, name, "", false)
+    let k = identify(mut cx, name, "", LeafNode)
     let l = cx.limits
     ui_core.vnode.scroll(
         k,
@@ -638,7 +699,7 @@ fn scoped_builds_follow_input_theme_and_available_size() {
             checkbox.bind(
                 fn(id, take checked) {
                     if checked {
-                        string.from(id)
+                        string.from(id.name)
                     } else {
                         "start"
                     }
@@ -716,7 +777,7 @@ fn mark(mut tree: Tree, parent: u64) {
 // program. The ordinary kind still handles input and returns typed output.
 pub fn resident[S: codec, I: codec, O: codec, M: codec + shareable](
     kind: Kind[S, I, O],
-    send: fn(String, take O) -> M nowait,
+    send: fn(Source, take O) -> M nowait,
     load: fn(mut S, I, mut Root[M], u64) -> bool nowait,
     store: fn(mut S, mut Root[M], u64) nowait,
     wheel: fn(mut S, I, ui_core.root.WheelTurn) -> bool nowait,
@@ -724,14 +785,7 @@ pub fn resident[S: codec, I: codec, O: codec, M: codec + shareable](
 ) -> Definition[M] {
     let update = kind.update
     let mut def = bind(kind, send)
-    def
-        .measure = fn(
-        mut rr: Root[M],
-        key: u64,
-        _: String,
-        mut raw: Bytes,
-        args: Bytes,
-    ) -> (Schedule, bool) {
+    def.measure = fn(mut rr: Root[M], key: u64, mut raw: Bytes, args: Bytes) -> (Schedule, bool) {
         let mut s: S = unpack(raw)
         let i: I = unpack(args)
         if !load(mut s, i, mut rr, key) {
@@ -748,7 +802,6 @@ pub fn resident[S: codec, I: codec, O: codec, M: codec + shareable](
         key: u64,
         mut raw: Bytes,
         args: Bytes,
-        id: String,
         take ev: Event,
     ) -> Option[M] {
         let mut s: S = unpack(raw)
@@ -760,7 +813,7 @@ pub fn resident[S: codec, I: codec, O: codec, M: codec + shareable](
         store(mut s, mut rr, key)
         raw = pack(s)
         if let Some(take out) = take result {
-            return Some(send(id, take out))
+            return Some(send(source(rr, key), take out))
         }
         None
     }

@@ -8,6 +8,17 @@ typed messages each widget sends. A scope builder is a plain function. Pass its 
 as the input. Give each scope and control a name unique among its siblings. A row’s
 identifier stays with it as the list moves.
 
+The first argument of a binding is a `ui.Source`. Its `name` identifies the control,
+`row` gives the nearest row id, if any, and `parents` holds the enclosing `Group`,
+`Scope` and `Row` names in order from the outside in. Two fields in a row can share
+one binding and still update different values.
+
+For custom drawing, call `ui.popover.layout` and pass your trigger and item faces
+to `ui.popover.show`. The widget handles focus, dismissal and accessibility.
+The standard [menu](../ui_app/popover.hirsel) uses the same calls. The slider,
+resize handle, split pane and field also expose `layout` for one frame's values
+and keys.
+
 [The month picker](../examples/month/month.hirsel) is a separate package. Its kind
 declares the state, input and reply. Mount it when building the row and bind it once
 in the program. Opening the picker changes only the widget. Choosing a month sends
