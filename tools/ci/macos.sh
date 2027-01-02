@@ -74,7 +74,7 @@ fi
 macos_check "Locked dependencies" "$HIRSEL" fetch . --locked
 macos_check "Darwin archives" tools/ci/verify-darwin.sh
 # A package without an archive for this system stops a --workspace run before its first test.
-members="$(grep -oE '"[a-z_]+(/[a-z_]+)*"' hirsel.hdata | tr -d '"')"
+members="$(grep -oE '"[a-z0-9_]+(/[a-z0-9_]+)*"' hirsel.hdata | tr -d '"')"
 for member in $members; do
     if grep -q ui_host_linux "$member/hirsel.hdata"; then continue; fi
     if [ -z "$(find "$member" -mindepth 1 -type d -name checks -prune -o -name '*.hirsel' -exec grep -q '^@test' {} ';' -print)" ]; then continue; fi
