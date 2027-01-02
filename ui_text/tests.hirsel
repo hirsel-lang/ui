@@ -644,6 +644,154 @@ fn rtl_pairpos_kerning_keeps_intervening_unattached_marks_on_their_base() -> Res
     Ok(())
 }
 
+// Builds a spec-valid TTF whose GPOS lookup 0 has two subtables:
+//   Subtable 0 (PairPos Format 2, Coverage {1, 2}): classDef1 maps 'A'(1)->0, 'B'(2)->1;
+//     classDef2 is empty so 'C'(3)->class2=0; Class2Record[0] is -80 for class1=0 and 0 for class1=1.
+//   Subtable 1 (PairPos Format 1, Coverage {2}): pair ('B','C') -> -150, which must be masked
+//     because Subtable 0 already matched ('B','C') with class2=0.
+fn build_pairpos_fmt2_class0_ttf() -> Bytes {
+    let mut t_head: Bytes = list.new()
+    list.fill(mut t_head, 54, 0u8)
+    t_head[18] = 0x03
+    t_head[19] = 0xE8
+    t_head[51] = 1
+
+    let mut t_hhea: Bytes = list.new()
+    list.fill(mut t_hhea, 36, 0u8)
+    t_hhea[4] = 0x03
+    t_hhea[5] = 0x20
+    t_hhea[6] = 0xFF
+    t_hhea[7] = 0x38
+    t_hhea[8] = 0x00
+    t_hhea[9] = 0xC8
+    t_hhea[35] = 4
+
+    let mut t_maxp: Bytes = list.new()
+    testfont.push_u32_be(mut t_maxp, 0x00005000)
+    testfont.push_u16_be(mut t_maxp, 4)
+
+    let mut t_hmtx: Bytes = list.new()
+    for a in [500u16, 600u16, 600u16, 600u16] {
+        testfont.push_u16_be(mut t_hmtx, a)
+        testfont.push_i16_be(mut t_hmtx, 0)
+    }
+
+    let mut t_cmap: Bytes = list.new()
+    for v in [0u16, 1u16, 3u16, 10u16] {
+        testfont.push_u16_be(mut t_cmap, v)
+    }
+    testfont.push_u32_be(mut t_cmap, 12)
+    testfont.push_u16_be(mut t_cmap, 12)
+    testfont.push_u16_be(mut t_cmap, 0)
+    testfont.push_u32_be(mut t_cmap, 28)
+    testfont.push_u32_be(mut t_cmap, 0)
+    testfont.push_u32_be(mut t_cmap, 1)
+    testfont.push_u32_be(mut t_cmap, 65)
+    testfont.push_u32_be(mut t_cmap, 67)
+    testfont.push_u32_be(mut t_cmap, 1)
+
+    let t_glyf: Bytes = list.new()
+    let mut t_loca: Bytes = list.new()
+    for _ in 0u64 .. 5 {
+        testfont.push_u32_be(mut t_loca, 0)
+    }
+
+    let mut t_gpos: Bytes = list.new()
+    for v in [1u16, 0u16, 10u16, 12u16, 26u16, 0u16, 1u16] {
+        testfont.push_u16_be(mut t_gpos, v)
+    }
+    testfont.push_u32_be(mut t_gpos, 0x6b65726e)
+    for v in [
+        8u16,
+        0u16,
+        1u16,
+        0u16,
+        1u16,
+        4u16,
+        2u16,
+        0u16,
+        2u16,
+        10u16,
+        52u16,
+        2u16,
+        20u16,
+        4u16,
+        0u16,
+        28u16,
+        36u16,
+        2u16,
+        1u16,
+    ] {
+        testfont.push_u16_be(mut t_gpos, v)
+    }
+    testfont.push_i16_be(mut t_gpos, -80)
+    testfont.push_i16_be(mut t_gpos, 0)
+    for v in [
+        1u16,
+        2u16,
+        1u16,
+        2u16,
+        1u16,
+        2u16,
+        1u16,
+        1u16,
+        1u16,
+        1u16,
+        0u16,
+        1u16,
+        12u16,
+        4u16,
+        0u16,
+        1u16,
+        18u16,
+        1u16,
+        1u16,
+        2u16,
+        1u16,
+        3u16,
+    ] {
+        testfont.push_u16_be(mut t_gpos, v)
+    }
+    testfont.push_i16_be(mut t_gpos, -150)
+    list_scripts(mut t_gpos, 1)
+
+    pack_sfnt(
+        [
+            0x47504f53u32,
+            0x636d6170u32,
+            0x676c7966u32,
+            0x68656164u32,
+            0x68686561u32,
+            0x686d7478u32,
+            0x6c6f6361u32,
+            0x6d617870u32,
+        ],
+        [
+            take t_gpos,
+            take t_cmap,
+            take t_glyf,
+            take t_head,
+            take t_hhea,
+            take t_hmtx,
+            take t_loca,
+            take t_maxp,
+        ],
+    )
+}
+
+@test
+fn pairpos_format2_accepts_class2_zero_and_stops_lookup() -> Result[(), ()] {
+    let mut reg = text.registry_new()
+    let fid = result.unwrap(text.register_ttf(mut reg, build_pairpos_fmt2_class0_ttf()))
+    // Non-zero Class2Record[0] applies (-80 -> 1120).
+    let lay_ac = text.layout_text(mut reg, "AC", fid, 1000.0, 0, None)
+    assert(near(lay_ac.width, 1120.0))
+    // Zero Class2Record[0] still matches subtable 0 and masks subtable 1 (-150 must not apply).
+    let lay_bc = text.layout_text(mut reg, "BC", fid, 1000.0, 0, None)
+    assert(near(lay_bc.width, 1200.0))
+    Ok(())
+}
+
 @test
 fn font_fallback() -> Result[(), ()] {
     // Primary TTF only maps 'A', 'V', 'f', 'i'. Register font 0 (builtin geometric) as fallback for 'Z'.
