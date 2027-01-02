@@ -462,3 +462,187 @@ fn tooltip_bubble_is_a_tooltip_named_by_its_text() -> Result[(), ()] {
     assert(clean(rr))
     Ok(())
 }
+
+fn move_to(mut rr: ui_core.root.RenderRoot[CMsg], x: f32, y: f32) {
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: x, y: y))
+}
+
+fn press_at(mut rr: ui_core.root.RenderRoot[CMsg], x: f32, y: f32) {
+    move_to(mut rr, x, y)
+    ui_core.root.handle_pointer_event(
+        mut rr,
+        PointerDown(x: x, y: y, button: 0u32, mods: 0u32, clicks: 1u32),
+    )
+    ui_core.root.handle_pointer_event(mut rr, PointerUp(x: x, y: y, button: 0u32, mods: 0u32))
+}
+
+fn press_mid(mut rr: ui_core.root.RenderRoot[CMsg], r: ui_core.geom.Rect) {
+    press_at(mut rr, r.x + r.w / 2.0, r.y + r.h / 2.0)
+}
+
+fn card_probe(c: HoverCard) -> ui_core.vnode.Element[CMsg] {
+    let th = ui_widgets.theme.theme_dark()
+    let who: ui_core.vnode.Element[
+        CMsg,
+    ] = ui_core.vnode.button(ui_core.vnode.key_str("who"), "who", [W(80.0), H(24.0)], [], Nop)
+    let body: List[ui_core.vnode.Element[CMsg]] = [ui_core.vnode.box_v([W(120.0), H(60.0)], [])]
+    let card = ui_widgets.popover.hover_card_view(
+        th,
+        ui_core.vnode.key_str("card"),
+        c.open,
+        c.fade,
+        PlaceBottomStart,
+        160.0f32,
+        "Profile",
+        take who,
+        take body,
+    )
+    let other: ui_core.vnode.Element[
+        CMsg,
+    ] = ui_core.vnode.button(ui_core.vnode.key_str("other"), "other", [W(80.0), H(24.0)], [], Nop)
+    ui_core.vnode.row([Grow, AlignItems(AlignStart), Gap(100.0)], [take card, take other])
+}
+
+fn settle_card(mut rr: ui_core.root.RenderRoot[CMsg], mut c: HoverCard, now: f64) {
+    for _ in 0u64 .. 3 {
+        ui_core.root.set_view(mut rr, card_probe(c))
+        ui_core.root.redraw(mut rr)
+        let _ = sample_card(mut c, rr, ui_core.vnode.key_str("card"), now)
+    }
+}
+
+@test
+fn hover_card_opens_at_once_for_keyboard_focus_and_closes_on_blur_or_escape() -> Result[(), ()] {
+    let key = ui_core.vnode.key_str("card")
+    let panel = ui_core.vnode.key_indexed("hover_card_panel", key)
+    let mut c = hover_card_new()
+    let mut rr: ui_core.root.RenderRoot[
+        CMsg,
+    ] = ui_core.root.root_checked(500.0f32, 300.0f32, 1.0f32)
+    settle_card(mut rr, mut c, 1.0)
+    assert(!c.open && !has(rr, panel))
+
+    // Tab reaches the trigger: the card is there with no delay.
+    key_down(mut rr, ui_core.root.KEY_TAB)
+    assert(ui_core.root.focused_key(rr) == ui_core.vnode.key_str("who"))
+    settle_card(mut rr, mut c, 1.01)
+    assert(c.open && has(rr, panel))
+    // No close delay runs while the focus stays.
+    assert(!hover_card_poll(mut c, 60.0))
+
+    // Escape closes it, and it stays closed while the focus rests there.
+    assert(hover_card_close(mut c))
+    settle_card(mut rr, mut c, 61.0)
+    assert(!c.open && !has(rr, panel))
+
+    // Tab away and back: open again; Tab away: closed at once.
+    key_down(mut rr, ui_core.root.KEY_TAB)
+    settle_card(mut rr, mut c, 62.0)
+    assert(ui_core.root.focused_key(rr) == ui_core.vnode.key_str("other") && !c.open)
+    ui_core.root.handle_key_event(
+        mut rr,
+        KeyDown(codepoint: 0u32, key_code: ui_core.root.KEY_TAB, mods: ui_core.root.MOD_SHIFT),
+    )
+    settle_card(mut rr, mut c, 63.0)
+    assert(c.open)
+    key_down(mut rr, ui_core.root.KEY_TAB)
+    settle_card(mut rr, mut c, 64.0)
+    assert(!c.open)
+    settle_card(mut rr, mut c, 65.0)
+    assert(!has(rr, panel))
+
+    // Focus taken with the pointer is not a question about the trigger: the card waits for
+    // the hover delay as before.
+    let who = rect_of(rr, ui_core.vnode.key_str("who"))
+    press_mid(mut rr, who)
+    settle_card(mut rr, mut c, 66.0)
+    assert(!c.open)
+    settle_card(mut rr, mut c, 66.0 + CARD_OPEN_DELAY)
+    assert(c.open)
+    Ok(())
+}
+
+fn tip_probe(t: Tips) -> ui_core.vnode.Element[CMsg] {
+    let th = ui_widgets.theme.theme_dark()
+    let target: ui_core.vnode.Element[
+        CMsg,
+    ] = ui_core.vnode.button(
+        ui_core.vnode.key_str("tip_inner"),
+        "save",
+        [W(80.0), H(24.0)],
+        [],
+        Nop,
+    )
+    let tip = ui_widgets.tooltip.tooltip_view(
+        th,
+        ui_core.vnode.key_str("tip"),
+        "Save the file",
+        is_drawn(t, ui_core.vnode.key_str("tip")),
+        is_open(t, ui_core.vnode.key_str("tip")),
+        t.fade,
+        TipBelow,
+        ui_core.vnode.keyed_box(ui_core.vnode.key_str("tip"), [], [take target]),
+    )
+    ui_core.vnode.col([Grow, Pad(20.0)], [take tip])
+}
+
+fn settle_tip(mut rr: ui_core.root.RenderRoot[CMsg], mut t: Tips, now: f64) {
+    for _ in 0u64 .. 3 {
+        ui_core.root.set_view(mut rr, tip_probe(t))
+        ui_core.root.redraw(mut rr)
+        let _ = sample_tips(mut t, rr, [ui_core.vnode.key_str("tip")], now)
+    }
+}
+
+@test
+fn tooltip_and_hover_card_fade_in_and_stay_drawn_while_they_fade_out() -> Result[(), ()] {
+    let key = ui_core.vnode.key_str("tip")
+    let bubble = ui_core.vnode.key_indexed("tooltip_bubble", key)
+    let mut t = tips_new()
+    let mut rr: ui_core.root.RenderRoot[
+        CMsg,
+    ] = ui_core.root.root_checked(400.0f32, 300.0f32, 1.0f32)
+    settle_tip(mut rr, mut t, 0.5)
+    let target = rect_of(rr, ui_core.vnode.key_str("tip_inner"))
+    move_to(mut rr, target.x + 10.0, target.y + 10.0)
+    settle_tip(mut rr, mut t, 1.0)
+    assert(!has(rr, bubble))
+    settle_tip(mut rr, mut t, 1.0 + OPEN_DELAY)
+    assert(is_open(t, key) && has(rr, bubble) && tips_moving(t))
+    settle_tip(mut rr, mut t, 1.0 + OPEN_DELAY + ui_widgets.fade.FADE_SECS / 2.0)
+    assert(float.gt(t.fade.alpha, 0.3f32) && float.lt(t.fade.alpha, 0.99f32))
+    settle_tip(mut rr, mut t, 2.0)
+    assert(!tips_moving(t) && float.gt(t.fade.alpha, 0.999f32))
+
+    move_to(mut rr, 300.0, 250.0)
+    settle_tip(mut rr, mut t, 2.0)
+    assert(!is_open(t, key) && is_drawn(t, key) && has(rr, bubble) && tips_moving(t))
+    settle_tip(mut rr, mut t, 2.5)
+    settle_tip(mut rr, mut t, 2.5)
+    assert(!is_drawn(t, key) && !has(rr, bubble) && !tips_moving(t))
+
+    // The hover card: opened by the keyboard, closed by Escape, gone after the fade.
+    let card = ui_core.vnode.key_str("card")
+    let panel = ui_core.vnode.key_indexed("hover_card_panel", card)
+    let mut c = hover_card_new()
+    let mut rc: ui_core.root.RenderRoot[
+        CMsg,
+    ] = ui_core.root.root_checked(500.0f32, 300.0f32, 1.0f32)
+    settle_card(mut rc, mut c, 1.0)
+    key_down(mut rc, ui_core.root.KEY_TAB)
+    settle_card(mut rc, mut c, 1.0)
+    assert(c.open && hover_card_moving(c) && float.lt(c.fade.alpha, 0.01f32))
+    settle_card(mut rc, mut c, 1.5)
+    assert(!hover_card_moving(c))
+    assert(hover_card_close(mut c))
+    settle_card(mut rc, mut c, 1.5)
+    assert(has(rc, panel) && hover_card_moving(c))
+    // The card that is leaving is not in the pointer's way.
+    let pr = rect_of(rc, panel)
+    move_to(mut rc, pr.x + pr.w / 2.0, pr.y + pr.h - 4.0)
+    assert(!ui_core.root.hover_within(rc, card))
+    settle_card(mut rc, mut c, 2.0)
+    settle_card(mut rc, mut c, 2.0)
+    assert(!has(rc, panel) && !hover_card_moving(c))
+    Ok(())
+}
