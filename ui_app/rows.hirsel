@@ -1,0 +1,140 @@
+pub type Move: codec + shareable =
+    To(u64, ui_widgets.vrows.RowAlign)
+    | Tail(bool)
+    | ToggleTail
+
+pub type Spec {
+    count: u64,
+    estimate: f32,
+    overscan: u64,
+    lead: f32,
+    headers: List[u64],
+    request: Option[(u64, Move)],
+}
+
+pub fn spec(count: u64, estimate: f32, overscan: u64) -> Spec {
+    Spec(count, estimate, overscan, lead: 0.0, headers: list.new(), request: None)
+}
+
+pub type Readout {
+    following: bool,
+    first: u64,
+    end: u64,
+}
+
+type State: codec {
+    rows: ui_widgets.vrows.Rows,
+    headers: List[u64],
+    applied: Option[u64],
+}
+
+fn kind() -> ui_app.Kind[State, (f32, u64), ()] {
+    ui_app.Kind(
+        name: "variable-rows",
+        initial: fn(input: (f32, u64)) -> State {
+            let (estimate, extra) = input
+            State(
+                rows: ui_widgets.vrows.rows_new(0, estimate, extra),
+                headers: list.new(),
+                applied: None,
+            )
+        },
+        update: fn(mut _: State, _: (f32, u64), take _: ui_app.Event) -> Option[()] {
+            None
+        },
+    )
+}
+
+// Keep the height index typed. Only a session save encodes the complete tree.
+fn load(mut tree: ui_core.widget.Tree, id: u64, mut s: State) {
+    if let Some(take index) = map.remove(mut tree.rows, id) {
+        s.rows.tree = take index
+    }
+}
+
+fn store(mut tree: ui_core.widget.Tree, id: u64, mut s: State) {
+    map.insert(mut tree.rows, id, replace(mut s.rows.tree, ui_core.row_tree.tree_new()))
+}
+
+pub fn bind[M: codec + shareable]() -> ui_app.Definition[M] {
+    ui_app.passive(
+        kind(),
+        fn(
+            mut s: State,
+            _: (f32, u64),
+            mut rr: ui_app.Root[M],
+            id: u64,
+        ) -> (ui_app.Schedule, bool) {
+            load(mut rr.widgets, id, mut s)
+            let was = ui_widgets.vrows.following(s.rows)
+            let changed = ui_widgets.vrows.sync(mut s.rows, rr, id)
+            store(mut rr.widgets, id, mut s)
+            (Still, changed || was != ui_widgets.vrows.following(s.rows))
+        },
+    )
+}
+
+pub fn show[M, D](
+    mut cx: ui_app.Cx,
+    name: String,
+    take label: String,
+    take spec: Spec,
+    ops: List[ui_core.style.StyleOp],
+    data: D,
+    build: fn(mut ui_app.Cx, D, u64, bool) -> ui_app.Element[M] nowait,
+) -> (Readout, ui_app.Element[M]) {
+    let level = ui_app.group(mut cx, name)
+    let (id, mut s) = ui_app.mount(mut cx, "list", kind(), (spec.estimate, spec.overscan))
+    ui_app.watch(mut cx, id)
+    load(mut cx.tree, id, mut s)
+    let estimate = std.float.max_f32(spec.estimate, 1.0f32)
+    if !float.eq(s.rows.estimate, estimate) {
+        s.rows.estimate = estimate
+        ui_widgets.vrows.invalidate_all(mut s.rows)
+    }
+    s.rows.overscan = spec.overscan
+    let old = ui_widgets.vrows.row_count(s.rows)
+    if old != spec.count {
+        ui_widgets.vrows.set_count(mut s.rows, spec.count)
+    }
+    ui_widgets.vrows.set_lead(mut s.rows, spec.lead)
+    if s.headers != spec.headers || old != spec.count {
+        s.headers = clone(spec.headers)
+        ui_widgets.vrows.set_headers(mut s.rows, s.headers)
+    }
+    if let Some((revision, action)) = spec.request {
+        if s.applied != Some(revision) {
+            s.applied = Some(revision)
+            match action {
+                Tail(on) => ui_widgets.vrows.set_stick(mut s.rows, on),
+                ToggleTail => {
+                    let on = !ui_widgets.vrows.following(s.rows)
+                    ui_widgets.vrows.set_stick(mut s.rows, on)
+                },
+                To(row, align) => ui_widgets.vrows.scroll_to_row(mut s.rows, row, align),
+            }
+        }
+    }
+    let win = ui_widgets.vrows.window(s.rows)
+    let header = ui_widgets.vrows.header_at(s.rows)
+    let mut rows: List[ui_app.Element[M]] = list.new()
+    for i in ui_widgets.vrows.built(win) {
+        let row_id = ui_widgets.vrows.row_id(s.rows, i)
+        let row = "\(row_id)"
+        let outer = replace(mut cx.item, Some(string.from(row)))
+        let part = ui_app.group(mut cx, row)
+        list.push(mut rows, build(mut cx, data, i, header == Some(i)))
+        ui_app.leave(mut cx, take part)
+        cx.item = take outer
+    }
+    let body = ui_widgets.vrows.rows_view(id, ops, s.rows, take label, take rows)
+    let read = Readout(
+        following: ui_widgets.vrows.following(s.rows),
+        first: win.start,
+        end: win.end,
+    )
+    store(mut cx.tree, id, mut s)
+    ui_app.retain(mut cx, id, s)
+    ui_app.leave(mut cx, take level)
+    (read, take body)
+}

@@ -32,18 +32,11 @@
 // copy (`TableCopy`: `copy_range` says which rows and columns, `tsv_cell` joins them). Where
 // Left and Right do not move a cell cursor they scroll the columns sideways.
 //
-// The app keeps a `Table`, tells it how many rows there are (`set_row_count`), hands it the
-// drags (`on_drag`, `on_drag_end`) and keys (`on_key`) of its nodes, reads what they asked for
-// (`take_event`), calls `sync` after each layout and on every frame while `animating`, and
-// builds the rows of `visible_rows` with `table_row` (cells for every column, the app's own
-// press message), `table_row_var`, or `grid_row` (cells for `cell_cols` only, selection kept
-// by the table) for `table_view`.
+// The cell builder supplies data for visible rows and columns. The table owns
+// selection, resizing, order and scrolling. Only sorting, opening and copying
+// notify the parent.
 //
-// Ported from anomalyco/rune (MIT, Copyright (c) 2026 Anomaly):
-// crates/rune-kit/src/containers/table.rs (columns, bounds, the edge drag, the double press,
-// sorting, selection and keys), containers/table/order.rs (the header drag and where a column
-// lands), containers/table/window.rs (the column window) and containers/table/view.rs
-// (frozen columns, sideways arrow keys, sticking to the end).
+// Table layout and input originally adapted under MIT, Copyright (c) 2026 Anomaly.
 
 // Width of the handle on a header's right edge.
 pub const HANDLE: f32 = 7.0
@@ -79,7 +72,7 @@ const COL_OVERSCAN: f32 = 0.5
 
 const COL_OVERSCAN_MIN: f32 = 200.0
 
-pub type Column {
+pub type Column: codec + shareable {
     title: String,
     // The width it starts at and resets to.
     width: f32,
@@ -163,34 +156,34 @@ pub fn flexible(take c: Column, weight: f32) -> Column noalloc {
     out
 }
 
-pub type ColDrag =
+type ColDrag: codec =
     ColIdle
     // The column being resized, its width at the press, and the pointer's travel since.
     | ColResizing(col: u64, from: f32, travel: f32)
 
 // A press on a header: held, or carrying its column `travel` sideways.
-pub type HeadLift =
+type HeadLift: codec =
     HeadIdle
     | HeadPressed(col: u64, travel: f32)
     | HeadDragging(col: u64, travel: f32)
 
 // What a press and the keys select.
-pub type SelectMode: key = PickOff | PickRow | PickRows | PickCells
+pub type SelectMode: key + codec = PickOff | PickRow | PickRows | PickCells
 
 // Rows (or column places) `lo .. hi`.
-pub type Run {
+pub type Run: codec + shareable {
     lo: u64,
     hi: u64,
 }
 
 // A cell: its row and the place of its column among those shown, from the left.
-pub type CellAt {
+pub type CellAt: codec {
     row: u64,
     slot: u64,
 }
 
 // What the user asked for that is the app's to do (`take_event`).
-pub type TableEvent =
+type TableEvent: codec =
     TableNone
     // Enter on the cursor's row, or a double press on a row.
     | TableOpen(row: u64)
@@ -206,12 +199,12 @@ pub type TableEvent =
 
 // The rows and columns to copy: runs of rows in order, and the columns by their index in the
 // table's column list, left to right as shown.
-pub type CopyRange {
+pub type CopyRange: codec + shareable {
     rows: List[Run],
     cols: List[u64],
 }
 
-pub type Table {
+type Table: codec {
     cols: List[Column],
     // Current width of each column.
     widths: List[f32],
@@ -228,15 +221,15 @@ pub type Table {
     // Rows are as high as their cells make them. `rows` then holds their heights and the
     // vertical scroll position, and `lines` does for rows of one height.
     variable: bool,
-    rows: vrows.Rows,
-    lines: vlist.VList,
-    vbar: scrollbar.Bar,
-    hbar: scrollbar.Bar,
+    rows: ui_widgets.vrows.Rows,
+    lines: ui_widgets.vlist.VList,
+    vbar: ui_widgets.scrollbar.Bar,
+    hbar: ui_widgets.scrollbar.Bar,
     scroll_x: f32,
     // Size of the area the rows scroll in, read back from layout.
     view_w: f32,
     view_h: f32,
-    // The scroll view's sideways offset as `sync` last found it: one that is neither this nor
+    // The scroll view's sideways offset as `measure_table` last found it: one that is neither this nor
     // `scroll_x` was the user's doing.
     seen_x: f32,
     // Width of each column as set or defaulted, before a flexible one takes its share.
@@ -260,7 +253,7 @@ pub type Table {
     lift: HeadLift,
     // How far each column's header is from its place, on a spring.
     shifts: List[ui_core.motion.Motion],
-    // The time as last told (`tick`, `sync`), and whether headers go straight to their places.
+    // The time as last told (`advance`, `measure_table`), and whether headers go straight to their places.
     now: f64,
     still: bool,
     mode: SelectMode,
@@ -271,9 +264,9 @@ pub type Table {
     // Place of the cursor's and the anchor's column, for a cell selection.
     cur_col: u64,
     anchor_col: u64,
-    // The table holds the keyboard focus (`sync`).
+    // The table holds the keyboard focus (`measure_table`).
     focused: bool,
-    // The row and the column handle under the pointer (`sync`). A row is drawn in pieces,
+    // The row and the column handle under the pointer (`measure_table`). A row is drawn in pieces,
     // the frozen block over the rest, so no one node's hover look can tint all of it.
     hover_row: Option[u64],
     hover_handle: Option[u64],
@@ -316,9 +309,9 @@ fn make(take cols: List[Column], row_h: f32, variable: bool) -> Table {
         row_h: h,
         total: 0u64,
         variable: variable,
-        rows: vrows.rows_new(0, h, 2),
-        lines: vlist.list_new(0, h, 0.0, 2),
-        vbar: scrollbar.bar_new(
+        rows: ui_widgets.vrows.rows_new(0, h, 2),
+        lines: ui_widgets.vlist.list_new(0, h, 0.0, 2),
+        vbar: ui_widgets.scrollbar.bar_new(
             true,
             if variable {
                 0.0
@@ -326,7 +319,7 @@ fn make(take cols: List[Column], row_h: f32, variable: bool) -> Table {
                 h
             },
         ),
-        hbar: scrollbar.bar_new(true, 0.0),
+        hbar: ui_widgets.scrollbar.bar_new(true, 0.0),
         scroll_x: 0.0f32,
         view_w: 0.0f32,
         view_h: 0.0f32,
@@ -418,19 +411,19 @@ fn refresh(mut t: Table) {
     t.xs = take xs
     // Cells of another width wrap differently, also in rows that are not built.
     if t.variable && rewrapped {
-        vrows.invalidate_all(mut t.rows)
+        ui_widgets.vrows.invalidate_all(mut t.rows)
     }
 }
 
 // A table whose rows are all `row_h` high.
-pub fn table_new(take cols: List[Column], row_h: f32) -> Table {
+fn table_new(take cols: List[Column], row_h: f32) -> Table {
     make(take cols, row_h, false)
 }
 
 // A table whose rows are as high as their cells make them, and at least `estimate`, which
 // is also what a row counts for until it has been laid out. Build its rows with
 // `table_row_var` or `grid_row`.
-pub fn table_new_variable(take cols: List[Column], estimate: f32) -> Table {
+fn table_new_variable(take cols: List[Column], estimate: f32) -> Table {
     make(take cols, estimate, true)
 }
 
@@ -477,15 +470,15 @@ fn fit_selection(mut t: Table) {
 }
 
 // The table now has `n` rows; rows come and go at the end.
-pub fn set_row_count(mut t: Table, n: u64) {
-    let follow = t.stick && float.gt(t.view_h, 0.0f32) && vlist.at_end(t.lines)
+fn set_row_count(mut t: Table, n: u64) {
+    let follow = t.stick && float.gt(t.view_h, 0.0f32) && ui_widgets.vlist.at_end(t.lines)
     t.total = n
     if t.variable {
-        vrows.set_count(mut t.rows, n)
+        ui_widgets.vrows.set_count(mut t.rows, n)
     } else {
-        vlist.set_count(mut t.lines, n)
+        ui_widgets.vlist.set_count(mut t.lines, n)
         if follow {
-            t.lines.y = vlist.max_scroll(t.lines)
+            t.lines.y = ui_widgets.vlist.max_scroll(t.lines)
         }
     }
     fit_selection(mut t)
@@ -493,10 +486,10 @@ pub fn set_row_count(mut t: Table, n: u64) {
 
 // Rows added while the table is scrolled to its end keep it at its end (a log that follows
 // its tail).
-pub fn set_stick(mut t: Table, on: bool) {
+fn set_stick(mut t: Table, on: bool) {
     t.stick = on
     if t.variable {
-        vrows.set_stick(mut t.rows, on)
+        ui_widgets.vrows.set_stick(mut t.rows, on)
     }
 }
 
@@ -520,13 +513,13 @@ fn after_remove(i: u64, at: u64, n: u64) -> u64 noalloc {
 
 // Rows put in or taken out anywhere: what is on screen stays (for a table of varying rows),
 // and the selection stays on the rows it was on.
-pub fn rows_inserted(mut t: Table, at: u64, n: u64) {
+fn rows_inserted(mut t: Table, at: u64, n: u64) {
     t.total += n
     if t.variable {
-        vrows.insert_rows(mut t.rows, at, n)
+        ui_widgets.vrows.insert_rows(mut t.rows, at, n)
     } else {
         let total = t.total
-        vlist.set_count(mut t.lines, total)
+        ui_widgets.vlist.set_count(mut t.lines, total)
     }
     let mut moved: List[Run] = list.with_capacity(list.len(t.sel) + 1)
     for r in t.sel {
@@ -547,7 +540,7 @@ pub fn rows_inserted(mut t: Table, at: u64, n: u64) {
     t.anchor = after_insert(t.anchor, at, n)
 }
 
-pub fn rows_removed(mut t: Table, at: u64, n: u64) {
+fn rows_removed(mut t: Table, at: u64, n: u64) {
     if at >= t.total {
         return
     }
@@ -558,10 +551,10 @@ pub fn rows_removed(mut t: Table, at: u64, n: u64) {
     }
     t.total -= gone
     if t.variable {
-        vrows.remove_rows(mut t.rows, at, gone)
+        ui_widgets.vrows.remove_rows(mut t.rows, at, gone)
     } else {
         let total = t.total
-        vlist.set_count(mut t.lines, total)
+        ui_widgets.vlist.set_count(mut t.lines, total)
     }
     let mut moved: List[Run] = list.with_capacity(list.len(t.sel))
     for r in t.sel {
@@ -583,37 +576,37 @@ pub fn rows_removed(mut t: Table, at: u64, n: u64) {
 }
 
 // Height of all the rows.
-pub fn content_height(t: Table) -> f64 noalloc {
+fn content_height(t: Table) -> f64 noalloc {
     if t.variable {
-        vrows.total_height(t.rows)
+        ui_widgets.vrows.total_height(t.rows)
     } else {
-        vlist.total_height(t.lines)
+        ui_widgets.vlist.total_height(t.lines)
     }
 }
 
 // Where the rows are scrolled to.
-pub fn scroll_top(t: Table) -> f64 noalloc {
+fn scroll_top(t: Table) -> f64 noalloc {
     if t.variable {
-        vrows.scroll_y(t.rows)
+        ui_widgets.vrows.scroll_y(t.rows)
     } else {
-        vlist.scroll_y(t.lines)
+        ui_widgets.vlist.scroll_y(t.lines)
     }
 }
 
 // Scrolls the rows to offset `y`.
-pub fn scroll_to(mut t: Table, y: f64) noalloc {
+fn scroll_to(mut t: Table, y: f64) noalloc {
     if t.variable {
-        vrows.scrolled_to(mut t.rows, y)
+        ui_widgets.vrows.scrolled_to(mut t.rows, y)
     } else {
-        vlist.scrolled_to(mut t.lines, y)
+        ui_widgets.vlist.scrolled_to(mut t.lines, y)
     }
 }
 
 // The rows to build, with two rows of overscan.
-pub fn visible_rows(t: Table) -> vlist.VirtualRange noalloc {
+fn visible_rows(t: Table) -> ui_widgets.vlist.VirtualRange noalloc {
     if t.variable {
-        let w = vrows.window(t.rows)
-        return vlist.VirtualRange(
+        let w = ui_widgets.vrows.window(t.rows)
+        return ui_widgets.vlist.VirtualRange(
             start: w.start,
             end: w.end,
             top_spacer: w.top_spacer,
@@ -623,15 +616,15 @@ pub fn visible_rows(t: Table) -> vlist.VirtualRange noalloc {
             scroll_y: w.scroll_y,
         )
     }
-    vlist.window(t.lines)
+    ui_widgets.vlist.window(t.lines)
 }
 
 // Scrolls just far enough to show row `i` whole.
-pub fn reveal_row(mut t: Table, i: u64) noalloc {
+fn reveal_row(mut t: Table, i: u64) noalloc {
     if t.variable {
-        vrows.scroll_to_row(mut t.rows, i, AlignRowNearest)
+        ui_widgets.vrows.scroll_to_row(mut t.rows, i, AlignRowNearest)
     } else {
-        vlist.reveal(mut t.lines, i)
+        ui_widgets.vlist.reveal(mut t.lines, i)
     }
 }
 
@@ -642,9 +635,9 @@ fn row_at(t: Table, y: f32) -> u64 noalloc {
     }
     let at = scroll_top(t) + float.widen(std.float.max_f32(y, 0.0f32))
     if t.variable {
-        vrows.row_at(t.rows, at).index
+        ui_widgets.vrows.row_at(t.rows, at).index
     } else {
-        vlist.row_at(t.lines, at)
+        ui_widgets.vlist.row_at(t.lines, at)
     }
 }
 
@@ -653,7 +646,7 @@ fn row_at(t: Table, y: f32) -> u64 noalloc {
 // ============================================================================
 
 // Width of the columns that show.
-pub fn total_width(t: Table) -> f32 noalloc {
+fn total_width(t: Table) -> f32 noalloc {
     t.xs[list.len(t.xs) - 1]
 }
 
@@ -668,12 +661,12 @@ fn frozen_count(t: Table) -> u64 noalloc {
 }
 
 // Width of the columns that stay in place.
-pub fn frozen_width(t: Table) -> f32 noalloc {
+fn frozen_width(t: Table) -> f32 noalloc {
     t.xs[frozen_count(t)]
 }
 
 // Place of column `col` among those shown, from the left.
-pub fn slot_of(t: Table, col: u64) -> Option[u64] noalloc {
+fn slot_of(t: Table, col: u64) -> Option[u64] noalloc {
     for s in 0u64 .. list.len(t.shown) {
         if t.shown[s] == col {
             return Some(s)
@@ -699,7 +692,7 @@ fn slot_at(t: Table, x: f32) -> u64 noalloc {
 
 // The places of the scrolling columns to build: all of them, or with `set_virtual_columns`
 // those in view and a margin on each side.
-pub fn col_window(t: Table) -> Run noalloc {
+fn col_window(t: Table) -> Run noalloc {
     let n = list.len(t.shown)
     let f = frozen_count(t)
     if !t.virtual_cols || !float.gt(t.view_w, 0.0f32) || f >= n {
@@ -724,7 +717,7 @@ pub fn col_window(t: Table) -> Run noalloc {
 
 // The columns a `grid_row` wants cells for, by their index in the table's column list: the
 // frozen ones, then those of `col_window`, left to right.
-pub fn cell_cols(t: Table) -> List[u64] {
+fn cell_cols(t: Table) -> List[u64] {
     let f = frozen_count(t)
     let win = col_window(t)
     let mut out: List[u64] = list.with_capacity(f + win.hi - win.lo)
@@ -738,29 +731,29 @@ pub fn cell_cols(t: Table) -> List[u64] {
 }
 
 // The first `n` columns shown stay in place while the others scroll sideways under them.
-pub fn set_frozen(mut t: Table, n: u64) {
+fn set_frozen(mut t: Table, n: u64) {
     t.frozen = n
 }
 
 // Only the columns in view are built: build rows with `grid_row` and cells for `cell_cols`.
-pub fn set_virtual_columns(mut t: Table, on: bool) {
+fn set_virtual_columns(mut t: Table, on: bool) {
     t.virtual_cols = on
 }
 
 // A header dragged sideways carries its column to another place. A press on such a header
 // sorts through `TableSort`, not the `on_sort` message.
-pub fn set_reorderable(mut t: Table, on: bool) {
+fn set_reorderable(mut t: Table, on: bool) {
     t.reorderable = on
 }
 
 // A double press on a handle asks the app to fit the column (`TableFit`), not for its
 // default width.
-pub fn set_auto_fit(mut t: Table, on: bool) {
+fn set_auto_fit(mut t: Table, on: bool) {
     t.auto_fit = on
 }
 
 // Hides or shows column `col`; the last column showing stays. True when it changed.
-pub fn set_hidden(mut t: Table, col: u64, hidden: bool) -> bool {
+fn set_hidden(mut t: Table, col: u64, hidden: bool) -> bool {
     if col >= list.len(t.hidden) || t.hidden[col] == hidden {
         return false
     }
@@ -779,7 +772,7 @@ pub fn set_hidden(mut t: Table, col: u64, hidden: bool) -> bool {
     true
 }
 
-pub fn is_resizing(t: Table) -> bool noalloc {
+fn is_resizing(t: Table) -> bool noalloc {
     if let ColIdle = t.drag {
         false
     } else {
@@ -788,7 +781,7 @@ pub fn is_resizing(t: Table) -> bool noalloc {
 }
 
 // The column being resized.
-pub fn resizing_col(t: Table) -> Option[u64] noalloc {
+fn resizing_col(t: Table) -> Option[u64] noalloc {
     match t.drag {
         ColResizing(col, from: _, travel: _) => Some(col),
         ColIdle => None,
@@ -800,7 +793,7 @@ fn clamp_width(t: Table, col: u64, w: f32) -> f32 noalloc {
 }
 
 // Sets column `col`'s width within its bounds. True when it changed.
-pub fn set_width(mut t: Table, col: u64, w: f32) -> bool {
+fn set_width(mut t: Table, col: u64, w: f32) -> bool {
     if col >= list.len(t.widths) {
         return false
     }
@@ -815,7 +808,7 @@ pub fn set_width(mut t: Table, col: u64, w: f32) -> bool {
 }
 
 // Returns column `col` to its default width, flexing again if it does. True when it changed.
-pub fn reset_width(mut t: Table, col: u64) -> bool {
+fn reset_width(mut t: Table, col: u64) -> bool {
     if col >= list.len(t.widths) {
         return false
     }
@@ -829,7 +822,7 @@ pub fn reset_width(mut t: Table, col: u64) -> bool {
 // One step of a drag on column `col`'s handle: the press (`dx` zero, no drag under way) or
 // the pointer's travel since the last step. A second press soon after the first, with no
 // drag between, resets the width or asks for a fit. True when the view must be rebuilt.
-pub fn resize_dragged(mut t: Table, col: u64, dx: f32, now: f64) -> bool {
+fn resize(mut t: Table, col: u64, dx: f32, now: f64) -> bool {
     if col >= list.len(t.widths) || !t.cols[col].resizable {
         return false
     }
@@ -863,7 +856,7 @@ pub fn resize_dragged(mut t: Table, col: u64, dx: f32, now: f64) -> bool {
 }
 
 // The drag ended; a cancelled one puts the width back. True when the view must be rebuilt.
-pub fn resize_ended(mut t: Table, cancelled: bool) -> bool {
+fn end_resize(mut t: Table, cancelled: bool) -> bool {
     let was = t.drag
     t.drag = ColIdle
     match was {
@@ -879,7 +872,7 @@ pub fn resize_ended(mut t: Table, cancelled: bool) -> bool {
 }
 
 // A key press with column `col`'s handle focused. True when the key was the handle's.
-pub fn resize_key(mut t: Table, col: u64, key_code: u32, mods: u32) -> bool {
+fn resize_key(mut t: Table, col: u64, key_code: u32, mods: u32) -> bool {
     if col >= list.len(t.widths) || !t.cols[col].resizable {
         return false
     }
@@ -923,7 +916,7 @@ pub fn resize_key(mut t: Table, col: u64, key_code: u32, mods: u32) -> bool {
 
 // A press on column `col`'s header: sort by it ascending, or reverse it when it already
 // sorts. True when the sort changed.
-pub fn sort_clicked(mut t: Table, col: u64) -> bool noalloc {
+fn sort_clicked(mut t: Table, col: u64) -> bool noalloc {
     if col >= list.len(t.cols) || !t.cols[col].sortable {
         return false
     }
@@ -965,7 +958,7 @@ fn target_slot(t: Table, from: u64, travel: f32) -> u64 noalloc {
 }
 
 // The column being carried and how far.
-pub fn carried(t: Table) -> Option[u64] noalloc {
+fn carried(t: Table) -> Option[u64] noalloc {
     if let HeadDragging(col, travel: _) = t.lift {
         Some(col)
     } else {
@@ -1025,7 +1018,7 @@ fn settle_all(mut t: Table) {
 
 // Moves column `col` to place `to` among the columns shown, within the frozen ones or within
 // the rest. True when it moved.
-pub fn move_column(mut t: Table, col: u64, to: u64) -> bool {
+fn move_column(mut t: Table, col: u64, to: u64) -> bool {
     let from = match slot_of(t, col) {
         Some(s) => s,
         None => {
@@ -1185,7 +1178,7 @@ fn head_shift(t: Table, col: u64) -> f32 noalloc {
 // ============================================================================
 
 // What presses and keys select; changing it lets the selection go.
-pub fn set_select(mut t: Table, mode: SelectMode) {
+fn set_select(mut t: Table, mode: SelectMode) {
     t.mode = mode
     t.sel = list.new()
     t.cursor = None
@@ -1195,7 +1188,7 @@ pub fn set_select(mut t: Table, mode: SelectMode) {
 }
 
 // Row `i` is selected (a row selection).
-pub fn row_selected(t: Table, i: u64) -> bool noalloc {
+fn row_selected(t: Table, i: u64) -> bool noalloc {
     for r in t.sel {
         if i >= r.lo && i < r.hi {
             return true
@@ -1205,7 +1198,7 @@ pub fn row_selected(t: Table, i: u64) -> bool noalloc {
 }
 
 // How many rows are selected (a row selection).
-pub fn selected_count(t: Table) -> u64 noalloc {
+fn selected_count(t: Table) -> u64 noalloc {
     let mut n: u64 = 0
     for r in t.sel {
         n += r.hi - r.lo
@@ -1214,7 +1207,7 @@ pub fn selected_count(t: Table) -> u64 noalloc {
 }
 
 // The cell the cursor is on (a cell selection).
-pub fn cursor_cell(t: Table) -> Option[CellAt] noalloc {
+fn cursor_cell(t: Table) -> Option[CellAt] noalloc {
     match t.cursor {
         Some(row) => if t.mode == PickCells {
             Some(CellAt(row: row, slot: t.cur_col))
@@ -1242,7 +1235,7 @@ fn greater(a: u64, b: u64) -> u64 noalloc {
 }
 
 // The cell in row `row`, place `slot`, is inside the selected rectangle (a cell selection).
-pub fn cell_selected(t: Table, row: u64, slot: u64) -> bool noalloc {
+fn cell_selected(t: Table, row: u64, slot: u64) -> bool noalloc {
     if t.mode != PickCells {
         return false
     }
@@ -1258,7 +1251,7 @@ pub fn cell_selected(t: Table, row: u64, slot: u64) -> bool noalloc {
 }
 
 // Lets the selection go; the cursor stays.
-pub fn clear_selection(mut t: Table) {
+fn clear_selection(mut t: Table) {
     t.sel = list.new()
     t.anchor_col = t.cur_col
     match t.cursor {
@@ -1270,7 +1263,7 @@ pub fn clear_selection(mut t: Table) {
 }
 
 // Selects every row, or every cell.
-pub fn select_all(mut t: Table) {
+fn select_all(mut t: Table) {
     if t.total == 0 {
         return
     }
@@ -1313,7 +1306,7 @@ fn toggle_row(mut t: Table, i: u64) {
 }
 
 // Scrolls sideways just far enough to show the column in place `slot` clear of the frozen ones.
-pub fn reveal_col(mut t: Table, slot: u64) noalloc {
+fn reveal_col(mut t: Table, slot: u64) noalloc {
     let f = frozen_count(t)
     if slot < f || slot >= list.len(t.shown) || !float.gt(t.view_w, 0.0f32) {
         return
@@ -1414,7 +1407,7 @@ fn rows_dragged(mut t: Table, d: ui_core.root.PointerDrag, now: f64) -> bool {
 }
 
 // The rows and columns of the selection, for the clipboard.
-pub fn copy_range(t: Table) -> CopyRange {
+fn copy_range(t: Table) -> CopyRange {
     let mut rows: List[Run] = list.new()
     let mut cols: List[u64] = list.new()
     if t.mode == PickCells {
@@ -1463,7 +1456,7 @@ pub fn tsv_cell(mut out: String, text: String, first: bool) {
 }
 
 // What the last drag or key asked of the app; asking takes it.
-pub fn take_event(mut t: Table) -> TableEvent noalloc {
+fn take_event(mut t: Table) -> TableEvent noalloc {
     let e = t.event
     t.event = TableNone
     e
@@ -1484,11 +1477,6 @@ pub fn handle_key(key: u64, col: u64) -> u64 noalloc {
 
 // Key of the node that takes keyboard focus for column `col`'s handle: compare it with
 // `ui_core.root.focused_key`.
-pub fn handle_focus_key(key: u64, col: u64) -> u64 noalloc {
-    ui_core.vnode.key_indexed("table_handle_focus", mix(key, col))
-}
-
-// Key of column `col`'s header: what a press sorts by and a drag carries.
 pub fn head_key(key: u64, col: u64) -> u64 noalloc {
     ui_core.vnode.key_indexed("table_head", mix(key, col))
 }
@@ -1520,15 +1508,15 @@ pub fn cells_key(key: u64) -> u64 noalloc {
 // row goes.
 fn row_name(t: Table, index: u64) -> u64 noalloc {
     if t.variable {
-        vrows.row_id(t.rows, index)
+        ui_widgets.vrows.row_id(t.rows, index)
     } else {
         index
     }
 }
 
 // Key of row `index` built by `grid_row`.
-pub fn grid_row_key(key: u64, t: Table, index: u64) -> u64 noalloc {
-    ui_core.vnode.key_indexed("table_row", mix(key, row_name(t, index)))
+fn grid_row_key(key: u64, t: Table, index: u64) -> u64 noalloc {
+    row_key(key, row_name(t, index))
 }
 
 fn col_of_handle(t: Table, key: u64, node_key: u64) -> Option[u64] noalloc {
@@ -1549,38 +1537,34 @@ fn col_of_head(t: Table, key: u64, node_key: u64) -> Option[u64] noalloc {
     None
 }
 
-fn col_of_focus(t: Table, key: u64, node_key: u64) -> Option[u64] noalloc {
-    if node_key == 0 {
-        return None
-    }
-    for i in 0u64 .. list.len(t.cols) {
-        if handle_focus_key(key, i) == node_key {
-            return Some(i)
-        }
-    }
-    None
-}
-
 fn max_scroll_x(t: Table) -> f32 noalloc {
     std.float.max_f32(0.0f32, total_width(t) - t.view_w)
 }
 
-fn hpos(t: Table) -> scrollbar.ScrollPos noalloc {
-    scrollbar.scroll_pos_f32(std.float.max_f32(t.view_w, 1.0f32), total_width(t), t.scroll_x)
+fn hpos(t: Table) -> ui_widgets.scrollbar.ScrollPos noalloc {
+    ui_widgets.scrollbar.scroll_pos_f32(
+        std.float.max_f32(t.view_w, 1.0f32),
+        total_width(t),
+        t.scroll_x,
+    )
 }
 
-fn vpos(t: Table) -> scrollbar.ScrollPos noalloc {
-    scrollbar.scroll_pos(std.float.max_f32(t.view_h, 1.0f32), content_height(t), scroll_top(t))
+fn vpos(t: Table) -> ui_widgets.scrollbar.ScrollPos noalloc {
+    ui_widgets.scrollbar.scroll_pos(
+        std.float.max_f32(t.view_h, 1.0f32),
+        content_height(t),
+        scroll_top(t),
+    )
 }
 
 // The columns are wider than the table, so there is a bar to scroll them sideways.
-pub fn overflows_x(t: Table) -> bool noalloc {
-    float.gt(t.view_w, 0.0f32) && scrollbar.shows(hpos(t), t.view_w)
+fn overflows_x(t: Table) -> bool noalloc {
+    float.gt(t.view_w, 0.0f32) && ui_widgets.scrollbar.shows(hpos(t), t.view_w)
 }
 
 // The rows are higher than the table, so there is a bar to scroll them.
-pub fn overflows_y(t: Table) -> bool noalloc {
-    float.gt(t.view_h, 0.0f32) && scrollbar.shows(vpos(t), t.view_h)
+fn overflows_y(t: Table) -> bool noalloc {
+    float.gt(t.view_h, 0.0f32) && ui_widgets.scrollbar.shows(vpos(t), t.view_h)
 }
 
 fn heads_moving(t: Table, now: f64) -> bool noalloc {
@@ -1594,26 +1578,28 @@ fn heads_moving(t: Table, now: f64) -> bool noalloc {
 
 // It is `now`, in seconds: call it before handing over what has happened by then. True when
 // headers were on their way, so the view must be rebuilt.
-pub fn tick(mut t: Table, now: f64) -> bool noalloc {
+fn advance(mut t: Table, now: f64) -> bool noalloc {
     let was = replace(mut t.now, now)
-    heads_moving(t, was)
+    !float.eq(was, now) && heads_moving(t, was)
 }
 
 // A bar is fading or paging, or headers are on their way to their places: keep frames
-// coming and call `sync`.
-pub fn animating(t: Table, now: f64) -> bool noalloc {
-    heads_moving(t, now) || scrollbar.animating(t.vbar, now) || scrollbar.animating(t.hbar, now)
+// coming and call `measure_table`.
+fn animating(t: Table, now: f64) -> bool noalloc {
+    heads_moving(t, now)
+        || ui_widgets.scrollbar.animating(t.vbar, now)
+        || ui_widgets.scrollbar.animating(t.hbar, now)
 }
 
 // A drag step on one of the table's nodes: a column handle, a header, the rows or a scroll
 // bar. True when the view must be rebuilt (false too when the drag is not the table's).
-pub fn on_drag(mut t: Table, key: u64, d: ui_core.root.PointerDrag) -> bool {
+fn drag(mut t: Table, key: u64, d: ui_core.root.PointerDrag) -> bool {
     let now = t.now
     let jump = (d.mods & ui_core.root.MOD_ALT) != 0
     if d.key == hbar_key(key) {
         let at = hpos(t)
         let track = t.view_w
-        match scrollbar.dragged(mut t.hbar, at, track, d.rel_x * track, jump, now) {
+        match ui_widgets.scrollbar.dragged(mut t.hbar, at, track, d.rel_x * track, jump, now) {
             Some(x) => {
                 t.scroll_x = float.narrow(x)
             },
@@ -1624,7 +1610,7 @@ pub fn on_drag(mut t: Table, key: u64, d: ui_core.root.PointerDrag) -> bool {
     if d.key == vbar_key(key) {
         let at = vpos(t)
         let track = t.view_h
-        match scrollbar.dragged(mut t.vbar, at, track, d.rel_y * track, jump, now) {
+        match ui_widgets.scrollbar.dragged(mut t.vbar, at, track, d.rel_y * track, jump, now) {
             Some(y) => scroll_to(mut t, y),
             None => {},
         }
@@ -1635,7 +1621,7 @@ pub fn on_drag(mut t: Table, key: u64, d: ui_core.root.PointerDrag) -> bool {
     }
     match col_of_handle(t, key, d.key) {
         Some(col) => {
-            return resize_dragged(mut t, col, d.dx, now)
+            return resize(mut t, col, d.dx, now)
         },
         None => {},
     }
@@ -1646,13 +1632,13 @@ pub fn on_drag(mut t: Table, key: u64, d: ui_core.root.PointerDrag) -> bool {
 }
 
 // The drag on the node with `drag_key` ended. True when the view must be rebuilt.
-pub fn on_drag_end(mut t: Table, key: u64, drag_key: u64, cancelled: bool) -> bool {
+fn end_drag(mut t: Table, key: u64, drag_key: u64, cancelled: bool) -> bool {
     if drag_key == hbar_key(key) {
-        scrollbar.released(mut t.hbar)
+        ui_widgets.scrollbar.released(mut t.hbar)
         return true
     }
     if drag_key == vbar_key(key) {
-        scrollbar.released(mut t.vbar)
+        ui_widgets.scrollbar.released(mut t.vbar)
         return true
     }
     if drag_key == cells_key(key) {
@@ -1661,7 +1647,7 @@ pub fn on_drag_end(mut t: Table, key: u64, drag_key: u64, cancelled: bool) -> bo
     }
     match col_of_handle(t, key, drag_key) {
         Some(_) => {
-            return resize_ended(mut t, cancelled)
+            return end_resize(mut t, cancelled)
         },
         None => {},
     }
@@ -1728,7 +1714,7 @@ fn grid_key_pressed(mut t: Table, key_code: u32, mods: u32) -> bool {
         Some(r) => lesser(r, last),
         None => 0u64,
     }
-    let page = list_nav.page_size(std.float.max_f32(t.view_h, t.row_h), t.row_h)
+    let page = ui_widgets.list_nav.page_size(std.float.max_f32(t.view_h, t.row_h), t.row_h)
     if t.mode == PickCells {
         if list.len(t.shown) == 0 {
             return false
@@ -1818,7 +1804,7 @@ fn grid_key_pressed(mut t: Table, key_code: u32, mods: u32) -> bool {
         t.anchor = cur
         return true
     }
-    match list_nav.decode(list_nav.policy_list(many), key_code, mods, page) {
+    match ui_widgets.list_nav.decode(ui_widgets.list_nav.policy_list(many), key_code, mods, page) {
         Some(NavMove(step, extend)) => {
             let none: List[bool] = list.new()
             let from: Option[u64] = if held {
@@ -1826,7 +1812,7 @@ fn grid_key_pressed(mut t: Table, key_code: u32, mods: u32) -> bool {
             } else {
                 None
             }
-            match list_nav.step_target(step, from, t.total, false, none) {
+            match ui_widgets.list_nav.step_target(step, from, t.total, false, none) {
                 Some(row) => move_cursor(mut t, row, 0, extend && many && held),
                 None => {},
             }
@@ -1857,8 +1843,8 @@ fn grid_key_pressed(mut t: Table, key_code: u32, mods: u32) -> bool {
 // A key press while the node with `focus_key` has the focus. True when the key was used: a
 // column handle has the focus and the key is one of its own, or the rows have it and the key
 // moves the cursor, selects, scrolls, opens or copies.
-pub fn on_key(mut t: Table, key: u64, focus_key: u64, key_code: u32, mods: u32) -> bool {
-    match col_of_focus(t, key, focus_key) {
+fn navigate(mut t: Table, key: u64, focus_key: u64, key_code: u32, mods: u32) -> bool {
+    match col_of_handle(t, key, focus_key) {
         Some(col) => {
             return resize_key(mut t, col, key_code, mods)
         },
@@ -1875,7 +1861,12 @@ pub fn on_key(mut t: Table, key: u64, focus_key: u64, key_code: u32, mods: u32) 
 // the bars, whether the rows hold the keyboard focus, and the time, for headers on their
 // springs. Call it after every layout and on every frame while `animating`. True when the
 // view must be rebuilt.
-pub fn sync[Msg](mut t: Table, mut rr: ui_core.root.RenderRoot[Msg], key: u64, now: f64) -> bool {
+fn measure_table[Msg](
+    mut t: Table,
+    mut rr: ui_core.root.RenderRoot[Msg],
+    key: u64,
+    now: f64,
+) -> bool {
     let sid = ui_core.root.node_of_key(rr, body_key(key))
     if sid == ui_core.arena.NONE_NODE {
         return false
@@ -1884,9 +1875,9 @@ pub fn sync[Msg](mut t: Table, mut rr: ui_core.root.RenderRoot[Msg], key: u64, n
     // The rows keep their own scroll position. Their heights are those of the columns as they
     // were laid out, so they are read before the columns change.
     let mut changed = if t.variable {
-        vrows.sync(mut t.rows, rr, body_key(key))
+        ui_widgets.vrows.sync(mut t.rows, rr, body_key(key))
     } else {
-        vlist.sync(mut t.lines, rr, body_key(key))
+        ui_widgets.vlist.sync(mut t.lines, rr, body_key(key))
     }
     let r = rr.tree.local_rects[idx]
     if float.gt(float.abs(r.w - t.view_w), 0.01f32)
@@ -1922,7 +1913,7 @@ pub fn sync[Msg](mut t: Table, mut rr: ui_core.root.RenderRoot[Msg], key: u64, n
         t.hover_handle = hover_handle
         changed = true
     }
-    if tick(mut t, now) {
+    if advance(mut t, now) {
         changed = true
     }
     if replace(mut t.still, rr.reduce_motion) != rr.reduce_motion && t.still {
@@ -1945,7 +1936,7 @@ pub fn sync[Msg](mut t: Table, mut rr: ui_core.root.RenderRoot[Msg], key: u64, n
         changed = true
     }
     let hat = hpos(t)
-    let hs = scrollbar.sync_h(mut t.hbar, mut rr, hbar_key(key), hat, now)
+    let hs = ui_widgets.scrollbar.sync_h(mut t.hbar, mut rr, hbar_key(key), hat, now)
     match hs.scroll_to {
         Some(x) => {
             t.scroll_x = float.narrow(x);
@@ -1954,7 +1945,7 @@ pub fn sync[Msg](mut t: Table, mut rr: ui_core.root.RenderRoot[Msg], key: u64, n
         None => {},
     }
     let vat = vpos(t)
-    let vs = scrollbar.sync(mut t.vbar, mut rr, vbar_key(key), vat, now)
+    let vs = ui_widgets.scrollbar.sync(mut t.vbar, mut rr, vbar_key(key), vat, now)
     match vs.scroll_to {
         Some(y) => {
             scroll_to(mut t, y);
@@ -1989,15 +1980,15 @@ fn side(t: Table) -> f32 noalloc {
 }
 
 // A cell holding `text`.
-pub fn text_cell[Msg](
-    th: theme.Theme,
+fn text_cell[Msg](
+    th: ui_widgets.theme.Theme,
     take text: String,
     strong: bool,
 ) -> ui_core.vnode.Element[Msg] {
     ui_core.vnode.text_v(
         take text,
         [
-            FontSize(theme.size(th, Label)),
+            FontSize(ui_widgets.theme.size(th, Label)),
             FontId(th.font_ui),
             TextColor(
                 if strong {
@@ -2011,7 +2002,7 @@ pub fn text_cell[Msg](
 }
 
 fn row_tint(
-    th: theme.Theme,
+    th: ui_widgets.theme.Theme,
     selected: bool,
     hovered: bool,
     striped: bool,
@@ -2029,7 +2020,7 @@ fn row_tint(
 
 // The cell of row `index` in place `slot`, in a box as wide as its column.
 fn cell_box[Msg](
-    th: theme.Theme,
+    th: ui_widgets.theme.Theme,
     t: Table,
     index: u64,
     slot: u64,
@@ -2143,7 +2134,7 @@ fn by_place[Msg](
 // then the frozen ones, laid out last so that they draw over the others and moved to the
 // left edge of the view.
 fn row_kids[Msg](
-    th: theme.Theme,
+    th: ui_widgets.theme.Theme,
     t: Table,
     index: u64,
     grid: bool,
@@ -2198,8 +2189,8 @@ fn row_kids[Msg](
 
 // One row of the table, row `index` of the app's rows: `cells` for every column in the order
 // the columns were declared, each clipped to its column. A press sends `on_click`.
-pub fn table_row[Msg](
-    th: theme.Theme,
+fn table_row[Msg](
+    th: ui_widgets.theme.Theme,
     row_key: u64,
     index: u64,
     t: Table,
@@ -2231,8 +2222,8 @@ pub fn table_row[Msg](
 
 // One row of a table of varying rows (`table_new_variable`): row `index`, as high as its
 // highest cell and at least the table's estimate. Text in a cell wraps at its column's width.
-pub fn table_row_var[Msg](
-    th: theme.Theme,
+fn table_row_var[Msg](
+    th: ui_widgets.theme.Theme,
     key: u64,
     index: u64,
     t: Table,
@@ -2264,7 +2255,7 @@ pub fn table_row_var[Msg](
     list.push(mut one, take row)
     // The node `vrows` measures.
     ui_core.vnode.keyed_box(
-        vrows.row_key(body_key(key), row_name(t, index)),
+        ui_widgets.vrows.row_key(body_key(key), row_name(t, index)),
         [W(row_width(t))],
         take one,
     )
@@ -2272,9 +2263,9 @@ pub fn table_row_var[Msg](
 
 // One row of a table that keeps its own selection (`set_select`), or of one whose columns
 // are reordered, hidden, frozen or built only in view: row `index`, with `cells` for the
-// columns of `cell_cols` in that order. Presses go to the table (`on_drag`), not to the row.
-pub fn grid_row[Msg](
-    th: theme.Theme,
+// columns of `cell_cols` in that order. Presses go to the table (`drag`), not to the row.
+fn grid_row[Msg](
+    th: ui_widgets.theme.Theme,
     key: u64,
     index: u64,
     t: Table,
@@ -2313,7 +2304,7 @@ pub fn grid_row[Msg](
     let mut one: List[ui_core.vnode.Element[Msg]] = list.with_capacity(1)
     list.push(mut one, take row)
     ui_core.vnode.keyed_box(
-        vrows.row_key(body_key(key), row_name(t, index)),
+        ui_widgets.vrows.row_key(body_key(key), row_name(t, index)),
         [W(row_width(t))],
         take one,
     )
@@ -2321,12 +2312,12 @@ pub fn grid_row[Msg](
 
 // The header of the column in place `slot`: its title and, on its right edge, its handle.
 fn header_cell[Msg](
-    th: theme.Theme,
+    th: ui_widgets.theme.Theme,
     key: u64,
     t: Table,
     slot: u64,
     focus_key: u64,
-    on_sort: fn(u32) -> Msg,
+    on_sort: fn(u64, u32) -> ui_core.vnode.Activation[Msg],
 ) -> ui_core.vnode.Element[Msg] {
     let i = t.shown[slot]
     let c = t.cols[i]
@@ -2345,7 +2336,7 @@ fn header_cell[Msg](
             mut cell,
             ui_core.vnode.text_v(
                 string.from(c.title),
-                [FontSize(theme.size(th, Detail)), FontId(th.font_ui), TextColor(ink)],
+                [FontSize(ui_widgets.theme.size(th, Detail)), FontId(th.font_ui), TextColor(ink)],
             ),
         )
     }
@@ -2422,11 +2413,12 @@ fn header_cell[Msg](
         list.push(
             mut group,
             ui_core.vnode.described(
-                ui_core.vnode.clickable(
+                ui_core.vnode.press_target(
                     head_key(key, i),
                     cell_ops,
                     [Bg(th.hover)],
-                    on_sort(col_idx),
+                    [],
+                    Some(on_sort(key, col_idx)),
                     take cell,
                 ),
                 take name,
@@ -2447,7 +2439,7 @@ fn header_cell[Msg](
     // or held. The last frozen column has none at rest, since the frozen block's divider
     // already marks that edge and the two side by side would read as one thick line.
     let held = resizing_col(t) == Some(i)
-    let focused = focus_key != 0 && focus_key == handle_focus_key(key, i)
+    let focused = focus_key != 0 && focus_key == handle_key(key, i)
     let hovered = c.resizable && t.hover_handle == Some(i)
     let lit = held || focused || hovered
     let edge = slot + 1 == frozen_count(t)
@@ -2496,6 +2488,7 @@ fn header_cell[Msg](
                 Cursor(CursorColResize),
                 Draggable,
                 SemRole(RoleSeparator),
+                SemAdjustable,
                 SemVertical,
                 SemRange(now: t.widths[i], min: c.min, max: c.max),
             ],
@@ -2510,15 +2503,7 @@ fn header_cell[Msg](
                 c.title
             },
         )
-        list.push(
-            mut group,
-            ui_core.vnode.focusable(
-                handle_focus_key(key, i),
-                0,
-                0u64,
-                ui_core.vnode.named(take grip, take grip_name),
-            ),
-        )
+        list.push(mut group, ui_core.vnode.named(take grip, take grip_name))
     } else {
         list.push(
             mut group,
@@ -2545,11 +2530,11 @@ fn header_cell[Msg](
 }
 
 fn header_view[Msg](
-    th: theme.Theme,
+    th: ui_widgets.theme.Theme,
     key: u64,
     t: Table,
     focus_key: u64,
-    on_sort: fn(u32) -> Msg,
+    on_sort: fn(u64, u32) -> ui_core.vnode.Activation[Msg],
 ) -> ui_core.vnode.Element[Msg] {
     let f = frozen_count(t)
     let win = col_window(t)
@@ -2602,15 +2587,15 @@ fn header_view[Msg](
 // `ops` size the whole. `focus_key` is the key of the node holding the keyboard focus
 // (`ui_core.root.focused_key`); `name` is what assistive technology calls the table;
 // `on_sort` makes the message for a press on a header.
-pub fn table_view[Msg](
-    th: theme.Theme,
+fn table_view[Msg](
+    th: ui_widgets.theme.Theme,
     key: u64,
     ops: List[ui_core.style.StyleOp],
     t: Table,
-    range: vlist.VirtualRange,
+    range: ui_widgets.vlist.VirtualRange,
     focus_key: u64,
     take name: String,
-    on_sort: fn(u32) -> Msg,
+    on_sort: fn(u64, u32) -> ui_core.vnode.Activation[Msg],
     take rows: List[ui_core.vnode.Element[Msg]],
 ) -> ui_core.vnode.Element[Msg] {
     let total_w = row_width(t)
@@ -2621,7 +2606,7 @@ pub fn table_view[Msg](
         0u64,
         ui_core.vnode.col(
             [W(total_w), AlignItems(AlignStart)],
-            vlist.stacked(body_key(key), range, take rows),
+            ui_widgets.vlist.stacked(body_key(key), range, take rows),
         ),
     )
     let scroller: ui_core.vnode.Element[
@@ -2655,7 +2640,14 @@ pub fn table_view[Msg](
                 ui_core.vnode.key_indexed("table_vbar_at", key),
                 ui_core.vnode.spec_inline(AnchorTopRight, AnchorTopRight, 0.0, 0.0),
                 [SemHidden],
-                scrollbar.scrollbar_v(th, vbar_key(key), body_key(key), t.vbar, vpos(t), t.view_h),
+                ui_widgets.scrollbar.scrollbar_v(
+                    th,
+                    vbar_key(key),
+                    body_key(key),
+                    t.vbar,
+                    vpos(t),
+                    t.view_h,
+                ),
             ),
         )
         list.push(
@@ -2664,7 +2656,14 @@ pub fn table_view[Msg](
                 ui_core.vnode.key_indexed("table_hbar_at", key),
                 ui_core.vnode.spec_inline(AnchorBottomLeft, AnchorBottomLeft, 0.0, 0.0),
                 [SemHidden],
-                scrollbar.scrollbar_h(th, hbar_key(key), body_key(key), t.hbar, hpos(t), t.view_w),
+                ui_widgets.scrollbar.scrollbar_h(
+                    th,
+                    hbar_key(key),
+                    body_key(key),
+                    t.hbar,
+                    hpos(t),
+                    t.view_w,
+                ),
             ),
         )
     }
@@ -2698,4 +2697,345 @@ pub fn table_view[Msg](
     list.push(mut all, SemRole(RoleTable))
     list.push(mut all, SemPos(pos: 0u32, count: narrow_u32(t.total)))
     ui_core.vnode.named(ui_core.vnode.keyed_box(key, all, take kids), take name)
+}
+
+pub fn row_key(key: u64, row: u64) -> u64 noalloc {
+    ui_core.vnode.key_indexed("table_row", mix(key, row))
+}
+
+pub type Sort: key + codec {
+    col: Option[u64],
+    descending: bool,
+}
+
+pub fn next_sort(was: Sort, col: u64) -> Sort noalloc {
+    Sort(col: Some(col), descending: was.col == Some(col) && !was.descending)
+}
+
+pub type Spec: codec {
+    columns: List[Column],
+    count: u64,
+    row_height: f32,
+    variable: bool,
+    frozen: u64,
+    virtual_columns: bool,
+    reorder: bool,
+    fit: bool,
+    selection: SelectMode,
+    striped: bool,
+    sort: Sort,
+    hidden: List[u64],
+    reset_widths: u64,
+    scroll_top: u64,
+}
+
+pub fn spec(take columns: List[Column], count: u64, row_height: f32) -> Spec {
+    Spec(
+        columns: take columns,
+        count,
+        row_height,
+        variable: false,
+        frozen: 0,
+        virtual_columns: false,
+        reorder: false,
+        fit: false,
+        selection: PickOff,
+        striped: true,
+        sort: Sort(col: None, descending: false),
+        hidden: list.new(),
+        reset_widths: 0,
+        scroll_top: 0,
+    )
+}
+
+pub type Out: codec + shareable = Sorted(Sort) | Opened(u64) | Copy(CopyRange)
+
+pub type Readout {
+    selected: u64,
+    cursor: Option[CellAt],
+    column: String,
+}
+
+pub type Cell {
+    text: String,
+    mono: bool,
+}
+
+type Input: codec {
+    key: u64,
+    spec: Spec,
+}
+
+type State: codec {
+    grid: Table,
+    capture: u64,
+    fit: Option[u64],
+    to_copy: Option[CopyRange],
+    widths: u64,
+    home: u64,
+}
+
+fn initial(i: Input) -> State {
+    let mut grid = make(clone(i.spec.columns), i.spec.row_height, i.spec.variable)
+    set_row_count(mut grid, i.spec.count)
+    set_frozen(mut grid, i.spec.frozen)
+    set_virtual_columns(mut grid, i.spec.virtual_columns)
+    set_reorderable(mut grid, i.spec.reorder)
+    set_auto_fit(mut grid, i.spec.fit)
+    set_select(mut grid, i.spec.selection)
+    grid.sort_col = i.spec.sort.col
+    grid.sort_desc = i.spec.sort.descending
+    for col in i.spec.hidden {
+        let _ = set_hidden(mut grid, col, true)
+    }
+    State(
+        grid: take grid,
+        capture: 0,
+        fit: None,
+        to_copy: None,
+        widths: i.spec.reset_widths,
+        home: i.spec.scroll_top,
+    )
+}
+
+fn reconcile(mut s: State, i: Input) -> bool {
+    if list.len(s.grid.cols) != list.len(i.spec.columns)
+        || s.grid.variable != i.spec.variable
+        || !float.eq(s.grid.row_h, i.spec.row_height)
+        || s.grid.mode != i.spec.selection
+        || s.grid.reorderable != i.spec.reorder
+        || s.grid.virtual_cols != i.spec.virtual_columns
+        || s.grid.auto_fit != i.spec.fit
+        || s.grid.frozen != i.spec.frozen
+        || ui_app.pack(s.grid.cols) != ui_app.pack(i.spec.columns) {
+        s = initial(i)
+        return true
+    }
+    let mut changed = false
+    if s.grid.total != i.spec.count {
+        set_row_count(mut s.grid, i.spec.count)
+        changed = true
+    }
+    for col in 0u64 .. list.len(s.grid.cols) {
+        let mut hidden = false
+        for n in i.spec.hidden {
+            if n == col {
+                hidden = true;
+                break
+            }
+        }
+        if s.grid.hidden[col] != hidden {
+            let _ = set_hidden(mut s.grid, col, hidden)
+            changed = true
+        }
+    }
+    if s.grid.sort_col != i.spec.sort.col || s.grid.sort_desc != i.spec.sort.descending {
+        s.grid.sort_col = i.spec.sort.col
+        s.grid.sort_desc = i.spec.sort.descending
+        clear_selection(mut s.grid)
+        scroll_to(mut s.grid, 0.0)
+        changed = true
+    }
+    if s.widths != i.spec.reset_widths {
+        s.widths = i.spec.reset_widths
+        let _ = end_resize(mut s.grid, true)
+        for c in 0u64 .. list.len(s.grid.cols) {
+            let _ = reset_width(mut s.grid, c)
+        }
+        changed = true
+    }
+    if s.home != i.spec.scroll_top {
+        s.home = i.spec.scroll_top
+        scroll_to(mut s.grid, 0.0)
+        changed = true
+    }
+    changed
+}
+
+fn update(mut s: State, i: Input, take e: ui_app.Event) -> Option[Out] {
+    if let Drag(d, now) = e {
+        let _ = advance(mut s.grid, now)
+        s.capture = d.key
+        let _ = drag(mut s.grid, i.key, d)
+    } else if let Release | Cancel = e {
+        let cancelled = if let Cancel = e {
+            true
+        } else {
+            false
+        }
+        let key = replace(mut s.capture, 0)
+        if key != 0 {
+            let _ = end_drag(mut s.grid, i.key, key, cancelled)
+        } else if cancelled {
+            let _ = grid_key_pressed(mut s.grid, ui_core.root.KEY_ESCAPE, 0)
+        }
+    } else if let Choice(col) = e {
+        let c: u64 = int.widen(col)
+        if sort_clicked(mut s.grid, c) {
+            s.grid.event = TableSort(col: c)
+        }
+    } else if let Key(code, mods, part: Some(n), ..) = e {
+        if n == 0 {
+            let _ = grid_key_pressed(mut s.grid, code, mods)
+        } else {
+            let _ = resize_key(mut s.grid, int.widen(n - 1), code, mods)
+        }
+    } else if let Step(up, part: Some(n)) = e {
+        if n > 0 {
+            let code = if up {
+                ui_core.root.KEY_RIGHT
+            } else {
+                ui_core.root.KEY_LEFT
+            }
+            let _ = resize_key(mut s.grid, int.widen(n - 1), code, 0)
+        }
+    } else if let Set(value, part: Some(n)) = e {
+        if n > 0 && float.is_finite(value) {
+            let _ = set_width(mut s.grid, int.widen(n - 1), value)
+        }
+    }
+    match take_event(mut s.grid) {
+        TableSort(..) => {
+            let sort = Sort(col: s.grid.sort_col, descending: s.grid.sort_desc)
+            clear_selection(mut s.grid)
+            scroll_to(mut s.grid, 0.0)
+            Some(Sorted(sort))
+        },
+        TableOpen(row) => Some(Opened(row)),
+        TableCopy => {
+            let range = copy_range(s.grid)
+            if list.is_empty(range.rows) {
+                return None
+            }
+            s.to_copy = Some(clone(range))
+            Some(Copy(take range))
+        },
+        TableFit(col) => {
+            s.fit = Some(col);
+            None
+        },
+        TableMoved(..) | TableNone => None,
+    }
+}
+
+fn widget_kind() -> ui_app.Kind[State, Input, Out] {
+    ui_app.Kind(name: "table", initial, update)
+}
+
+pub fn bind[M: codec + shareable](send: fn(String, take Out) -> M nowait) -> ui_app.Definition[M] {
+    ui_app.tracked(
+        widget_kind(),
+        send,
+        fn(mut s: State, i: Input, mut rr: ui_app.Root[M], _: u64) -> (ui_app.Schedule, bool) {
+            let now = rr.now
+            let changed = measure_table(mut s.grid, mut rr, i.key, now)
+            let next: ui_app.Schedule = if animating(s.grid, now) {
+                Animate
+            } else {
+                Still
+            }
+            (next, changed)
+        },
+    )
+}
+
+pub fn show[M, D](
+    mut cx: ui_app.Cx,
+    name: String,
+    take label: String,
+    take spec: Spec,
+    ops: List[ui_core.style.StyleOp],
+    data: D,
+    cell: fn(D, u64, u64) -> Cell nowait,
+) -> (Readout, ui_app.Element[M]) {
+    let level = ui_app.group(mut cx, name)
+    let key = ui_app.key(mut cx, "grid")
+    let i = Input(key, spec: take spec)
+    let (id, mut state) = ui_app.mount(mut cx, "state", widget_kind(), i)
+    let mut changed = reconcile(mut state, i)
+    if let Some(take selected) = replace(mut state.to_copy, None) {
+        let mut text = string.new()
+        for run in selected.rows {
+            for at in run.lo .. run.hi {
+                let mut first = true
+                for c in selected.cols {
+                    let content = cell(data, at, c)
+                    tsv_cell(mut text, content.text, first)
+                    first = false
+                }
+                string.push(mut text, "\n")
+            }
+        }
+        list.push(mut cx.commands, CmdClipboardStore(take text))
+        changed = true
+    }
+    let range = visible_rows(state.grid)
+    if let Some(col) = replace(mut state.fit, None) {
+        let mut longest = string.byte_len(state.grid.cols[col].title)
+        for row in range.start .. range.end {
+            let content = cell(data, row, col)
+            let n = string.byte_len(content.text)
+            if n > longest {
+                longest = n
+            }
+        }
+        let chars: f32 = float.from_int(longest)
+        let _ = set_width(mut state.grid, col, chars * 7.0 + 16.0 + HANDLE)
+        changed = true
+    }
+    if changed {
+        ui_app.retain(mut cx, id, state)
+    }
+    let columns = cell_cols(state.grid)
+    ui_app.attach(mut cx, id, key, 0)
+    ui_app.attach(mut cx, id, cells_key(key), 0)
+    ui_app.attach(mut cx, id, grid_focus_key(key), 0)
+    ui_app.attach(mut cx, id, hbar_key(key), 0)
+    ui_app.attach(mut cx, id, vbar_key(key), 0)
+    for col in columns {
+        let n: u32 = int.narrow(col + 1)
+        if state.grid.cols[col].resizable {
+            ui_app.attach(mut cx, id, handle_key(key, col), n)
+        }
+        if state.grid.reorderable {
+            ui_app.attach(mut cx, id, head_key(key, col), 0)
+        }
+    }
+    ui_app.watch(mut cx, id)
+    ui_app.leave(mut cx, take level)
+    let mut rows: List[ui_app.Element[M]] = list.with_capacity(range.end - range.start)
+    for at in range.start .. range.end {
+        let mut cells: List[ui_app.Element[M]] = list.with_capacity(list.len(columns))
+        for c in columns {
+            let built = cell(data, at, c)
+            list.push(mut cells, text_cell(cx.theme, string.from(built.text), built.mono))
+        }
+        list.push(
+            mut rows,
+            grid_row(cx.theme, key, at, state.grid, i.spec.striped && at % 2 == 1, take cells),
+        )
+    }
+    let cursor = cursor_cell(state.grid)
+    let column = if let Some(at) = cursor {
+        string.from(state.grid.cols[state.grid.shown[at.slot]].title)
+    } else {
+        string.new()
+    }
+    let read = Readout(selected: selected_count(state.grid), cursor, column: take column)
+    (
+        take read,
+        table_view(
+            cx.theme,
+            key,
+            ops,
+            state.grid,
+            range,
+            cx.focus,
+            take label,
+            fn(owner: u64, col: u32) -> ui_core.vnode.Activation[M] {
+                Select(owner, col)
+            },
+            take rows,
+        ),
+    )
 }

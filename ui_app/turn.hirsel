@@ -143,6 +143,9 @@ pub fn finish[M: shareable](
     sweep(mut cx, old)
     rr.tree.regions = replace(mut cx.regions, ui_core.reuse.regions_new())
     rr.springs = replace(mut cx.springs, list.new())
+    for take cmd in replace(mut cx.commands, list.new()) {
+        list.push(mut rr.commands, take cmd)
+    }
     rr.widgets = replace(mut cx.tree, ui_core.widget.tree_new())
     let gone = replace(mut cx.removed, list.new())
     for take removed in take gone {
@@ -224,7 +227,8 @@ pub fn dispatch[M](mut rr: ui_core.root.RenderRoot[M], defs: List[Definition[M]]
         } else if let SigDoubleClick(key) = sig {
             used = deliver(mut rr, defs, key, DoubleTap)
         } else if let SigPointerDrag(d) = sig {
-            used = deliver(mut rr, defs, d.key, Drag(d))
+            let now = rr.now
+            used = deliver(mut rr, defs, d.key, Drag(d, now))
         } else if let SigPointerDragEnd(key, cancelled) = sig {
             used = deliver(
                 mut rr,
@@ -339,7 +343,22 @@ pub fn passive[S: codec, I: codec, M: codec + shareable](
     kind: Kind[S, I, ()],
     sample: fn(mut S, I, mut Root[M], u64) -> (Schedule, bool) nowait,
 ) -> Definition[M] {
-    let mut def: Definition[M] = local(kind)
+    tracking(local(kind), sample)
+}
+
+pub fn tracked[S: codec, I: codec, O: codec, M: codec + shareable](
+    kind: Kind[S, I, O],
+    send: fn(String, take O) -> M nowait,
+    sample: fn(mut S, I, mut Root[M], u64) -> (Schedule, bool) nowait,
+) -> Definition[M] {
+    tracking(bind(kind, send), sample)
+}
+
+fn tracking[S: codec, I: codec, M: codec + shareable](
+    take base: Definition[M],
+    sample: fn(mut S, I, mut Root[M], u64) -> (Schedule, bool) nowait,
+) -> Definition[M] {
+    let mut def = take base
     def
         .measure = fn(
         mut rr: Root[M],

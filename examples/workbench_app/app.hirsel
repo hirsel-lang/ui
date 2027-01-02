@@ -66,7 +66,7 @@ pub type WorkbenchMsg: codec + shareable =
     | SelectDensity(u32)
     | FocusEditor
     | ToggleEditorMode
-    | SortMetrics(u32)
+    | SortMetrics(ui.table.Sort)
     | CloseContextMenu
     // A press on a row of the right-click menu.
     | CtxItem(u64)
@@ -191,7 +191,7 @@ pub type WorkbenchState {
     ctx_y: f32,
     ctx_row: u64,
     // The Pass Metrics table: column widths and which column sorts.
-    metrics_tbl: ui_widgets.table.Table,
+    metrics_sort: ui.table.Sort,
     // How far the Metrics page is scrolled, when the window is too short for it.
     metrics_scroll: f32,
     toasts: ui_widgets.toast.ToastStack,
@@ -1932,6 +1932,7 @@ fn lab_tab(
 }
 
 fn metrics_tab(
+    mut cx: ui.Cx,
     st: WorkbenchState,
     p: Pal,
     fonts: FontSet,
@@ -2041,8 +2042,8 @@ fn metrics_tab(
     ]
     let mut order: List[u64] = [0u64, 1u64, 2u64, 3u64, 4u64]
     // The table records which column sorts and which way; the rows are ordered here.
-    let by_count = st.metrics_tbl.sort_col == Some(1u64)
-    let desc = st.metrics_tbl.sort_desc
+    let by_count = st.metrics_sort.col == Some(1u64)
+    let desc = st.metrics_sort.descending
     if by_count {
         // Insertion sort of the five rows by count.
         for a in 1u64 .. 5 {
@@ -2068,54 +2069,40 @@ fn metrics_tab(
         order = [4u64, 3u64, 2u64, 1u64, 0u64]
     }
 
-    let range = ui_widgets.table.visible_rows(st.metrics_tbl)
-    let mut tbl_rows: List[ui_core.vnode.Element[WorkbenchMsg]] = list.new()
-    for r_i in range.start .. range.end {
-        let idx = order[r_i]
-        let mut val_s = string.new()
-        string.push(mut val_s, "\(stage_vals[idx])")
-        let mut cells: List[
-            ui_core.vnode.Element[WorkbenchMsg],
-        ] = [
-            ui_widgets.table.text_cell(p.th, string.from(stage_names[idx]), true),
-            ui_widgets.table.text_cell(p.th, take val_s, true),
-            ui_widgets.table.text_cell(p.th, string.from(stage_notes[idx]), false),
-        ]
-        list.push(
-            mut tbl_rows,
-            ui_widgets.table.table_row(
-                p.th,
-                ui_core.vnode.key_indexed("metrics_tbl_row", r_i),
-                r_i,
-                st.metrics_tbl,
-                (r_i % 2) == 1,
-                false,
-                Noop,
-                take cells,
-            ),
-        )
-    }
     let rows_f: f32 = float.from_int(METRICS_ROWS)
-    let tbl_kids: List[
-        ui_core.vnode.Element[WorkbenchMsg],
-    ] = [
-        ui_widgets.table.table_view(
-            p.th,
-            metrics_tbl_key(),
-            // The header, its rule, the rows and room for the bar that shows when columns overflow.
-            [
-                W(main_inner_w(st) - 34.0),
-                H(ui_widgets.table.HEADER_H + 1.0 + rows_f * METRICS_ROW_H + 12.0),
-            ],
-            st.metrics_tbl,
-            range,
-            st.focus_key,
-            "Passes",
-            make_sort_metrics,
-            take tbl_rows,
-        ),
-    ]
-    let _ = stage_names
+    let mut spec = metrics_table()
+    spec.sort = st.metrics_sort
+    let (
+        _,
+        take grid,
+    ): (
+        ui.table.Readout,
+        ui.Element[WorkbenchMsg],
+    ) = ui.table.show(
+        mut cx,
+        "passes",
+        "Passes",
+        take spec,
+        [W(main_inner_w(st) - 34.0), H(ui.table.HEADER_H + 1.0 + rows_f * METRICS_ROW_H + 12.0)],
+        (take order, take stage_names, take stage_vals, take stage_notes),
+        fn(
+            data: (List[u64], List[String], List[u64], List[String]),
+            row: u64,
+            c: u64,
+        ) -> ui.table.Cell {
+            let (by_row, names, values, notes) = data
+            let i = by_row[row]
+            let text = if c == 0 {
+                string.from(names[i])
+            } else if c == 1 {
+                "\(values[i])"
+            } else {
+                string.from(notes[i])
+            }
+            ui.table.Cell(text: take text, mono: c != 2)
+        },
+    )
+    let tbl_kids: List[ui.Element[WorkbenchMsg]] = [take grid]
     let mut tbl_ops = panel_ops(shape(st), p)
     list.push(mut tbl_ops, Gap(4.0))
 
@@ -2174,37 +2161,20 @@ const SHADOW_ROOM: f32 = 20.0
 
 const METRICS_GRAPH_MIN_H: f32 = 36.0
 
-fn make_sort_metrics(col: u32) -> WorkbenchMsg {
-    SortMetrics(col)
-}
-
 const METRICS_ROWS: u64 = 5
 
 const METRICS_ROW_H: f32 = 28.0
 
-fn metrics_tbl_key() -> u64 noalloc {
-    ui_core.vnode.key_str("metrics_tbl")
-}
-
 // The Pass Metrics table: stage and count sort, every column resizes.
-fn metrics_table() -> ui_widgets.table.Table {
+fn metrics_table() -> ui.table.Spec {
     let mut cols: List[
-        ui_widgets.table.Column,
+        ui.table.Column,
     ] = [
-        ui_widgets.table.bounded(ui_widgets.table.column("Pass Stage", 220.0), 120.0, 420.0),
-        ui_widgets.table.bounded(ui_widgets.table.column("Count", 140.0), 70.0, 260.0),
-        ui_widgets
-            .table
-            .unsortable(ui_widgets.table.bounded(
-            ui_widgets.table.column("Cache Policy", 220.0),
-            120.0,
-            420.0,
-        )),
+        ui.table.bounded(ui.table.column("Pass Stage", 220.0), 120.0, 420.0),
+        ui.table.bounded(ui.table.column("Count", 140.0), 70.0, 260.0),
+        ui.table.unsortable(ui.table.bounded(ui.table.column("Cache Policy", 220.0), 120.0, 420.0)),
     ]
-    let mut t = ui_widgets.table.table_new(take cols, METRICS_ROW_H)
-    ui_widgets.table.set_row_count(mut t, METRICS_ROWS)
-    t.sort_col = Some(0u64)
-    t
+    ui.table.spec(take cols, METRICS_ROWS, METRICS_ROW_H)
 }
 
 // ============================================================================
@@ -2390,6 +2360,20 @@ fn run_modal(st: WorkbenchState, p: Pal, fonts: FontSet) -> ui_core.vnode.Elemen
 
 fn widgets() -> List[ui.Definition[WorkbenchMsg]] {
     [
+        ui.rows.bind(),
+        ui.table.bind(
+            fn(name: String, take result: ui.table.Out) -> WorkbenchMsg {
+                if name == "passes" {
+                    if let Sorted(sort) = result {
+                        SortMetrics(sort)
+                    } else {
+                        Noop
+                    }
+                } else {
+                    PgData(Grid(take result))
+                }
+            },
+        ),
         ui.palette.bind(
             fn(_, take id) {
                 PgData(PalettePick(id))
@@ -2450,6 +2434,8 @@ fn widgets() -> List[ui.Definition[WorkbenchMsg]] {
             fn(name: String, now: f64) -> WorkbenchMsg {
                 if name == "sample" {
                     PgCharts(Sample(now))
+                } else if name == "log_tail" {
+                    PgData(Append)
                 } else {
                     PgContainers(Pulse)
                 }
@@ -2502,7 +2488,7 @@ pub fn render(
     let content = if st.page == nav.PAGE_TREE {
         tree_tab(st, p, fonts, live)
     } else if st.page == nav.PAGE_METRICS {
-        metrics_tab(st, p, fonts, live)
+        metrics_tab(mut cx, st, p, fonts, live)
     } else if st.page == nav.PAGE_LAB {
         lab_tab(st, p, fonts, live.capture)
     } else if is_demo_page(st) {
@@ -2805,7 +2791,7 @@ fn page_key(mut st: WorkbenchState, codepoint: u32, key_code: u32, mods: u32) ->
         ModMenus => demo_menus.on_key(mut st.pg_menus, focus, codepoint, key_code, mods, now),
         ModControls => false,
         ModInputs => false,
-        ModData => demo_data.on_key(mut st.pg_data, focus, codepoint, key_code, mods, now),
+        ModData => false,
         ModViews => demo_views.on_key(mut st.pg_views, focus, codepoint, key_code, mods, now),
         ModFeedback => demo_feedback.on_key(
             mut st.pg_feedback,
@@ -2854,7 +2840,7 @@ fn page_drag(mut st: WorkbenchState, d: ui_core.root.PointerDrag) -> bool {
         ModMenus => demo_menus.on_drag(mut st.pg_menus, d, now),
         ModControls => false,
         ModInputs => false,
-        ModData => demo_data.on_drag(mut st.pg_data, d, now),
+        ModData => false,
         ModViews => demo_views.on_drag(mut st.pg_views, d, now),
         ModFeedback => false,
         ModLists => demo_lists.on_drag(mut st.pg_lists, d, now),
@@ -2873,7 +2859,7 @@ fn page_drag_end(mut st: WorkbenchState, key: u64, cancelled: bool) -> bool {
         ModMenus => demo_menus.on_drag_end(mut st.pg_menus, key, cancelled),
         ModControls => false,
         ModInputs => false,
-        ModData => demo_data.on_drag_end(mut st.pg_data, key, cancelled),
+        ModData => false,
         ModViews => demo_views.on_drag_end(mut st.pg_views, key, cancelled),
         ModFeedback => false,
         ModLists => demo_lists.on_drag_end(mut st.pg_lists, key, cancelled),
@@ -2976,7 +2962,7 @@ fn page_sync(mut rr: ui_core.root.RenderRoot[WorkbenchMsg], mut st: WorkbenchSta
         ModMenus => demo_menus.sync(mut st.pg_menus, mut rr, now),
         ModControls => false,
         ModInputs => false,
-        ModData => demo_data.sync(mut st.pg_data, mut rr, now),
+        ModData => false,
         ModViews => demo_views.sync(mut st.pg_views, mut rr, now),
         ModFeedback => demo_feedback.sync(mut st.pg_feedback, mut rr, now),
         ModLists => demo_lists.sync(mut st.pg_lists, mut rr, now),
@@ -2996,7 +2982,7 @@ fn page_tick(mut st: WorkbenchState) -> bool {
         ModMenus => demo_menus.tick(mut st.pg_menus, now),
         ModControls => false,
         ModInputs => false,
-        ModData => demo_data.tick(mut st.pg_data, now),
+        ModData => false,
         ModViews => demo_views.tick(mut st.pg_views, now),
         ModFeedback => demo_feedback.tick(mut st.pg_feedback, now),
         ModLists => demo_lists.tick(mut st.pg_lists, now),
@@ -3015,7 +3001,7 @@ fn page_wants_frames(st: WorkbenchState) -> bool {
         ModMenus => demo_menus.wants_frames(st.pg_menus, st.now_s),
         ModControls => false,
         ModInputs => false,
-        ModData => demo_data.wants_frames(st.pg_data, st.now_s),
+        ModData => false,
         ModViews => demo_views.wants_frames(st.pg_views, st.now_s),
         ModFeedback => demo_feedback.wants_frames(st.pg_feedback, st.now_s),
         ModLists => demo_lists.wants_frames(st.pg_lists, st.now_s),
@@ -3094,7 +3080,7 @@ fn page_msg(mut st: WorkbenchState, msg: WorkbenchMsg) -> bool {
             true
         },
         PgData(m) => {
-            demo_data.update(mut st.pg_data, m, now);
+            demo_data.update(mut st.pg_data, m);
             true
         },
         PgViews(m) => {
@@ -3366,11 +3352,6 @@ pub fn handle_drag(
     if is_demo_page(st) {
         return page_drag(mut st, d)
     }
-    // A column handle of the metrics table, or the bar under it.
-    if st.page == nav.PAGE_METRICS
-        && ui_widgets.table.on_drag(mut st.metrics_tbl, metrics_tbl_key(), d) {
-        return true
-    }
     if key == ui_core.vnode.key_str("list_track") {
         let at = pos_of(st.list)
         let track = at.viewport
@@ -3421,9 +3402,6 @@ pub fn handle_drag_end(mut st: WorkbenchState, key: u64, cancelled: bool) -> boo
     }
     if is_demo_page(st) {
         return page_drag_end(mut st, key, cancelled)
-    }
-    if ui_widgets.table.on_drag_end(mut st.metrics_tbl, metrics_tbl_key(), key, cancelled) {
-        return true
     }
     if key == ui_core.vnode.key_str("editor") {
         st.editor_dragging = false
@@ -3603,10 +3581,6 @@ pub fn sync_from_root(
         && ui_widgets.select.sync(mut st.density_sel, mut rr, density_key(), now_s) {
         changed = true
     }
-    if st.page == nav.PAGE_METRICS
-        && ui_widgets.table.sync(mut st.metrics_tbl, mut rr, metrics_tbl_key(), now_s) {
-        changed = true
-    }
     let metrics_node = ui_core.root.node_of_key(rr, metrics_scroll_key())
     if st.page == nav.PAGE_METRICS && metrics_node != ui_core.arena.NONE_NODE {
         let off = rr.tree.scrolls[int.widen(metrics_node)].offset_y
@@ -3701,8 +3675,6 @@ pub fn wants_frames(rr: ui.Root[WorkbenchMsg], st: WorkbenchState) -> bool {
     }
     // And any of those popups fading in or out.
     let fading = ui_widgets.menu.moving(st.ctx) || ui_widgets.select.moving(st.density_sel)
-    let metrics_bars = st.page == nav.PAGE_METRICS
-        && ui_widgets.table.animating(st.metrics_tbl, st.now_s)
     st.modal == MODAL_RUNNING
         || toast_due
         || bars
@@ -3712,7 +3684,6 @@ pub fn wants_frames(rr: ui.Root[WorkbenchMsg], st: WorkbenchState) -> bool {
         || page_wants_frames(st)
         || ctx_due
         || fading
-        || metrics_bars
 }
 
 // Tells the app the time on the host's monotonic clock, in seconds. Call it, then `tick`,
@@ -3758,11 +3729,10 @@ pub fn tick(mut st: WorkbenchState) -> bool {
     let now_s = st.now_s
     let side_moved = ui_widgets.shell_sidebar.tick(mut st.side, now_s)
     let shell_moved = ui_widgets.shell_page.tick(mut st.shell, now_s)
-    let columns = ui_widgets.table.tick(mut st.metrics_tbl, now_s)
     let paged = page_tick(mut st)
     let ctx_moved = ui_widgets.menu.tick(st.ctx_model, mut st.ctx, now_s)
     if st.modal != MODAL_RUNNING {
-        return closed.changed || side_moved || shell_moved || columns || paged || ctx_moved
+        return closed.changed || side_moved || shell_moved || paged || ctx_moved
     }
     st.run_progress = float.narrow((now_s - st.run_at) / 2.5)
     if float.ge(st.run_progress, 1.0f32) {
@@ -3959,19 +3929,6 @@ pub fn handle_key(mut st: WorkbenchState, codepoint: u32, key_code: u32, mods: u
                     return true
                 },
                 SelectIgnored => {},
-            }
-        }
-        // A focused column handle of the metrics table takes the arrows, Home, End and Enter.
-        if st.page == nav.PAGE_METRICS && st.modal == MODAL_NONE {
-            let focus = st.focus_key
-            if ui_widgets.table.on_key(
-                mut st.metrics_tbl,
-                metrics_tbl_key(),
-                focus,
-                key_code,
-                mods,
-            ) {
-                return true
             }
         }
     }
@@ -4214,8 +4171,8 @@ pub fn apply_msg(mut st: WorkbenchState, msg: WorkbenchMsg) {
             }
             st.native_textarea_mode = !st.native_textarea_mode
         },
-        SortMetrics(col) => {
-            let _ = ui_widgets.table.sort_clicked(mut st.metrics_tbl, int.widen(col))
+        SortMetrics(sort) => {
+            st.metrics_sort = sort
         },
         CloseContextMenu => {
             ui_widgets.menu.close_menu(mut st.ctx)
@@ -4321,7 +4278,7 @@ pub fn initial_state() -> WorkbenchState {
         ctx_x: 0.0f32,
         ctx_y: 0.0f32,
         ctx_row: 0u64,
-        metrics_tbl: metrics_table(),
+        metrics_sort: ui.table.Sort(col: Some(0u64), descending: false),
         metrics_scroll: 0.0f32,
         toasts: ui_widgets.toast.stack_new(),
         now_s: 0.0f64,
@@ -4756,6 +4713,7 @@ fn route(
 ) {
     for _ in 0u64 .. 3 {
         let _ = tick(mut st)
+        ui_core.root.tick(mut rr, st.now_s)
         dispatch(mut rr)
         let sigs = ui_core.root.drain_signals(mut rr)
         for take s in take sigs {
@@ -5691,42 +5649,53 @@ fn metrics_table_columns_resize_by_drag_reset_on_a_double_press_and_sort() -> Re
     set_clock(mut st, 1.0)
     apply_msg(mut st, SelectPage(nav.PAGE_METRICS))
     settle(mut rr, mut st, fonts, live)
-    assert(float.lt(float.abs(st.metrics_tbl.widths[0] - 220.0), 0.01f32))
+    let passes = option.unwrap(ui.lookup(rr, ["passes", "grid"]))
+    let edge = ui.table.handle_key(passes, 0)
+    assert(float.lt(
+        float.abs(rr.tree.sems[int.widen(ui_core.root.node_of_key(rr, edge))].val_now - 220.0),
+        0.01f32,
+    ))
 
     // Dragging the first column's handle 40 points right widens it by as much, and the
     // second column's header moves along.
-    let handle = rect_of(rr, ui_widgets.table.handle_key(metrics_tbl_key(), 0))
-    let grip2 = rect_of(rr, ui_widgets.table.handle_key(metrics_tbl_key(), 1))
+    let handle = rect_of(rr, ui.table.handle_key(passes, 0))
+    let grip2 = rect_of(rr, ui.table.handle_key(passes, 1))
     assert(float.gt(handle.w, 0.0f32))
     let gx = mid_x(handle)
     let gy = mid_y(handle)
     press(mut rr, gx, gy, 0)
     move_to(mut rr, gx + 40.0, gy)
     route(mut rr, mut st, fonts, live, mut clip, string.new())
-    assert(ui_widgets.table.is_resizing(st.metrics_tbl))
+    assert((rr.drag_key == edge))
     release(mut rr, gx + 40.0, gy)
     route(mut rr, mut st, fonts, live, mut clip, string.new())
-    assert(!ui_widgets.table.is_resizing(st.metrics_tbl))
-    assert(float.lt(float.abs(st.metrics_tbl.widths[0] - 260.0), 0.5f32))
-    let grip2_after = rect_of(rr, ui_widgets.table.handle_key(metrics_tbl_key(), 1))
+    assert(!(rr.drag_key == edge))
+    assert(float.lt(
+        float.abs(rr.tree.sems[int.widen(ui_core.root.node_of_key(rr, edge))].val_now - 260.0),
+        0.5f32,
+    ))
+    let grip2_after = rect_of(rr, ui.table.handle_key(passes, 1))
     assert(float.lt(float.abs(grip2_after.x - grip2.x - 40.0), 0.5f32))
 
     // Escape during a drag puts the width back.
     set_clock(mut st, 3.0)
-    let at = rect_of(rr, ui_widgets.table.handle_key(metrics_tbl_key(), 0))
+    let at = rect_of(rr, ui.table.handle_key(passes, 0))
     press(mut rr, mid_x(at), gy, 0)
     move_to(mut rr, mid_x(at) - 60.0, gy)
     route(mut rr, mut st, fonts, live, mut clip, string.new())
-    assert(float.lt(st.metrics_tbl.widths[0], 210.0f32))
+    assert(float.lt(rr.tree.sems[int.widen(ui_core.root.node_of_key(rr, edge))].val_now, 210.0f32))
     key_down(mut rr, 0, ui_core.root.KEY_ESCAPE, 0)
     route(mut rr, mut st, fonts, live, mut clip, string.new())
     release(mut rr, mid_x(at) - 60.0, gy)
     route(mut rr, mut st, fonts, live, mut clip, string.new())
-    assert(float.lt(float.abs(st.metrics_tbl.widths[0] - 260.0), 0.5f32))
+    assert(float.lt(
+        float.abs(rr.tree.sems[int.widen(ui_core.root.node_of_key(rr, edge))].val_now - 260.0),
+        0.5f32,
+    ))
 
     // Two presses in quick succession return the column to its default width.
     set_clock(mut st, 6.0)
-    let at2 = rect_of(rr, ui_widgets.table.handle_key(metrics_tbl_key(), 0))
+    let at2 = rect_of(rr, ui.table.handle_key(passes, 0))
     press(mut rr, mid_x(at2), gy, 0)
     release(mut rr, mid_x(at2), gy)
     route(mut rr, mut st, fonts, live, mut clip, string.new())
@@ -5734,19 +5703,22 @@ fn metrics_table_columns_resize_by_drag_reset_on_a_double_press_and_sort() -> Re
     press(mut rr, mid_x(at2), gy, 0)
     release(mut rr, mid_x(at2), gy)
     route(mut rr, mut st, fonts, live, mut clip, string.new())
-    assert(float.lt(float.abs(st.metrics_tbl.widths[0] - 220.0), 0.01f32))
+    assert(float.lt(
+        float.abs(rr.tree.sems[int.widen(ui_core.root.node_of_key(rr, edge))].val_now - 220.0),
+        0.01f32,
+    ))
 
     // A press on the Count header sorts by it, and again reverses it.
-    let at3 = rect_of(rr, ui_widgets.table.handle_key(metrics_tbl_key(), 0))
+    let at3 = rect_of(rr, ui.table.handle_key(passes, 0))
     let hx = at3.x + at3.w + 30.0
     press(mut rr, hx, gy, 0)
     release(mut rr, hx, gy)
     route(mut rr, mut st, fonts, live, mut clip, string.new())
-    assert(st.metrics_tbl.sort_col == Some(1u64) && !st.metrics_tbl.sort_desc)
+    assert(st.metrics_sort.col == Some(1u64) && !st.metrics_sort.descending)
     press(mut rr, hx, gy, 0)
     release(mut rr, hx, gy)
     route(mut rr, mut st, fonts, live, mut clip, string.new())
-    assert(st.metrics_tbl.sort_col == Some(1u64) && st.metrics_tbl.sort_desc)
+    assert(st.metrics_sort.col == Some(1u64) && st.metrics_sort.descending)
     Ok(())
 }
 
@@ -5800,11 +5772,16 @@ fn demo_pages_take_clicks_keys_and_the_wheel_through_the_app() -> Result[(), ()]
             float.ge(card.x, nav.SIDEBAR_W - 1.0)
                 && float.ge(card.y, ui_widgets.shell_toolbar.TOOLBAR_HEIGHT - 1.0),
         )
+        if slugs[i] == "log" {
+            assert(map.len(rr.widgets.rows) == 1)
+        } else if slugs[i] == "diff" {
+            assert(map.len(rr.widgets.rows) == 0)
+        }
         let key = match slugs[i] {
             "dropdown_menu" => ui_core.vnode.key_str("menus_page"),
             "tooltips" => ui_core.vnode.key_str("controls_scroll"),
             "number_field" => option.unwrap(ui.lookup(rr, ["inputs_scroll"])),
-            "log" => ui_core.vnode.key_str("data_log"),
+            "log" => option.unwrap(ui.lookup(rr, ["log", "list"])),
             "diff" => ui_core.vnode.key_str("views_diff"),
             "dialogs_and_popups" => demo_feedback.popup_button_key(demo_feedback.POPUP_CARD),
             "keyboard_list" => demo_lists.keys_scroll_key(),
@@ -6293,7 +6270,7 @@ fn shell_sidebar_resizes_by_its_grip_closes_by_button_and_key_and_peeks_from_the
     assert(float.lt(float.abs(st.shell.sidebar.width - (nav.SIDEBAR_W + 60.0)), 1.5f32))
     let narrower = main_card(rr)
     assert(float.lt(float.abs(narrower.w - (card.w - 60.0)), 2.0f32))
-    assert(inside(rect_of(rr, ui_core.vnode.key_str("data_log")), narrower))
+    assert(inside(rect_of(rr, option.unwrap(ui.lookup(rr, ["log", "list"]))), narrower))
 
     // The toggle puts the sidebar away: once it has slid shut the page has the width.
     click_key(mut rr, mut st, fonts, live, ui_widgets.shell_page.toggle_key(shell_key()))
@@ -6305,7 +6282,7 @@ fn shell_sidebar_resizes_by_its_grip_closes_by_button_and_key_and_peeks_from_the
     let wide = main_card(rr)
     assert(float.lt(wide.x, 20.0f32) && float.gt(wide.w, narrower.w + 200.0))
     assert(!mounted(rr, side_list()))
-    assert(inside(rect_of(rr, ui_core.vnode.key_str("data_log")), wide))
+    assert(inside(rect_of(rr, option.unwrap(ui.lookup(rr, ["log", "list"]))), wide))
 
     // Resting the pointer at the window's left edge brings it back over the page.
     ui_core.root.handle_pointer_event(mut rr, PointerMove(x: 4.0, y: 320.0))

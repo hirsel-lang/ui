@@ -25,7 +25,7 @@ pub const ROWS_MAX: u64 = 10
 
 pub const RECENT_MAX: u64 = 5
 
-pub type Command: codec {
+pub type Command: codec + shareable {
     id: u32,
     title: String,
     group: String,
@@ -313,7 +313,6 @@ type PaletteRow: codec {
 }
 
 type Palette: codec {
-    bar_moves: List[(f32, bool)],
     open: bool,
     query: String,
     rows: List[PaletteRow],
@@ -339,7 +338,6 @@ type Palette: codec {
 
 fn palette_new() -> Palette {
     Palette(
-        bar_moves: list.new(),
         open: false,
         query: string.new(),
         rows: list.new(),
@@ -530,7 +528,6 @@ fn open(mut p: Palette, cmds: List[Command]) {
 }
 
 fn close(mut p: Palette) noalloc {
-    list.clear(mut p.bar_moves)
     p.open = false
     p.focus_wanted = false
 }
@@ -716,15 +713,6 @@ fn measure_list[Msg](
         }
     }
     let track = list_height(p)
-    for (along, jump) in replace(mut p.bar_moves, list.new()) {
-        let at = list_pos(p)
-        if let Some(
-            y,
-        ) = ui_widgets.scrollbar.dragged(mut p.bar, at, track, along * track, jump, now) {
-            ui_widgets.vlist.scrolled_to(mut p.list, y)
-            changed = true
-        }
-    }
     let pos = list_pos(p)
     if p.bar_reveal {
         p.bar_reveal = false
@@ -1089,11 +1077,25 @@ fn update(mut p: Palette, cmds: List[Command], take event: ui_app.Event) -> Opti
             if let KeyRun(id) = key_pressed(mut p, cmds, code, mods) {
                 return Some(id)
             }
-        } else if let Drag(d) = event {
-            list.push(mut p.bar_moves, (d.rel_y, (d.mods & ui_core.root.MOD_ALT) != 0))
+        } else if let Drag(d, now) = event {
+            let at = list_pos(p)
+            let track = list_height(p)
+            if let Some(
+                y,
+            ) = ui_widgets.scrollbar.dragged(
+                mut p.bar,
+                at,
+                track,
+                d.rel_y * track,
+                (d.mods & ui_core.root.MOD_ALT) != 0,
+                now,
+            ) {
+                ui_widgets.vlist.scrolled_to(mut p.list, y)
+            }
+        } else if let Release = event {
+            ui_widgets.scrollbar.released(mut p.bar)
         } else if let Cancel = event {
-            if ui_widgets.scrollbar.pressed(p.bar) || !list.is_empty(p.bar_moves) {
-                list.clear(mut p.bar_moves)
+            if ui_widgets.scrollbar.pressed(p.bar) {
                 ui_widgets.scrollbar.released(mut p.bar)
             } else {
                 close(mut p)

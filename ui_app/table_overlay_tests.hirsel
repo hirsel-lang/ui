@@ -1,0 +1,290 @@
+type WidgetMsg =
+    ToggleCheck
+    | ToggleSwitch
+    | ToggleSelect
+    | CloseCtx
+    | DismissToast(u64)
+    | PickOption(u32)
+    | CloseModal
+    | SelectTab(u32)
+    | SortColumn(u32)
+    | SelectTree(u32)
+    | MenuAction(u32)
+    | Noop
+
+fn make_dismiss_msg(id: u64) -> WidgetMsg {
+    DismissToast(id)
+}
+
+fn make_menu_msg(item: u64) -> WidgetMsg {
+    MenuAction(int.narrow(item))
+}
+
+fn make_sort_msg(_: u64, col: u32) -> ui_core.vnode.Activation[WidgetMsg] {
+    Send(SortColumn(col))
+}
+
+@test
+fn context_menu_over_a_tree_a_table_and_toasts_takes_the_press_that_closes_it() -> Result[(), ()] {
+    let dark = ui_widgets.theme.theme_dark()
+    let mut rr: ui_core.root.RenderRoot[
+        WidgetMsg,
+    ] = ui_core.root.root_checked(640.0f32, 420.0f32, 1.0f32)
+
+    let mut cols: List[Column] = [column("Name", 180.0), column("Status", 120.0)]
+    let mut grid = table_new(take cols, 28.0)
+    set_row_count(mut grid, 1)
+    let grid_key = ui_core.vnode.key_str("tbl")
+    let mut cells: List[
+        ui_core.vnode.Element[WidgetMsg],
+    ] = [text_cell(dark, "linux_gpu.c", true), text_cell(dark, "Active", false)]
+    let mut rows: List[
+        ui_core.vnode.Element[WidgetMsg],
+    ] = [
+        table_row(
+            dark,
+            ui_core.vnode.key_str("tbl_r0"),
+            0u64,
+            grid,
+            false,
+            true,
+            SelectTree(2u32),
+            take cells,
+        ),
+    ]
+
+    let mut items = ui_widgets.menu.model_new()
+    let copy_row = ui_widgets.menu.add_action(mut items, None, 1, "Copy")
+    ui_widgets.menu.set_shortcut(mut items, copy_row, "Ctrl+C")
+    let del = ui_widgets.menu.add_action(mut items, None, 2, "Delete")
+    ui_widgets.menu.set_danger(mut items, del, true)
+    let mut open = ui_widgets.menu.menu_new()
+    ui_widgets.menu.open_menu(mut open)
+
+    let mut toasts = ui_widgets.toast.stack_new()
+    let _ = ui_widgets.toast.step(
+        mut toasts,
+        ToastShown(
+            key: "saved",
+            item: ui_widgets.toast.toast_item("Saved", "Workspace snapshot written", ToastSuccess),
+            secs: Some(5.0f64),
+        ),
+        0.0,
+    )
+    let _ = ui_widgets.toast.step(
+        mut toasts,
+        ToastShown(
+            key: "warn",
+            item: ui_widgets.toast.toast_item("Warning", "High frame latency", ToastWarning),
+            secs: None,
+        ),
+        0.0,
+    )
+
+    let mut kids: List[ui_core.vnode.Element[WidgetMsg]] = list.new()
+    let mut files = ui_widgets.tree.tree_new(false)
+    let dir = ui_widgets.tree.insert(mut files, None, true)
+    let file = ui_widgets.tree.insert(mut files, Some(dir), false)
+    ui_widgets.tree.set_open(mut files, dir, true)
+    ui_widgets.tree.select_only(mut files, file)
+    list.push(
+        mut kids,
+        ui_widgets.tree.tree_row_view(
+            dark,
+            ui_core.vnode.key_str("tr_dir"),
+            ui_widgets.tree.row(files, 0),
+            "ui_core",
+            false,
+            false,
+            SelectTree(0u32),
+        ),
+    )
+    list.push(
+        mut kids,
+        ui_widgets.tree.tree_row_view(
+            dark,
+            ui_core.vnode.key_str("tr_file"),
+            ui_widgets.tree.row(files, 1),
+            "root.hirsel",
+            false,
+            false,
+            SelectTree(1u32),
+        ),
+    )
+    list.push(
+        mut kids,
+        table_view(
+            dark,
+            grid_key,
+            [W(320.0), H(90.0)],
+            grid,
+            visible_rows(grid),
+            0u64,
+            "Files",
+            make_sort_msg,
+            take rows,
+        ),
+    )
+    list.push(
+        mut kids,
+        ui_widgets.menu.context_view(
+            dark,
+            ui_core.vnode.key_str("ctx"),
+            items,
+            open,
+            120.0f32,
+            80.0f32,
+            180.0f32,
+            make_menu_msg,
+            CloseCtx,
+        ),
+    )
+    list.push(
+        mut kids,
+        ui_widgets.toast.toast_stack(
+            dark,
+            ui_core.vnode.key_str("toasts"),
+            toasts,
+            280.0f32,
+            make_dismiss_msg,
+        ),
+    )
+
+    ui_core.root.set_view(
+        mut rr,
+        ui_core.vnode.col([W(640.0), H(420.0), Pad(12.0), Gap(6.0), Bg(dark.bg)], take kids),
+    )
+    ui_core.root.redraw(mut rr)
+    assert(ui_core.scene.scene_instance_count(rr.scene) > 30)
+
+    // With the context menu open, a press on the first table header only closes the menu.
+    let head = match ui_core.root.rect_of_key(rr, grid_key) {
+        Some(r) => r,
+        None => ui_core.geom.rect(0.0, 0.0, 0.0, 0.0),
+    }
+    assert(float.gt(head.w, 0.0f32))
+    let _ = ui_core.root.drain_signals(mut rr)
+    ui_core.root.handle_pointer_event(
+        mut rr,
+        PointerDown(x: head.x + 20.0, y: head.y + 10.0, button: 0u32, mods: 0u32, clicks: 1u32),
+    )
+    ui_core.root.handle_pointer_event(
+        mut rr,
+        PointerUp(x: head.x + 20.0, y: head.y + 10.0, button: 0u32, mods: 0u32),
+    )
+    let sigs = ui_core.root.drain_signals(mut rr)
+    let mut got_sort = false
+    let mut got_close = false
+    for s in sigs {
+        match s {
+            SigAction(SortColumn(0u32)) => {
+                got_sort = true
+            },
+            SigAction(CloseCtx) => {
+                got_close = true
+            },
+            ui_core.root.SigAction(
+                ToggleCheck
+                    | ToggleSwitch
+                    | ToggleSelect
+                    | CloseCtx
+                    | DismissToast(..)
+                    | PickOption(..)
+                    | CloseModal
+                    | SelectTab(..)
+                    | SortColumn(..)
+                    | SelectTree(..)
+                    | MenuAction(..)
+                    | Noop,
+            )
+                | ui_core.root.SigKeyAction(..)
+                | ui_core.root.SigKey(..)
+                | ui_core.root.SigEscape
+                | ui_core.root.SigRightClick(..)
+                | ui_core.root.SigTextChanged(..)
+                | ui_core.root.SigPointerDrag(..)
+                | ui_core.root.SigPointerDragEnd(..)
+                | ui_core.root.SigWheel(..)
+                | ui_core.root.SigImeInput(..)
+                | ui_core.root.SigPaste(..)
+                | ui_core.root.SigDoubleClick(..)
+                | ui_core.root.SigMiddleClick(..)
+                | ui_core.root.SigNotifyClick(..)
+                | ui_core.root.SigNotifyPermissionIs(..)
+                | ui_core.root.SigDesktop(..) => {},
+        }
+    }
+    assert(got_close && !got_sort)
+
+    // With the menu gone, the same press sorts.
+    let closed = ui_widgets.menu.menu_new()
+    let mut cells2: List[
+        ui_core.vnode.Element[WidgetMsg],
+    ] = [text_cell(dark, "linux_gpu.c", true), text_cell(dark, "Active", false)]
+    let mut rows2: List[
+        ui_core.vnode.Element[WidgetMsg],
+    ] = [
+        table_row(
+            dark,
+            ui_core.vnode.key_str("tbl_r0"),
+            0u64,
+            grid,
+            false,
+            true,
+            SelectTree(2u32),
+            take cells2,
+        ),
+    ]
+    let mut kids2: List[
+        ui_core.vnode.Element[WidgetMsg],
+    ] = [
+        table_view(
+            dark,
+            grid_key,
+            [W(320.0), H(90.0)],
+            grid,
+            visible_rows(grid),
+            0u64,
+            "Files",
+            make_sort_msg,
+            take rows2,
+        ),
+        ui_widgets.menu.context_view(
+            dark,
+            ui_core.vnode.key_str("ctx"),
+            items,
+            closed,
+            120.0f32,
+            80.0f32,
+            180.0f32,
+            make_menu_msg,
+            CloseCtx,
+        ),
+    ]
+    ui_core.root.set_view(
+        mut rr,
+        ui_core.vnode.col([W(640.0), H(420.0), Pad(12.0), Gap(6.0), Bg(dark.bg)], take kids2),
+    )
+    ui_core.root.redraw(mut rr)
+    let head2 = match ui_core.root.rect_of_key(rr, grid_key) {
+        Some(r) => r,
+        None => ui_core.geom.rect(0.0, 0.0, 0.0, 0.0),
+    }
+    let _ = ui_core.root.drain_signals(mut rr)
+    ui_core.root.handle_pointer_event(
+        mut rr,
+        PointerDown(x: head2.x + 20.0, y: head2.y + 10.0, button: 0u32, mods: 0u32, clicks: 1u32),
+    )
+    ui_core.root.handle_pointer_event(
+        mut rr,
+        PointerUp(x: head2.x + 20.0, y: head2.y + 10.0, button: 0u32, mods: 0u32),
+    )
+    let mut sorted = false
+    for s in ui_core.root.drain_signals(mut rr) {
+        if let SigAction(SortColumn(0u32)) = s {
+            sorted = true
+        }
+    }
+    assert(sorted)
+    Ok(())
+}

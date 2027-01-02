@@ -1,0 +1,226 @@
+type AMsg = Sort(u32) | RowClick(u64) | Expand(u64)
+
+fn find(
+    rr: ui_core.root.RenderRoot[AMsg],
+    role: ui_core.a11y.A11yRole,
+    label: String,
+) -> Option[u64] {
+    for i in 0u64 .. list.len(rr.a11y.nodes) {
+        if rr.a11y.nodes[i].role == role && rr.a11y.nodes[i].label == label {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn has(rr: ui_core.root.RenderRoot[AMsg], role: ui_core.a11y.A11yRole, label: String) -> bool {
+    match find(rr, role, label) {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+fn count_of(rr: ui_core.root.RenderRoot[AMsg], role: ui_core.a11y.A11yRole) -> u64 {
+    let mut n: u64 = 0
+    for node in rr.a11y.nodes {
+        if node.role == role {
+            n += 1
+        }
+    }
+    n
+}
+
+fn clean(rr: ui_core.root.RenderRoot[AMsg]) -> bool {
+    list.len(ui_core.a11y.audit(rr.a11y)) == 0
+}
+
+fn ax_show(mut rr: ui_core.root.RenderRoot[AMsg], take v: ui_core.vnode.Element[AMsg]) {
+    ui_core.root.set_view(mut rr, take v)
+    ui_core.root.redraw(mut rr)
+    let _ = ui_core.root.sync_a11y(mut rr)
+}
+
+// The root node is the window, so what is under test sits one level in.
+fn framed(take v: ui_core.vnode.Element[AMsg]) -> ui_core.vnode.Element[AMsg] {
+    let mut kids: List[ui_core.vnode.Element[AMsg]] = [take v]
+    ui_core.vnode.col([], take kids)
+}
+
+fn click_at(mut rr: ui_core.root.RenderRoot[AMsg], x: f32, y: f32) {
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: x, y: y))
+    ui_core.root.handle_pointer_event(
+        mut rr,
+        PointerDown(x: x, y: y, button: 0u32, mods: 0u32, clicks: 1u32),
+    )
+    ui_core.root.handle_pointer_event(mut rr, PointerUp(x: x, y: y, button: 0u32, mods: 0u32))
+}
+
+// ============================================================================
+// table
+// ============================================================================
+
+fn ax_grid_key() -> u64 {
+    ui_core.vnode.key_str("a11y_grid")
+}
+
+fn ax_make_sort(_: u64, c: u32) -> ui_core.vnode.Activation[AMsg] {
+    Send(Sort(c))
+}
+
+fn grid_new() -> Table {
+    let mut cols: List[
+        Column,
+    ] = [
+        bounded(column("Name", 160.0), 60.0, 400.0),
+        column("Size", 100.0),
+        unsortable(fixed(column("Notes", 100.0))),
+    ]
+    let mut t = table_new(take cols, 24.0)
+    set_row_count(mut t, 500)
+    t
+}
+
+fn ax_grid_view(t: Table, picked: u64) -> ui_core.vnode.Element[AMsg] {
+    let th = ui_widgets.theme.theme_dark()
+    let range = visible_rows(t)
+    let mut rows: List[ui_core.vnode.Element[AMsg]] = list.new()
+    for i in range.start .. range.end {
+        let mut cells: List[
+            ui_core.vnode.Element[AMsg],
+        ] = [
+            text_cell(th, "file \(i)", true),
+            text_cell(th, "\(i * 10) kB", false),
+            text_cell(th, "note", false),
+        ]
+        list.push(
+            mut rows,
+            table_row(
+                th,
+                ui_core.vnode.key_indexed("a11y_grid_row", i),
+                i,
+                t,
+                false,
+                i == picked,
+                RowClick(i),
+                take cells,
+            ),
+        )
+    }
+    framed(table_view(
+        th,
+        ax_grid_key(),
+        [W(400.0), H(300.0)],
+        t,
+        range,
+        0u64,
+        "Files",
+        ax_make_sort,
+        take rows,
+    ))
+}
+
+fn ax_settle_grid(mut rr: ui_core.root.RenderRoot[AMsg], mut t: Table, mut picked: u64) {
+    for _ in 0u64 .. 3 {
+        let sigs = ui_core.root.drain_signals(mut rr)
+        for take s in take sigs {
+            match s {
+                SigAction(Sort(c)) => {
+                    let _ = sort_clicked(mut t, int.widen(c))
+                },
+                SigAction(RowClick(i)) => {
+                    picked = i
+                },
+                ui_core.root.SigAction(Sort(..) | RowClick(..) | Expand(..))
+                    | ui_core.root.SigKeyAction(..)
+                    | ui_core.root.SigKey(..)
+                    | ui_core.root.SigEscape
+                    | ui_core.root.SigRightClick(..)
+                    | ui_core.root.SigTextChanged(..)
+                    | ui_core.root.SigPointerDrag(..)
+                    | ui_core.root.SigPointerDragEnd(..)
+                    | ui_core.root.SigWheel(..)
+                    | ui_core.root.SigImeInput(..)
+                    | ui_core.root.SigPaste(..)
+                    | ui_core.root.SigDoubleClick(..)
+                    | ui_core.root.SigMiddleClick(..)
+                    | ui_core.root.SigNotifyClick(..)
+                    | ui_core.root.SigNotifyPermissionIs(..)
+                    | ui_core.root.SigDesktop(..) => {},
+            }
+        }
+        let _ = measure_table(mut t, mut rr, ax_grid_key(), 0.0f64)
+        ax_show(mut rr, ax_grid_view(t, picked))
+    }
+}
+
+@test
+fn a_table_is_a_named_grid_whose_headers_say_the_sort_and_whose_rows_know_their_place() -> Result[
+    (),
+    (),
+] {
+    let mut rr: ui_core.root.RenderRoot[
+        AMsg,
+    ] = ui_core.root.root_checked(400.0f32, 300.0f32, 1.0f32)
+    let mut t = grid_new()
+    let mut picked: u64 = 9999
+    ax_settle_grid(mut rr, mut t, mut picked)
+
+    let tbl = option.unwrap(find(rr, RoleTable, "Files"))
+    assert(rr.a11y.nodes[tbl].sem.count == 500)
+    let name = option.unwrap(find(rr, RoleColumnHeader, "Name"))
+    assert(rr.a11y.nodes[name].value == "" && rr.a11y.nodes[name].clickable)
+    assert(rr.a11y.nodes[name].sem.pos == 1 && rr.a11y.nodes[name].sem.count == 3)
+    let notes = option.unwrap(find(rr, RoleColumnHeader, "Notes"))
+    assert(!rr.a11y.nodes[notes].clickable)
+
+    // The resize handle is a separator that says which column it sizes and between what.
+    let grip = option.unwrap(find(rr, RoleSeparator, "Width of Name"))
+    assert(rr.a11y.nodes[grip].sem.has_range && rr.a11y.nodes[grip].sem.vertical)
+    assert(float.to_bits32(rr.a11y.nodes[grip].sem.val_now) == float.to_bits32(160.0f32))
+    assert(float.to_bits32(rr.a11y.nodes[grip].sem.val_max) == float.to_bits32(400.0f32))
+    assert(!has(rr, RoleSeparator, "Width of Notes"))
+
+    // Only the rows in view are built; each still says which of the 500 it is.
+    let rows = count_of(rr, RoleRow)
+    assert(rows > 5 && rows < 40)
+    let cell = option.unwrap(find(rr, RoleCell, "file 2"))
+    assert(rr.a11y.nodes[cell].sem.pos == 1 && rr.a11y.nodes[cell].sem.count == 3)
+    let mut row3: Option[u64] = None
+    for i in 0u64 .. list.len(rr.a11y.nodes) {
+        if rr.a11y.nodes[i].role == RoleRow && rr.a11y.nodes[i].sem.pos == 3 {
+            row3 = Some(i)
+        }
+    }
+    let r3 = option.unwrap(row3)
+    assert(rr.a11y.nodes[r3].sem.count == 500 && rr.a11y.nodes[r3].sem.selected == SemOff)
+    assert(list.len(rr.a11y.nodes[r3].children) == 3)
+    // The scroll bars over the rows are not listed.
+    assert(count_of(rr, RoleDialog) == 0)
+    assert(clean(rr))
+
+    // A press on the header sorts, and the header says so; a second press turns it round.
+    let hb = rr.a11y.nodes[name].bounds
+    click_at(mut rr, hb.x + 20.0, hb.y + hb.h * 0.5)
+    ax_settle_grid(mut rr, mut t, mut picked)
+    let name2 = option.unwrap(find(rr, RoleColumnHeader, "Name"))
+    assert(rr.a11y.nodes[name2].value == "sorted ascending")
+    click_at(mut rr, hb.x + 20.0, hb.y + hb.h * 0.5)
+    ax_settle_grid(mut rr, mut t, mut picked)
+    let name3 = option.unwrap(find(rr, RoleColumnHeader, "Name"))
+    assert(rr.a11y.nodes[name3].value == "sorted descending")
+
+    // A press on a row selects it.
+    let rb = rr.a11y.nodes[r3].bounds
+    click_at(mut rr, rb.x + 30.0, rb.y + rb.h * 0.5)
+    ax_settle_grid(mut rr, mut t, mut picked)
+    assert(picked == 2)
+    let mut sel: u64 = 0
+    for n in rr.a11y.nodes {
+        if n.role == RoleRow && n.sem.selected == SemOn {
+            sel += 1
+            assert(n.sem.pos == 3)
+        }
+    }
+    assert(sel == 1)
+    Ok(())
+}
