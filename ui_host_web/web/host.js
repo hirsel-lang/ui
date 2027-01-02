@@ -506,8 +506,18 @@ async function start({
     }
   }, { signal });
 
+  let textScale = 1;
+  function reportTextScale() {
+    const next = Number.parseFloat(window.getComputedStyle?.(document.documentElement).fontSize) / 16;
+    if (Number.isFinite(next) && next > 0 && next !== textScale) {
+      textScale = next;
+      pushEvent({ tag: 'EvTextScale', value: { scale: next } });
+    }
+  }
+  reportTextScale();
   ro = new ResizeObserver(() => {
     if (signal.aborted) return;
+    reportTextScale();
     const next = readSize();
     if (next.cssW !== dims.cssW || next.cssH !== dims.cssH || next.dpr !== dims.dpr) {
       dims = next;

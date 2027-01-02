@@ -398,6 +398,7 @@ test('every WebEvent variant declared in protocol.hirsel is emitted with exact n
   // Resize
   app.canvas.rect = { left: 10, top: 20, width: 900, height: 600 };
   win.devicePixelRatio = 2;
+  win.getComputedStyle = () => ({ fontSize: "20px" });
   app.canvas.observer.resize();
 
   // Pointer move, down, up, leave, wheel
@@ -436,6 +437,7 @@ test('every WebEvent variant declared in protocol.hirsel is emitted with exact n
 
   assert.deepEqual(app.batches[1], [
     { tag: 'EvNotifyPermission', value: { code: 0 } },
+    { tag: 'EvTextScale', value: { scale: 1.25 } },
     { tag: 'EvResize', value: { width: 900, height: 600, scale: 2 } },
     { tag: 'EvPointerMove', value: { x: 25, y: 30 } },
     { tag: 'EvPointerDown', value: { x: 25, y: 30, button: 1, mods: 3, clicks: 2 } },

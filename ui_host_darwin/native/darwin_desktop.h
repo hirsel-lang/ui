@@ -177,6 +177,17 @@ uint32_t hdarw_settings(void *win, uint32_t *words, uint64_t cap, uint8_t *local
     DarwinWinState *st = win;
     if (!st || st->closed || cap < 2) return 0;
     void *pool = objc_autoreleasePoolPush();
+    if (cap >= 3) {
+        id cls = (id)objc_getClass("NSFont");
+        SEL preferred = sel_registerName("preferredFontForTextStyle:options:");
+        CGFloat normal = SEND0(CGFloat, cls, "systemFontSize");
+        CGFloat points = normal;
+        if (SEND1(BOOL, cls, "respondsToSelector:", SEL, preferred)) {
+            id font = MSG2(id, cls, preferred, id, ns("NSFontTextStyleBody"), id, NULL);
+            if (font) points = SEND0(CGFloat, font, "pointSize");
+        }
+        words[2] = f32_bits(normal > 0 && points > 0 ? (float)(points / normal) : 1.0f);
+    }
     id appearance = MSG0(id, st->view, sel_registerName("effectiveAppearance"));
     id names = MSG1(id, (id)objc_getClass("NSMutableArray"), sel_registerName("arrayWithObject:"),
                     id, ns("NSAppearanceNameAqua"));
