@@ -388,39 +388,40 @@ pub fn main(
         },
     }
 
-    let mut sess: ui_core.app.AppSession[
+    let mut sess: ui_core.root.RenderRoot[
         workbench_app.app.WorkbenchMsg,
-    ] = ui_core.app.session_new(1040.0, 640.0, ui_host_linux.host.scale_factor(win))
+    ] = ui_core.root.root_with_meter(1040.0, 640.0, ui_host_linux.host.scale_factor(win))
     ui_core.root.bind_key(
-        mut sess.root,
+        mut sess,
         ui_core.keymap.context_id("Workbench"),
         82u32,
         ui_core.root.MOD_CTRL,
         workbench_app.app.ACTION_RUN_SUITE,
     )
-    let fonts = load_fonts(mut sess.root, fonts_root)
+    let fonts = load_fonts(mut sess, fonts_root)
     let mut st = workbench_app.app.initial_state()
     workbench_app.app.set_fonts(mut st, fonts)
     // The workbench's toolbar is the title bar; `chrome` tells it what the system still draws.
     ui_host_linux.host.set_integrated_titlebar(win, true)
     let mut live = workbench_app.app.live_new()
-    let anim0 = workbench_app.app.animate(mut sess.root, st)
-    let shown = workbench_app.app.render(mut sess.root, st, fonts, live, anim0)
-    ui_core.app.set_view(mut sess, fonts.mono, take shown)
+    let anim0 = workbench_app.app.animate(mut sess, st)
+    let shown = workbench_app.app.render(mut sess, st, fonts, live, anim0)
+    sess.meter_font = fonts.mono
+    ui_core.root.set_view(mut sess, take shown)
     let bg = ui_core.geom.hex(0x0D0F16)
-    let _ = ui_host_linux.host.present_root(mut win, mut sess.root, bg)?
-    workbench_app.app.snapshot(sess.root, st, mut live)
+    let _ = ui_host_linux.host.present_root(mut win, mut sess, bg)?
+    workbench_app.app.snapshot(sess, st, mut live)
 
     let mut dirty = true
     let mut animating = false
     let mut last_frame_ns = host.mono_ns(clock)
 
     while !ui_host_linux.host.should_close(win) {
-        let wait = ui_core.app.wait_ms(sess, animating, dirty)
+        let wait = ui_core.root.wait_ms(sess, animating, dirty)
         let n = ui_host_linux.host.poll_traced(mut win, wait)
-        ui_core.root.reset_stats(mut sess.root)
+        ui_core.root.reset_stats(mut sess)
         let now_ns: f64 = float.from_int(host.mono_ns(clock))
-        ui_core.root.tick(mut sess.root, now_ns / 1000000000.0)
+        ui_core.root.tick(mut sess, now_ns / 1000000000.0)
         let mut capture = false
         let mut hitch = false
         for i in 0 .. n {
@@ -430,14 +431,14 @@ pub fn main(
                 capture = true
             } else {
                 ui_host_linux.host.trace_detail(win, ui_host_linux.host.TRACE_ROUTING)
-                ui_host_linux.host.dispatch(mut win, mut sess.root, i)
+                ui_host_linux.host.dispatch(mut win, mut sess, i)
             }
         }
         ui_host_linux.host.trace_detail(win, ui_host_linux.host.TRACE_HOST)
-        ui_host_linux.host.deliver(mut win, mut sess.root)
+        ui_host_linux.host.deliver(mut win, mut sess)
         ui_host_linux.host.trace_dispatch(win)
-        workbench_app.app.set_clock(mut st, sess.root.now)
-        let mut changed = workbench_app.app.tick(mut st) || dirty || sess.root.view_due
+        workbench_app.app.set_clock(mut st, sess.now)
+        let mut changed = workbench_app.app.tick(mut st) || dirty || sess.view_due
         dirty = false
         if capture || hitch {
             let rows = if hitch {
@@ -452,10 +453,10 @@ pub fn main(
             }
             changed = true
         }
-        workbench_app.app.dispatch(mut sess.root)
-        let sigs = ui_core.root.drain_signals(mut sess.root)
+        workbench_app.app.dispatch(mut sess)
+        let sigs = ui_core.root.drain_signals(mut sess)
         for take s in take sigs {
-            match workbench_app.app.on_signal(mut sess.root, mut st, live, take s) {
+            match workbench_app.app.on_signal(mut sess, mut st, live, take s) {
                 RoutedApp(changed: c) => {
                     if c {
                         changed = true
@@ -466,11 +467,11 @@ pub fn main(
                         if aid == workbench_app.app.ACTION_RUN_SUITE {
                             workbench_app.app.apply_msg(mut st, RunSuite)
                             changed = true
-                        } else if ui_core.app.handle_builtin_key_action(mut sess, aid) {
+                        } else if ui_core.root.handle_builtin_key_action(mut sess, aid) {
                             changed = true
                         }
                     } else {
-                        ui_host_linux.host.handle_host_signal(mut win, mut sess.root, held)
+                        ui_host_linux.host.handle_host_signal(mut win, mut sess, held)
                     }
                 },
             }
@@ -479,18 +480,19 @@ pub fn main(
             changed = true
         }
         apply_window_request(mut win, workbench_app.app.take_window_request(mut st))
-        if ui_core.app.take_meter_dirty(mut sess) {
+        if ui_core.root.take_meter_dirty(mut sess) {
             changed = true
         }
-        if workbench_app.app.sync_from_root(mut sess.root, mut st, live) {
+        if workbench_app.app.sync_from_root(mut sess, mut st, live) {
             changed = true
         }
 
         ui_host_linux.host.trace_update(win)
         if changed {
-            let anim = workbench_app.app.animate(mut sess.root, st)
-            let v = workbench_app.app.render(mut sess.root, st, fonts, live, anim)
-            ui_core.app.set_view(mut sess, fonts.mono, take v)
+            let anim = workbench_app.app.animate(mut sess, st)
+            let v = workbench_app.app.render(mut sess, st, fonts, live, anim)
+            sess.meter_font = fonts.mono
+            ui_core.root.set_view(mut sess, take v)
         }
         ui_host_linux.host.trace_layout(win)
         let bg_now = if st.light {
@@ -498,8 +500,8 @@ pub fn main(
         } else {
             bg
         }
-        if ui_host_linux.host.present_root(mut win, mut sess.root, bg_now)? {
-            workbench_app.app.snapshot(sess.root, st, mut live)
+        if ui_host_linux.host.present_root(mut win, mut sess, bg_now)? {
+            workbench_app.app.snapshot(sess, st, mut live)
             let frame_ns = host.mono_ns(clock)
             let since_us = if frame_ns > last_frame_ns {
                 (frame_ns - last_frame_ns) / 1000
@@ -507,7 +509,7 @@ pub fn main(
                 0u64
             }
             last_frame_ns = frame_ns
-            let window_closed = ui_core.app.record_presented_frame(mut sess, frame_ns)
+            let window_closed = ui_core.root.record_presented_frame(mut sess, frame_ns)
             if since_us < 100000 {
                 workbench_app.app.record_frame(mut live, since_us)
             }
@@ -516,13 +518,13 @@ pub fn main(
             }
         }
 
-        let pending = ui_core.root.drain_signals(mut sess.root)
+        let pending = ui_core.root.drain_signals(mut sess)
         for take s in take pending {
             if let SigAction(m) = s {
                 workbench_app.app.apply_msg(mut st, m);
                 dirty = true
             } else {
-                ui_host_linux.host.handle_host_signal(mut win, mut sess.root, s)
+                ui_host_linux.host.handle_host_signal(mut win, mut sess, s)
             }
         }
         apply_window_request(mut win, workbench_app.app.take_window_request(mut st))

@@ -33,7 +33,7 @@ pub type Work: key {
 }
 
 pub type Lane {
-    sess: ui_core.app.AppSession[inbox.Msg],
+    sess: ui_core.root.RenderRoot[inbox.Msg],
     st: inbox.State,
     // The next cue.
     cue: u64,
@@ -47,7 +47,7 @@ pub type Lane {
 pub fn lane_new(
     count: u64,
     fonts: inbox.Fonts,
-    take sess: ui_core.app.AppSession[inbox.Msg],
+    take sess: ui_core.root.RenderRoot[inbox.Msg],
 ) -> Lane {
     Lane(
         sess: take sess,
@@ -60,40 +60,37 @@ pub fn lane_new(
     )
 }
 
-pub fn blank_session() -> ui_core.app.AppSession[inbox.Msg] {
-    ui_core.app.session_new(run.WIDE_W, run.WIDE_H, 1.0)
+pub fn blank_session() -> ui_core.root.RenderRoot[inbox.Msg] {
+    ui_core.root.root_with_meter(run.WIDE_W, run.WIDE_H, 1.0)
 }
 
 // Nothing asks for another frame.
 pub fn asleep(l: Lane) -> bool noalloc {
-    !l.moving && !ui_core.root.in_motion(l.sess.root) && !ui_core.root.wants_frame(l.sess.root)
+    !l.moving && !ui_core.root.in_motion(l.sess) && !ui_core.root.wants_frame(l.sess)
 }
 
 fn fault(mut l: Lane, take what: String) {
-    list.push(mut l.faults, "at \(l.sess.root.now): \(what)")
+    list.push(mut l.faults, "at \(l.sess.now): \(what)")
 }
 
 fn button(mut l: Lane, p: ui_core.geom.Point, down: bool) {
     if down {
         l.down = p
-        ui_core.root.handle_pointer_event(mut l.sess.root, PointerMove(x: p.x, y: p.y))
+        ui_core.root.handle_pointer_event(mut l.sess, PointerMove(x: p.x, y: p.y))
         ui_core.root.handle_pointer_event(
-            mut l.sess.root,
+            mut l.sess,
             PointerDown(x: p.x, y: p.y, button: 0, mods: 0, clicks: 1),
         )
     } else {
-        ui_core.root.handle_pointer_event(mut l.sess.root, PointerMove(x: p.x, y: p.y))
-        ui_core.root.handle_pointer_event(
-            mut l.sess.root,
-            PointerUp(x: p.x, y: p.y, button: 0, mods: 0),
-        )
+        ui_core.root.handle_pointer_event(mut l.sess, PointerMove(x: p.x, y: p.y))
+        ui_core.root.handle_pointer_event(mut l.sess, PointerUp(x: p.x, y: p.y, button: 0, mods: 0))
     }
 }
 
 fn within(l: Lane, node: u32, key: u64) -> bool noalloc {
     let mut at = node
     while at != ui_core.arena.NONE_NODE {
-        let link = l.sess.root.tree.links[int.widen(at)]
+        let link = l.sess.tree.links[int.widen(at)]
         if link.key == key {
             return true
         }
@@ -103,12 +100,12 @@ fn within(l: Lane, node: u32, key: u64) -> bool noalloc {
 }
 
 fn button_on(mut l: Lane, key: u64, down: bool) {
-    let Some(r) = ui_core.root.rect_of_key(l.sess.root, key) else {
+    let Some(r) = ui_core.root.rect_of_key(l.sess, key) else {
         fault(mut l, "no control \(key)")
         return
     }
     let p = ui_core.geom.pt(r.x + r.w * 0.5, r.y + r.h * 0.5)
-    if !within(l, ui_core.root.node_at(l.sess.root, p), key) {
+    if !within(l, ui_core.root.node_at(l.sess, p), key) {
         fault(mut l, "control \(key) is covered")
     }
     button(mut l, p, down)
@@ -116,27 +113,27 @@ fn button_on(mut l: Lane, key: u64, down: bool) {
 
 fn play(mut l: Lane, step: Step) {
     match step {
-        Pointer(ev) => ui_core.root.handle_pointer_event(mut l.sess.root, ev),
+        Pointer(ev) => ui_core.root.handle_pointer_event(mut l.sess, ev),
         PressOn(key) => button_on(mut l, key, true),
         ReleaseOn(key) => button_on(mut l, key, false),
         ReleaseHere => {
             let p = l.down
             button(mut l, p, false)
         },
-        Key(ev) => ui_core.root.handle_key_event(mut l.sess.root, ev),
-        Ime(ev) => ui_core.root.handle_ime_event(mut l.sess.root, clone(ev)),
-        Size(w, h) => ui_core.root.set_viewport(mut l.sess.root, w, h, l.sess.root.scale_factor),
+        Key(ev) => ui_core.root.handle_key_event(mut l.sess, ev),
+        Ime(ev) => ui_core.root.handle_ime_event(mut l.sess, clone(ev)),
+        Size(w, h) => ui_core.root.set_viewport(mut l.sess, w, h, l.sess.scale_factor),
         Aim(key) => {
-            let node = ui_core.root.node_of_key(l.sess.root, key)
+            let node = ui_core.root.node_of_key(l.sess, key)
             if node == ui_core.arena.NONE_NODE {
                 fault(mut l, "no control \(key)")
             }
-            l.aim = Some(ui_core.root.target_of(l.sess.root, node))
+            l.aim = Some(ui_core.root.target_of(l.sess, node))
         },
         ActOnAim => {
             if let Some(target) = l.aim {
                 let _ = ui_core.root.handle_accessible_action(
-                    mut l.sess.root,
+                    mut l.sess,
                     target,
                     ui_core.root.ACCESSIBLE_PRESS,
                 )
@@ -150,7 +147,7 @@ fn play(mut l: Lane, step: Step) {
 
 // The rows at the top, middle and bottom of the list are rows, and the ones the list says.
 fn look_for_blanks(mut l: Lane) {
-    let Some(port) = ui_core.root.rect_of_key(l.sess.root, inbox.list_key()) else {
+    let Some(port) = ui_core.root.rect_of_key(l.sess, inbox.list_key()) else {
         return
     }
     let count = ui_widgets.vrows.row_count(l.st.rows)
@@ -160,7 +157,7 @@ fn look_for_blanks(mut l: Lane) {
         let y = ui_widgets.vrows.scroll_y(l.st.rows) + float.widen(below)
         let i = ui_widgets.vrows.row_at(l.st.rows, y - 0.5).index
         let j = ui_widgets.vrows.row_at(l.st.rows, y + 0.5).index
-        let node = ui_core.root.node_at(l.sess.root, ui_core.geom.pt(port.x + 4.0, port.y + below))
+        let node = ui_core.root.node_at(l.sess, ui_core.geom.pt(port.x + 4.0, port.y + below))
         let mut found = false
         for row in [i, j, option.unwrap_or(ui_widgets.vrows.header_at(l.st.rows), count)] {
             if row < count {
@@ -176,27 +173,27 @@ fn look_for_blanks(mut l: Lane) {
 
 // The frame at `at`: the cues up to then, each at its own time, then what the host does.
 pub fn frame(mut l: Lane, cues: List[Cue], at: f64) -> Work {
-    ui_core.root.reset_stats(mut l.sess.root)
-    let shaped = l.sess.root.fonts.shaped
+    ui_core.root.reset_stats(mut l.sess)
+    let shaped = l.sess.fonts.shaped
     while l.cue < list.len(cues) && float.le(cues[l.cue].at, at) {
         let c = l.cue
         l.cue += 1
-        ui_core.root.tick(mut l.sess.root, cues[c].at)
+        ui_core.root.tick(mut l.sess, cues[c].at)
         play(mut l, cues[c].step)
     }
-    ui_core.root.tick(mut l.sess.root, at)
+    ui_core.root.tick(mut l.sess, at)
     let mut rest: List[ui_core.root.RenderRootSignal[inbox.Msg]] = list.new()
-    let first = list.is_empty(l.sess.root.scene.words)
+    let first = list.is_empty(l.sess.scene.words)
     let turn = run.turn(mut l.sess, mut l.st, first, mut rest)
     l.moving = turn.moving
-    let drawn = ui_core.root.wants_frame(l.sess.root)
+    let drawn = ui_core.root.wants_frame(l.sess)
     if drawn {
-        ui_core.root.redraw(mut l.sess.root)
+        ui_core.root.redraw(mut l.sess)
     }
     Work(
         views: turn.views,
-        layout_nodes: l.sess.root.stats.layout_nodes,
-        shaped: l.sess.root.fonts.shaped - shaped,
+        layout_nodes: l.sess.stats.layout_nodes,
+        shaped: l.sess.fonts.shaped - shaped,
         drawn: drawn,
         sent: 0,
         records: 0,
@@ -208,11 +205,11 @@ pub fn frame(mut l: Lane, cues: List[Cue], at: f64) -> Work {
 pub fn inspect(mut l: Lane, mut work: Work) {
     if work.drawn {
         look_for_blanks(mut l)
-        work.sent = match l.sess.root.last_words {
-            Some(before) => ui_test.cost.changed_records(before, l.sess.root.scene.words),
+        work.sent = match l.sess.last_words {
+            Some(before) => ui_test.cost.changed_records(before, l.sess.scene.words),
             None => 0,
         }
-        work.records = list.len(l.sess.root.scene.words) / ui_core.scene.INSTANCE_WORDS
+        work.records = list.len(l.sess.scene.words) / ui_core.scene.INSTANCE_WORDS
     }
 }
 

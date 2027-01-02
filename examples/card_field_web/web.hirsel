@@ -10,7 +10,7 @@
 
 pub type WebCards {
     host: ui_host_web.protocol.WebHostState,
-    sess: ui_core.app.AppSession[cards.canvas.CanvasMsg],
+    sess: ui_core.root.RenderRoot[cards.canvas.CanvasMsg],
     canvas: cards.canvas.Canvas,
     text_font: u32,
     now_ms: f64,
@@ -22,12 +22,12 @@ pub type WebCards {
 
 pub fn open(width: f32, height: f32, scale: f32) -> WebCards {
     let host = ui_host_web.protocol.host_new(width, height, scale, "Card Field")
-    let mut sess: ui_core.app.AppSession[
+    let mut sess: ui_core.root.RenderRoot[
         cards.canvas.CanvasMsg,
-    ] = ui_core.app.session_new(host.width, host.height, host.scale)
+    ] = ui_core.root.root_with_meter(host.width, host.height, host.scale)
     let mut canvas = cards.canvas.canvas_new(host.width, host.height, host.scale, 0.0f64)
     // The built-in face until the page's fonts arrive.
-    cards.canvas.use_digit_font(mut canvas, mut sess.root.fonts, 0)
+    cards.canvas.use_digit_font(mut canvas, mut sess.fonts, 0)
     WebCards(
         host: take host,
         sess: take sess,
@@ -48,7 +48,7 @@ pub fn stage_font_chunk(mut app: WebCards, chunk: Bytes) -> u64 {
 // slot: 0 = the panel's text, 1 = the numbers on the cards.
 pub fn commit_font(mut app: WebCards, slot: u32) -> u32 {
     let raw = ui_host_web.protocol.take_staged_font(mut app.host)
-    let id = match ui_text.text.register_ttf(mut app.sess.root.fonts, take raw) {
+    let id = match ui_text.text.register_ttf(mut app.sess.fonts, take raw) {
         Ok(v) => v,
         Error(_) => 0u32,
     }
@@ -56,7 +56,7 @@ pub fn commit_font(mut app: WebCards, slot: u32) -> u32 {
         if slot == 0 {
             app.text_font = id
         } else {
-            cards.canvas.use_digit_font(mut app.canvas, mut app.sess.root.fonts, id)
+            cards.canvas.use_digit_font(mut app.canvas, mut app.sess.fonts, id)
         }
     }
     app.dirty = true
@@ -96,9 +96,9 @@ pub fn step(
     now_ms: f64,
 ) -> ui_host_web.protocol.WebFrame {
     for take ev in take events {
-        let _ = ui_host_web.protocol.dispatch_event(mut app.host, mut app.sess.root, take ev)
+        let _ = ui_host_web.protocol.dispatch_event(mut app.host, mut app.sess, take ev)
     }
-    let mut rebuild = app.dirty || ui_core.app.take_meter_dirty(mut app.sess)
+    let mut rebuild = app.dirty || ui_core.root.take_meter_dirty(mut app.sess)
     app.dirty = false
 
     // dispatch_event has already applied a resize to the host and the root.
@@ -112,7 +112,7 @@ pub fn step(
     // The page's clock never runs backwards here, whatever order its callbacks come in.
     let at = std.float.max(now_ms, app.now_ms)
     app.now_ms = at
-    let sigs = ui_core.root.drain_signals(mut app.sess.root)
+    let sigs = ui_core.root.drain_signals(mut app.sess)
     for take s in take sigs {
         match s {
             SigWheel(turn) => {
@@ -125,7 +125,7 @@ pub fn step(
                 cards.canvas.on_drag_end(mut app.canvas, gone, at)
             },
             SigKeyAction(aid) => {
-                if ui_core.app.handle_builtin_key_action(mut app.sess, aid) {
+                if ui_core.root.handle_builtin_key_action(mut app.sess, aid) {
                     rebuild = true
                 }
             },
@@ -160,7 +160,7 @@ pub fn step(
     }
 
     cards.canvas.tick(mut app.canvas, at)
-    ui_core.root.set_card_field(mut app.sess.root, cards.canvas.field(app.canvas))
+    ui_core.root.set_card_field(mut app.sess, cards.canvas.field(app.canvas))
 
     let n_cards = cards.canvas.cards_in_view(app.canvas)
     let shared = cards.canvas.is_shared(app.canvas)
@@ -173,9 +173,9 @@ pub fn step(
         app.shown_cards = n_cards
         app.shown_fps = app.sess.meter.fps
         app.shown_shared = shared
-        ui_core.app.set_view(
+        app.sess.meter_font = app.text_font
+        ui_core.root.set_view(
             mut app.sess,
-            app.text_font,
             cards.canvas.overlay_view(app.canvas, app.text_font, app.shown_cards, app.shown_fps),
         )
     }
@@ -183,12 +183,12 @@ pub fn step(
     // Every card moves all the time: each step renders, and asks for the next frame.
     let mut frame = ui_host_web.protocol.build_frame(
         mut app.host,
-        mut app.sess.root,
+        mut app.sess,
         ui_core.geom.hex(0x090B14),
         true,
     )
     let now_ns_res: Result[u64, FloatError] = float.to_int(float.round(now_ms * 1000000.0))
-    let _ = ui_core.app.record_presented_frame(
+    let _ = ui_core.root.record_presented_frame(
         mut app.sess,
         match now_ns_res {
             Ok(v) => v,
@@ -196,7 +196,7 @@ pub fn step(
         },
     )
 
-    let pending = ui_core.root.drain_signals(mut app.sess.root)
+    let pending = ui_core.root.drain_signals(mut app.sess)
     for take s in take pending {
         ui_host_web.protocol.handle_host_signal(mut app.host, take s)
     }

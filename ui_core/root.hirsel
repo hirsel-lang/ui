@@ -355,6 +355,9 @@ pub type RenderRoot[Msg] {
     dismiss_stack: List[DismissLayer],
     contest: Option[Contest],
     widgets: widget.Tree,
+    meter: fps.FpsMeter,
+    meter_font: u32,
+    meter_dirty: bool,
     controls: List[ControlInput],
     hold: Option[Hold],
     pinch: Option[Pinching],
@@ -505,6 +508,9 @@ pub fn root_new[Msg](width: f32, height: f32, scale_factor: f32) -> RenderRoot[M
         dismiss_stack: list.new(),
         contest: None,
         widgets: widget.tree_new(),
+        meter: fps.meter_new(),
+        meter_font: 0,
+        meter_dirty: false,
         controls: list.new(),
         hold: None,
         pinch: None,
@@ -756,6 +762,10 @@ fn follow_sessions[Msg](mut rr: RenderRoot[Msg], held: u32, generation: u32) -> 
 }
 
 pub fn set_view[Msg](mut rr: RenderRoot[Msg], take v: vnode.Element[Msg]) {
+    let v = with_fps_overlay(rr, take v)
+    if rr.meter.visible {
+        rr.needs_redraw = true
+    }
     rr.view_due = false
     rr.stats.view_calls += 1
     let held = rr.captured_node
@@ -6413,4 +6423,64 @@ pub fn find_in_editor[Msg](
     relayout_text_input(mut rr, id)
     run_rewrite_passes(mut rr)
     Some(at)
+}
+
+// The meter belongs to the window and can be enabled by any host.
+pub const ACTION_TOGGLE_FPS: u32 = 0xFF01
+
+pub fn root_with_meter[Msg](width: f32, height: f32, scale_factor: f32) -> RenderRoot[Msg] {
+    let mut rr: RenderRoot[Msg] = root_new(width, height, scale_factor)
+    bind_key(mut rr, 0u64, KEY_F, MOD_CTRL, ACTION_TOGGLE_FPS)
+    bind_key(mut rr, 0u64, KEY_F, MOD_META, ACTION_TOGGLE_FPS)
+    take rr
+}
+
+pub fn handle_builtin_key_action[Msg](mut rr: RenderRoot[Msg], action_id: u32) -> bool noalloc {
+    if action_id == ACTION_TOGGLE_FPS {
+        fps.toggle(mut rr.meter)
+        rr.view_due = true
+        rr.meter_dirty = true
+        return true
+    }
+    false
+}
+
+pub fn record_presented_frame[Msg](mut rr: RenderRoot[Msg], now_ns: u64) -> bool noalloc {
+    if fps.record_frame(mut rr.meter, now_ns) && rr.meter.visible {
+        rr.view_due = true
+        rr.meter_dirty = true
+        return true
+    }
+    false
+}
+
+pub fn take_meter_dirty[Msg](mut rr: RenderRoot[Msg]) -> bool noalloc {
+    let was = rr.meter_dirty
+    rr.meter_dirty = false
+    was
+}
+
+fn with_fps_overlay[Msg](
+    rr: RenderRoot[Msg],
+    take content: vnode.Element[Msg],
+) -> vnode.Element[Msg] {
+    if !rr.meter.visible {
+        return take content
+    }
+    let mut kids: List[vnode.Element[Msg]] = [take content, fps.overlay(rr.meter, rr.meter_font)]
+    vnode.box_v([W(rr.viewport.w), H(rr.viewport.h)], take kids)
+}
+
+// How long, in milliseconds, a window may wait for input before its next turn: a frame while
+// something in the root or the app (`moving`) moves or counts down, not at all when there is
+// work, and else until input comes.
+pub fn wait_ms[Msg](rr: RenderRoot[Msg], moving: bool, work: bool) -> u32 noalloc {
+    let frames = moving || rr.meter.visible || in_motion(rr)
+    if work && !frames {
+        0
+    } else if frames || list.len(rr.signals) > 0 {
+        16
+    } else {
+        0xffffffff
+    }
 }

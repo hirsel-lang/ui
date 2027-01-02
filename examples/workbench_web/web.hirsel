@@ -3,7 +3,7 @@
 
 pub type WebWorkbench {
     host: ui_host_web.protocol.WebHostState,
-    sess: ui_core.app.AppSession[workbench.app.WorkbenchMsg],
+    sess: ui_core.root.RenderRoot[workbench.app.WorkbenchMsg],
     fonts: workbench.app.FontSet,
     st: workbench.app.WorkbenchState,
     live: workbench.app.Live,
@@ -14,24 +14,24 @@ pub type WebWorkbench {
 
 pub fn open(width: f32, height: f32, scale: f32) -> WebWorkbench {
     let host = ui_host_web.protocol.host_new(width, height, scale, "Hirsel Studio (Web)")
-    let mut sess: ui_core.app.AppSession[
+    let mut sess: ui_core.root.RenderRoot[
         workbench.app.WorkbenchMsg,
-    ] = ui_core.app.session_new(host.width, host.height, host.scale)
+    ] = ui_core.root.root_with_meter(host.width, host.height, host.scale)
     ui_core.root.bind_key(
-        mut sess.root,
+        mut sess,
         ui_core.keymap.context_id("Workbench"),
         82u32,
         ui_core.root.MOD_CTRL,
         workbench.app.ACTION_RUN_SUITE,
     )
     ui_core.root.bind_key(
-        mut sess.root,
+        mut sess,
         ui_core.keymap.context_id("Workbench"),
         82u32,
         ui_core.root.MOD_META,
         workbench.app.ACTION_RUN_SUITE,
     )
-    let emblem = workbench.app.register_studio_emblem(mut sess.root)
+    let emblem = workbench.app.register_studio_emblem(mut sess)
     let fonts = workbench.app.FontSet(
         regular: 0u32,
         bold: 0u32,
@@ -60,7 +60,7 @@ pub fn stage_font_chunk(mut app: WebWorkbench, chunk: Bytes) -> u64 {
 // slot: 0 = regular, 1 = bold, 2 = mono (also registered as fallback font), 3 = italic
 pub fn commit_font(mut app: WebWorkbench, slot: u32) -> u32 {
     let raw = ui_host_web.protocol.take_staged_font(mut app.host)
-    let id = workbench.app.register_font_bytes(mut app.sess.root, take raw)
+    let id = workbench.app.register_font_bytes(mut app.sess, take raw)
     if slot == 0 {
         app.fonts.regular = id
     } else if slot == 1 {
@@ -68,7 +68,7 @@ pub fn commit_font(mut app: WebWorkbench, slot: u32) -> u32 {
     } else if slot == 2 {
         app.fonts.mono = id
         if id != 0 {
-            ui_text.text.register_fallback(mut app.sess.root.fonts, id)
+            ui_text.text.register_fallback(mut app.sess.fonts, id)
         }
     } else {
         app.fonts.italic = id
@@ -94,19 +94,19 @@ pub fn step(
     now_ms: f64,
 ) -> ui_host_web.protocol.WebFrame {
     let now = now_ms / 1000.0
-    ui_core.root.reset_stats(mut app.sess.root)
-    ui_core.root.tick(mut app.sess.root, now)
+    ui_core.root.reset_stats(mut app.sess)
+    ui_core.root.tick(mut app.sess, now)
     for take ev in take events {
-        let _ = ui_host_web.protocol.dispatch_event(mut app.host, mut app.sess.root, take ev)
+        let _ = ui_host_web.protocol.dispatch_event(mut app.host, mut app.sess, take ev)
     }
     workbench.app.set_clock(mut app.st, now)
-    let mut changed = workbench.app.tick(mut app.st) || app.dirty || app.sess.root.view_due
+    let mut changed = workbench.app.tick(mut app.st) || app.dirty || app.sess.view_due
     app.dirty = false
 
-    workbench.app.dispatch(mut app.sess.root)
-    let sigs = ui_core.root.drain_signals(mut app.sess.root)
+    workbench.app.dispatch(mut app.sess)
+    let sigs = ui_core.root.drain_signals(mut app.sess)
     for take s in take sigs {
-        match workbench.app.on_signal(mut app.sess.root, mut app.st, app.live, take s) {
+        match workbench.app.on_signal(mut app.sess, mut app.st, app.live, take s) {
             RoutedApp(changed: c) => {
                 if c {
                     changed = true
@@ -117,7 +117,7 @@ pub fn step(
                     if aid == workbench.app.ACTION_RUN_SUITE {
                         workbench.app.apply_msg(mut app.st, RunSuite)
                         changed = true
-                    } else if ui_core.app.handle_builtin_key_action(mut app.sess, aid) {
+                    } else if ui_core.root.handle_builtin_key_action(mut app.sess, aid) {
                         changed = true
                     }
                 } else {
@@ -127,17 +127,18 @@ pub fn step(
         }
     }
 
-    if ui_core.app.take_meter_dirty(mut app.sess) {
+    if ui_core.root.take_meter_dirty(mut app.sess) {
         changed = true
     }
-    if workbench.app.sync_from_root(mut app.sess.root, mut app.st, app.live) {
+    if workbench.app.sync_from_root(mut app.sess, mut app.st, app.live) {
         changed = true
     }
 
     if changed {
-        let anim = workbench.app.animate(mut app.sess.root, app.st)
-        let v = workbench.app.render(mut app.sess.root, app.st, app.fonts, app.live, anim)
-        ui_core.app.set_view(mut app.sess, app.fonts.mono, take v)
+        let anim = workbench.app.animate(mut app.sess, app.st)
+        let v = workbench.app.render(mut app.sess, app.st, app.fonts, app.live, anim)
+        app.sess.meter_font = app.fonts.mono
+        ui_core.root.set_view(mut app.sess, take v)
     }
 
     let bg = if app.st.light {
@@ -146,9 +147,9 @@ pub fn step(
         ui_core.geom.hex(0x0D0F16)
     }
 
-    let mut frame = ui_host_web.protocol.build_frame(mut app.host, mut app.sess.root, bg, false)
+    let mut frame = ui_host_web.protocol.build_frame(mut app.host, mut app.sess, bg, false)
     if frame.rendered {
-        workbench.app.snapshot(app.sess.root, app.st, mut app.live)
+        workbench.app.snapshot(app.sess, app.st, mut app.live)
         let since_ms = if float.gt(app.last_frame_ms, 0.0) && float.gt(now_ms, app.last_frame_ms) {
             now_ms - app.last_frame_ms
         } else {
@@ -165,7 +166,7 @@ pub fn step(
             Ok(v) => v,
             Error(_) => 0u64
         }
-        let window_closed = ui_core.app.record_presented_frame(mut app.sess, now_ns)
+        let window_closed = ui_core.root.record_presented_frame(mut app.sess, now_ns)
         if since_us < 100000 {
             workbench.app.record_frame(mut app.live, since_us)
         }
@@ -174,7 +175,7 @@ pub fn step(
         }
     }
 
-    let pending = ui_core.root.drain_signals(mut app.sess.root)
+    let pending = ui_core.root.drain_signals(mut app.sess)
     for take s in take pending {
         if let SigAction(m) = s {
             workbench.app.apply_msg(mut app.st, m)
@@ -188,7 +189,7 @@ pub fn step(
     app
         .animating = live_page
         || workbench.app.wants_frames(app.st)
-        || ui_core.root.in_motion(app.sess.root)
+        || ui_core.root.in_motion(app.sess)
     app.dirty = app.dirty || live_page
     frame.wants_frames = app.animating || app.dirty
     frame.cursor = app.host.cursor

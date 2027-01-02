@@ -36,8 +36,8 @@ fn load_fonts[Msg](
     review_inbox.inbox.Fonts(regular: regular, bold: bold, mono: mono)
 }
 
-fn new_session(scale: f32) -> ui_core.app.AppSession[review_inbox.inbox.Msg] {
-    ui_core.app.session_new(review_inbox.run.WIDE_W, review_inbox.run.WIDE_H, scale)
+fn new_session(scale: f32) -> ui_core.root.RenderRoot[review_inbox.inbox.Msg] {
+    ui_core.root.root_with_meter(review_inbox.run.WIDE_W, review_inbox.run.WIDE_H, scale)
 }
 
 // ---- the window ------------------------------------------------------------------------------
@@ -49,28 +49,24 @@ fn run_window(
     rows: u64,
 ) -> Result[(), ui_host_linux.host.HostError] {
     let mut sess = new_session(ui_host_linux.host.scale_factor(win))
-    let fonts = load_fonts(mut sess.root, fonts_root)
+    let fonts = load_fonts(mut sess, fonts_root)
     let mut st = review_inbox.inbox.init(rows, fonts)
     let mut dirty = true
     let mut moving = false
     while !ui_host_linux.host.should_close(win) {
-        let wait = ui_core.app.wait_ms(sess, moving, dirty)
-        ui_host_linux.host.pump_into_root(mut win, mut sess.root, clock, wait)
+        let wait = ui_core.root.wait_ms(sess, moving, dirty)
+        ui_host_linux.host.pump_into_root(mut win, mut sess, clock, wait)
         let mut rest: List[ui_core.root.RenderRootSignal[review_inbox.inbox.Msg]] = list.new()
         let turn = review_inbox.run.turn(mut sess, mut st, dirty, mut rest)
         for take s in take rest {
             if let SigKeyAction(aid) = s {
-                let _ = ui_core.app.handle_builtin_key_action(mut sess, aid)
+                let _ = ui_core.root.handle_builtin_key_action(mut sess, aid)
             } else {
-                ui_host_linux.host.handle_host_signal(mut win, mut sess.root, s)
+                ui_host_linux.host.handle_host_signal(mut win, mut sess, s)
             }
         }
-        if ui_host_linux.host.present_root(
-            mut win,
-            mut sess.root,
-            review_inbox.inbox.background(),
-        )? {
-            let _ = ui_core.app.record_presented_frame(mut sess, host.mono_ns(clock))
+        if ui_host_linux.host.present_root(mut win, mut sess, review_inbox.inbox.background())? {
+            let _ = ui_core.root.record_presented_frame(mut sess, host.mono_ns(clock))
         }
         moving = turn.moving || sess.meter.visible
         dirty = moving
@@ -130,7 +126,7 @@ fn replay_at(
     ends: f64,
 ) -> bool {
     let mut sess = new_session(2.0)
-    let fonts = load_fonts(mut sess.root, fonts_root)
+    let fonts = load_fonts(mut sess, fonts_root)
     let t0 = host.mono_ns(clock)
     let mut l = review_inbox.replay.lane_new(rows, fonts, take sess)
     let made_us = (host.mono_ns(clock) - t0) / 1000

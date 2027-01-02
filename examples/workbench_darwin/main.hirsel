@@ -33,7 +33,7 @@ fn studio_menu() -> ui_core.desktop.Menu {
             ui_core.desktop.item(MENU_LAB, "Interaction Lab"),
             Separator,
             ui_core.desktop.item(MENU_THEME, "Switch Theme"),
-            ui_core.desktop.shortcut(ui_core.app.ACTION_TOGGLE_FPS, "Toggle FPS Meter", "f", cmd),
+            ui_core.desktop.shortcut(ui_core.root.ACTION_TOGGLE_FPS, "Toggle FPS Meter", "f", cmd),
         ],
     )
 }
@@ -42,16 +42,16 @@ fn studio_menu() -> ui_core.desktop.Menu {
 // Route those replies before presenting, just like built-in text changes.
 fn route(
     mut win: ui_host_darwin.host.DarwinWindow,
-    mut sess: ui_core.app.AppSession[workbench.app.WorkbenchMsg],
+    mut sess: ui_core.root.RenderRoot[workbench.app.WorkbenchMsg],
     mut st: workbench.app.WorkbenchState,
     live: workbench.app.Live,
 ) -> bool {
     let mut changed = false
-    workbench.app.dispatch(mut sess.root)
-    while list.len(sess.root.signals) > 0 {
-        let sigs = ui_host_darwin.host.drain_app_signals(mut win, mut sess.root)
+    workbench.app.dispatch(mut sess)
+    while list.len(sess.signals) > 0 {
+        let sigs = ui_host_darwin.host.drain_app_signals(mut win, mut sess)
         for take s in take sigs {
-            match workbench.app.on_signal(mut sess.root, mut st, live, take s) {
+            match workbench.app.on_signal(mut sess, mut st, live, take s) {
                 RoutedApp(changed: c) => {
                     if c {
                         changed = true
@@ -65,12 +65,12 @@ fn route(
                             workbench.app.apply_msg(mut st, SelectPage(workbench.nav.PAGE_LAB))
                         } else if aid == MENU_THEME {
                             workbench.app.apply_msg(mut st, ToggleTheme)
-                        } else if !ui_core.app.handle_builtin_key_action(mut sess, aid) {
+                        } else if !ui_core.root.handle_builtin_key_action(mut sess, aid) {
                             continue
                         }
                         changed = true
                     } else {
-                        ui_host_darwin.host.handle_host_signal(mut win, mut sess.root, held)
+                        ui_host_darwin.host.handle_host_signal(mut win, mut sess, held)
                     }
                 },
             }
@@ -97,23 +97,20 @@ pub fn main(
 
     let _ = ui_host_darwin.host.set_menu(win, [studio_menu()])
 
-    // The session owns the RenderRoot and the FPS sess.meter, and binds Ctrl+F / Cmd+F to it.
-    let mut sess: ui_core.app.AppSession[
+    // The window root binds Ctrl+F and Cmd+F to its meter.
+    let mut sess: ui_core.root.RenderRoot[
         workbench.app.WorkbenchMsg,
-    ] = ui_core.app.session_new(1040.0, 640.0, ui_host_darwin.host.scale_factor(win))
-    ui_core.root.set_reduce_motion(
-        mut sess.root,
-        ui_host_darwin.host.system_settings(win).reduce_motion,
-    )
+    ] = ui_core.root.root_with_meter(1040.0, 640.0, ui_host_darwin.host.scale_factor(win))
+    ui_core.root.set_reduce_motion(mut sess, ui_host_darwin.host.system_settings(win).reduce_motion)
     // Ctrl+R runs the suite from anywhere in the Workbench focus scope.
     ui_core.root.bind_key(
-        mut sess.root,
+        mut sess,
         ui_core.keymap.context_id("Workbench"),
         82u32,
         ui_core.root.MOD_CTRL,
         workbench.app.ACTION_RUN_SUITE,
     )
-    let fonts = load_fonts(mut sess.root, text_cap)
+    let fonts = load_fonts(mut sess, text_cap)
     let mut st = workbench.app.initial_state()
     workbench.app.set_fonts(mut st, fonts)
     // The sidebar's toggle is Shift+Cmd+B here.
@@ -121,12 +118,13 @@ pub fn main(
     // The workbench's toolbar is the title bar; `chrome` tells it what the system still draws.
     ui_host_darwin.host.set_integrated_titlebar(win, true)
     let mut live = workbench.app.live_new()
-    let anim0 = workbench.app.animate(mut sess.root, st)
-    let shown = workbench.app.render(mut sess.root, st, fonts, live, anim0)
-    ui_core.app.set_view(mut sess, fonts.mono, take shown)
+    let anim0 = workbench.app.animate(mut sess, st)
+    let shown = workbench.app.render(mut sess, st, fonts, live, anim0)
+    sess.meter_font = fonts.mono
+    ui_core.root.set_view(mut sess, take shown)
     let bg = ui_core.geom.hex(0x0D0F16)
-    ui_host_darwin.host.present_root_with_emoji(mut win, text_cap, mut sess.root, bg)?
-    workbench.app.snapshot(sess.root, st, mut live)
+    ui_host_darwin.host.present_root_with_emoji(mut win, text_cap, mut sess, bg)?
+    workbench.app.snapshot(sess, st, mut live)
 
     // Carried across iterations: whether the next pass must rebuild the view, whether the loop
     // is in its animating (ticking) mode, and when the last frame was presented.
@@ -136,11 +134,11 @@ pub fn main(
     ui_host_darwin.host.set_frame_ticks(win, false)
 
     while !ui_host_darwin.host.should_close(win) {
-        let wait = ui_core.app.wait_ms(sess, animating, dirty)
+        let wait = ui_core.root.wait_ms(sess, animating, dirty)
         let n = ui_host_darwin.host.poll_traced(mut win, wait)
-        ui_core.root.reset_stats(mut sess.root)
+        ui_core.root.reset_stats(mut sess)
         let now_ns: f64 = float.from_int(host.mono_ns(clock))
-        ui_core.root.tick(mut sess.root, now_ns / 1000000000.0)
+        ui_core.root.tick(mut sess, now_ns / 1000000000.0)
         let mut input = false
         let mut capture = false
         let mut hitch = false
@@ -154,13 +152,13 @@ pub fn main(
                 continue
             }
             ui_host_darwin.host.trace_detail(win, ui_host_darwin.host.TRACE_ROUTING)
-            if ui_host_darwin.host.dispatch(mut win, mut sess.root, i) {
+            if ui_host_darwin.host.dispatch(mut win, mut sess, i) {
                 input = true
             }
         }
         ui_host_darwin.host.trace_dispatch(win)
-        workbench.app.set_clock(mut st, sess.root.now)
-        let mut changed = workbench.app.tick(mut st) || dirty || sess.root.view_due
+        workbench.app.set_clock(mut st, sess.now)
+        let mut changed = workbench.app.tick(mut st) || dirty || sess.view_due
         dirty = false
         if capture || hitch {
             let rows = if hitch {
@@ -182,10 +180,10 @@ pub fn main(
             changed = true
         }
         apply_window_request(mut win, workbench.app.take_window_request(mut st))
-        if ui_core.app.take_meter_dirty(mut sess) {
+        if ui_core.root.take_meter_dirty(mut sess) {
             changed = true
         }
-        if workbench.app.sync_from_root(mut sess.root, mut st, live) {
+        if workbench.app.sync_from_root(mut sess, mut st, live) {
             changed = true
         }
         if route(mut win, mut sess, mut st, live) {
@@ -194,19 +192,20 @@ pub fn main(
 
         ui_host_darwin.host.trace_update(win)
         if changed {
-            let anim = workbench.app.animate(mut sess.root, st)
-            let v = workbench.app.render(mut sess.root, st, fonts, live, anim)
-            ui_core.app.set_view(mut sess, fonts.mono, take v)
+            let anim = workbench.app.animate(mut sess, st)
+            let v = workbench.app.render(mut sess, st, fonts, live, anim)
+            sess.meter_font = fonts.mono
+            ui_core.root.set_view(mut sess, take v)
         }
-        if input || changed || ui_core.root.wants_frame(sess.root) {
+        if input || changed || ui_core.root.wants_frame(sess) {
             ui_host_darwin.host.trace_layout(win)
             let bg_now = if st.light {
                 ui_core.geom.hex(0xEFF1F5)
             } else {
                 bg
             }
-            ui_host_darwin.host.present_root_with_emoji(mut win, text_cap, mut sess.root, bg_now)?
-            workbench.app.snapshot(sess.root, st, mut live)
+            ui_host_darwin.host.present_root_with_emoji(mut win, text_cap, mut sess, bg_now)?
+            workbench.app.snapshot(sess, st, mut live)
             let frame_ns = host.mono_ns(clock)
             let since_us = if frame_ns > last_frame_ns {
                 (frame_ns - last_frame_ns) / 1000
@@ -214,7 +213,7 @@ pub fn main(
                 0u64
             }
             last_frame_ns = frame_ns
-            let window_closed = ui_core.app.record_presented_frame(mut sess, frame_ns)
+            let window_closed = ui_core.root.record_presented_frame(mut sess, frame_ns)
             // A frame drawn after an idle stretch has no meaningful interval; leave it out of the graph.
             if since_us < 100000 {
                 workbench.app.record_frame(mut live, since_us)
@@ -231,7 +230,7 @@ pub fn main(
             dirty = true
         }
         apply_window_request(mut win, workbench.app.take_window_request(mut st))
-        let want = ui_core.root.in_motion(sess.root)
+        let want = ui_core.root.in_motion(sess)
             || sess.meter.visible
             || workbench.app.wants_frames(st)
             || st.page == workbench.nav.PAGE_METRICS

@@ -1,6 +1,6 @@
 pub type WebWriter {
     host: ui_host_web.protocol.WebHostState,
-    sess: ui_core.app.AppSession[writer.writer.Msg],
+    sess: ui_core.root.RenderRoot[writer.writer.Msg],
     st: writer.writer.State,
     dirty: bool,
     seen_w: f32,
@@ -13,9 +13,9 @@ pub type WebWriter {
 
 pub fn open(width: f32, height: f32, scale: f32) -> WebWriter {
     let host = ui_host_web.protocol.host_new(width, height, scale, "Shared Writer")
-    let sess: ui_core.app.AppSession[
+    let sess: ui_core.root.RenderRoot[
         writer.writer.Msg,
-    ] = ui_core.app.session_new(width, height, scale)
+    ] = ui_core.root.root_with_meter(width, height, scale)
     WebWriter(
         host: take host,
         sess: take sess,
@@ -36,7 +36,7 @@ pub fn stage_font_chunk(mut app: WebWriter, chunk: Bytes) -> u64 {
 
 pub fn commit_font(mut app: WebWriter, slot: u32) -> u32 {
     let raw = ui_host_web.protocol.take_staged_font(mut app.host)
-    let id = match ui_text.text.register_ttf(mut app.sess.root.fonts, take raw) {
+    let id = match ui_text.text.register_ttf(mut app.sess.fonts, take raw) {
         Ok(v) => v,
         Error(_) => 0,
     }
@@ -49,9 +49,9 @@ pub fn commit_font(mut app: WebWriter, slot: u32) -> u32 {
 
 fn route(mut app: WebWriter, now: f64) -> bool {
     let mut changed = false
-    let sigs = ui_core.root.drain_signals(mut app.sess.root)
+    let sigs = ui_core.root.drain_signals(mut app.sess)
     for take sig in take sigs {
-        match writer.writer.on_signal(mut app.st, mut app.sess.root, take sig, now) {
+        match writer.writer.on_signal(mut app.st, mut app.sess, take sig, now) {
             Some(take left) => ui_host_web.protocol.handle_host_signal(mut app.host, take left),
             None => {
                 changed = true
@@ -97,28 +97,29 @@ pub fn step(
 ) -> ui_host_web.protocol.WebFrame {
     let first = app.st.replica.next_batch
     let now = now_ms / 1000.0
-    ui_core.root.tick(mut app.sess.root, now)
+    ui_core.root.tick(mut app.sess, now)
     for take ev in take events {
-        let _ = ui_host_web.protocol.dispatch_event(mut app.host, mut app.sess.root, take ev)
+        let _ = ui_host_web.protocol.dispatch_event(mut app.host, mut app.sess, take ev)
     }
-    let mut changed = app.dirty || app.sess.root.view_due
+    let mut changed = app.dirty || app.sess.view_due
     app.dirty = false
     if route(mut app, now) {
         changed = true
     }
-    if writer.writer.sync(mut app.st, mut app.sess.root, now) {
+    if writer.writer.sync(mut app.st, mut app.sess, now) {
         changed = true
     }
-    let w = app.sess.root.viewport.w
-    let h = app.sess.root.viewport.h
+    let w = app.sess.viewport.w
+    let h = app.sess.viewport.h
     if resized(mut app, w, h) {
         changed = true
     }
     if changed {
-        ui_core.root.set_text_entry(mut app.sess.root, writer.writer.text_entry_wanted(app.st))
-        ui_core.app.set_view(mut app.sess, 0, writer.writer.render(app.st, w, h))
+        ui_core.root.set_text_entry(mut app.sess, writer.writer.text_entry_wanted(app.st))
+        app.sess.meter_font = 0
+        ui_core.root.set_view(mut app.sess, writer.writer.render(app.st, w, h))
     }
-    let mut frame = ui_host_web.protocol.build_frame(mut app.host, mut app.sess.root, bg(), false)
+    let mut frame = ui_host_web.protocol.build_frame(mut app.host, mut app.sess, bg(), false)
     if app.tracing {
         if frame.rendered {
             app.draws += 1
@@ -127,11 +128,11 @@ pub fn step(
         }
         app.peer_at = 0
     }
-    app.dirty = writer.writer.after_layout(mut app.st, app.sess.root)
+    app.dirty = writer.writer.after_layout(mut app.st, app.sess)
     finish(
         app.host,
         mut frame,
-        app.dirty || option.is_some(app.st.want) || ui_core.root.in_motion(app.sess.root),
+        app.dirty || option.is_some(app.st.want) || ui_core.root.in_motion(app.sess),
     )
     frame
 }

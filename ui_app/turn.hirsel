@@ -47,7 +47,7 @@ pub fn open[S: codec, M: codec + shareable](
     }
     Session(
         state: init(),
-        root: ui_core.root.root_new(width, height, scale),
+        root: ui_core.root.root_with_meter(width, height, scale),
         cx: context(width, height, scale),
         changed: true,
         window: string.from("main"),
@@ -110,6 +110,7 @@ fn deliver[M, N](
 }
 
 fn start[N](mut rr: ui_core.root.RenderRoot[N], mut cx: Cx) {
+    cx.meter_visible = rr.meter.visible
     cx.focus = ui_core.root.focused_key(rr)
     cx.focus_request = 0
     cx.limits.width = rr.viewport.w
@@ -173,6 +174,7 @@ fn send[M](take m: M) -> Action[M] {
 fn draw[S: codec, M: codec + shareable](mut s: Session[S, M], p: Program[S, M]) {
     let build = p.view
     s.changed = false
+    s.root.meter_font = s.cx.theme.font_mono
     start(mut s.root, mut s.cx)
     let tree = build(mut s.cx, s.state)
     finish(mut s.root, mut s.cx, p.widgets, send)
@@ -259,6 +261,12 @@ fn drain[S: codec, M: codec + shareable](
     for take sig in ui_core.root.drain_signals(mut s.root) {
         if let SigAction(action) = sig {
             match action {
+                ToggleMeter => {
+                    let _ = ui_core.root.handle_builtin_key_action(
+                        mut s.root,
+                        ui_core.root.ACTION_TOGGLE_FPS,
+                    )
+                },
                 Send(m) => apply(mut s, p, clone(m)),
                 Select(key, n) => {
                     let _ = deliver(mut s.root, p.widgets, send, key, Choice(n))
@@ -269,6 +277,10 @@ fn drain[S: codec, M: codec + shareable](
                 Invoke(key) => {
                     let _ = deliver(mut s.root, p.widgets, send, key, Activate)
                 },
+            }
+        } else if let SigKeyAction(id) = sig {
+            if !ui_core.root.handle_builtin_key_action(mut s.root, id) {
+                list.push(mut out.commands, take sig)
             }
         } else if let SigPointerDrag(..)
             | SigPointerDragEnd(..)
@@ -343,10 +355,13 @@ pub fn turn[S: codec, M: codec + shareable](
         }
         settle(mut s, p, mut out)
     }
+    if s.root.meter.visible {
+        s.root.needs_redraw = true
+    }
     if ui_core.root.wants_frame(s.root) {
         list.push(mut out.windows, string.from(s.window))
     }
-    if ui_core.root.in_motion(s.root) {
+    if s.root.meter.visible || ui_core.root.in_motion(s.root) {
         out.deadline = Some(now)
     } else if let Some(h) = s.root.hold {
         out.deadline = Some(h.deadline)
@@ -359,6 +374,7 @@ type Saved[S]: codec {
     tree: Tree,
     limits: Limits,
     text_scale: f32,
+    meter_visible: bool,
     focus: u64,
     drag: u64,
     x: f32,
@@ -374,6 +390,7 @@ pub fn save[S: codec + shareable, M](s: Session[S, M]) -> Bytes {
         tree: clone(s.root.widgets),
         limits: s.cx.limits,
         text_scale: s.root.text_scale,
+        meter_visible: s.root.meter.visible,
         focus: ui_core.root.focused_key(s.root),
         drag: s.root.drag_key,
         x: s.root.last_drag_pos.x,
@@ -391,6 +408,7 @@ pub fn restore[S: codec, M: codec + shareable](p: Program[S, M], raw: Bytes) -> 
         tree: take tree,
         limits: l,
         text_scale,
+        meter_visible,
         focus,
         drag,
         x,
@@ -401,6 +419,7 @@ pub fn restore[S: codec, M: codec + shareable](p: Program[S, M], raw: Bytes) -> 
     ) = take saved
     let mut s = open(p, l.width, l.height, l.scale)
     s.state = take state
+    s.root.meter.visible = meter_visible
     s.root.widgets = take tree
     s.cx.limits = l
     ui_core.root.set_text_scale(mut s.root, text_scale)

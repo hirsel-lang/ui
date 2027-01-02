@@ -9,9 +9,9 @@ pub type WebChat {
     host: ui_host_web.protocol.WebHostState,
     // Which of the two apps is shown; the other one stays as it was opened and is never drawn.
     infinite: bool,
-    chat_sess: ui_core.app.AppSession[chat_app.chat.Msg],
+    chat_sess: ui_core.root.RenderRoot[chat_app.chat.Msg],
     chat: chat_app.chat.State,
-    inf_sess: ui_core.app.AppSession[chat_app.infinite.Msg],
+    inf_sess: ui_core.root.RenderRoot[chat_app.infinite.Msg],
     inf: chat_app.infinite.State,
     fonts: chat_app.content.Fonts,
     dirty: bool,
@@ -21,12 +21,12 @@ pub type WebChat {
 
 pub fn open(width: f32, height: f32, scale: f32) -> WebChat {
     let host = ui_host_web.protocol.host_new(width, height, scale, "Hirsel Chat")
-    let mut chat_sess: ui_core.app.AppSession[
+    let mut chat_sess: ui_core.root.RenderRoot[
         chat_app.chat.Msg,
-    ] = ui_core.app.session_new(host.width, host.height, host.scale)
-    let mut inf_sess: ui_core.app.AppSession[
+    ] = ui_core.root.root_with_meter(host.width, host.height, host.scale)
+    let mut inf_sess: ui_core.root.RenderRoot[
         chat_app.infinite.Msg,
-    ] = ui_core.app.session_new(host.width, host.height, host.scale)
+    ] = ui_core.root.root_with_meter(host.width, host.height, host.scale)
     let fonts = chat_app.content.Fonts(regular: 0u32, bold: 0u32, italic: 0u32, mono: 0u32)
     WebChat(
         host: take host,
@@ -82,9 +82,9 @@ fn register[Msg](mut rr: ui_core.root.RenderRoot[Msg], take raw: Bytes, fallback
 pub fn commit_font(mut app: WebChat, slot: u32) -> u32 {
     let raw = ui_host_web.protocol.take_staged_font(mut app.host)
     let id = if app.infinite {
-        register(mut app.inf_sess.root, take raw, slot == 2)
+        register(mut app.inf_sess, take raw, slot == 2)
     } else {
-        register(mut app.chat_sess.root, take raw, slot == 2)
+        register(mut app.chat_sess, take raw, slot == 2)
     }
     if slot == 0 {
         app.fonts.regular = id
@@ -127,16 +127,16 @@ fn resized(mut app: WebChat, w: f32, h: f32) -> bool noalloc {
 // Hands the chat window the signals its root has raised. True when there were any.
 fn route_chat(mut app: WebChat, now: f64) -> bool {
     let mut any = false
-    let sigs = ui_core.root.drain_signals(mut app.chat_sess.root)
+    let sigs = ui_core.root.drain_signals(mut app.chat_sess)
     for take s in take sigs {
         let Some(
             take left,
-        ) = chat_app.chat.on_signal(mut app.chat, mut app.chat_sess.root, take s, now) else {
+        ) = chat_app.chat.on_signal(mut app.chat, mut app.chat_sess, take s, now) else {
             any = true
             continue
         }
         if let SigKeyAction(aid) = left {
-            if ui_core.app.handle_builtin_key_action(mut app.chat_sess, aid) {
+            if ui_core.root.handle_builtin_key_action(mut app.chat_sess, aid) {
                 any = true
             }
         } else {
@@ -149,14 +149,14 @@ fn route_chat(mut app: WebChat, now: f64) -> bool {
 
 fn route_infinite(mut app: WebChat, now: f64) -> bool {
     let mut any = false
-    let sigs = ui_core.root.drain_signals(mut app.inf_sess.root)
+    let sigs = ui_core.root.drain_signals(mut app.inf_sess)
     for take s in take sigs {
         let Some(take left) = chat_app.run.infinite_signal(mut app.inf, take s, now) else {
             any = true
             continue
         }
         if let SigKeyAction(aid) = left {
-            if ui_core.app.handle_builtin_key_action(mut app.inf_sess, aid) {
+            if ui_core.root.handle_builtin_key_action(mut app.inf_sess, aid) {
                 any = true
             }
         } else {
@@ -188,24 +188,24 @@ fn step_chat(
     now_ms: f64,
 ) -> ui_host_web.protocol.WebFrame {
     let now = now_ms / 1000.0
-    ui_core.root.tick(mut app.chat_sess.root, now)
+    ui_core.root.tick(mut app.chat_sess, now)
     for take ev in take events {
-        let _ = ui_host_web.protocol.dispatch_event(mut app.host, mut app.chat_sess.root, take ev)
+        let _ = ui_host_web.protocol.dispatch_event(mut app.host, mut app.chat_sess, take ev)
     }
-    let mut changed = app.dirty || app.chat_sess.root.view_due
+    let mut changed = app.dirty || app.chat_sess.view_due
     app.dirty = false
     if route_chat(mut app, now) {
         changed = true
     }
-    if ui_core.app.take_meter_dirty(mut app.chat_sess) {
+    if ui_core.root.take_meter_dirty(mut app.chat_sess) {
         changed = true
     }
     // Before the view is built: scrolling since the last frame moved the transcript.
-    if chat_app.chat.sync(mut app.chat, mut app.chat_sess.root, now) {
+    if chat_app.chat.sync(mut app.chat, mut app.chat_sess, now) {
         changed = true
     }
-    let w = app.chat_sess.root.viewport.w
-    let h = app.chat_sess.root.viewport.h
+    let w = app.chat_sess.viewport.w
+    let h = app.chat_sess.viewport.h
     if resized(mut app, w, h) {
         changed = true
     }
@@ -213,20 +213,15 @@ fn step_chat(
     if changed {
         again = chat_app.run.chat_frame(mut app.chat_sess, mut app.chat, app.fonts.mono, now)
     }
-    let mut frame = ui_host_web.protocol.build_frame(
-        mut app.host,
-        mut app.chat_sess.root,
-        bg(),
-        false,
-    )
+    let mut frame = ui_host_web.protocol.build_frame(mut app.host, mut app.chat_sess, bg(), false)
     if frame.rendered {
-        let _ = ui_core.app.record_presented_frame(mut app.chat_sess, nanos(now_ms))
+        let _ = ui_core.root.record_presented_frame(mut app.chat_sess, nanos(now_ms))
     }
     if route_chat(mut app, now) {
         again = true
     }
     app.dirty = again || app.chat_sess.meter.visible
-    finish(app.host, mut frame, app.dirty || ui_core.root.in_motion(app.chat_sess.root))
+    finish(app.host, mut frame, app.dirty || ui_core.root.in_motion(app.chat_sess))
     frame
 }
 
@@ -236,24 +231,24 @@ fn step_infinite(
     now_ms: f64,
 ) -> ui_host_web.protocol.WebFrame {
     let now = now_ms / 1000.0
-    ui_core.root.tick(mut app.inf_sess.root, now)
+    ui_core.root.tick(mut app.inf_sess, now)
     for take ev in take events {
-        let _ = ui_host_web.protocol.dispatch_event(mut app.host, mut app.inf_sess.root, take ev)
+        let _ = ui_host_web.protocol.dispatch_event(mut app.host, mut app.inf_sess, take ev)
     }
-    let mut changed = app.dirty || app.inf_sess.root.view_due
+    let mut changed = app.dirty || app.inf_sess.view_due
     app.dirty = false
     if route_infinite(mut app, now) {
         changed = true
     }
-    if ui_core.app.take_meter_dirty(mut app.inf_sess) {
+    if ui_core.root.take_meter_dirty(mut app.inf_sess) {
         changed = true
     }
     // Before the view is built: scrolling, and a page whose time has come.
-    if chat_app.infinite.sync(mut app.inf, mut app.inf_sess.root, now) {
+    if chat_app.infinite.sync(mut app.inf, mut app.inf_sess, now) {
         changed = true
     }
-    let w = app.inf_sess.root.viewport.w
-    let h = app.inf_sess.root.viewport.h
+    let w = app.inf_sess.viewport.w
+    let h = app.inf_sess.viewport.h
     if resized(mut app, w, h) {
         changed = true
     }
@@ -261,20 +256,15 @@ fn step_infinite(
     if changed {
         again = chat_app.run.infinite_frame(mut app.inf_sess, mut app.inf, app.fonts.mono, now)
     }
-    let mut frame = ui_host_web.protocol.build_frame(
-        mut app.host,
-        mut app.inf_sess.root,
-        bg(),
-        false,
-    )
+    let mut frame = ui_host_web.protocol.build_frame(mut app.host, mut app.inf_sess, bg(), false)
     if frame.rendered {
-        let _ = ui_core.app.record_presented_frame(mut app.inf_sess, nanos(now_ms))
+        let _ = ui_core.root.record_presented_frame(mut app.inf_sess, nanos(now_ms))
     }
     if route_infinite(mut app, now) {
         again = true
     }
     app.dirty = again || app.inf_sess.meter.visible
-    finish(app.host, mut frame, app.dirty || ui_core.root.in_motion(app.inf_sess.root))
+    finish(app.host, mut frame, app.dirty || ui_core.root.in_motion(app.inf_sess))
     frame
 }
 

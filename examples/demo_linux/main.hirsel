@@ -1,304 +1,70 @@
-// End-to-end native Linux desktop app using ui_core + ui_host_linux (Wayland + XKB + Vulkan 1.3),
-// with automatic headless fallback rendering a real TrueType + Windfoil PNG screenshot via ui_test.
-
-type AppMsg = Increment | Decrement | Reset
-
-fn blue() -> ui_core.geom.Color noalloc {
-    ui_core.geom.hex(0x89B4FA)
-}
-
-fn render_app(
-    count: u64,
-    font_id: u32,
-    accent: ui_core.geom.Color,
-) -> ui_core.vnode.Element[AppMsg] {
-    let mut label = "Count: "
-    string.push(mut label, "\(count)")
-
-    let mut btn_row: List[
-        ui_core.vnode.Element[AppMsg],
-    ] = [
-        ui_core.vnode.button(
-            ui_core.vnode.key_str("inc"),
-            "Increment",
-            [
-                PadXY(x: 16.0, y: 10.0),
-                Bg(accent),
-                TextColor(ui_core.geom.hex(0x11111B)),
-                Radius(8.0),
-                FontSize(15.0),
-                FontId(font_id),
-            ],
-            [Bg(ui_core.geom.hex(0xB4BEFE))],
-            Increment,
-        ),
-        ui_core.vnode.button(
-            ui_core.vnode.key_str("dec"),
-            "Decrement",
-            [
-                PadXY(x: 16.0, y: 10.0),
-                Bg(ui_core.geom.hex(0x45475A)),
-                TextColor(ui_core.geom.hex(0xCDD6F4)),
-                Radius(8.0),
-                Border(width: 1.0, color: ui_core.geom.hex(0x585B70)),
-                FontSize(15.0),
-                FontId(font_id),
-            ],
-            [Bg(ui_core.geom.hex(0x585B70))],
-            Decrement,
-        ),
-        ui_core.vnode.button(
-            ui_core.vnode.key_str("reset"),
-            "Reset",
-            [
-                PadXY(x: 16.0, y: 10.0),
-                Bg(ui_core.geom.hex(0xF38BA8)),
-                TextColor(ui_core.geom.hex(0x11111B)),
-                Radius(8.0),
-                FontSize(15.0),
-                FontId(font_id),
-            ],
-            [Bg(ui_core.geom.hex(0xEBA0AC))],
-            Reset,
-        ),
-    ]
-
-    let mut card_kids: List[
-        ui_core.vnode.Element[AppMsg],
-    ] = [
-        ui_core.vnode.text_v(
-            "Hirsel UI",
-            [FontSize(26.0), FontId(font_id), TextColor(ui_core.geom.hex(0xCDD6F4))],
-        ),
-        ui_core.vnode.text_v(
-            "Pure-Hirsel TrueType + Windfoil outlines, Flexbox, SDF squircle",
-            [FontSize(14.0), FontId(font_id), TextColor(ui_core.geom.hex(0xA6ADC8))],
-        ),
-        ui_core.vnode.text_v(
-            take label,
-            [FontSize(20.0), FontId(font_id), TextColor(ui_core.geom.hex(0xA6E3A1))],
-        ),
-        ui_core.vnode.row([Gap(12.0)], take btn_row),
-    ]
-
-    let mut root_kids: List[
-        ui_core.vnode.Element[AppMsg],
-    ] = [
-        ui_core.vnode.col(
-            [
-                W(576.0),
-                Pad(28.0),
-                Gap(16.0),
-                Bg(ui_core.geom.hex(0x1E1E2E)),
-                BgGradient(top: ui_core.geom.hex(0x1E1E2E), bottom: ui_core.geom.hex(0x28283D)),
-                Border(width: 1.0, color: ui_core.geom.hex(0x45475A)),
-                Radius(-16.0),
-                Shadow(blur: 18.0, dy: 10.0, color: ui_core.geom.rgba_u8(0, 0, 0, 160)),
-            ],
-            take card_kids,
-        ),
-    ]
-
-    ui_core.vnode.col(
-        [W(640.0), H(360.0), Pad(32.0), Bg(ui_core.geom.hex(0x11111B))],
-        take root_kids,
-    )
-}
-
-fn load_system_font(mut rr: ui_core.root.RenderRoot[AppMsg], font_dir: Dir) -> u32 {
-    let mut ttf_bytes: Bytes = list.new()
-    match std.file.read(font_dir, mut ttf_bytes, "LiberationSans-Regular.ttf") {
-        Ok(()) => match ui_text.text.register_ttf(mut rr.fonts, take ttf_bytes) {
-            Ok(id) => id,
-            Error(_) => 0,
-        },
-        Error(_) => 0,
-    }
-}
-
-fn render_headless_screenshot(
-    out_dir: Dir,
-    font_dir: Dir,
-) -> Result[(), ui_host_linux.host.HostError] {
-    let scale = 2.0f32
-    let mut rr: ui_core.root.RenderRoot[AppMsg] = ui_core.root.root_new(640.0, 360.0, scale)
-    let font_id = load_system_font(mut rr, font_dir)
-    let mut count: u64 = 0
-    ui_core.root.set_view(mut rr, render_app(count, font_id, blue()))
-    ui_core.root.redraw(mut rr)
-
-    // Hover and click the Increment button twice through the real RenderRoot Hitbox pipeline.
-    let btn_x = 100.0f32
-    let btn_y = 200.0f32
-    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: btn_x, y: btn_y))
-    for _ in 0u64 .. 2 {
-        let _ = ui_core.root.drain_signals(mut rr)
-        ui_core.root.handle_pointer_event(
-            mut rr,
-            PointerDown(x: btn_x, y: btn_y, button: 0, mods: 0u32, clicks: 1u32),
-        )
-        ui_core.root.handle_pointer_event(
-            mut rr,
-            PointerUp(x: btn_x, y: btn_y, button: 0, mods: 0u32),
-        )
-        let sigs = ui_core.root.drain_signals(mut rr)
-        for s in sigs {
-            if let SigAction(Increment) = s {
-                count += 1
-            }
+// Linux also supports running the same program without a display for the PNG example.
+fn clicked(take font: Bytes) -> ui.Session[demo.State, demo.Msg] {
+    let p = demo.program()
+    let mut s = ui.open(p, 640.0, 360.0, 2.0)
+    if !list.is_empty(font) {
+        if let Ok(id) = ui_text.text.register_ttf(mut s.root.fonts, take font) {
+            s.cx.theme.font_ui = id
         }
-        ui_core.root.set_view(mut rr, render_app(count, font_id, blue()))
-        ui_core.root.redraw(mut rr)
     }
-
-    let bg = ui_core.geom.hex(0x11111B)
-    let fb = ui_test.raster.render_scene(rr.scene, rr.fonts.outlines, 1280, 720, scale, bg)
-    let png_bytes = ui_test.png.encode_rgba(fb)
-    match std.file.write(out_dir, "demo_linux.png", png_bytes) {
-        Ok(()) => Ok(()),
-        Error(_) => Error(FrameSubmitFailed(-10i32)),
+    let _ = ui.turn(mut s, p, [], 0.0)
+    let id = option.unwrap(ui.lookup(s.root, ["inc"]))
+    let r = option.unwrap(ui_core.root.rect_of_key(s.root, id))
+    let x = r.x + r.w / 2.0
+    let y = r.y + r.h / 2.0
+    for _ in 0u64 .. 2 {
+        let _ = ui.turn(
+            mut s,
+            p,
+            [
+                Pointer(PointerMove(x, y)),
+                Pointer(PointerDown(x, y, button: 0, mods: 0, clicks: 1)),
+                Pointer(PointerUp(x, y, button: 0, mods: 0)),
+            ],
+            0.1,
+        )
     }
+    ui_core.root.redraw(mut s.root)
+    take s
 }
 
 pub fn main(
-    win_cap: Foreign[ui_host_linux.host.LinuxWin],
-    gpu_cap: Foreign[ui_host_linux.host.LinuxGpu],
+    win: Foreign[ui_host_linux.host.LinuxWin],
+    gpu: Foreign[ui_host_linux.host.LinuxGpu],
     clock: Clock,
     out_dir: Dir,
     font_dir: Dir,
 ) -> Result[(), ui_host_linux.host.HostError] {
-    let win_res = ui_host_linux.host.open_window(
-        win_cap,
-        gpu_cap,
+    let mut font: Bytes = list.new()
+    let _ = std.file.read(font_dir, mut font, "LiberationSans-Regular.ttf")
+    let result = ui_host_linux.runner.run(
+        win,
+        gpu,
+        clock,
+        clone(font),
         "Hirsel UI Demo",
-        640u32,
-        360u32,
-        [],
-        [],
+        demo.program(),
     )
-    let mut win = match win_res {
-        Ok(take w) => take w,
-        Error(e) => {
-            if let WindowOpenFailed = e {
-                return render_headless_screenshot(out_dir, font_dir)
-            }
-            return Error(e)
-        },
-    }
-
-    let mut sess: ui_core.app.AppSession[
-        AppMsg,
-    ] = ui_core.app.session_new(640.0, 360.0, ui_host_linux.host.scale_factor(win))
-    let font_id = load_system_font(mut sess.root, font_dir)
-    let mut count: u64 = 0
-    let mut accent = ui_host_linux.host.system_settings(win).accent
-    ui_core.app.set_view(mut sess, font_id, render_app(count, font_id, accent))
-    let bg = ui_core.geom.hex(0x11111B)
-    let _ = ui_host_linux.host.present_root(mut win, mut sess.root, bg)?
-
-    while !ui_host_linux.host.should_close(win) {
-        let wait = ui_core.app.wait_ms(sess, false, false)
-        ui_host_linux.host.pump_into_root(mut win, mut sess.root, clock, wait)
-        let sigs = ui_core.root.drain_signals(mut sess.root)
-        let mut changed = ui_core.app.take_meter_dirty(mut sess) || sess.meter.visible
-        for take s in take sigs {
-            match s {
-                SigAction(Increment) => {
-                    count += 1;
-                    changed = true
-                },
-                SigAction(Decrement) => {
-                    if count > 0 {
-                        count -= 1;
-                        changed = true
-                    }
-                },
-                SigAction(Reset) => {
-                    count = 0;
-                    changed = true
-                },
-                SigDesktop(SettingsChanged) => {
-                    accent = ui_host_linux.host.system_settings(win).accent;
-                    changed = true
-                },
-                SigKeyAction(aid) => {
-                    if ui_core.app.handle_builtin_key_action(mut sess, aid) {
-                        changed = true
-                    }
-                },
-                ui_core.root.SigAction(..)
-                    | ui_core.root.SigKeyAction(..)
-                    | ui_core.root.SigKey(..)
-                    | ui_core.root.SigEscape
-                    | ui_core.root.SigRightClick(..)
-                    | ui_core.root.SigTextChanged(..)
-                    | ui_core.root.SigPointerDrag(..)
-                    | ui_core.root.SigPointerDragEnd(..)
-                    | ui_core.root.SigWheel(..)
-                    | ui_core.root.SigSetCursor(..)
-                    | ui_core.root.SigSetTitle(..)
-                    | ui_core.root.SigStartIme
-                    | ui_core.root.SigEndIme
-                    | ui_core.root.SigImeMoved(..)
-                    | ui_core.root.SigImeInput(..)
-                    | ui_core.root.SigClipboardStore(..)
-                    | ui_core.root.SigClipboardRequest
-                    | ui_core.root.SigPaste(..)
-                    | ui_core.root.SigSyncCompositorLayer(..)
-                    | ui_core.root.SigWindowDrag(..)
-                    | ui_core.root.SigDoubleClick(..)
-                    | ui_core.root.SigMiddleClick(..)
-                    | ui_core.root.SigNotifyPost(..)
-                    | ui_core.root.SigNotifyRemove(..)
-                    | ui_core.root.SigNotifyPermission(..)
-                    | ui_core.root.SigWindowActivate(..)
-                    | ui_core.root.SigNotifyClick(..)
-                    | ui_core.root.SigNotifyPermissionIs(..)
-                    | ui_core.root.SigDesktop(
-                        ui_core.desktop.CloseRequested(..)
-                            | ui_core.desktop.WindowChanged
-                            | ui_core.desktop.AppStateChanged(..)
-                            | ui_core.desktop.AppReopened
-                            | ui_core.desktop.SettingsChanged
-                            | ui_core.desktop.ClipboardChanged(..)
-                            | ui_core.desktop.MenuAction(..)
-                            | ui_core.desktop.DialogFinished(..)
-                            | ui_core.desktop.DragOver(..)
-                            | ui_core.desktop.DragLeave
-                            | ui_core.desktop.Drop(..)
-                            | ui_core.desktop.DragFinished(..)
-                            | ui_core.desktop.OpenFiles(..)
-                            | ui_core.desktop.OpenUrl(..)
-                            | ui_core.desktop.SpotlightItem(..)
-                            | ui_core.desktop.Trackpad(..)
-                            | ui_core.desktop.PhysicalKey(..)
-                            | ui_core.desktop.PlatformReply(..)
-                            | ui_core.desktop.PlatformEvent(..)
-                            | ui_core.desktop.PlatformFrame(..)
-                            | ui_core.desktop.SurfaceReply(..)
-                            | ui_core.desktop.SurfaceEvent(..),
-                    ) => {
-                    ui_host_linux.host.handle_host_signal(mut win, mut sess.root, s)
-                },
-            }
-        }
-        if changed {
-            ui_core.app.set_view(mut sess, font_id, render_app(count, font_id, accent))
-        }
-        if ui_host_linux.host.present_root(mut win, mut sess.root, bg)? {
-            let _ = ui_core.app.record_presented_frame(mut sess, host.mono_ns(clock))
+    if let Error(WindowOpenFailed) = result {
+        let s = clicked(take font)
+        let fb = ui_test.raster.render_scene(
+            s.root.scene,
+            s.root.fonts.outlines,
+            1280,
+            720,
+            2.0,
+            ui_core.geom.hex(0x11111B),
+        )
+        return match std.file.write(out_dir, "demo_linux.png", ui_test.png.encode_rgba(fb)) {
+            Ok(()) => Ok(()),
+            Error(_) => Error(FrameSubmitFailed(-10i32)),
         }
     }
-
-    ui_host_linux.host.close_window(take win)
-    Ok(())
+    take result
 }
 
 @test
-fn demo_view_renders_and_handles_clicks_headlessly() -> Result[(), ()] {
-    let mut rr: ui_core.root.RenderRoot[AppMsg] = ui_core.root.root_new(640.0, 360.0, 1.0)
-    ui_core.root.set_view(mut rr, render_app(0, 0, blue()))
-    ui_core.root.redraw(mut rr)
-    assert(ui_core.scene.scene_instance_count(rr.scene) > 4)
-    Ok(())
+fn demo_view_renders_and_handles_clicks_headlessly() {
+    let s = clicked(list.new())
+    assert(s.state.count == 2 && ui_core.scene.scene_instance_count(s.root.scene) > 4)
 }

@@ -177,29 +177,29 @@ pub fn main(
         no_metallib,
     )?
 
-    let mut sess: ui_core.app.AppSession[
+    let mut sess: ui_core.root.RenderRoot[
         cards.canvas.CanvasMsg,
-    ] = ui_core.app.session_new(1280.0, 800.0, ui_host_darwin.host.scale_factor(win))
+    ] = ui_core.root.root_with_meter(1280.0, 800.0, ui_host_darwin.host.scale_factor(win))
     let text_font = ui_host_darwin.host.register_first_font(
         text_cap,
-        mut sess.root.fonts,
+        mut sess.fonts,
         ["ArialMT", "HelveticaNeue"],
     )
     // The numbers on the cards use an instrument face when available.
     let digit_font = ui_host_darwin.host.register_first_font(
         text_cap,
-        mut sess.root.fonts,
+        mut sess.fonts,
         ["DINAlternate-Bold", "Arial-BoldMT", "HelveticaNeue-Bold"],
     )
-    ui_text.text.enable_emoji(mut sess.root.fonts)
+    ui_text.text.enable_emoji(mut sess.fonts)
 
     let mut c = cards.canvas.canvas_new(
-        sess.root.viewport.w,
-        sess.root.viewport.h,
-        sess.root.scale_factor,
+        sess.viewport.w,
+        sess.viewport.h,
+        sess.scale_factor,
         local_ms(clock),
     )
-    cards.canvas.use_digit_font(mut c, mut sess.root.fonts, digit_font)
+    cards.canvas.use_digit_font(mut c, mut sess.fonts, digit_font)
 
     // The connection to the store runs beside the frame loop and talks to it over channels.
     let (
@@ -226,24 +226,21 @@ pub fn main(
     let mut shown_cards = cards.canvas.cards_in_view(c)
     let mut shown_fps: u64 = 0
     let mut shown_shared = false
-    ui_core.root.set_card_field(mut sess.root, cards.canvas.field(c))
-    ui_core.app.set_view(
-        mut sess,
-        text_font,
-        cards.canvas.overlay_view(c, text_font, shown_cards, shown_fps),
-    )
-    ui_host_darwin.host.present_root_with_emoji(mut win, text_cap, mut sess.root, bg)?
+    ui_core.root.set_card_field(mut sess, cards.canvas.field(c))
+    sess.meter_font = text_font
+    ui_core.root.set_view(mut sess, cards.canvas.overlay_view(c, text_font, shown_cards, shown_fps))
+    ui_host_darwin.host.present_root_with_emoji(mut win, text_cap, mut sess, bg)?
 
     // Every card moves all the time, so the loop takes a frame on every display refresh.
     ui_host_darwin.host.set_frame_ticks(win, true)
 
     while !ui_host_darwin.host.should_close(win) {
-        let (_, take sigs) = ui_host_darwin.host.pump_app(mut win, mut sess.root, 16u32)
-        let mut rebuild = ui_core.app.take_meter_dirty(mut sess)
+        let (_, take sigs) = ui_host_darwin.host.pump_app(mut win, mut sess, 16u32)
+        let mut rebuild = ui_core.root.take_meter_dirty(mut sess)
 
         // pump_app has already applied a resize or a change of display to the root.
-        let vp = sess.root.viewport
-        let sf = sess.root.scale_factor
+        let vp = sess.viewport
+        let sf = sess.scale_factor
         if float.to_bits32(vp.w) != float.to_bits32(c.view_w)
             || float.to_bits32(vp.h) != float.to_bits32(c.view_h)
             || float.to_bits32(sf) != float.to_bits32(c.scale) {
@@ -280,7 +277,7 @@ pub fn main(
                     cards.canvas.on_drag_end(mut c, gone, now_ms)
                 },
                 SigKeyAction(aid) => {
-                    if ui_core.app.handle_builtin_key_action(mut sess, aid) {
+                    if ui_core.root.handle_builtin_key_action(mut sess, aid) {
                         rebuild = true
                     }
                 },
@@ -313,7 +310,7 @@ pub fn main(
         }
 
         cards.canvas.tick(mut c, now_ms)
-        ui_core.root.set_card_field(mut sess.root, cards.canvas.field(c))
+        ui_core.root.set_card_field(mut sess, cards.canvas.field(c))
 
         // This frame's operations go to the store now, not at the next frame.
         for take frame in cards.canvas.sync_out(mut c) {
@@ -336,15 +333,15 @@ pub fn main(
             shown_cards = n_cards
             shown_fps = sess.meter.fps
             shown_shared = cards.canvas.is_shared(c)
-            ui_core.app.set_view(
+            sess.meter_font = text_font
+            ui_core.root.set_view(
                 mut sess,
-                text_font,
                 cards.canvas.overlay_view(c, text_font, shown_cards, shown_fps),
             )
         }
 
-        ui_host_darwin.host.present_root_with_emoji(mut win, text_cap, mut sess.root, bg)?
-        let _ = ui_core.app.record_presented_frame(mut sess, host.mono_ns(clock))
+        ui_host_darwin.host.present_root_with_emoji(mut win, text_cap, mut sess, bg)?
+        let _ = ui_core.root.record_presented_frame(mut sess, host.mono_ns(clock))
     }
 
     let _ = std.task.cancel_join(take link_task)
