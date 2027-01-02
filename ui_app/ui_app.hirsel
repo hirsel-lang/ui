@@ -108,6 +108,7 @@ pub type Cx {
     tree: Tree,
     regions: ui_core.reuse.Regions,
     at: u64,
+    item: Option[String],
     children: List[u64],
     removed: List[(u64, Slot)],
     rebuild: bool,
@@ -127,6 +128,7 @@ fn context(width: f32, height: f32, scale: f32) -> Cx {
         tree: ui_core.widget.tree_new(),
         regions: ui_core.reuse.regions_new(),
         at: 0,
+        item: None,
         children: list.new(),
         removed: list.new(),
         rebuild: false,
@@ -248,7 +250,6 @@ fn identify(mut cx: Cx, name: String, kind: String) -> u64 {
 pub fn mount[S: codec, I: codec, O: codec](
     mut cx: Cx,
     name: String,
-    owner: String,
     kind: Kind[S, I, O],
     input: I,
 ) -> (u64, S) {
@@ -257,6 +258,7 @@ pub fn mount[S: codec, I: codec, O: codec](
         fail("A widget kind needs a name")
     }
     let initial = kind.initial
+    let item = clone(cx.item)
     let shown = map.update(
         mut cx.tree.nodes,
         k,
@@ -265,7 +267,11 @@ pub fn mount[S: codec, I: codec, O: codec](
             if let Some(take held) = replace(mut e.slot, None) {
                 let mut slot = take held
                 slot.input = take args
-                slot.owner = string.from(owner)
+                slot.owner = if let Some(id) = item {
+                    string.from(id)
+                } else {
+                    string.from(name)
+                }
                 let value: S = unpack(slot.state)
                 if schema(value) != slot.schema {
                     fail("Widget state type changed for \(kind.name)")
@@ -277,7 +283,11 @@ pub fn mount[S: codec, I: codec, O: codec](
             e
                 .slot = Some(ui_core.widget.Slot(
                 kind: string.from(kind.name),
-                owner: string.from(owner),
+                owner: if let Some(id) = item {
+                    string.from(id)
+                } else {
+                    string.from(name)
+                },
                 schema: schema(value),
                 state: pack(value),
                 input: take args,
@@ -291,20 +301,34 @@ pub fn mount[S: codec, I: codec, O: codec](
 type Level {
     key: u64,
     parent: u64,
-    outer: List[u64]
+    outer: List[u64],
+    assigned: bool,
 }
 
 fn enter(mut cx: Cx, key: u64) -> Level {
-    Level(key, parent: replace(mut cx.at, key), outer: replace(mut cx.children, list.new()))
+    Level(
+        key,
+        assigned: false,
+        parent: replace(mut cx.at, key),
+        outer: replace(mut cx.children, list.new()),
+    )
 }
 
 pub fn group(mut cx: Cx, name: String) -> Level {
     let key = identify(mut cx, name, "")
-    enter(mut cx, key)
+    let mut level = enter(mut cx, key)
+    if option.is_none(cx.item) {
+        level.assigned = true
+        cx.item = Some(string.from(name))
+    }
+    take level
 }
 
 pub fn leave(mut cx: Cx, take level: Level) {
-    let Level(key: k, parent, outer: take outer) = take level
+    let Level(key: k, parent, outer: take outer, assigned) = take level
+    if assigned {
+        cx.item = None
+    }
     cx.at = parent
     let mut children = replace(mut cx.children, take outer)
     let _ = map.update(
@@ -328,6 +352,7 @@ pub fn scope[T: codec, M: codec + shareable](
     ui_core.reuse.add(mut arg, input)
     ui_core.reuse.add(mut arg, cx.theme)
     ui_core.reuse.add(mut arg, cx.limits)
+    ui_core.reuse.add(mut arg, cx.item)
     let dirty = option.unwrap(map.update(
         mut cx.tree.nodes,
         k,
@@ -349,6 +374,8 @@ pub fn scope[T: codec, M: codec + shareable](
     RegionNode(key: k, input: take arg, child: box.new(take child))
 }
 
+// A binding receives the innermost row name within each, otherwise
+// the control name. Nested scopes preserve the current row.
 pub fn each[T: codec, M: codec + shareable](
     mut cx: Cx,
     rows: List[T],
@@ -357,7 +384,10 @@ pub fn each[T: codec, M: codec + shareable](
 ) -> List[Element[M]] {
     let mut nodes: List[Element[M]] = list.with_capacity(list.len(rows))
     for row in rows {
-        list.push(mut nodes, scope(mut cx, name(row), row, build))
+        let id = name(row)
+        let outer = replace(mut cx.item, Some(string.from(id)))
+        list.push(mut nodes, scope(mut cx, id, row, build))
+        cx.item = take outer
     }
     nodes
 }
@@ -435,11 +465,27 @@ fn scoped_builds_follow_input_theme_and_available_size() {
                 "body",
                 text,
                 fn(mut c: Cx, t: String) -> Element[String] {
-                    button(mut c, "save", t, string.from(t))
+                    ui_core.vnode.col(
+                        [],
+                        [
+                            button(mut c, "save", t, string.from(t)),
+                            checkbox.show(mut c, "done", "Finished", t == "done"),
+                        ],
+                    )
                 },
             )
         },
-        widgets: [],
+        widgets: [
+            checkbox.bind(
+                fn(id, take checked) {
+                    if checked {
+                        string.from(id)
+                    } else {
+                        "start"
+                    }
+                },
+            ),
+        ],
     )
     let mut s = open(p, 420.0, 280.0, 1.0)
     let _ = turn(mut s, p, [], 0.0)
@@ -464,6 +510,10 @@ fn scoped_builds_follow_input_theme_and_available_size() {
     let idle = turn(mut s, p, [], 0.6)
     assert(list.is_empty(idle.desktop) && wait_ms(idle.deadline, 0.6) == 0xffffffff)
     assert(wait_ms(Some(1.25), 1.0) == 250 && wait_ms(Some(1.0), 1.0) == 16)
+    let id = option.unwrap(lookup(s.root, ["body", "done"]))
+    let target = ui_core.root.target_of(s.root, ui_core.root.node_of_key(s.root, id))
+    let _ = turn(mut s, p, [Accessible(target, 0)], 0.7)
+    assert(s.state == "done" && s.cx.builds == n + 4)
 }
 
 // A moving control keeps the enclosing scopes open until the last frame.
