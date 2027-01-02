@@ -64,6 +64,7 @@ function postPair(metal) {
 function instructions(bytes) {
   assert.ok(bytes.length >= 20 && bytes.length % 4 === 0 && bytes.readUInt32LE(0) === 0x07230203,
     'Invalid SPIR-V module');
+  assert.equal(bytes.readUInt32LE(4), 0x00010300, 'UI needs SPIR-V 1.3 for Vulkan 1.1');
   const offsets = new Set([20]);
   for (let at = 20; at < bytes.length;) {
     const size = 4 * bytes.readUInt16LE(at + 2);
@@ -88,7 +89,7 @@ function vulkanStage(stage, expected, inputs) {
 }
 
 function validateSpirv(stage, bytes, inputs) {
-  const result = spawnSync('spirv-val', ['--target-env', 'vulkan1.3', '-'], { input: bytes, encoding: 'utf8' });
+  const result = spawnSync('spirv-val', ['--target-env', 'vulkan1.1', '-'], { input: bytes, encoding: 'utf8' });
   if (result.error) throw result.error;
   if (result.status === 0) return;
   const log = result.stderr + result.stdout;

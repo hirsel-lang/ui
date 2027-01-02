@@ -86,6 +86,11 @@ test('Vulkan maps exclude the header, operands, partial words and incomplete ins
     [fs => { fs.spirv = Buffer.from(fs.spirv, 'base64').subarray(0, -1).toString('base64'); }, /module/],
     [fs => {
       const bytes = Buffer.from(fs.spirv, 'base64');
+      bytes.writeUInt32LE(0x00010600, 4);
+      fs.spirv = bytes.toString('base64');
+    }, /SPIR-V 1.3/],
+    [fs => {
+      const bytes = Buffer.from(fs.spirv, 'base64');
       bytes.writeUInt16LE(0, 22);
       fs.spirv = bytes.toString('base64');
     }, /instruction size/],
