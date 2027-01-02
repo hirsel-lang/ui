@@ -14,7 +14,9 @@ const index = (i, length) => Number.isSafeInteger(i) && i >= 0 && i < length;
 const positive = n => Number.isSafeInteger(n) && n > 0;
 const tuple = (row, n) => Array.isArray(row) && row.length === n;
 
-export function validateSourceMap({ frames, sites, origins, source }, inputs, target) {
+// Text ranges end on UTF-8 boundaries. A binary consumer supplies its decoded
+// instruction boundaries, with the module header excluded.
+export function validateSourceMap({ entry, frames, sites, origins, source }, inputs, target, boundaries) {
   function valid(file, start, end, line, column) {
     return index(file, inputs.length) && index(start, end) && positive(end) && positive(line) && positive(column);
   }
@@ -28,16 +30,24 @@ export function validateSourceMap({ frames, sites, origins, source }, inputs, ta
         (i === 0 ? parent !== null || call !== null : !index(parent, i) || !tuple(call, 5) || !valid(...call))) {
       throw Error(`Invalid ${target} call frame`);
     }
+    // Both the label and the link must describe the immediate caller. A
+    // link to an earlier ancestor would silently omit an inlined call.
+    const split = stack.lastIndexOf(' -> ');
+    if (i === 0 ? stack !== entry :
+        split < 1 || split + 4 === stack.length || stack.slice(0, split) !== frames[parent][0]) {
+      throw Error(`Invalid ${target} caller for ${stack}`);
+    }
   }
   for (const site of sites) {
     if (!tuple(site, 7) || !index(site[0], frames.length) || !valid(site[1], site[2], site[3], site[4], site[5]) ||
         typeof site[6] !== 'boolean') throw Error(`Invalid ${target} source site`);
   }
   let end = 0;
-  const bytes = utf8.encode(source);
+  const bytes = boundaries ? null : utf8.encode(source);
+  const boundary = at => boundaries ? boundaries.has(at) : at <= bytes.length && (bytes[at] & 0xc0) !== 0x80;
   for (const row of origins) {
-    if (!tuple(row, 3) || !index(row[0], row[1]) || !positive(row[1]) || end > row[0] || row[1] > bytes.length ||
-        !index(row[2], sites.length) || (bytes[row[0]] & 0xc0) === 0x80 || (bytes[row[1]] & 0xc0) === 0x80) {
+    if (!tuple(row, 3) || !index(row[0], row[1]) || !positive(row[1]) || end > row[0] ||
+        !index(row[2], sites.length) || !boundary(row[0]) || !boundary(row[1])) {
       throw Error(`Invalid ${target} source range`);
     }
     end = row[1];
@@ -91,10 +101,18 @@ export async function validatePair(pair) {
 }
 
 // Compilation messages use UTF-16 code units. Only intersecting target bytes have a source.
-export function shaderLocation(stage, inputs, { offset, length, lineNum }) {
-  if (!lineNum || !index(offset, stage.source.length) || !Number.isSafeInteger(length) || length < 0) return null;
+export function shaderLocation(stage, inputs, { offset, length, lineNum, linePos }) {
+  const split = i => stage.source.charCodeAt(i) >= 0xdc00 && stage.source.charCodeAt(i) <= 0xdfff;
+  if (!positive(lineNum) || (linePos !== undefined && !positive(linePos)) ||
+      !index(offset, stage.source.length) || !Number.isSafeInteger(length) ||
+      length < 0 || offset + length > stage.source.length || split(offset) || split(offset + length)) return null;
   const start = utf8.encode(stage.source.slice(0, offset)).length;
   const end = start + Math.max(1, utf8.encode(stage.source.slice(offset, offset + length)).length);
+  return shaderByteLocation(stage, inputs, start, end);
+}
+
+export function shaderByteLocation(stage, inputs, start, end) {
+  if (!index(start, end) || !positive(end)) return null;
   const row = stage.origins.find(([a, b]) => a < end && start < b);
   if (!row) return null;
   const [frame, file, first, limit, line, column, generated] = stage.sites[row[2]];

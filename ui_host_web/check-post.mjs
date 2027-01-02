@@ -215,6 +215,28 @@ try {
   await assert.rejects(reload(), /post .*fs_main/);
   assert.equal(await draw(), null);
   check({ ...clear, name: 'failed device pipeline refused' }, await draw(blur));
+
+  // Corrupt only the inner rounded clip. Preserve the byte offsets, then ask
+  // the browser compiler to distinguish this call from the other rounded box.
+  const mapped = JSON.parse(original);
+  const { fragment } = mapped;
+  const wgsl = Buffer.from(fragment.source);
+  const [wgslStart, wgslEnd, id] = fragment.origins.find(([a, b, i]) =>
+    fragment.frames[fragment.sites[i][0]][0].endsWith('geometry.clip_coverage -> geometry.rounded_box') &&
+    wgsl.subarray(a, b).includes('pow('));
+  const [, file, from, to, line, column] = fragment.sites[id];
+  assert.equal(mapped.inputs[file][0], source('geometry'));
+  assert.match(Buffer.from(geometry).subarray(from, to).toString(), /^gpu\.pow\(/);
+  wgsl.write('bad', wgslStart + wgsl.subarray(wgslStart, wgslEnd).indexOf('pow('));
+  fragment.source = wgsl.toString();
+  artifacts.post = Buffer.from(JSON.stringify(mapped));
+  await assert.rejects(reload(), error => {
+    assert(error.message.includes(`geometry.clip_coverage -> geometry.rounded_box at ${source('geometry')}:${line}:${column}`));
+    assert.equal(error.message.match(/called from web\/shaders\//g)?.length, 4);
+    return true;
+  });
+  assert.equal(await draw(), null);
+  check({ ...clear, name: 'mapped device error retained the last good frame' }, await draw(blur));
   artifacts.post = changed;
 
   await save('post', post);

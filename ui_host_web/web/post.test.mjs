@@ -202,7 +202,11 @@ test('failed edits invalidate pending work, including same-class swaps and chang
   const post = await open();
   for (const change of [
     p => { p.interface = 'b'.repeat(64); },
-    p => { p.fragment.entry = 'other'; },
+    p => {
+      const { entry, frames } = p.fragment;
+      p.fragment.entry = 'other';
+      for (const row of frames) row[0] = 'other' + row[0].slice(entry.length);
+    },
     p => { p.vertex.fields.push(['src', 'Texture']); p.vertex.push_bytes = 4; resign(p); },
     p => { p.fragment.fields[2][1] = 'u32'; },
     p => { const f = p.fragment.fields; [f[2], f[3]] = [f[3], f[2]]; },
@@ -260,7 +264,11 @@ test('device diagnostics convert UTF-16 offsets to overlapping UTF-8 ranges, lea
   assert.equal(mapped.calls[0].call.start, 60);
   assert.equal(mapped.calls[0].declaration.start, 10);
   assert.equal(mapped.calls[1].call, null);
-  assert.equal(shaderLocation(fragment, server.pair.inputs, { offset: 0, length: 1, lineNum: 0 }), null);
+  for (const [offset, length, lineNum, linePos] of [
+    [0, 2, 0, 1], [0, 2, 1, 0], [1, 1, 1, 2], [0, 1, 1, 1], [prefix.length, 5, 1, prefix.length + 1],
+  ]) {
+    assert.equal(shaderLocation(fragment, server.pair.inputs, { offset, length, lineNum, linePos }), null);
+  }
   gpu.createShaderModule = ({ label }) => ({ getCompilationInfo: async () => ({
     messages: label === server.pair.fragment.entry ? [0, 3].map(i => ({
       type: 'error', lineNum: 1, linePos: prefix.length + i + 1, offset: prefix.length + i, length: 1, message: 'invalid',
@@ -318,6 +326,8 @@ test('refuse missing and stale interface metadata before touching the device', a
     p => { p.fragment.sites[0][4] = 0; },
     p => { p.fragment.sites[0][6] = 1; },
     p => { p.fragment.frames[1][1] = 1; },
+    p => { p.fragment.frames[0][0] = 'other'; },
+    p => { p.fragment.frames.find(([, parent]) => parent > 0)[1] = 0; },
     p => { p.fragment.frames[1][3] = null; },
     p => { p.fragment.frames[0][2][2] = p.fragment.frames[0][2][1]; },
     p => { delete p.fragment.sites; },
@@ -400,7 +410,7 @@ test('complete edit sets reuse only active, verified sibling artifacts', async t
   assert.equal(shaders.submitted(next.scene, next.post).length, 2);
   // A changed source map alone invalidates the artifact even if WGSL is identical.
   calls.resetCalls();
-  server.scene.fragment.frames[0][0] += ' (test)';
+  server.scene.fragment.frames[0][2][3]++;
   const remapped = await shaders.reload(pair());
   assert.deepEqual(paths(), ['/scene.json']);
   assert.deepEqual(remapped.scene.rebuilt, []);

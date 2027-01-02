@@ -10,12 +10,14 @@ import { check } from './check.mjs';
 const read = file => JSON.parse(readFileSync(new URL(file, import.meta.url)));
 
 test('all packaged maps refer to actual UTF-8 input spans, declarations and caller coordinates', async () => {
-  for (const [product, names] of [['web', ['scene', 'post']], ['metal', ['opaque', 'frames', 'scene', 'post']]]) {
+  for (const [product, names] of [['web', ['scene', 'post']], ['metal', ['opaque', 'frames', 'scene', 'post']],
+    ['vulkan', ['opaque', 'ui', 'paint', 'scene', 'post']]]) {
     for (const name of names) {
-      const file = product === 'web' ? '../ui_host_web/web/shaders/' + name + '.json' : name + '.metal.json';
+      const file = product === 'web' ? '../ui_host_web/web/shaders/' + name + '.json' : name + '.' + product + '.json';
       const pair = read(file);
       await check(name, product, pair);
       for (const stage of [pair.vertex, pair.fragment]) {
+        if (product === 'vulkan') continue;
         const bytes = Buffer.from(stage.source);
         const decoder = new TextDecoder('utf-8', { fatal: true });
         for (const [start, end] of stage.origins) decoder.decode(bytes.subarray(start, end));
@@ -27,11 +29,70 @@ test('all packaged maps refer to actual UTF-8 input spans, declarations and call
       [fs => { fs.sites.at(-1)[5]++; }, /source column/],
       [fs => { fs.frames[1][2] = fs.frames[0][2]; }, /declaration/],
       [fs => { fs.frames[1][0] = 'wrong -> ' + fs.frames[1][0]; }, /caller/],
+      [fs => { fs.frames.find(([, parent]) => parent > 0)[1] = 0; }, /caller/],
     ]) {
-      const pair = read(product === 'web' ? '../ui_host_web/web/shaders/post.json' : 'post.metal.json');
+      const pair = read(product === 'web' ? '../ui_host_web/web/shaders/post.json' : 'post.' + product + '.json');
       change(pair.fragment);
       await assert.rejects(check('post', product, pair), reason);
     }
+  }
+});
+
+test('spirv-val identifies the failing inlined expression and leaves module setup unmapped', async () => {
+  const pair = read('post.vulkan.json');
+  const fs = pair.fragment;
+  const bytes = Buffer.from(fs.spirv, 'base64');
+  // Change OpFMul to OpIMul at the second rounded_box call. Both instructions
+  // have the same size, so the validator and the source map see the same offsets.
+  const [offset, , index] = fs.origins.find(([at, , site]) =>
+    bytes.readUInt16LE(at) === 133 &&
+    fs.frames[fs.sites[site][0]][0].endsWith('geometry.clip_coverage -> geometry.rounded_box'));
+  const [, , , , line, col, generated] = fs.sites[index];
+  assert.equal(generated, false);
+  let ordinal = 1;
+  for (let at = 20; at < offset; at += 4 * bytes.readUInt16LE(at + 2)) ordinal++;
+  bytes.writeUInt16LE(132, offset);
+  fs.spirv = bytes.toString('base64');
+  await assert.rejects(check('post', 'vulkan', pair), error => {
+    assert.ok(error.message.includes(`error: line ${ordinal}:`));
+    assert.match(error.message, /OpIMul/);
+    assert.ok(error.message.includes(`geometry.hirsel:${line}:${col}: note: expression in fs_vk`));
+    assert.equal(error.message.match(/note: called from/g).length, 4);
+    return true;
+  });
+  bytes.writeUInt16LE(133, offset);
+  // Physical32 requires a capability absent from this module.
+  let memory;
+  for (let at = 20; at < bytes.length; at += 4 * bytes.readUInt16LE(at + 2)) {
+    if (bytes.readUInt16LE(at) === 14) { memory = at; break; }
+  }
+  assert.ok(memory);
+  bytes.writeUInt32LE(1, memory + 4);
+  fs.spirv = bytes.toString('base64');
+  await assert.rejects(check('post', 'vulkan', pair), error => {
+    assert.match(error.message, /OpMemoryModel/);
+    assert.doesNotMatch(error.message, /: note:/);
+    return true;
+  });
+});
+
+test('Vulkan maps exclude the header, operands, partial words and incomplete instructions', async () => {
+  for (const [change, reason] of [
+    [fs => { fs.origins[0][0] = 0; }, /source range/],
+    [fs => { fs.origins[0][0] += 4; }, /source range/],
+    [fs => { fs.origins[0][1] = fs.origins.splice(1, 1)[0][1]; }, /one instruction/],
+    [fs => { fs.origins.at(-1)[1]--; }, /source range/],
+    [fs => { fs.origins.at(-1)[2] = fs.sites.length; }, /source range/],
+    [fs => { fs.spirv = Buffer.from(fs.spirv, 'base64').subarray(0, -1).toString('base64'); }, /module/],
+    [fs => {
+      const bytes = Buffer.from(fs.spirv, 'base64');
+      bytes.writeUInt16LE(0, 22);
+      fs.spirv = bytes.toString('base64');
+    }, /instruction size/],
+  ]) {
+    const pair = read('post.vulkan.json');
+    change(pair.fragment);
+    await assert.rejects(check('post', 'vulkan', pair), reason);
   }
 });
 

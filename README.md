@@ -86,7 +86,9 @@ The macOS host embeds the generated Metal source for opaque shapes, translucent 
 
 After changing Linux native code or SPIR-V, run `ui_host_linux/native/build.sh` to update both hosts and archive pins. After changing Darwin native code or Metal shaders, run `ui_host_darwin/native/build.sh`. Rebuild on a Mac with the Metal toolchain to update the offline library as well as the embedded source.
 
-If Metal rejects an expression in `uber.metal`, the build prints the SDK error followed by the Hirsel location and each call site. Generated operations are labeled. If you edited the source during compilation, run `shaders/build.sh` again before rebuilding the archive. The build omits locations for changed files and unmapped code.
+The Vulkan and Metal builds print device compiler errors with the Hirsel expression and its callers. For example, an error in a rounded clip can point into `geometry.hirsel` and show the path from the post-processing entry. The build interprets `spirv-val` line numbers as instruction ordinals in the decoded module. Metal reports line and column in the generated `uber.metal`. Only the shader binaries go into the Vulkan archive.
+
+Generated operations are labeled. If you edited the source during compilation, run `shaders/build.sh` again before rebuilding the archive. The build omits locations for changed files and unmapped code.
 
 ## Documentation
 

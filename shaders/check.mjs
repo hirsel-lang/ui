@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
-import { validatePair, validateSourceMap } from '../ui_host_web/web/shader.js';
+import { shaderByteLocation, validatePair, validateSourceMap } from '../ui_host_web/web/shader.js';
 
 const digest = data => createHash('sha256').update(data).digest('hex');
 const member = name => readFileSync(new URL('../ui_host_web/' + name, import.meta.url));
@@ -26,13 +26,9 @@ function checkSpans(pair, files) {
     return decoder.decode(src.subarray(start, end));
   }
   for (const stage of [pair.vertex, pair.fragment]) {
-    assert.equal(stage.frames[0][0], stage.entry);
-    for (const [stack, parent, declaration, call] of stage.frames) {
+    for (const [stack, , declaration, call] of stage.frames) {
       assert.equal(slice(declaration), stack.split(' -> ').at(-1).split('.').at(-1), 'Wrong shader declaration');
-      if (parent !== null) {
-        assert.ok(stack.startsWith(stage.frames[parent][0] + ' -> '), 'Wrong shader caller');
-        assert.ok(slice(call).length);
-      }
+      if (call) assert.ok(slice(call).length);
     }
     for (const site of stage.sites) assert.ok(slice(site.slice(1)).length);
   }
@@ -63,12 +59,60 @@ function postPair(metal) {
   }];
 }
 
-function vulkanStage({ spirv, ...shape }, expected) {
+// spirv-val numbers instructions from one, omitting the five-word header.
+// The final boundary lets us map the last instruction and check half-open ranges.
+function instructions(bytes) {
+  assert.ok(bytes.length >= 20 && bytes.length % 4 === 0 && bytes.readUInt32LE(0) === 0x07230203,
+    'Invalid SPIR-V module');
+  const offsets = new Set([20]);
+  for (let at = 20; at < bytes.length;) {
+    const size = 4 * bytes.readUInt16LE(at + 2);
+    assert.ok(size && size <= bytes.length - at, 'Invalid SPIR-V instruction size');
+    at += size;
+    offsets.add(at);
+  }
+  return offsets;
+}
+
+function vulkanStage(stage, expected, inputs) {
+  const { spirv, frames, sites, origins, ...shape } = stage;
   assert.deepEqual(shape, expected);
   const bytes = Buffer.from(spirv, 'base64');
   assert.equal(bytes.toString('base64'), spirv);
-  execFileSync('spirv-val', ['--target-env', 'vulkan1.3', '-'], { input: bytes });
+  validateSourceMap(stage, inputs, 'Vulkan', instructions(bytes));
+  assert.ok(origins.length && sites.length, 'Empty Vulkan source map');
+  for (const [at, end] of origins) {
+    assert.equal(end, at + 4 * bytes.readUInt16LE(at + 2), 'Expected one instruction per Vulkan source range');
+  }
   return bytes;
+}
+
+function validateSpirv(stage, bytes, inputs) {
+  const result = spawnSync('spirv-val', ['--target-env', 'vulkan1.3', '-'], { input: bytes, encoding: 'utf8' });
+  if (result.error) throw result.error;
+  if (result.status === 0) return;
+  const log = result.stderr + result.stdout;
+  let message = `spirv-val failed for ${stage.entry} (${result.signal ?? result.status})\n${log}`;
+  const match = /^error: line ([1-9]\d*):/m.exec(log);
+  if (match) {
+    const n = Number(match[1]);
+    const offsets = [...instructions(bytes)];
+    const site = shaderByteLocation(stage, inputs, offsets[n - 1], offsets[n]);
+    if (site) {
+      const current = inputs.every(([path, , hash]) => {
+        try { return digest(member(path)) === hash; } catch { return false; }
+      });
+      if (current) {
+        const at = p => `ui_host_web/${p.path}:${p.line}:${p.column}`;
+        const what = site.generated ? 'generated operation' : 'expression';
+        message += `\n${at(site)}: note: ${what} in ${site.calls[0].stack}`;
+        for (const { call } of site.calls) if (call) message += `\n${at(call)}: note: called from here`;
+      } else {
+        message += '\nShader source has changed since compilation. Run shaders/build.sh again.';
+      }
+    }
+  }
+  throw Error(message);
 }
 
 function metalStage(stage, expected, inputs, kind) {
@@ -153,7 +197,11 @@ export async function check(name, product, pair) {
   const validate = metal ? metalStage : vulkanStage;
   const vs = validate(pair.vertex, vertex, pair.inputs, 'vertex');
   const fs = validate(pair.fragment, fragment, pair.inputs, 'fragment');
-  if (metal) checkSpans(pair, files);
+  checkSpans(pair, files);
+  if (!metal) {
+    validateSpirv(pair.vertex, vs, pair.inputs);
+    validateSpirv(pair.fragment, fs, pair.inputs);
+  }
   console.log(product, vertex.entry, digest(vs), fragment.entry, digest(fs));
   return digest(vs);
 }
