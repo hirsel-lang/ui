@@ -1,0 +1,225 @@
+// The last accepted size can change during a gesture. A preview is owned by the
+// handle. Its origin stays fixed until the gesture either commits or cancels.
+type Size: codec {
+    accepted: f32,
+    low: f32,
+    high: f32,
+    step: f32,
+    vertical: bool
+}
+
+type Gesture: codec {
+    origin: f32,
+    delta: f32,
+    value: f32
+}
+
+fn update(mut s: Option[Gesture], i: Size, take event: ui_app.Event) -> Option[slider.Out] {
+    let mut g = s ?? Gesture(origin: i.accepted, delta: 0.0, value: i.accepted)
+    let mut value = i.accepted
+    match event {
+        Drag(d) => {
+            g.delta += if i.vertical {
+                d.dy
+            } else {
+                d.dx
+            }
+            g.value = std.float.clamp(g.origin + g.delta, i.low, i.high)
+            s = Some(g)
+            return Some(Preview(g.value))
+        },
+        Pinch(scale) => {
+            g.value = std.float.clamp(g.origin * scale, i.low, i.high)
+            s = Some(g)
+            return Some(Preview(g.value))
+        },
+        Release => {
+            let at = replace(mut s, None)?
+            return Some(Commit(std.float.clamp(at.value, i.low, i.high)))
+        },
+        Cancel => {
+            let _ = replace(mut s, None)?
+            return Some(Cancelled)
+        },
+        Set(at) => {
+            value = at
+        },
+        Step(up) => {
+            value += if up {
+                i.step
+            } else {
+                -i.step
+            }
+        },
+        Key(code, ..) => {
+            if code == ui_core.root.KEY_LEFT || code == ui_core.root.KEY_UP {
+                value -= i.step
+            } else if code == ui_core.root.KEY_RIGHT || code == ui_core.root.KEY_DOWN {
+                value += i.step
+            } else if code == ui_core.root.KEY_HOME {
+                value = i.low
+            } else if code == ui_core.root.KEY_END {
+                value = i.high
+            } else {
+                return None
+            }
+        },
+        Activate | Choice(..) | Edit(..) | LongPress => return None,
+    }
+    s = None
+    Some(Commit(std.float.clamp(value, i.low, i.high)))
+}
+
+fn kind() -> ui_app.Kind[Option[Gesture], Size, slider.Out] {
+    ui_app.Kind(
+        name: "resize",
+        initial: fn(_: Size) -> Option[Gesture] {
+            None
+        },
+        update,
+    )
+}
+
+pub fn bind[M: codec + shareable](
+    send: fn(String, take slider.Out) -> M nowait,
+) -> ui_app.Definition[M] {
+    ui_app.bind(kind(), send)
+}
+
+// Return the proposed dimension for layout in this view, never for persistence.
+pub fn handle[M: codec + shareable](
+    mut cx: ui_app.Cx,
+    name: String,
+    owner: String,
+    label: String,
+    accepted: f32,
+    low: f32,
+    high: f32,
+    step: f32,
+    vertical: bool,
+    length: f32,
+) -> (f32, ui_app.Element[M]) {
+    assert(float.gt(step, 0.0f32) && float.gt(high, low))
+    let (
+        id,
+        gesture,
+    ) = ui_app.mount(mut cx, name, owner, kind(), Size(accepted, low, high, step, vertical))
+    let value = match gesture {
+        Some(g) => std.float.clamp(g.value, low, high),
+        None => accepted
+    }
+    let width = if vertical {
+        length
+    } else {
+        6.0f32
+    }
+    let height = if vertical {
+        6.0f32
+    } else {
+        length
+    }
+    let cursor = if vertical {
+        ui_core.style.CursorRowResize
+    } else {
+        ui_core.style.CursorColResize
+    }
+    let th = cx.theme
+    let node: ui_app.Element[
+        M,
+    ] = ui_core.vnode.pressable(
+        id,
+        [
+            W(width),
+            H(height),
+            HitSlop(x: 5.0, y: 5.0),
+            Radius(3.0),
+            Bg(th.border),
+            Cursor(cursor),
+            Draggable,
+            Pinch,
+            SemRole(RoleSeparator),
+            SemRange(now: value, min: low, max: high),
+            SemAdjustable,
+        ],
+        [Bg(th.hover)],
+        [Bg(th.accent)],
+        Some(Invoke(id)),
+        [],
+    )
+    (value, ui_core.vnode.named(take node, string.from(label)))
+}
+
+fn touch(id: u64, phase: ui_core.root.Phase, x: f32) -> ui_app.Input[slider.Out] {
+    Pointer(PointerContact(ui_core.root.Contact(
+        id,
+        kind: Touch,
+        phase,
+        x,
+        y: 3.0,
+        pressure: 0.7,
+        mods: 0,
+    )))
+}
+
+type Changes: codec + shareable {
+    size: f32,
+    cancelled: u32,
+    commits: u32
+}
+
+@test
+fn two_contacts_take_over_drag_then_save_cancel_or_release_once() {
+    let p: ui_app.Program[Changes, slider.Out] = ui_app.Program(
+        init: fn() -> Changes {
+            Changes(size: 40.0, cancelled: 0, commits: 0)
+        },
+        update: fn(mut s: Changes, take m: slider.Out) {
+            match m {
+                Commit(at) => {
+                    s.size = at;
+                    s.commits += 1
+                },
+                Cancelled => {
+                    s.cancelled += 1
+                },
+                Preview(..) => {},
+            }
+        },
+        view: fn(mut cx: ui_app.Cx, s: Changes) -> ui_app.Element[slider.Out] {
+            let (
+                _,
+                take bar,
+            ): (
+                f32,
+                ui_app.Element[slider.Out],
+            ) = handle(mut cx, "bar", "panel", "Height", s.size, 10.0, 200.0, 5.0, true, 240.0)
+            take bar
+        },
+        widgets: [
+            bind(
+                fn(_, take o) {
+                    take o
+                },
+            ),
+        ],
+    )
+    let mut s = ui_app.open(p, 240.0, 100.0, 1.0)
+    let _ = ui_app.turn(
+        mut s,
+        p,
+        [touch(1, Began, 10.0), touch(2, Began, 30.0), touch(2, Moved, 50.0)],
+        0.0,
+    )
+    assert(s.state.cancelled == 1 && s.state.commits == 0 && option.is_some(s.root.pinch))
+    let snapshot = ui_app.save(s)
+    let _ = ui_app.turn(
+        mut s,
+        p,
+        [ui_app.Message(Commit(25.0)), touch(2, Cancelled, 50.0), touch(1, Ended, 10.0)],
+        0.1,
+    )
+    assert(float.eq(s.state.size, 25.0f32) && s.state.cancelled == 2 && s.state.commits == 1)
+    s = ui_app.restore(p, snapshot)
+    let _ = ui_app.turn(mut s, p, [touch(2, Ended, 50.0), touch(1, Ended, 10.0)], 0.2)
+    assert(float.eq(s.state.size, 80.0f32) && s.state.cancelled == 1 && s.state.commits == 1)
+}

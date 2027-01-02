@@ -129,14 +129,13 @@ class Canvas extends Element {
   width = 640;
   height = 480;
   rect = { left: 10, top: 20, width: 640, height: 480 };
-  capture = null;
+  captures = new Set();
   getBoundingClientRect() { return this.rect; }
   getContext() { return new Proxy({}, { get: () => () => true }); }
-  setPointerCapture(id) { this.capture = id; }
-  hasPointerCapture(id) { return this.capture === id; }
+  setPointerCapture(id) { this.captures.add(id); }
+  hasPointerCapture(id) { return this.captures.has(id); }
   releasePointerCapture(id) {
-    assert.equal(this.capture, id);
-    this.capture = null;
+    assert.ok(this.captures.delete(id));
     this.emit('lostpointercapture', { pointerId: id });
   }
 }
@@ -230,7 +229,7 @@ test('dispose, replace the canvas and reuse the window, IME and accessibility ro
   first.dispose();
   first.dispose();
   assert.equal(first.machine.closes, 1);
-  assert.equal(first.canvas.capture, null);
+  assert.equal(first.canvas.captures.size, 0);
   assert.equal(a11yRoot.children.length, 0);
   assert.equal(imeInput.getAttribute('aria-activedescendant'), null);
   assert.equal(paste(), false);
@@ -282,7 +281,7 @@ test('the first terminal event wins for each captured gesture, including reused 
       canvas.emit('pointermove', { ...touch, clientX: 26 });
       canvas.emit('lostpointercapture', { pointerId: 6 });
       canvas.emit('pointercancel', { pointerId: 6 });
-      if (first === 'lostpointercapture') canvas.capture = null;
+      if (first === 'lostpointercapture') canvas.captures.delete(5);
       canvas.emit(first, touch);
       canvas.emit(second, touch);
       canvas.emit('lostpointercapture', touch);
@@ -293,9 +292,32 @@ test('the first terminal event wins for each captured gesture, including reused 
       const expected = [contact('Began', 10), contact('Moved', 16),
         contact(first === 'pointerup' ? 'Ended' : 'Cancelled', 10)];
       assert.deepEqual(batches.at(-1), expected, [first, second].join(' then '));
-      assert.equal(canvas.capture, null);
+      assert.equal(canvas.captures.size, 0);
     }
   }
+  dispose();
+});
+
+test('two fingers keep independent capture through moves and cancellation', async () => {
+  const { mount, flush } = page();
+  const { canvas, batches, dispose } = await mount();
+  flush();
+  const a = { pointerId: 7, pointerType: 'touch', isPrimary: true, clientX: 20, clientY: 40, pressure: 0.6 };
+  const b = { ...a, pointerId: 8, isPrimary: false, clientX: 60 };
+  canvas.emit('pointerdown', a);
+  canvas.emit('pointerdown', b);
+  assert.equal(canvas.captures.size, 2);
+  canvas.emit('pointermove', { ...b, clientX: 75 });
+  canvas.emit('pointercancel', a);
+  canvas.emit('pointerup', a);
+  assert.ok(canvas.hasPointerCapture(8));
+  canvas.emit('pointerup', b);
+  flush();
+  assert.deepEqual(batches.at(-1).map(({ value: v }) => [v.id, v.phase.tag, v.x]), [
+    [7n, 'Began', 10], [8n, 'Began', 50], [8n, 'Moved', 65],
+    [7n, 'Cancelled', 10], [8n, 'Ended', 50],
+  ]);
+  assert.equal(canvas.captures.size, 0);
   dispose();
 });
 

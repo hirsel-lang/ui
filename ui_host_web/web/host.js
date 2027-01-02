@@ -148,12 +148,12 @@ async function start({
   let rafId = null;
   let ro;
   let notifier;
-  let captured = null;
+  const captured = new Set();
   lifetime.cleanup = () => {
     try {
       if (rafId !== null) cancelAnimationFrame(rafId);
       ro?.disconnect();
-      if (captured !== null) release(captured);
+      for (const id of captured) release(id);
       clearA11yDom(a11yRoot, [canvas, imeInput]);
       notifier?.dispose();
     } finally {
@@ -331,7 +331,7 @@ async function start({
 
   let inside = false;
   function release(id) {
-    captured = null;
+    captured.delete(id);
     if (canvas.hasPointerCapture(id)) canvas.releasePointerCapture(id);
   }
 
@@ -352,14 +352,14 @@ async function start({
   }
 
   function cancel(e) {
-    if (e.pointerId !== captured) return;
+    if (!captured.has(e.pointerId)) return;
     release(e.pointerId);
     if (contact(e, 'Cancelled')) { inside = false; return; }
     leave(e);
   }
 
   canvas.addEventListener('pointermove', (e) => {
-    if (e.isPrimary === false || (captured !== null && e.pointerId !== captured)) return;
+    if (!captured.has(e.pointerId) && (captured.size || e.isPrimary === false)) return;
     inside = true;
     if (contact(e, 'Moved')) return;
     const [x, y] = canvasCoords(e);
@@ -371,9 +371,9 @@ async function start({
   }, { signal });
 
   canvas.addEventListener('pointerdown', (e) => {
-    if (e.isPrimary === false || captured !== null) return;
+    if (captured.has(e.pointerId) || (captured.size && e.pointerType !== 'touch')) return;
     canvas.setPointerCapture(e.pointerId);
-    captured = e.pointerId;
+    captured.add(e.pointerId);
     inside = true;
     if (contact(e, 'Began')) return;
     const [x, y] = canvasCoords(e);
@@ -384,7 +384,7 @@ async function start({
   }, { signal });
 
   canvas.addEventListener('pointerup', (e) => {
-    if (e.pointerId !== captured) return;
+    if (!captured.has(e.pointerId)) return;
     release(e.pointerId);
     if (contact(e, 'Ended')) { inside = false; return; }
     const [x, y] = canvasCoords(e);
@@ -397,8 +397,8 @@ async function start({
   canvas.addEventListener('pointercancel', cancel, { signal });
   canvas.addEventListener('lostpointercapture', cancel, { signal });
   canvas.addEventListener('pointerleave', (e) => {
-    if (e.isPrimary === false || (captured !== null && e.pointerId !== captured)) return;
-    if (captured !== null) cancel(e);
+    if (!captured.has(e.pointerId) && (captured.size || e.isPrimary === false)) return;
+    if (captured.has(e.pointerId)) cancel(e);
     else leave(e);
   }, { signal });
 

@@ -113,11 +113,26 @@ pub type Contest: codec {
     scrolling: bool,
 }
 
-pub type Adjustment {
+pub type ControlEvent = Nudge(bool) | Value(f32) | Held | Magnify(f32) | Finished(bool)
+
+pub type ControlInput {
     before: u64,
     key: u64,
-    increase: bool,
-    value: Option[f32],
+    event: ControlEvent,
+}
+
+pub type Hold: codec {
+    key: u64,
+    x: f32,
+    y: f32,
+    deadline: f64,
+}
+
+pub type Pinching: codec {
+    key: u64,
+    a: Contact,
+    b: Contact,
+    span: f32,
 }
 
 pub type PointerEvent =
@@ -339,7 +354,9 @@ pub type RenderRoot[Msg] {
     top_layers: List[TopLayer],
     dismiss_stack: List[DismissLayer],
     contest: Option[Contest],
-    adjustments: List[Adjustment],
+    controls: List[ControlInput],
+    hold: Option[Hold],
+    pinch: Option[Pinching],
     signals: List[RenderRootSignal[Msg]],
     keymap: keymap.Keymap,
     last_ime_rect: Option[geom.Rect],
@@ -486,7 +503,9 @@ pub fn root_new[Msg](width: f32, height: f32, scale_factor: f32) -> RenderRoot[M
         top_layers: list.new(),
         dismiss_stack: list.new(),
         contest: None,
-        adjustments: list.new(),
+        controls: list.new(),
+        hold: None,
+        pinch: None,
         signals: take signals,
         keymap: keymap.keymap_new(),
         last_ime_rect: None,
@@ -553,6 +572,18 @@ pub fn tick[Msg](mut rr: RenderRoot[Msg], now: f64) {
         }
     }
     carry_fling(mut rr)
+    if let Some(h) = rr.hold {
+        if float.ge(now, h.deadline) {
+            rr.hold = None
+            if rr.captured_node != arena.NONE_NODE
+                && rr.captured_node == node_of_key(rr, h.key)
+                && intent_holds(rr) {
+                rr.contest = None
+                leave_pointer(mut rr)
+                control(mut rr, h.key, Held)
+            }
+        }
+    }
 }
 
 // Whether something is still on its way at the root's time, and the next frame will differ
@@ -2259,6 +2290,10 @@ pub fn native_placement[Msg](rr: RenderRoot[Msg], key: u64) -> Option[(geom.Rect
     None
 }
 
+fn control[Msg](mut rr: RenderRoot[Msg], key: u64, event: ControlEvent) {
+    list.push(mut rr.controls, ControlInput(before: list.len(rr.signals), key, event))
+}
+
 fn adjust[Msg](
     mut rr: RenderRoot[Msg],
     node: u32,
@@ -2269,7 +2304,14 @@ fn adjust[Msg](
     if key == 0 {
         return ActionNone
     }
-    list.push(mut rr.adjustments, Adjustment(before: list.len(rr.signals), key, increase, value))
+    control(
+        mut rr,
+        key,
+        match value {
+            Some(x) => Value(x),
+            None => Nudge(increase)
+        },
+    )
     ActionSent
 }
 
@@ -3528,6 +3570,11 @@ pub fn pass_wheel[Msg](mut rr: RenderRoot[Msg], turn: WheelTurn) {
 }
 
 fn leave_pointer[Msg](mut rr: RenderRoot[Msg]) {
+    rr.hold = None
+    rr.contest = None
+    if let Some(pair) = replace(mut rr.pinch, None) {
+        control(mut rr, pair.key, Finished(true))
+    }
     rr.mouse_inside = false
     let _ = end_drag(mut rr, true)
     rr.captured_node = arena.NONE_NODE
@@ -3705,6 +3752,11 @@ pub fn handle_pointer_event[Msg: shareable](mut rr: RenderRoot[Msg], ev: Pointer
     rr.focused_via_keyboard = false
     match ev {
         PointerMove(x, y) => {
+            if let Some(h) = rr.hold {
+                if float.ge(float.abs(x - h.x) + float.abs(y - h.y), 6.0f32) {
+                    rr.hold = None
+                }
+            }
             rr.mouse_pos = geom.pt(x, y)
             rr.mouse_inside = true
             run_hit_test(mut rr)
@@ -3747,6 +3799,7 @@ pub fn handle_pointer_event[Msg: shareable](mut rr: RenderRoot[Msg], ev: Pointer
             run_rewrite_passes(mut rr)
         },
         PointerDown(x, y, button, mods, clicks) => {
+            rr.hold = None
             rr.fling = None
             if option.is_some(rr.armed) {
                 rr.captured_node = arena.NONE_NODE
@@ -3833,6 +3886,15 @@ pub fn handle_pointer_event[Msg: shareable](mut rr: RenderRoot[Msg], ev: Pointer
                             rr.captured_node = arena.NONE_NODE
                             if let Some(take msg) = message_at(rr.tree.clicks, idx) {
                                 rr.captured_node = cur
+                                if rr.tree.styles[idx].long_press {
+                                    rr
+                                        .hold = Some(Hold(
+                                        key: rr.tree.links[idx].key,
+                                        x,
+                                        y,
+                                        deadline: rr.now + 0.5,
+                                    ))
+                                }
                                 rr
                                     .armed = Some(Intent(
                                     target: target_of(rr, cur),
@@ -3930,6 +3992,7 @@ pub fn handle_pointer_event[Msg: shareable](mut rr: RenderRoot[Msg], ev: Pointer
             run_rewrite_passes(mut rr)
         },
         PointerUp(x, y, button, mods) => {
+            rr.hold = None
             rr.held_mods = mods
             rr.mouse_pos = geom.pt(x, y)
             let mut released: Option[Intent[Msg]] = None
@@ -3979,9 +4042,59 @@ pub fn handle_pointer_event[Msg: shareable](mut rr: RenderRoot[Msg], ev: Pointer
     }
 }
 
+fn pinch_target[Msg](rr: RenderRoot[Msg], c: Contact) -> u64 {
+    let mut at = node_at(rr, geom.pt(c.x, c.y))
+    while at != arena.NONE_NODE {
+        let i: u64 = int.widen(at)
+        if rr.tree.styles[i].pinch && !is_disabled(rr, at) {
+            return rr.tree.links[i].key
+        }
+        at = rr.tree.links[i].parent
+    }
+    0
+}
+
+fn span(a: Contact, b: Contact) -> f32 noalloc {
+    let dx = a.x - b.x
+    let dy = a.y - b.y
+    std.float.max_f32(1.0f32, float.sqrt(dx * dx + dy * dy))
+}
+
 fn contact[Msg: shareable](mut rr: RenderRoot[Msg], c: Contact) {
+    if let Some(pair) = rr.pinch {
+        if c.kind != Touch || c.phase == Began || (c.id != pair.a.id && c.id != pair.b.id) {
+            return
+        }
+        let mut next = pair
+        if c.id == pair.a.id {
+            next.a = c
+        } else {
+            next.b = c
+        }
+        if c.phase != Cancelled {
+            control(mut rr, pair.key, Magnify(span(next.a, next.b) / pair.span))
+        }
+        if c.phase == Moved {
+            rr.pinch = Some(next)
+        } else {
+            rr.pinch = None
+            control(mut rr, pair.key, Finished(c.phase == Cancelled))
+        }
+        return
+    }
     if c.phase == Began {
-        if option.is_some(rr.contest) {
+        if let Some(one) = rr.contest {
+            if c.kind == Touch
+                && one.first.kind == Touch
+                && one.first.id != c.id
+                && !one.scrolling {
+                let key = pinch_target(rr, c)
+                if key != 0 && key == pinch_target(rr, one.first) {
+                    leave_pointer(mut rr)
+                    rr.pinch = Some(Pinching(key, a: one.last, b: c, span: span(one.last, c)))
+                    control(mut rr, key, Magnify(1.0))
+                }
+            }
             return
         }
         rr.contest = Some(Contest(first: c, last: c, decided: c.kind != Touch, scrolling: false))
@@ -4013,6 +4126,7 @@ fn contact[Msg: shareable](mut rr: RenderRoot[Msg], c: Contact) {
             return
         }
         next.decided = true
+        rr.hold = None
         let hit = hit_test_scroll_target(rr, geom.pt(active.first.x, active.first.y))
         let slider = rr.drag_node != arena.NONE_NODE
             && rr.tree.sems[int.widen(rr.drag_node)].has_range
@@ -4311,6 +4425,12 @@ pub fn handle_key_event[Msg: shareable](mut rr: RenderRoot[Msg], ev: KeyEvent) {
 
             // A release-inside button can also be the drag origin. Cancel
             // both captures together, before Escape can dismiss an overlay.
+            if !consumed
+                && key_code == KEY_ESCAPE
+                && (option.is_some(rr.pinch) || option.is_some(rr.hold)) {
+                leave_pointer(mut rr)
+                consumed = true
+            }
             if !consumed && key_code == KEY_ESCAPE && end_drag(mut rr, true) {
                 consumed = true
             }
