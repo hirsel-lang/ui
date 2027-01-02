@@ -28,7 +28,8 @@ pub type Regions {
     moving: List[Moving],
     // Inputs that are done with, for their buffers.
     spare: List[Input],
-    next: Option[Input],
+    // A hit needs no ownership transfer. Only a miss takes the encoded bytes.
+    probe: Input,
     kept: u64,
     built: u64,
 }
@@ -40,7 +41,7 @@ pub fn regions_new() -> Regions {
         inside: 0,
         moving: list.new(),
         spare: list.new(),
-        next: None,
+        probe: Input(encoded: list.new(), exact: true),
         kept: 0,
         built: 0,
     )
@@ -50,39 +51,28 @@ pub fn regions_new() -> Regions {
 // different ones do not.
 pub type Input {
     encoded: Bytes,
-    // Runs of text, held apart as they are: a long text has many, and copying and comparing them
-    // in one go is far cheaper than encoding each.
-    runs: List[vnode.TextRun],
     exact: bool,
 }
 
 // An empty input for a region of `held`.
 pub fn input(mut held: Regions) -> Input {
-    if let Some(take i) = replace(mut held.next, None) {
-        return take i
-    }
     match list.pop(mut held.spare) {
         Some(i) => take i,
         // Room for a small input whole.
-        None => Input(encoded: list.with_capacity(64), runs: list.new(), exact: true),
+        None => Input(encoded: list.with_capacity(64), exact: true),
     }
 }
 
 pub fn done_with(mut held: Regions, take i: Input) {
     let mut left = take i
     list.clear(mut left.encoded)
-    list.clear(mut left.runs)
     left.exact = true
-    if option.is_none(held.next) {
-        held.next = Some(take left)
-    } else {
-        list.push(mut held.spare, take left)
-    }
+    list.push(mut held.spare, take left)
 }
 
 // Whether both were made from the same.
 pub fn same(a: Input, b: Input) -> bool noalloc {
-    a.exact && b.exact && a.encoded == b.encoded && a.runs == b.runs
+    a.exact && b.exact && a.encoded == b.encoded
 }
 
 pub fn add[T: codec](mut i: Input, x: T) {
@@ -98,53 +88,43 @@ pub fn of[T: codec](mut held: Regions, x: T) -> Input {
     i
 }
 
-// `add` for a number, written directly.
-pub fn add_word(mut i: Input, x: u64) {
-    list.put_word_le(mut i.encoded, x)
-}
-
-// `add` for the runs of a text.
-pub fn add_runs(mut i: Input, runs: List[vnode.TextRun]) {
-    add_word(mut i, list.len(runs))
-    list.append(mut i.runs, runs)
-}
-
-// Everything already in `more`.
-pub fn add_input(mut i: Input, more: Input) {
-    list.append(mut i.encoded, more.encoded)
-    if !list.is_empty(more.runs) {
-        list.append(mut i.runs, more.runs)
-    }
-    i.exact = i.exact && more.exact
-}
-
-// The view `build` makes of `input`. While the window shows this region with an equal input,
-// its nodes stay and `build` is not called, so everything `build` shows or sends must be in
-// `input`: for data too large to compare, a revision its owner counts. `held` is
-// `rr.tree.regions` of the window the view goes to, and `key` names one region in it.
-pub fn keep[Msg](
+// A leaf of the retained tree. The builder receives exactly what we compare.
+// App scopes also track mounted children and their private changes.
+pub fn scope[T: codec, Msg](
     mut held: Regions,
     key: u64,
-    take input: Input,
-    build: scoped fn(mut Regions) -> vnode.Element[Msg],
+    value: T,
+    build: fn(mut Regions, T) -> vnode.Element[Msg] nowait,
 ) -> vnode.Element[Msg] {
-    let node = claim(mut held, key, input)
+    list.clear(mut held.probe.encoded)
+    held.probe.exact = true
+    add(mut held.probe, value)
+    let node = claim_in(mut held.live, held.pass, key, held.probe)
     if node != arena.NONE_NODE {
-        done_with(mut held, take input)
+        held.kept += 1
         return KeptNode(key: key, node: node)
     }
-    let child = build(mut held)
+    let fresh = input(mut held)
+    let input = replace(mut held.probe, take fresh)
+    let child = build(mut held, value)
     RegionNode(key: key, input: take input, child: box.new(take child))
 }
 
 // The node of the region when it is mounted with this input and no other part of the view
 // being built has taken it, or a region around it or inside it. NONE_NODE otherwise.
 pub fn claim(mut held: Regions, key: u64, input: Input) -> u32 {
-    let pass = held.pass
+    let node = claim_in(mut held.live, held.pass, key, input)
+    if node != arena.NONE_NODE {
+        held.kept += 1
+    }
+    node
+}
+
+fn claim_in(mut live: Map[u64, Region], pass: u64, key: u64, input: Input) -> u32 {
     let found = map.update(
-        mut held.live,
+        mut live,
         key,
-        fn(mut r: Region) -> (u32, u64) {
+        scoped fn(mut r: Region) -> (u32, u64) {
             if r.mounts != 1 || r.kept == pass || r.opened == pass || !same(r.input, input) {
                 return (arena.NONE_NODE, 0)
             }
@@ -161,29 +141,27 @@ pub fn claim(mut held: Regions, key: u64, input: Input) -> u32 {
         return arena.NONE_NODE
     }
     if around_it != 0 {
-        if !open_around(mut held, around_it) {
+        if !open_around(mut live, pass, around_it) {
             return arena.NONE_NODE
         }
         let _ = map.update(
-            mut held.live,
+            mut live,
             key,
             fn(mut r: Region) {
                 r.kept = pass
             },
         )
     }
-    held.kept += 1
     node
 }
 
 // Marks the region `key` and those around it as having one inside that this pass keeps. False,
 // with nothing marked, when one of them is kept whole itself or is not in one place.
-fn open_around(mut held: Regions, key: u64) -> bool {
-    let pass = held.pass
+fn open_around(mut live: Map[u64, Region], pass: u64, key: u64) -> bool {
     let mut outer = key
     let mut around: List[u64] = list.new()
     while outer != 0 {
-        let Some(r) = map.get(held.live, outer) else {
+        let Some(r) = map.get(live, outer) else {
             return false
         }
         if r.mounts != 1 || r.node == arena.NONE_NODE || r.kept == pass {
@@ -197,7 +175,7 @@ fn open_around(mut held: Regions, key: u64) -> bool {
     }
     for o in around {
         let _ = map.update(
-            mut held.live,
+            mut live,
             o,
             fn(mut r: Region) {
                 r.opened = pass
@@ -226,7 +204,7 @@ pub fn mounted(mut held: Regions, key: u64) {
             mounts: 1,
             outer: 0,
             // Not exact, so equal to none.
-            input: Input(encoded: list.new(), runs: list.new(), exact: false),
+            input: Input(encoded: list.new(), exact: false),
             kept: 0,
             opened: 0,
         ),
@@ -290,10 +268,7 @@ pub fn set_input(mut held: Regions, key: u64, take input: Input) {
         mut held.live,
         key,
         fn(mut r: Region) {
-            old = replace(
-                mut r.input,
-                replace(mut old, Input(encoded: list.new(), runs: list.new(), exact: false)),
-            )
+            old = replace(mut r.input, replace(mut old, Input(encoded: list.new(), exact: false)))
         },
     )
     if list.capacity(old.encoded) > 0 {

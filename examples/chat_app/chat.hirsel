@@ -137,13 +137,13 @@ fn chat_colors() -> ui_widgets.theme.Theme noalloc {
 // Threads and turns
 // ============================================================================
 
-pub type Turn =
+pub type Turn: codec =
     TurnUser(String)
     // "Worked for 10 seconds": a rule that opens onto the reasoning behind a reply.
     | TurnFold(String)
     | TurnBody(content.Body)
 
-type Row {
+type Row: codec {
     // Never reused within a run: the row's region and its keys are made from it.
     uid: u64,
     turn: Turn,
@@ -951,7 +951,7 @@ fn picker_width(p: u32) -> f32 noalloc {
 }
 
 // The icon on a picker's chip.
-fn chip_icon(st: State, p: u32) -> u32 noalloc {
+fn chip_icon(st: PickerBar, p: u32) -> u32 noalloc {
     let i = st.picks[int.widen(p)]
     if p == PICK_REASONING {
         return if i == 2 {
@@ -973,7 +973,7 @@ pub fn option_key(p: u32, i: u64) -> u64 noalloc {
     ui_widgets.select.option_key(picker_key(p), i)
 }
 
-fn menu_row(st: State, p: u32, i: u64) -> ui_core.vnode.Element[Msg] {
+fn menu_row(st: PickerBar, p: u32, i: u64) -> ui_core.vnode.Element[Msg] {
     let pi: u64 = int.widen(p)
     let chosen = st.picks[pi] == i
     let lit = match st.sels[pi].at {
@@ -1073,7 +1073,7 @@ fn menu_row(st: State, p: u32, i: u64) -> ui_core.vnode.Element[Msg] {
     )
 }
 
-fn menu_panel(st: State, p: u32) -> ui_core.vnode.Element[Msg] {
+fn menu_panel(st: PickerBar, p: u32) -> ui_core.vnode.Element[Msg] {
     let n = option_count(p)
     let width = picker_width(p)
     let mut rows: List[ui_core.vnode.Element[Msg]] = list.with_capacity(n * 2)
@@ -1125,10 +1125,10 @@ fn menu_panel(st: State, p: u32) -> ui_core.vnode.Element[Msg] {
 
 // A picker: its chip, and its list above the chip while open. `caret` draws the chevron that
 // says the chip opens something.
-fn chip_select(st: State, p: u32, caret: bool) -> ui_core.vnode.Element[Msg] {
+fn chip_select(st: PickerBar, p: u32, caret: bool) -> ui_core.vnode.Element[Msg] {
     let pi: u64 = int.widen(p)
     let open = st.sels[pi].open
-    let label = picked_label(st, p)
+    let label = option_label(p, st.picks[pi])
     let mut chip: List[
         ui_core.vnode.Element[Msg],
     ] = [
@@ -1228,12 +1228,12 @@ fn spacer() -> ui_core.vnode.Element[Msg] {
 
 // Room for the system's window buttons at the left end of the top strip, beyond the 8 the
 // strip is already padded by. Nothing where the system draws no buttons there.
-fn lights_spacer(st: State) -> ui_core.vnode.Element[Msg] {
+fn lights_spacer(st: Chrome) -> ui_core.vnode.Element[Msg] {
     ui_core.vnode.box_v([W(std.float.max_f32(0.0f32, st.lights - 8.0)), Shrink(0.0)], [])
 }
 
 // The style of a top strip: with no system title bar, a press on it moves the window.
-fn strip_ops(st: State, take ops: List[ui_core.style.StyleOp]) -> List[ui_core.style.StyleOp] {
+fn strip_ops(st: Chrome, take ops: List[ui_core.style.StyleOp]) -> List[ui_core.style.StyleOp] {
     let mut out = take ops
     if st.own_titlebar {
         list.push(mut out, WindowDrag)
@@ -1300,7 +1300,7 @@ fn icon_button(
 
 // "New Task" and "Search" at the head of the sidebar.
 fn sidebar_action(
-    st: State,
+    st: Side,
     key: u64,
     label: String,
     icon_id: u32,
@@ -1463,7 +1463,7 @@ pub fn turn_uid(st: State, index: u64) -> u64 noalloc {
 // Sidebar
 // ============================================================================
 
-fn thread_row(st: State, t: Thread) -> ui_core.vnode.Element[Msg] {
+fn thread_row(st: Side, t: Summary) -> ui_core.vnode.Element[Msg] {
     let active = t.uid == st.active
     ui_core.vnode.clickable(
         thread_key(t.uid),
@@ -1511,28 +1511,73 @@ fn listed(st: State, t: Thread) -> bool {
     !st.project_only || t.project == picked_label(st, PICK_PROJECT)
 }
 
-// Everything `sidebar` draws from.
-fn sidebar_input(mut held: ui_core.reuse.Regions, st: State, h: f32) -> ui_core.reuse.Input {
-    let mut i = ui_core.reuse.of(mut held, (h, st.side_scroll, st.active, st.project_only))
-    ui_core.reuse.add(mut i, (can_go_back(st), can_go_forward(st), st.own_titlebar, st.lights))
-    ui_core.reuse.add(mut i, st.fonts)
-    for t in st.threads {
-        if listed(st, t) {
-            ui_core.reuse.add(mut i, t.uid)
-            ui_core.reuse.add(mut i, t.title)
-            ui_core.reuse.add(mut i, t.group)
-            ui_core.reuse.add(mut i, t.project)
-            ui_core.reuse.add(mut i, t.time)
-        }
-    }
-    i
+type Chrome: codec {
+    back: bool,
+    forward: bool,
+    own_titlebar: bool,
+    lights: f32,
 }
 
-fn sidebar(st: State, h: f32) -> ui_core.vnode.Element[Msg] {
+fn chrome(st: State) -> Chrome {
+    Chrome(
+        back: can_go_back(st),
+        forward: can_go_forward(st),
+        own_titlebar: st.own_titlebar,
+        lights: st.lights,
+    )
+}
+
+type Summary: codec {
+    uid: u64,
+    title: String,
+    group: String,
+    project: String,
+    time: String,
+}
+
+type Side: codec {
+    chrome: Chrome,
+    fonts: content.Fonts,
+    h: f32,
+    side_scroll: f32,
+    active: u64,
+    project_only: bool,
+    threads: List[Summary],
+}
+
+fn sidebar_input(st: State, h: f32) -> Side {
+    let mut threads: List[Summary] = list.new()
+    for t in st.threads {
+        if listed(st, t) {
+            list.push(
+                mut threads,
+                Summary(
+                    uid: t.uid,
+                    title: string.from(t.title),
+                    group: string.from(t.group),
+                    project: string.from(t.project),
+                    time: string.from(t.time),
+                ),
+            )
+        }
+    }
+    Side(
+        chrome: chrome(st),
+        fonts: st.fonts,
+        h,
+        side_scroll: st.side_scroll,
+        active: st.active,
+        project_only: st.project_only,
+        threads: take threads,
+    )
+}
+
+fn sidebar(mut _: ui_core.reuse.Regions, st: Side) -> ui_core.vnode.Element[Msg] {
+    let h = st.h
     let top = ui_core.vnode.row(
-        strip_ops(st, [AlignItems(AlignCenter), H(TITLEBAR_H), PadXY(x: 8.0, y: 0.0)]),
+        strip_ops(st.chrome, [AlignItems(AlignCenter), H(TITLEBAR_H), PadXY(x: 8.0, y: 0.0)]),
         [
-            lights_spacer(st),
+            lights_spacer(st.chrome),
             icon_button(
                 collapse_key(),
                 "Collapse sidebar",
@@ -1553,7 +1598,7 @@ fn sidebar(st: State, h: f32) -> ui_core.vnode.Element[Msg] {
                         "Back",
                         ui_text.outline.ICON_ARROW_LEFT,
                         14.0,
-                        !can_go_back(st),
+                        !st.chrome.back,
                         Back,
                     ),
                     icon_button(
@@ -1561,7 +1606,7 @@ fn sidebar(st: State, h: f32) -> ui_core.vnode.Element[Msg] {
                         "Forward",
                         ui_text.outline.ICON_ARROW_RIGHT,
                         14.0,
-                        !can_go_forward(st),
+                        !st.chrome.forward,
                         Forward,
                     ),
                 ],
@@ -1582,9 +1627,6 @@ fn sidebar(st: State, h: f32) -> ui_core.vnode.Element[Msg] {
     let mut group_name = string.new()
     let mut groups: u64 = 0
     for t in st.threads {
-        if !listed(st, t) {
-            continue
-        }
         if groups == 0 || t.group != group_name {
             if groups > 0 {
                 let done = replace(mut group, list.new())
@@ -1727,7 +1769,7 @@ fn sidebar(st: State, h: f32) -> ui_core.vnode.Element[Msg] {
 // Transcript
 // ============================================================================
 
-fn user_turn(st: State, t: String, width: f32) -> ui_core.vnode.Element[Msg] {
+fn user_turn(st: TurnInput, t: String, width: f32) -> ui_core.vnode.Element[Msg] {
     ui_core.vnode.col(
         [W(width), AlignItems(AlignEnd)],
         [
@@ -1745,7 +1787,7 @@ fn user_turn(st: State, t: String, width: f32) -> ui_core.vnode.Element[Msg] {
 }
 
 fn fold_turn(
-    st: State,
+    st: TurnInput,
     row: Row,
     index: u64,
     duration: String,
@@ -1842,7 +1884,7 @@ fn ghost_button(
     )
 }
 
-fn action_bar(st: State, t: Thread) -> ui_core.vnode.Element[Msg] {
+fn action_bar(st: TurnInput, t: Feedback) -> ui_core.vnode.Element[Msg] {
     let mut kids: List[
         ui_core.vnode.Element[Msg],
     ] = [
@@ -1905,75 +1947,70 @@ fn action_bar(st: State, t: Thread) -> ui_core.vnode.Element[Msg] {
     )
 }
 
-// Everything `turn_view` draws from.
-fn turn_input(
-    mut held: ui_core.reuse.Regions,
-    st: State,
-    t: Thread,
-    index: u64,
-    width: f32,
-    row_w: f32,
-) -> ui_core.reuse.Input {
-    let row = t.rows[index]
-    let last = index + 1 == list.len(t.rows)
-    let mut i = ui_core.reuse.of(mut held, (row.uid, index, last, row.open, width, row_w))
-    ui_core.reuse.add(mut i, st.fonts)
-    match row.turn {
-        TurnUser(s) => {
-            ui_core.reuse.add(mut i, s)
-        },
-        TurnFold(d) => {
-            ui_core.reuse.add(mut i, d)
-        },
-        TurnBody(b) => {
-            ui_core.reuse.add(mut i, b.revision)
-            ui_core.reuse.add(mut i, ui_widgets.md_select.span_in(st.sel, index))
-            ui_core.reuse.add(mut i, ui_widgets.md_find.marks_of(st.find, index))
-        },
-    }
-    if last {
-        // The last turn carries the action bar.
-        ui_core.reuse.add(mut i, (t.copied, t.feedback))
-        ui_core.reuse.add(mut i, t.note)
-    }
-    i
+type Feedback: codec {
+    copied: bool,
+    feedback: u32,
+    note: String,
 }
 
-// Turn `index` of thread `t`, `width` wide, centred in a row `row_w` wide.
-fn turn_view(
-    mut held: ui_core.reuse.Regions,
-    st: State,
-    th: ui_widgets.theme.Theme,
-    t: Thread,
+type TurnInput: codec {
+    fonts: content.Fonts,
+    row: Row,
     index: u64,
     width: f32,
     row_w: f32,
-) -> ui_core.vnode.Element[Msg] {
-    let row = t.rows[index]
-    let last = index + 1 == list.len(t.rows)
+    last: Option[Feedback],
+    sel: ui_widgets.markdown.Span,
+    marks: List[ui_widgets.markdown.Mark],
+}
+
+fn turn_input(st: State, t: Thread, index: u64, width: f32, row_w: f32) -> TurnInput {
+    let last = if index + 1 == list.len(t.rows) {
+        Some(Feedback(copied: t.copied, feedback: t.feedback, note: string.from(t.note)))
+    } else {
+        None
+    }
+    TurnInput(
+        fonts: st.fonts,
+        row: clone(t.rows[index]),
+        index,
+        width,
+        row_w,
+        last: take last,
+        sel: ui_widgets.md_select.span_in(st.sel, index),
+        marks: ui_widgets.md_find.marks_of(st.find, index),
+    )
+}
+
+fn turn_view(mut held: ui_core.reuse.Regions, st: TurnInput) -> ui_core.vnode.Element[Msg] {
+    let th = chat_theme(st.fonts)
+    let index = st.index
+    let width = st.width
+    let row_w = st.row_w
+    let last = option.is_some(st.last)
     let mut kids: List[ui_core.vnode.Element[Msg]] = list.with_capacity(2)
     let mut is_user = false
-    match row.turn {
+    match st.row.turn {
         TurnUser(s) => {
             is_user = true
             list.push(mut kids, user_turn(st, s, width))
         },
         TurnFold(d) => {
-            list.push(mut kids, fold_turn(st, row, index, d, width))
+            list.push(mut kids, fold_turn(st, st.row, index, d, width))
         },
         TurnBody(b) => {
             if content.body_has_text(b) {
                 let mut shown = ui_widgets.md_view.draw_plain()
                 shown.selectable = true
-                shown.sel = ui_widgets.md_select.span_in(st.sel, index)
-                shown.marks = ui_widgets.md_find.marks_of(st.find, index)
+                shown.sel = st.sel
+                shown.marks = clone(st.marks)
                 list.push(
                     mut kids,
                     content.body_view_shown(
                         mut held,
                         th,
                         st.fonts,
-                        body_key(row.uid),
+                        body_key(st.row.uid),
                         b,
                         width,
                         shown,
@@ -1982,13 +2019,15 @@ fn turn_view(
             } else {
                 list.push(
                     mut kids,
-                    content.body_view(mut held, th, st.fonts, body_key(row.uid), b, width),
+                    content.body_view(mut held, th, st.fonts, body_key(st.row.uid), b, width),
                 )
             }
         },
     }
-    if last && !is_user {
-        list.push(mut kids, action_bar(st, t))
+    if let Some(t) = st.last {
+        if !is_user {
+            list.push(mut kids, action_bar(st, t))
+        }
     }
     let inner = ui_core.vnode.col([W(width)], take kids)
     let top: f32 = if index == 0 {
@@ -2018,20 +2057,14 @@ fn transcript(
     row_w: f32,
 ) -> ui_core.vnode.Element[Msg] {
     let width = content_width(row_w)
-    let th = chat_theme(st.fonts)
     let win = ui_widgets.vrows.window(t.list)
     let mut rows: List[ui_core.vnode.Element[Msg]] = list.with_capacity(win.end - win.start)
     for i in ui_widgets.vrows.built(win) {
-        let input = turn_input(mut held, st, t, i, width, row_w)
-        let turn: ui_core.vnode.Element[
-            Msg,
-        ] = ui_core.reuse.keep(
+        let turn = ui_core.reuse.scope(
             mut held,
             turn_key(t.rows[i].uid),
-            take input,
-            fn(mut held: ui_core.reuse.Regions) -> ui_core.vnode.Element[Msg] {
-                turn_view(mut held, st, th, t, i, width, row_w)
-            },
+            turn_input(st, t, i, width, row_w),
+            turn_view,
         )
         list.push(mut rows, take turn)
     }
@@ -2161,21 +2194,17 @@ fn find_bar(st: State, pane_w: f32) -> ui_core.vnode.Element[Msg] {
     )
 }
 
-// Everything `header` draws from.
-fn header_input(
-    mut held: ui_core.reuse.Regions,
-    st: State,
-    t: Thread,
+type Heading: codec {
+    chrome: Chrome,
+    fonts: content.Fonts,
+    collapsed: bool,
+    title: String,
+    turns: u64,
     pane_w: f32,
-) -> ui_core.reuse.Input {
-    let mut i = ui_core.reuse.of(mut held, (pane_w, st.collapsed, list.len(t.rows)))
-    ui_core.reuse.add(mut i, (can_go_back(st), can_go_forward(st), st.own_titlebar, st.lights))
-    ui_core.reuse.add(mut i, st.fonts)
-    ui_core.reuse.add(mut i, t.title)
-    i
 }
 
-fn header(st: State, t: Thread, pane_w: f32) -> ui_core.vnode.Element[Msg] {
+fn header(mut _: ui_core.reuse.Regions, st: Heading) -> ui_core.vnode.Element[Msg] {
+    let pane_w = st.pane_w
     let collapsed = st.collapsed
     let mut kids: List[ui_core.vnode.Element[Msg]] = list.new()
     if collapsed {
@@ -2188,7 +2217,7 @@ fn header(st: State, t: Thread, pane_w: f32) -> ui_core.vnode.Element[Msg] {
                     PadEdges(ui_core.geom.Edges(top: 0.0, right: 0.0, bottom: 0.0, left: 8.0)),
                 ],
                 [
-                    lights_spacer(st),
+                    lights_spacer(st.chrome),
                     icon_button(
                         expand_key(),
                         "Expand sidebar",
@@ -2205,7 +2234,7 @@ fn header(st: State, t: Thread, pane_w: f32) -> ui_core.vnode.Element[Msg] {
                                 "Back",
                                 ui_text.outline.ICON_ARROW_LEFT,
                                 14.0,
-                                !can_go_back(st),
+                                !st.chrome.back,
                                 Back,
                             ),
                             icon_button(
@@ -2213,7 +2242,7 @@ fn header(st: State, t: Thread, pane_w: f32) -> ui_core.vnode.Element[Msg] {
                                 "Forward",
                                 ui_text.outline.ICON_ARROW_RIGHT,
                                 14.0,
-                                !can_go_forward(st),
+                                !st.chrome.forward,
                                 Forward,
                             ),
                         ],
@@ -2225,7 +2254,7 @@ fn header(st: State, t: Thread, pane_w: f32) -> ui_core.vnode.Element[Msg] {
     list.push(
         mut kids,
         ui_core.vnode.text_v(
-            string.from(t.title),
+            string.from(st.title),
             [
                 FontSize(13.0),
                 FontId(st.fonts.regular),
@@ -2235,7 +2264,7 @@ fn header(st: State, t: Thread, pane_w: f32) -> ui_core.vnode.Element[Msg] {
             ],
         ),
     )
-    let turns = list.len(t.rows)
+    let turns = st.turns
     if turns > SEED_TURNS {
         let mut count = with_thousands(turns)
         string.push(mut count, " messages")
@@ -2255,7 +2284,7 @@ fn header(st: State, t: Thread, pane_w: f32) -> ui_core.vnode.Element[Msg] {
     )
     ui_core.vnode.row(
         strip_ops(
-            st,
+            st.chrome,
             [
                 W(pane_w),
                 H(TITLEBAR_H),
@@ -2297,7 +2326,7 @@ fn composer_look(st: State) -> ui_widgets.textarea.AreaLook noalloc {
 }
 
 // The chip that attaches a file: a pill goes in at the caret.
-fn attach_button(st: State) -> ui_core.vnode.Element[Msg] {
+fn attach_button() -> ui_core.vnode.Element[Msg] {
     ui_core.vnode.named(
         ui_core.vnode.clickable(
             attach_key(),
@@ -2317,7 +2346,7 @@ fn attach_button(st: State) -> ui_core.vnode.Element[Msg] {
     )
 }
 
-fn mode_toggle(st: State) -> ui_core.vnode.Element[Msg] {
+fn mode_toggle(st: PickerBar) -> ui_core.vnode.Element[Msg] {
     let color = if st.plan {
         c_accent()
     } else {
@@ -2426,17 +2455,39 @@ fn send_button(on: bool) -> ui_core.vnode.Element[Msg] {
     )
 }
 
-// What the chip of picker `p` draws from. While its list shows, which draws from much more, the
-// input does not say it all and the chip is built anew.
-fn add_chip(mut i: ui_core.reuse.Input, st: State, p: u32) {
-    let pi: u64 = int.widen(p)
-    let shows = ui_widgets.fade.fade_visible(st.sels[pi].fade, st.sels[pi].open)
-    ui_core.reuse.add(mut i, (st.picks[pi], shows))
-    i.exact = i.exact && !shows
+type Popup: codec {
+    open: bool,
+    at: Option[u64],
+    fade: ui_widgets.fade.Fade,
 }
 
-// The chips under the composer's text.
-fn chips(st: State, width: f32, can_send: bool) -> ui_core.vnode.Element[Msg] {
+type PickerBar: codec {
+    width: f32,
+    fonts: content.Fonts,
+    picks: List[u64],
+    sels: List[Popup],
+    plan: bool,
+    can_send: bool,
+}
+
+fn picker_bar(st: State, width: f32, can_send: bool) -> PickerBar {
+    let mut sels: List[Popup] = list.new()
+    for sel in st.sels {
+        list.push(mut sels, Popup(open: sel.open, at: sel.at, fade: sel.fade))
+    }
+    PickerBar(
+        width,
+        fonts: st.fonts,
+        picks: clone(st.picks),
+        sels: take sels,
+        plan: st.plan,
+        can_send,
+    )
+}
+
+fn chips(mut _: ui_core.reuse.Regions, st: PickerBar) -> ui_core.vnode.Element[Msg] {
+    let width = st.width
+    let can_send = st.can_send
     ui_core.vnode.row(
         [
             AlignItems(AlignCenter),
@@ -2449,7 +2500,7 @@ fn chips(st: State, width: f32, can_send: bool) -> ui_core.vnode.Element[Msg] {
             chip_select(st, PICK_REASONING, false),
             chip_select(st, PICK_ACCESS, false),
             mode_toggle(st),
-            attach_button(st),
+            attach_button(),
             spacer(),
             send_button(can_send),
         ],
@@ -2471,20 +2522,11 @@ fn composer(mut held: ui_core.reuse.Regions, st: State, pane_w: f32) -> ui_core.
         PressComposer,
     )
     let can_send = ready(st)
-    let mut drawn = ui_core.reuse.of(mut held, (width, st.plan, can_send))
-    ui_core.reuse.add(mut drawn, st.fonts)
-    add_chip(mut drawn, st, PICK_MODEL)
-    add_chip(mut drawn, st, PICK_REASONING)
-    add_chip(mut drawn, st, PICK_ACCESS)
-    let under: ui_core.vnode.Element[
-        Msg,
-    ] = ui_core.reuse.keep(
+    let under = ui_core.reuse.scope(
         mut held,
         ui_core.vnode.key_str("chat_chips"),
-        take drawn,
-        fn(mut _: ui_core.reuse.Regions) -> ui_core.vnode.Element[Msg] {
-            chips(st, width, can_send)
-        },
+        picker_bar(st, width, can_send),
+        chips,
     )
     ui_core.vnode.col(
         [W(pane_w), AlignItems(AlignCenter), PadXY(x: 20.0, y: 0.0)],
@@ -2504,16 +2546,8 @@ fn composer(mut held: ui_core.reuse.Regions, st: State, pane_w: f32) -> ui_core.
 }
 
 // Everything `footer` draws from.
-fn footer_input(mut held: ui_core.reuse.Regions, st: State, pane_w: f32) -> ui_core.reuse.Input {
-    let mut i = ui_core.reuse.of(mut held, pane_w)
-    ui_core.reuse.add(mut i, st.fonts)
-    add_chip(mut i, st, PICK_PROJECT)
-    add_chip(mut i, st, PICK_WORKSPACE)
-    add_chip(mut i, st, PICK_BRANCH)
-    i
-}
-
-fn footer(st: State, pane_w: f32) -> ui_core.vnode.Element[Msg] {
+fn footer(mut _: ui_core.reuse.Regions, st: PickerBar) -> ui_core.vnode.Element[Msg] {
+    let pane_w = st.width
     let width = content_width(pane_w)
     let mut kids: List[
         ui_core.vnode.Element[Msg],
@@ -2835,32 +2869,29 @@ pub fn render(
     // pane after it stays the second child, so its nodes are kept (children match by position).
     let mut side: List[ui_core.vnode.Element[Msg]] = list.with_capacity(2)
     if float.gt(side_w, 0.5f32) {
-        let drawn = sidebar_input(mut held, st, h)
-        let shown: ui_core.vnode.Element[
-            Msg,
-        ] = ui_core.reuse.keep(
+        let shown = ui_core.reuse.scope(
             mut held,
             ui_core.vnode.key_str("chat_sidebar"),
-            take drawn,
-            fn(mut _: ui_core.reuse.Regions) -> ui_core.vnode.Element[Msg] {
-                sidebar(st, h)
-            },
+            sidebar_input(st, h),
+            sidebar,
         )
         list.push(mut side, take shown)
         list.push(mut side, ui_core.vnode.box_v([W(1.0), H(h), Bg(c_sidebar_border())], []))
     }
     list.push(mut kids, ui_core.vnode.row([W(side_w), H(h), Clip], take side))
     let mut pane: List[ui_core.vnode.Element[Msg]] = list.with_capacity(5)
-    let drawn = header_input(mut held, st, t, pane_w)
-    let head: ui_core.vnode.Element[
-        Msg,
-    ] = ui_core.reuse.keep(
+    let head = ui_core.reuse.scope(
         mut held,
         ui_core.vnode.key_str("chat_header"),
-        take drawn,
-        fn(mut _: ui_core.reuse.Regions) -> ui_core.vnode.Element[Msg] {
-            header(st, t, pane_w)
-        },
+        Heading(
+            chrome: chrome(st),
+            fonts: st.fonts,
+            collapsed: st.collapsed,
+            title: string.from(t.title),
+            turns: list.len(t.rows),
+            pane_w,
+        ),
+        header,
     )
     list.push(mut pane, take head)
     // Closed, the bar is an empty box, so that what follows keeps its place and its nodes.
@@ -2874,16 +2905,11 @@ pub fn render(
     )
     list.push(mut pane, transcript(mut held, st, t, pane_w))
     list.push(mut pane, composer(mut held, st, pane_w))
-    let drawn = footer_input(mut held, st, pane_w)
-    let foot: ui_core.vnode.Element[
-        Msg,
-    ] = ui_core.reuse.keep(
+    let foot = ui_core.reuse.scope(
         mut held,
         ui_core.vnode.key_str("chat_footer"),
-        take drawn,
-        fn(mut _: ui_core.reuse.Regions) -> ui_core.vnode.Element[Msg] {
-            footer(st, pane_w)
-        },
+        picker_bar(st, pane_w, false),
+        footer,
     )
     list.push(mut pane, take foot)
     list.push(mut kids, ui_core.vnode.col([W(pane_w), H(h), Bg(c_canvas())], take pane))

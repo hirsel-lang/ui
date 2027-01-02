@@ -53,7 +53,7 @@ pub type Msg: key =
 // What the user did that others get to see. Each happens once.
 pub type Effect: key = Approved(id: u64, revision: u64) | Replied(id: u64, text: String)
 
-type Facts {
+type Facts: codec {
     revision: u64,
     // The revision the user approved.
     approved: Option[u64],
@@ -157,7 +157,7 @@ fn summary_words(id: u64, revision: u64) -> u64 noalloc {
 }
 
 // The words of the summary; the ones that match the search stand on a highlight.
-fn summary(st: State, id: u64, revision: u64) -> List[ui_core.vnode.RichSpan] {
+fn summary(fonts: Fonts, id: u64, revision: u64) -> List[ui_core.vnode.RichSpan] {
     let mut out: List[ui_core.vnode.RichSpan] = list.new()
     let mut run: String = ""
     for i in 0 .. summary_words(id, revision) {
@@ -165,13 +165,13 @@ fn summary(st: State, id: u64, revision: u64) -> List[ui_core.vnode.RichSpan] {
         if w == "cache" {
             list.push(
                 mut out,
-                ui_core.vnode.span(replace(mut run, ""), st.fonts.regular, 13.0, muted(), false),
+                ui_core.vnode.span(replace(mut run, ""), fonts.regular, 13.0, muted(), false),
             )
             list.push(
                 mut out,
                 ui_core.vnode.span_on(
                     take w,
-                    st.fonts.regular,
+                    fonts.regular,
                     13.0,
                     ink(),
                     ui_core.geom.hex(0x6B5A1E),
@@ -182,7 +182,7 @@ fn summary(st: State, id: u64, revision: u64) -> List[ui_core.vnode.RichSpan] {
         }
         string.push(mut run, " ")
     }
-    list.push(mut out, ui_core.vnode.span(take run, st.fonts.regular, 13.0, muted(), false))
+    list.push(mut out, ui_core.vnode.span(take run, fonts.regular, 13.0, muted(), false))
     out
 }
 
@@ -421,39 +421,36 @@ fn button(
     )
 }
 
-fn approval(key: u64, st: State, id: u64) -> ui_core.vnode.Element[Msg] {
-    let f = facts(st, id)
+fn approval(key: u64, fonts: Fonts, id: u64, f: Facts) -> ui_core.vnode.Element[Msg] {
     if f.approved == Some(f.revision) {
-        button(key, "Approved", st.fonts.regular, f.revision, None)
+        button(key, "Approved", fonts.regular, f.revision, None)
     } else {
         button(
             key,
             "Approve",
-            st.fonts.regular,
+            fonts.regular,
             f.revision,
             Some(Approve(id: id, revision: f.revision)),
         )
     }
 }
 
-fn header(st: State, name: u64) -> ui_core.vnode.Element[Msg] {
+fn header(fonts: Fonts, name: u64) -> ui_core.vnode.Element[Msg] {
     ui_core.vnode.row(
         [H(HEAD_H), PadXY(x: 16.0, y: 0.0), AlignItems(AlignCenter), Bg(raised())],
-        [text("Section \(name - HEAD + 1)", st.fonts.bold, 12.0, muted())],
+        [text("Section \(name - HEAD + 1)", fonts.bold, 12.0, muted())],
     )
 }
 
-fn review_row(st: State, id: u64) -> ui_core.vnode.Element[Msg] {
-    let f = facts(st, id)
-    let open = st.open == Some(id)
-    let top: ui_core.vnode.Element[Msg] = text(title_of(id), st.fonts.bold, 14.0, ink())
+fn review_row(fonts: Fonts, id: u64, f: Facts, open: bool) -> ui_core.vnode.Element[Msg] {
+    let top: ui_core.vnode.Element[Msg] = text(title_of(id), fonts.bold, 14.0, ink())
     let foot: ui_core.vnode.Element[
         Msg,
     ] = ui_core.vnode.row(
         [AlignItems(AlignCenter), JustifyContent(JustifyBetween)],
         [
-            text("\(person(id)) · revision \(f.revision)", st.fonts.regular, 12.0, muted()),
-            approval(approve_key(id), st, id),
+            text("\(person(id)) · revision \(f.revision)", fonts.regular, 12.0, muted()),
+            approval(approve_key(id), fonts, id, f),
         ],
     )
     ui_core.vnode.clickable(
@@ -473,7 +470,7 @@ fn review_row(st: State, id: u64) -> ui_core.vnode.Element[Msg] {
         ],
         [Bg(raised())],
         OpenReview(id: id),
-        [take top, ui_core.vnode.rich_text(summary(st, id, f.revision), []), take foot],
+        [take top, ui_core.vnode.rich_text(summary(fonts, id, f.revision), []), take foot],
     )
 }
 
@@ -493,21 +490,21 @@ fn list_pane(
             continue
         }
         let f = facts(st, name)
-        let shown = ui_core.reuse.of(
-            mut held,
-            (name, f.revision, f.approved == Some(f.revision), st.open == Some(name), st.fonts),
-        )
         let row: ui_core.vnode.Element[
             Msg,
-        ] = ui_core.reuse.keep(
+        ] = ui_core.reuse.scope(
             mut held,
             ui_core.vnode.key_indexed("inbox_row", name),
-            take shown,
-            fn(mut held: ui_core.reuse.Regions) -> ui_core.vnode.Element[Msg] {
+            (name, f, st.open == Some(name), st.fonts),
+            fn(
+                mut _: ui_core.reuse.Regions,
+                input: (u64, Facts, bool, Fonts),
+            ) -> ui_core.vnode.Element[Msg] {
+                let (name, facts, open, fonts) = input
                 if name >= HEAD {
-                    header(st, name)
+                    header(fonts, name)
                 } else {
-                    review_row(st, name)
+                    review_row(fonts, name, facts, open)
                 }
             },
         )
@@ -598,7 +595,7 @@ fn detail_pane(st: State, id: u64, compact: bool, w: f32, h: f32) -> ui_core.vno
             [text("\(title_of(id)), revision \(f.revision)", st.fonts.bold, 16.0, ink())],
         ),
     )
-    list.push(mut top, approval(ui_core.vnode.key_str("inbox_approve_open"), st, id))
+    list.push(mut top, approval(ui_core.vnode.key_str("inbox_approve_open"), st.fonts, id, f))
     let mut lines: List[ui_core.vnode.Element[Msg]] = list.new()
     for i in 0u64 .. 12 + mix(id, 5) % 30 {
         list.push(mut lines, text(code_line(id, f.revision, i), st.fonts.mono, 13.0, muted()))

@@ -195,7 +195,7 @@ pub type Picture: codec {
 }
 
 // What `doc_view_with` draws beyond the document itself.
-pub type Draw {
+pub type Draw: codec {
     // Texts keep to one node each, so that they can be pointed at; links are then not nodes
     // of their own.
     selectable: bool,
@@ -1174,7 +1174,7 @@ fn is_drawn(b: markdown.Block, draw: Draw) -> bool noalloc {
 fn block_view[Msg: shareable](
     look: Look,
     key: u64,
-    doc: markdown.Doc,
+    block: markdown.Block,
     i: u64,
     leaf: u64,
     mark: u64,
@@ -1183,7 +1183,7 @@ fn block_view[Msg: shareable](
 ) -> ui_core.vnode.Element[Msg] {
     let mut walk = Walk(key: key, block: block_key(key, i), next: 0u64, leaf: leaf, mark: mark)
     let mut one: List[ui_core.vnode.Element[Msg]] = list.with_capacity(1)
-    block_into(look, mut walk, doc.blocks[i], i == 0, look.text, draw, draw.width, links, mut one)
+    block_into(look, mut walk, block, i == 0, look.text, draw, draw.width, links, mut one)
     match list.pop(mut one) {
         Some(made) => made,
         None => ui_core.vnode.box_v([], []),
@@ -1194,7 +1194,6 @@ fn block_view[Msg: shareable](
 // among the documents on screen. `links` holds the message a
 // press on each link sends, the document's first link first; a link past its end, and every
 // link when it is empty, is text like the rest. `markdown.link_url` says where a link goes.
-// (A message holds no text, so the address stays in the document.)
 pub fn doc_view[Msg: shareable](
     mut held: ui_core.reuse.Regions,
     look: Look,
@@ -1203,6 +1202,16 @@ pub fn doc_view[Msg: shareable](
     links: List[Msg],
 ) -> ui_core.vnode.Element[Msg] {
     doc_view_with(mut held, look, key, doc, draw_plain(), links)
+}
+
+// Only the marks and selection touching this block belong in its input.
+type BlockInput: codec {
+    look: Look,
+    key: u64,
+    block: markdown.Block,
+    index: u64,
+    leaf: u64,
+    draw: Draw,
 }
 
 // `doc_view` with a selection, search matches, images and a known width (`Draw`).
@@ -1218,12 +1227,6 @@ pub fn doc_view_with[Msg: shareable](
     let mut kids: List[ui_core.vnode.Element[Msg]] = list.with_capacity(n)
     // Link messages cannot be compared, so blocks drawn with them are built every time.
     let kept = list.len(links) == 0
-    let mut shared = ui_core.reuse.input(mut held)
-    if kept {
-        ui_core.reuse.add(mut shared, look)
-        ui_core.reuse.add(mut shared, (draw.selectable, draw.missing, draw.width))
-        ui_core.reuse.add(mut shared, draw.images)
-    }
     let mut leaf: u64 = 0
     let mut mark: u64 = 0
     for i in 0 .. n {
@@ -1237,47 +1240,39 @@ pub fn doc_view_with[Msg: shareable](
             continue
         }
         if !kept {
-            list.push(mut kids, block_view(look, key, doc, i, at, first, draw, links))
+            list.push(mut kids, block_view(look, key, doc.blocks[i], i, at, first, draw, links))
             continue
         }
-        let mut input = ui_core.reuse.input(mut held)
-        ui_core.reuse.add_input(mut input, shared)
         let sel = draw.sel
         let selected = sel.on && leaf > at && sel.lo_leaf < leaf && sel.hi_leaf >= at
-        // What of the following there is, so that nothing reads as something else.
-        let mut has: u64 = 0
-        if i == 0 {
-            has |= 1
-        }
-        if selected {
-            has |= 2
-        }
-        if let MdCode(..) = doc.blocks[i] {
-            has |= 4
-        }
-        ui_core.reuse.add_word(mut input, has)
-        ui_core.reuse.add_word(mut input, at)
-        ui_core.reuse.add_word(mut input, mark - first)
-        for m in first .. mark {
-            ui_core.reuse.add(mut input, draw.marks[m])
-        }
-        if selected {
-            ui_core.reuse.add(mut input, sel)
-        }
-        if let MdCode(code: c) = doc.blocks[i] {
-            code.add_code(mut input, c)
-        } else {
-            ui_core.reuse.add(mut input, doc.blocks[i])
-        }
+        let local = Draw(
+            selectable: draw.selectable,
+            sel: if selected {
+                sel
+            } else {
+                markdown.span_none()
+            },
+            marks: clone(list.slice(draw.marks, first, mark)),
+            images: clone(draw.images),
+            missing: draw.missing,
+            width: draw.width,
+        )
         let block: ui_core.vnode.Element[
             Msg,
-        ] = ui_core.reuse.keep(
+        ] = ui_core.reuse.scope(
             mut held,
             block_key(key, i),
-            take input,
-            fn(mut _: ui_core.reuse.Regions) -> ui_core.vnode.Element[Msg] {
+            BlockInput(
+                look: clone(look),
+                key,
+                block: clone(doc.blocks[i]),
+                index: i,
+                leaf: at,
+                draw: take local,
+            ),
+            fn(mut _: ui_core.reuse.Regions, b: BlockInput) -> ui_core.vnode.Element[Msg] {
                 let none: List[Msg] = list.new()
-                block_view(look, key, doc, i, at, first, draw, none)
+                block_view(b.look, b.key, b.block, b.index, b.leaf, 0, b.draw, none)
             },
         )
         list.push(mut kids, take block)
