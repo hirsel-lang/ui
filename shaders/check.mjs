@@ -206,6 +206,8 @@ export async function check(name, product, pair) {
   return digest(vs);
 }
 
+export { checkSpans, digest, member, postPair, scenePair };
+
 if (import.meta.url === pathToFileURL(process.argv[1]).href) {
   const staging = process.argv[2] && pathToFileURL(process.argv[2] + '/');
   for (const product of ['web', 'vulkan', 'metal']) {

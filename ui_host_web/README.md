@@ -25,6 +25,58 @@ from the compiler. It verifies the interface digest and every named host
 input. The depth pass reads only the instance buffer. The translucent
 pass can also read outlines and images. WebGL2 uses its own shaders.
 
+## Optional D3D12 assets
+
+Run the following from the repository root with Node 22 or newer, a
+Hirsel compiler supporting `--emit d3d12` and
+[Microsoft DXC v1.10.2611](https://github.com/microsoft/DirectXShaderCompiler/releases/tag/v1.10.2611).
+Set `HIRSEL` and `DXC` to executable paths if needed. The builder checks
+DXC version 1.10.2611.19. Use the matching archive and its included
+libraries. Verify the archive before extraction.
+
+| Archive | SHA-256 |
+| --- | --- |
+| `dxc_2026_11_26.zip` | `c3a3a2ae487b80907671eb2b141749a875fe316f50de228d1bf20eb96374f113` |
+| `linux_dxc_2026_11_25.x86_x64.tar.gz` | `71ee050836a94a9086dd8dfae37c7aa82e7bec55743f4601c3c38d6fb648f005` |
+
+```sh
+node shaders/d3d12.mjs target/ui_d3d12.h
+node shaders/check-d3d12.mjs
+```
+
+Only these commands use DXC. The builder links five Hirsel plans, compiles
+eight distinct Shader Model 6.0 stages and generates five version 1.0 root
+signatures. It checks DXIL bindings and block sizes against Hirsel reflection,
+verifies both stages against each signature with DXC and replaces the header
+only after all passes succeed. To use
+previously linked products, append `--from DIR` to the build or `DIR` to
+the test. The directory must contain `{scene,ui,paint,opaque,post}.d3d12.json`
+from this source checkout. DXC errors retain the HLSL location and include
+the Hirsel expression and callers when a current source map covers the error.
+
+Include the generated header in one C or C++ translation unit. The program
+objects `hirsel_ui_d3d12_scene`, `hirsel_ui_d3d12_ui`, `hirsel_ui_d3d12_paint`,
+`hirsel_ui_d3d12_opaque` and `hirsel_ui_d3d12_post` each provide `vertex`
+and `fragment` pointers. Pass the program's `root` and `root_size` to
+`CreateRootSignature`. Use each stage's `dxil` and `size` for the pipeline
+bytecode. Scene, UI and paint share the same vertex object.
+
+Parameter indices are relative to the stage. Add zero to `parameter`
+for a vertex block or field and add `vertex->parameter_count` for a
+fragment block or field. Each stage also records its register `space`
+and the `slot` of each binding for inspection.
+
+* Use `SetGraphicsRoot32BitConstants` for each block with nonzero `words`.
+  The `draw` words are the vertex and instance bases, in that order.
+  In `constants`, word *i* corresponds to `fields[i]`. Write scalar
+  values by name and leave resource words zero. Copy only `words` words.
+  For example, `vs_scene` has seven fields but its last scalar is unused.
+* Inspect all `field_count` fields for resources. For each nonzero `kind`,
+  bind a single-descriptor table with `SetGraphicsRootDescriptorTable`.
+  A `t` uses a raw buffer SRV for `ReadBuffer` or a 2D SRV for `Texture`.
+  An `s` uses a sampler. The header carries the complete shader and binding
+  data. Neither DXC nor Hirsel is needed on the device.
+
 ## Browser bundles
 
 Pass the generated SDK module as `sdkModule` and import `digest` from the
