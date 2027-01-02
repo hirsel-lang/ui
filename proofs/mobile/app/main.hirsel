@@ -1,0 +1,47 @@
+type Msg: codec + shareable = Rename(String)
+
+fn init() -> String { "" }
+
+fn update(mut draft: String, take message: Msg) {
+    let Rename(take title) = take message
+    draft = take title
+}
+
+fn rows(mut cx: ui.Cx, draft: String) -> ui.Element[Msg] {
+    let mut notes: List[ui.Element[Msg]] = []
+    list.push(mut notes, ui.field.show(mut cx, "draft", "first", "Name your first note", draft, 342.0))
+    for i in 1u64 .. 201 {
+        let title = if i == 1 && !string.is_empty(draft) { clone(draft) } else { "Note \(i)" }
+        list.push(mut notes, ui_core.vnode.text_keyed(1000 + i, take title, [H(52.0), FontSize(17.0)]))
+    }
+    let content = ui_core.vnode.col([W(390.0)], take notes)
+    ui_core.vnode.scroll(900, [W(390.0), H(844.0)], 0.0, 0.0, take content)
+}
+
+pub fn main(d: Dir) -> Result[(), Exit] {
+    let mut input = host.open(d, "draft", Read) ?=> |_| Exit(status: 1)
+    let mut data: Bytes = list.with_capacity(4097)
+    while list.len(data) < 4097 {
+        let n = host.read(mut input, mut data) ?=> |_| Exit(status: 2)
+        if n == 0 { break }
+    }
+    if list.len(data) > 4096 { return Error(Exit(status: 3)) }
+    let draft = string.from_utf8(take data) ?=> |_| Exit(status: 4)
+    let program: ui.Program[String, Msg] = ui.Program(
+        init, update, view: rows,
+        widgets: [ui.field.bind(fn(_, take text) { Rename(take text) })],
+    )
+    let mut session = ui.open(program, 390.0, 844.0, 1.0)
+    let _ = ui.turn(mut session, program, [Message(Rename(take draft))], 0.0)
+    let parts = ui_core.root.text_parts(session.root, 900)
+    if list.len(parts) != 200 { return Error(Exit(status: 5)) }
+    let mut frame: Bytes = []
+    for (_, title) in parts {
+        let text = string.as_bytes(title)
+        list.put_word_le(mut frame, int.narrow::[u64, u32](list.len(text)))
+        list.append(mut frame, text)
+    }
+    let mut output = host.open(d, "frame", Write) ?=> |_| Exit(status: 6)
+    host.write(mut output, frame) ?=> |_| Exit(status: 7)
+    Ok(())
+}
