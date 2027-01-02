@@ -88,7 +88,7 @@ It is always dark on light with a quiet zone, also in a dark theme. Each run of 
 
 ## Which compiler to use
 
-Every package here needs Hirsel 0.6.0, whose toolchain is written in Hirsel and which has no release yet. Hirsel 0.5.2-pre refuses them. Until 0.6.0 is out, use the compiler seed CI pins, [bootstrap-4f231391](https://github.com/hirsel-lang/hirsel/releases/tag/bootstrap-4f231391). The macOS packages need bootstrap-09acc7dd or a later one, because earlier seeds cannot read their `bundle` rows. Unpack the seed, put its directory first on `PATH` and export `HIRSEL="$(command -v hirsel)"` for the build scripts. What was seen to work with the earlier bootstrap-ccd1dfb6 on 2026-12-22:
+Every package here needs Hirsel 0.6.0, whose toolchain is written in Hirsel and which has no release yet. Hirsel 0.5.2-pre refuses them. Until 0.6.0 is out, use the compiler seed CI pins, [bootstrap-de549aea](https://github.com/hirsel-lang/hirsel/releases/tag/bootstrap-de549aea). The macOS packages need bootstrap-09acc7dd or a later one, because earlier seeds cannot read their `bundle` rows. Unpack the seed, put its directory first on `PATH` and export `HIRSEL="$(command -v hirsel)"` for the build scripts. What was seen to work with the earlier bootstrap-ccd1dfb6 on 2026-12-22:
 
 | Target | State |
 | --- | --- |

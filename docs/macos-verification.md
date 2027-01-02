@@ -13,7 +13,7 @@ The first command detects Metal. The second requires a working GPU and fetches t
 
 A failed check does not stop the ones after it. The script ends with the name of every check that failed and every check that did not run because it needs the output of a failed one, and exits with 1.
 
-The [macOS CI job](../.github/workflows/ci.yml) runs on an [Apple Silicon macos-26 runner](https://docs.github.com/en/actions/reference/runners/github-hosted-runners). It installs the compiler seed [bootstrap-4f231391](https://github.com/hirsel-lang/hirsel/releases/tag/bootstrap-4f231391) for Apple Silicon, uses the project lock and runs the same [local script](../tools/ci/macos.sh). On a macOS 27.3 virtual machine with Metal, every stage passes with the earlier seed bootstrap-ccd1dfb6, including the Google services. No physical Mac has run them.
+The [macOS CI job](../.github/workflows/ci.yml) runs on an [Apple Silicon macos-26 runner](https://docs.github.com/en/actions/reference/runners/github-hosted-runners). It installs the compiler seed [bootstrap-de549aea](https://github.com/hirsel-lang/hirsel/releases/tag/bootstrap-de549aea) for Apple Silicon, uses the project lock and runs the same [local script](../tools/ci/macos.sh). On a macOS 27.3 virtual machine with Metal, every stage passes with the earlier seed bootstrap-ccd1dfb6, including the Google services. No physical Mac has run them.
 
 | Check | Coverage |
 | --- | --- |
