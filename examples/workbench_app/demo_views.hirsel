@@ -2,10 +2,6 @@
 // files, and an image
 // that zooms and pans. Each is a card showing one ui_widgets module in a state to try.
 //
-// The app maps `DemoMsg` into its own messages and routes signals here: actions to `update`,
-// keys to `on_key`, a `Draggable` node's drag to `on_drag` and `on_drag_end`, a `TakesWheel`
-// node's wheel to `on_wheel`. `sync` runs after each layout and `tick` each frame.
-
 // The page a call of `demo_view` draws: every card (the tests), or one family's.
 const PART_ALL: u32 = 0
 
@@ -19,40 +15,18 @@ pub type DemoMsg: key + codec =
 // Steps one seed colour to its next preset: 0 background, 1 text, 2 accent.
     ThemeCycle(u32)
     | ThemeToggleDark
-    | DiffSplit(bool)
-    // A press in the review: fold a file, open a gap, ask for a comment on a line.
-    | DiffAct(ui_widgets.diff_review.Action)
-    | DiffWrap(bool)
-    // Copies the selected lines.
-    | DiffCopy
-    // Takes comment `0` out.
+    | Comment(ui.review.Request)
     | DiffResolve(u64)
-    | DiffExpandAll
-    | DiffCollapseAll
-    // A control of the zoom bar (`ui_widgets.zoom.CTL_*`).
-    | ZoomControl(u64)
 
-pub type Demo {
+pub type Demo: codec {
     // Which preset each seed is on, and the mode asked for.
     bg_i: u64,
     fg_i: u64,
     accent_i: u64,
     dark: bool,
-    review: ui_widgets.diff_review.Review,
-    // The review's size, read back from layout.
-    diff_w: f32,
-    diff_h: f32,
-    // The name the next comment gets.
+    files: List[ui_widgets.diff.DiffFile],
+    notes: List[ui.review.Annotation],
     next_note: u64,
-    // What the last copy took, for the line under the review, and the text itself until
-    // `sync` hands it to the clipboard.
-    copied: String,
-    to_copy: Option[String],
-    zoom: ui_widgets.zoom.Zoom,
-    // The picture, once `sync` has given it to the root.
-    image_id: Option[u32],
-    // The stage has the keyboard.
-    zoom_focused: bool,
 }
 
 const GAP: f32 = 12.0
@@ -83,15 +57,11 @@ pub fn demo_new() -> Demo {
         fg_i: 0u64,
         accent_i: 0u64,
         dark: true,
-        review: review_of_change(),
-        diff_w: 0.0f32,
-        diff_h: 0.0f32,
-        next_note: 2u64,
-        copied: string.new(),
-        to_copy: None,
-        zoom: ui_widgets.zoom.zoom_new(float.from_int(PICTURE_W), float.from_int(PICTURE_H)),
-        image_id: None,
-        zoom_focused: false,
+        files: review_of_change(),
+        notes: [
+            ui.review.Annotation(id: 1, file: 0, at: ui.review.LineRef(side: SideNew, line: 4)),
+        ],
+        next_note: 2,
     )
 }
 
@@ -125,7 +95,7 @@ fn rest_of_change() -> String {
 
 // The review the card opens with: the pipeline file from its two texts, so its unchanged
 // lines can be opened, then the files of the patch, with one comment already on a line.
-fn review_of_change() -> ui_widgets.diff_review.Review {
+fn review_of_change() -> List[ui_widgets.diff.DiffFile] {
     let mut files: List[
         ui_widgets.diff.DiffFile,
     ] = [
@@ -140,15 +110,7 @@ fn review_of_change() -> ui_widgets.diff_review.Review {
     for take f in ui_widgets.diff.parse(rest_of_change()) {
         list.push(mut files, take f)
     }
-    let mut r = ui_widgets.diff_review.review_new(take files)
-    ui_widgets.diff_review.allow_notes(mut r, true)
-    ui_widgets.diff_review.add_note(
-        mut r,
-        0,
-        ui_widgets.diff_review.LineRef(side: SideNew, line: 4u64),
-        1,
-    )
-    r
+    take files
 }
 
 fn push_block(mut s: String, name: String, arg: String, body: String) {
@@ -290,73 +252,6 @@ fn picture_pixels() -> Bytes {
 }
 
 // ============================================================================
-// Keys
-// ============================================================================
-
-pub fn diff_key() -> u64 noalloc {
-    ui_core.vnode.key_str("views_diff")
-}
-
-pub fn diff_slot_key() -> u64 noalloc {
-    ui_core.vnode.key_str("views_diff_slot")
-}
-
-pub fn zoom_key() -> u64 noalloc {
-    ui_core.vnode.key_str("views_zoom")
-}
-
-pub fn zoom_slot_key() -> u64 noalloc {
-    ui_core.vnode.key_str("views_zoom_slot")
-}
-
-pub fn seed_key(which: u32) -> u64 noalloc {
-    ui_core.vnode.key_indexed("views_seed", int.widen(which))
-}
-
-pub fn mode_key() -> u64 noalloc {
-    ui_core.vnode.key_str("views_mode")
-}
-
-pub fn sample_key() -> u64 noalloc {
-    ui_core.vnode.key_str("views_sample")
-}
-
-pub fn layout_key(split: bool) -> u64 noalloc {
-    ui_core.vnode.key_indexed(
-        "views_layout",
-        if split {
-            1
-        } else {
-            0
-        },
-    )
-}
-
-pub fn wrap_key() -> u64 noalloc {
-    ui_core.vnode.key_str("views_wrap")
-}
-
-pub fn copy_key() -> u64 noalloc {
-    ui_core.vnode.key_str("views_copy")
-}
-
-pub fn readout_key() -> u64 noalloc {
-    ui_core.vnode.key_str("views_readout")
-}
-
-pub fn resolve_key(id: u64) -> u64 noalloc {
-    ui_core.vnode.key_indexed("views_resolve", id)
-}
-
-pub fn expand_all_key() -> u64 noalloc {
-    ui_core.vnode.key_str("views_expand_all")
-}
-
-pub fn collapse_all_key() -> u64 noalloc {
-    ui_core.vnode.key_str("views_collapse_all")
-}
-
-// ============================================================================
 // View
 // ============================================================================
 
@@ -377,7 +272,7 @@ fn pill(
     take s: String,
     toggle: bool,
     on: bool,
-    msg: DemoMsg,
+    take msg: ui_core.vnode.Activation[DemoMsg],
 ) -> ui_core.vnode.Element[DemoMsg] {
     let mut ops: List[
         ui_core.style.StyleOp,
@@ -413,7 +308,7 @@ fn pill(
     if toggle {
         list.push(mut ops, SemPressed(on))
     }
-    ui_core.vnode.button(
+    ui_core.vnode.trigger(
         key,
         take s,
         ops,
@@ -426,7 +321,7 @@ fn pill(
                 },
             ),
         ],
-        msg,
+        take msg,
     )
 }
 
@@ -535,6 +430,7 @@ fn swatch(
 // A seed colour: the button shows it and a press moves on to the next preset, which is what
 // `does` tells a screen reader.
 fn seed_button(
+    mut cx: ui.Cx,
     th: ui_widgets.theme.Theme,
     which: u32,
     name: String,
@@ -544,7 +440,7 @@ fn seed_button(
     let none: List[ui_core.vnode.Element[DemoMsg]] = list.new()
     ui_core.vnode.named(
         ui_core.vnode.clickable(
-            seed_key(which),
+            ui.key(mut cx, "seed \(which)"),
             [
                 Row,
                 AlignItems(AlignCenter),
@@ -587,6 +483,7 @@ pub fn generated(d: Demo) -> ui_widgets.palette.Palette {
 }
 
 fn theme_card(
+    mut cx: ui.Cx,
     th: ui_widgets.theme.Theme,
     d: Demo,
     w: f32,
@@ -602,16 +499,16 @@ fn theme_card(
     let seed_row = ui_core.vnode.row(
         [W(inner), AlignItems(AlignCenter), Gap(6.0), Wrap],
         [
-            seed_button(th, 0, "Background", "Next background colour", bg),
-            seed_button(th, 1, "Text", "Next text colour", fg),
-            seed_button(th, 2, "Accent", "Next accent colour", accent),
+            seed_button(mut cx, th, 0, "Background", "Next background colour", bg),
+            seed_button(mut cx, th, 1, "Text", "Next text colour", fg),
+            seed_button(mut cx, th, 2, "Accent", "Next accent colour", accent),
         ],
     )
 
     // What the generated theme looks like in use: a surface with text, muted text and a button.
     let none: List[ui_core.vnode.Element[DemoMsg]] = list.new()
     let sample = ui_core.vnode.keyed_box(
-        sample_key(),
+        ui.key(mut cx, "sample"),
         [
             Row,
             W(inner),
@@ -699,7 +596,7 @@ fn theme_card(
             ui_core.vnode.named(
                 pill(
                     th,
-                    mode_key(),
+                    ui.key(mut cx, "mode"),
                     string.from(
                         if d.dark {
                             "Dark"
@@ -709,7 +606,7 @@ fn theme_card(
                     ),
                     false,
                     false,
-                    ThemeToggleDark,
+                    Send(ThemeToggleDark),
                 ),
                 string.from(
                     if d.dark {
@@ -724,19 +621,12 @@ fn theme_card(
     )
 }
 
-fn diff_msg(a: ui_widgets.diff_review.Action) -> DemoMsg noalloc {
-    DiffAct(a)
-}
-
-fn control_msg(which: u64) -> DemoMsg noalloc {
-    ZoomControl(which)
-}
-
 // Height of the line under the review that says what is selected.
 const FOOT_H: f32 = 24.0
 
 // A review comment: who said what, and a button that takes it out.
-fn comment_view(th: ui_widgets.theme.Theme, id: u64) -> ui_core.vnode.Element[DemoMsg] {
+fn comment_view(mut cx: ui.Cx, id: u64) -> ui.Element[DemoMsg] {
+    let th = cx.theme
     let said = if id == 1 {
         "Five attempts is what the docs promise."
     } else {
@@ -763,7 +653,14 @@ fn comment_view(th: ui_widgets.theme.Theme, id: u64) -> ui_core.vnode.Element[De
                 ],
             ),
             ui_core.vnode.named(
-                pill(th, resolve_key(id), "Resolve", false, false, DiffResolve(id)),
+                pill(
+                    th,
+                    ui.key(mut cx, "resolve \(id)"),
+                    "Resolve",
+                    false,
+                    false,
+                    Send(DiffResolve(id)),
+                ),
                 take resolve,
             ),
         ],
@@ -771,13 +668,17 @@ fn comment_view(th: ui_widgets.theme.Theme, id: u64) -> ui_core.vnode.Element[De
 }
 
 // What is selected, in words: the file, the side and the line numbers.
-fn readout(d: Demo) -> String {
-    if string.byte_len(d.copied) > 0 {
-        return string.from(d.copied)
+fn readout(d: Demo, read: ui.review.Readout) -> String {
+    if read.copied > 0 {
+        return if read.copied == 1 {
+            "Copied 1 line"
+        } else {
+            "Copied \(read.copied) lines"
+        }
     }
-    match ui_widgets.diff_review.selection(d.review) {
+    match read.selection {
         Some(sel) => {
-            let mut s = ui_widgets.diff.file_name(d.review.files[sel.file])
+            let mut s = ui_widgets.diff.file_name(d.files[sel.file])
             string.push(
                 mut s,
                 if sel.start.side == SideOld {
@@ -802,7 +703,7 @@ fn readout(d: Demo) -> String {
                 string.push(mut s, "\(hi)")
             }
             string.push(mut s, ": ")
-            let rows = ui_widgets.diff_review.selected_rows(d.review)
+            let rows = read.selected
             string.push(mut s, "\(rows)")
             string.push(
                 mut s,
@@ -819,6 +720,7 @@ fn readout(d: Demo) -> String {
 }
 
 fn diff_card(
+    mut cx: ui.Cx,
     th: ui_widgets.theme.Theme,
     d: Demo,
     w: f32,
@@ -826,35 +728,44 @@ fn diff_card(
 ) -> ui_core.vnode.Element[DemoMsg] {
     let inner_w = w - 2.0 * CARD_PAD
     let inner_h = std.float.max_f32(h - 2.0 * CARD_PAD - HEAD_H - FOOT_H - 16.0, 20.0f32)
-    let mut slot_kids: List[ui_core.vnode.Element[DemoMsg]] = list.new()
-    if float.gt(d.diff_h, 0.0f32) {
-        list.push(
-            mut slot_kids,
-            ui_widgets.diff_review.review_view(
-                th,
-                diff_key(),
-                d.review,
-                d.diff_w,
-                d.diff_h,
-                "Changes",
-                diff_msg,
-                comment_view,
-            ),
-        )
-    }
-    let slot = ui_core.vnode.keyed_box(diff_slot_key(), [W(inner_w), H(inner_h)], take slot_kids)
+    let (
+        read,
+        take changes,
+    ) = ui.review.show(
+        mut cx,
+        "review",
+        "Changes",
+        inner_w,
+        inner_h,
+        d.files,
+        true,
+        d.notes,
+        comment_view,
+    )
+    let slot = ui_core.vnode.keyed_box(
+        ui.key(mut cx, "diff_slot"),
+        [W(inner_w), H(inner_h)],
+        [take changes],
+    )
     let foot: ui_core.vnode.Element[
         DemoMsg,
     ] = ui_core.vnode.row(
         [W(inner_w), H(FOOT_H), Gap(8.0), AlignItems(AlignCenter)],
         [
             ui_core.vnode.keyed_box(
-                readout_key(),
+                ui.key(mut cx, "readout"),
                 [WGrow(1.0), Clip, SemRole(RoleStatus)],
-                [text(th, readout(d), 11.0, th.text_muted)],
+                [text(th, readout(d, read), 11.0, th.text_muted)],
             ),
             ui_core.vnode.named(
-                pill(th, copy_key(), "Copy", false, false, DiffCopy),
+                pill(
+                    th,
+                    ui.key(mut cx, "copy"),
+                    "Copy",
+                    false,
+                    false,
+                    ui.review.command(read, CopySelection),
+                ),
                 "Copy the selected lines",
             ),
         ],
@@ -865,18 +776,53 @@ fn diff_card(
         h,
         "Diff",
         [
-            pill(th, layout_key(false), "Unified", true, !d.review.split, DiffSplit(false)),
-            pill(th, layout_key(true), "Split", true, d.review.split, DiffSplit(true)),
+            pill(
+                th,
+                ui.key(mut cx, "unified"),
+                "Unified",
+                true,
+                !read.split,
+                ui.review.command(read, Unified),
+            ),
+            pill(
+                th,
+                ui.key(mut cx, "split"),
+                "Split",
+                true,
+                read.split,
+                ui.review.command(read, Split),
+            ),
             ui_core.vnode.named(
-                pill(th, wrap_key(), "Wrap", true, d.review.wrap, DiffWrap(!d.review.wrap)),
+                pill(
+                    th,
+                    ui.key(mut cx, "wrap"),
+                    "Wrap",
+                    true,
+                    read.wrap,
+                    ui.review.command(read, Wrap),
+                ),
                 "Wrap long lines",
             ),
             ui_core.vnode.named(
-                pill(th, expand_all_key(), "Expand", false, false, DiffExpandAll),
+                pill(
+                    th,
+                    ui.key(mut cx, "expand"),
+                    "Expand",
+                    false,
+                    false,
+                    ui.review.command(read, Expand),
+                ),
                 "Expand all unchanged lines",
             ),
             ui_core.vnode.named(
-                pill(th, collapse_all_key(), "Fold", false, false, DiffCollapseAll),
+                pill(
+                    th,
+                    ui.key(mut cx, "fold"),
+                    "Fold",
+                    false,
+                    false,
+                    ui.review.command(read, Fold),
+                ),
                 "Fold all unchanged lines",
             ),
         ],
@@ -885,32 +831,22 @@ fn diff_card(
 }
 
 fn zoom_card(
+    mut cx: ui.Cx,
     th: ui_widgets.theme.Theme,
-    d: Demo,
     w: f32,
     h: f32,
 ) -> ui_core.vnode.Element[DemoMsg] {
     let inner_w = w - 2.0 * CARD_PAD
     let inner_h = std.float.max_f32(h - 2.0 * CARD_PAD - HEAD_H - 8.0, 20.0f32)
-    let mut slot_kids: List[ui_core.vnode.Element[DemoMsg]] = list.new()
-    // The stage is as large as its slot is about to be, not as it was last measured.
-    if let Some(id) = d.image_id {
-        list.push(
-            mut slot_kids,
-            ui_widgets.zoom.zoom_view(
-                th,
-                zoom_key(),
-                "Sample image",
-                d.zoom,
-                id,
-                inner_w,
-                inner_h,
-                d.zoom_focused,
-                control_msg,
-            ),
-        )
-    }
-    let slot = ui_core.vnode.keyed_box(zoom_slot_key(), [W(inner_w), H(inner_h)], take slot_kids)
+    let id = ui.rgba8(mut cx, "sample", PICTURE_W, PICTURE_H, picture_pixels)
+    let image: ui.Element[
+        DemoMsg,
+    ] = ui.zoom.show(mut cx, "zoom", "Sample image", id, inner_w, inner_h)
+    let slot = ui_core.vnode.keyed_box(
+        ui.key(mut cx, "zoom_slot"),
+        [W(inner_w), H(inner_h)],
+        [take image],
+    )
     // The hint only where the heading leaves room for it.
     let mut hint: List[ui_core.vnode.Element[DemoMsg]] = list.new()
     if float.gt(w, 340.0f32) {
@@ -923,6 +859,7 @@ fn zoom_card(
 }
 
 pub fn demo_view(
+    mut cx: ui.Cx,
     th: ui_widgets.theme.Theme,
     d: Demo,
     part: u32,
@@ -930,13 +867,19 @@ pub fn demo_view(
     h: f32,
 ) -> ui_core.vnode.Element[DemoMsg] {
     if part == PART_DIFF {
-        return diff_card(th, d, w, h)
+        return diff_card(mut cx, th, d, w, h)
     }
     if part == PART_ZOOM {
-        return zoom_card(th, d, w, h)
+        return zoom_card(mut cx, th, w, h)
     }
     if part == PART_THEME {
-        return theme_card(th, d, std.float.min_f32(w, 460.0f32), std.float.min_f32(h, 356.0f32))
+        return theme_card(
+            mut cx,
+            th,
+            d,
+            std.float.min_f32(w, 460.0f32),
+            std.float.min_f32(h, 356.0f32),
+        )
     }
     let left_w = std.float.clamp(w * 0.38, 250.0f32, 380.0f32)
     let right_w = std.float.max_f32(w - left_w - GAP, 120.0f32)
@@ -948,9 +891,9 @@ pub fn demo_view(
         [
             ui_core.vnode.col(
                 [W(left_w), H(h), Gap(GAP)],
-                [theme_card(th, d, left_w, theme_h), zoom_card(th, d, left_w, zoom_h)],
+                [theme_card(mut cx, th, d, left_w, theme_h), zoom_card(mut cx, th, left_w, zoom_h)],
             ),
-            diff_card(th, d, right_w, h),
+            diff_card(mut cx, th, d, right_w, h),
         ],
     )
 }
@@ -959,7 +902,7 @@ pub fn demo_view(
 // Events
 // ============================================================================
 
-pub fn update(mut d: Demo, msg: DemoMsg, now: f64) {
+pub fn update(mut d: Demo, msg: DemoMsg) {
     match msg {
         ThemeCycle(which) => {
             if which == 0 {
@@ -973,270 +916,123 @@ pub fn update(mut d: Demo, msg: DemoMsg, now: f64) {
         ThemeToggleDark => {
             d.dark = !d.dark
         },
-        DiffSplit(on) => {
-            ui_widgets.diff_review.set_split(mut d.review, on)
+        Comment(request) => {
+            list.push(
+                mut d.notes,
+                ui.review.Annotation(id: d.next_note, file: request.file, at: request.at),
+            )
+            d.next_note += 1
         },
-        DiffWrap(on) => {
-            ui_widgets.diff_review.set_wrap(mut d.review, on)
-        },
-        DiffAct(a) => {
-            if !ui_widgets.diff_review.apply(mut d.review, a) {
-                if let ActAddNote(file, at) = a {
-                    ui_widgets.diff_review.add_note(mut d.review, file, at, d.next_note)
-                    d.next_note += 1
+        DiffResolve(id) => {
+            for i in 0u64 .. list.len(d.notes) {
+                if d.notes[i].id == id {
+                    let _ = list.remove(mut d.notes, i);
+                    break
                 }
             }
         },
-        DiffCopy => {
-            let taken = ui_widgets.diff_review.selected_text(d.review)
-            copy_lines(mut d, take taken)
-        },
-        DiffResolve(id) => {
-            let _ = ui_widgets.diff_review.remove_note(mut d.review, id)
-        },
-        DiffExpandAll => {
-            ui_widgets.diff_review.expand_all(mut d.review, true)
-        },
-        DiffCollapseAll => {
-            ui_widgets.diff_review.expand_all(mut d.review, false)
-        },
-        ZoomControl(which) => {
-            if which == ui_widgets.zoom.CTL_OUT {
-                ui_widgets.zoom.zoom_out(mut d.zoom)
-            } else if which == ui_widgets.zoom.CTL_IN {
-                ui_widgets.zoom.zoom_in(mut d.zoom)
-            } else if which == ui_widgets.zoom.CTL_FIT {
-                ui_widgets.zoom.zoom_fit(mut d.zoom)
-            } else if which == ui_widgets.zoom.CTL_FILL {
-                ui_widgets.zoom.zoom_fill(mut d.zoom)
-            } else if which == ui_widgets.zoom.CTL_ACTUAL {
-                ui_widgets.zoom.zoom_actual(mut d.zoom)
-            }
-        },
     }
 }
 
-// Keeps `text` for the clipboard and says how much was taken on the line under the review.
-fn copy_lines(mut d: Demo, take taken: String) {
-    if string.byte_len(taken) == 0 {
-        return
-    }
-    let mut lines: u64 = 1
-    for c in string.as_bytes(taken) {
-        if c == 0x0A {
-            lines += 1
-        }
-    }
-    let mut said = "Copied "
-    string.push(mut said, "\(lines)")
-    string.push(
-        mut said,
-        if lines == 1 {
-            " line"
-        } else {
-            " lines"
-        },
-    )
-    d.copied = take said
-    d.to_copy = Some(take taken)
-}
-
-pub fn on_key(
-    mut d: Demo,
-    focus_key: u64,
-    codepoint: u32,
-    key_code: u32,
-    mods: u32,
-    now: f64,
-) -> bool {
-    if focus_key == ui_widgets.diff_review.focus_key(diff_key()) {
-        return match ui_widgets.diff_review.on_key(mut d.review, codepoint, key_code, mods) {
-            KeyCopy(take taken) => {
-                copy_lines(mut d, take taken);
-                true
-            },
-            // The `c` key asks for a comment as the button on a line does.
-            KeyAct(a) => {
-                update(mut d, DiffAct(a), now);
-                true
-            },
-            KeyHandled => true,
-            KeyIgnored => false,
-        }
-    }
-    if focus_key != ui_widgets.zoom.focus_key(zoom_key()) {
-        return false
-    }
-    ui_widgets.zoom.key_pressed(mut d.zoom, codepoint, key_code, mods)
-}
-
-pub fn on_drag(mut d: Demo, drag: ui_core.root.PointerDrag, now: f64) -> bool {
-    if ui_widgets.diff_review.on_drag(mut d.review, diff_key(), drag, now) {
-        // The line says what is selected again, not what was copied.
-        d.copied = string.new()
-        return true
-    }
-    if drag.key != zoom_key() {
-        return false
-    }
-    let x = drag.rel_x * d.zoom.stage_w
-    let y = drag.rel_y * d.zoom.stage_h
-    let was_panning = ui_widgets.zoom.is_panning(d.zoom)
-    let moved = ui_widgets.zoom.dragged(mut d.zoom, x, y, drag.dx, drag.dy)
-    moved || was_panning != ui_widgets.zoom.is_panning(d.zoom)
-}
-
-pub fn on_drag_end(mut d: Demo, key: u64, cancelled: bool) -> bool {
-    if ui_widgets.diff_review.on_drag_end(mut d.review, diff_key(), key, cancelled) {
-        return true
-    }
-    if key != zoom_key() {
-        return false
-    }
-    ui_widgets.zoom.drag_ended(mut d.zoom, cancelled)
-}
-
-// Whether this demo has a use for a wheel turn it was sent; one it has not goes back to the
-// root (`ui_core.root.pass_wheel`).
-pub fn wheel_wanted(d: Demo, turn: ui_core.root.WheelTurn) -> bool {
-    turn.key == zoom_key() && ui_widgets.zoom.wheel_wanted(d.zoom, turn.dx, turn.dy, turn.mods)
-}
-
-// A wheel over a `TakesWheel` node of this demo (`ui_core.root.SigWheel`).
-pub fn on_wheel(mut d: Demo, turn: ui_core.root.WheelTurn, now: f64) -> bool {
-    if turn.key != zoom_key() {
-        return false
-    }
-    ui_widgets.zoom.wheel(
-        mut d.zoom,
-        turn.rel_x * d.zoom.stage_w,
-        turn.rel_y * d.zoom.stage_h,
-        turn.dx,
-        turn.dy,
-        turn.mods,
-    )
-}
-
-pub fn on_text(mut d: Demo, key: u64, value: String) -> bool {
-    false
-}
-
-pub fn on_right_click(mut d: Demo, key: u64, x: f32, y: f32) -> bool {
-    false
-}
-
-pub fn sync[Msg](mut d: Demo, mut rr: ui_core.root.RenderRoot[Msg], now: f64) -> bool {
-    let mut changed = false
-    if d.image_id == None {
-        match ui_core.image.register_rgba8(mut rr.images, PICTURE_W, PICTURE_H, picture_pixels()) {
-            Ok(id) => {
-                d.image_id = Some(id);
-                changed = true
-            },
-            Error(_) => {},
-        }
-    }
-    ui_widgets.zoom.set_still(mut d.zoom, rr.reduce_motion)
-    if let Some(r) = ui_core.root.rect_of_key(rr, zoom_slot_key()) {
-        if ui_widgets.zoom.measure(mut d.zoom, r.w, r.h) {
-            changed = true
-        }
-    }
-    if let Some(r) = ui_core.root.rect_of_key(rr, diff_slot_key()) {
-        if float.to_bits32(r.w) != float.to_bits32(d.diff_w)
-            || float.to_bits32(r.h) != float.to_bits32(d.diff_h) {
-            d.diff_w = r.w
-            d.diff_h = r.h
-            changed = true
-        }
-    }
-    if ui_widgets.diff_review.sync(mut d.review, mut rr, diff_key(), now) {
-        changed = true
-    }
-    if let Some(take taken) = replace(mut d.to_copy, None) {
-        ui_core.root.clipboard_store(mut rr, take taken)
-    }
-    let focused = ui_core.root.focused_key(rr) == ui_widgets.zoom.focus_key(zoom_key())
-    if focused != d.zoom_focused {
-        d.zoom_focused = focused
-        changed = true
-    }
-    changed
-}
-
-pub fn tick(mut d: Demo, now: f64) -> bool {
-    ui_widgets.zoom.tick(mut d.zoom, now)
-}
-
-pub fn wants_frames(d: Demo, now: f64) -> bool {
-    ui_widgets.zoom.animating(d.zoom) || ui_widgets.diff_review.animating(d.review, now)
-}
-
-// ============================================================================
 // Tests
-// ============================================================================
-
 const TEST_W: f32 = 1000.0
 
 const TEST_H: f32 = 600.0
 
-fn mount(mut rr: ui_core.root.RenderRoot[DemoMsg], mut d: Demo, w: f32, h: f32) {
-    let th = ui_widgets.theme.theme_dark()
-    for _ in 0u64 .. 3 {
-        ui_core.root.set_view(
-            mut rr,
-            ui_core.vnode.col([W(w), H(h)], [demo_view(th, d, PART_ALL, w, h)]),
-        )
-        ui_core.root.redraw(mut rr)
-        let _ = sync(mut d, mut rr, 0.0f64)
-    }
+fn zoom_key(rr: ui.Root[DemoMsg]) -> u64 {
+    option.unwrap(ui.lookup(rr, ["zoom"]))
 }
 
-// Hands the root's signals to the demo as the app does, then lays the view out again.
-fn route(mut rr: ui_core.root.RenderRoot[DemoMsg], mut d: Demo, now: f64) {
-    let focus = ui_core.root.focused_key(rr)
-    for take s in ui_core.root.drain_signals(mut rr) {
-        match s {
-            SigAction(m) => {
-                update(mut d, m, now)
-            },
-            // Escape arrives as SigEscape and again as a key; the app hands on the first.
-            SigEscape => {
-                let _ = on_key(mut d, focus, 0, ui_core.root.KEY_ESCAPE, 0, now)
-            },
-            SigKey(codepoint, key_code, mods) => {
-                if key_code != ui_core.root.KEY_ESCAPE {
-                    let _ = on_key(mut d, focus, codepoint, key_code, mods, now)
-                }
-            },
-            SigPointerDrag(drag) => {
-                let _ = on_drag(mut d, drag, now)
-            },
-            SigPointerDragEnd(key, cancelled) => {
-                let _ = on_drag_end(mut d, key, cancelled)
-            },
-            SigWheel(turn) => {
-                if wheel_wanted(d, turn) {
-                    let _ = on_wheel(mut d, turn, now)
-                } else {
-                    ui_core.root.pass_wheel(mut rr, turn)
-                }
-            },
-            ui_core.root.SigKeyAction(..)
-                | ui_core.root.SigRightClick(..)
-                | ui_core.root.SigTextChanged(..)
-                | ui_core.root.SigImeInput(..)
-                | ui_core.root.SigPaste(..)
-                | ui_core.root.SigDoubleClick(..)
-                | ui_core.root.SigMiddleClick(..)
-                | ui_core.root.SigNotifyClick(..)
-                | ui_core.root.SigNotifyPermissionIs(..)
-                | ui_core.root.SigDesktop(..) => {},
+type Page {
+    app: ui.Session[Demo, DemoMsg],
+    clip: String,
+}
+
+fn program() -> ui.Program[Demo, DemoMsg] {
+    ui.Program(
+        init: demo_new,
+        update: fn(mut d: Demo, take m: DemoMsg) {
+            update(mut d, m)
+        },
+        view: fn(mut cx: ui.Cx, d: Demo) -> ui.Element[DemoMsg] {
+            let limits = cx.limits
+            let th = cx.theme
+            let shown = demo_view(mut cx, th, d, PART_ALL, limits.width, limits.height)
+            ui_core.vnode.col([W(limits.width), H(limits.height)], [take shown])
+        },
+        widgets: [
+            ui.review.bind(
+                fn(_, take request) {
+                    Comment(take request)
+                },
+            ),
+            ui.zoom.bind(),
+        ],
+    )
+}
+
+fn frame(mut page: Page, now: f64) {
+    let ui.Output(commands: take commands, ..) = ui.turn(mut page.app, program(), [], now)
+    for take cmd in take commands {
+        if let CmdClipboardStore(take text) = take cmd {
+            assert(page.clip == "")
+            page.clip = take text
         }
     }
-    // The app reads the root back before it builds the next view, so a wheel's scroll is kept.
-    let _ = sync(mut d, mut rr, now)
-    mount(mut rr, mut d, TEST_W, TEST_H)
+    ui_core.root.redraw(mut page.app.root)
+    let _ = ui_core.root.sync_a11y(mut page.app.root)
+}
+
+fn mounted(w: f32, h: f32) -> Page {
+    let mut app = ui.open(program(), w, h, 1.0)
+    app.root = ui_core.root.root_checked(w, h, 1.0)
+    app.cx.theme = ui_widgets.theme.theme_dark()
+    app.cx.theme.font_mono = app.cx.theme.font_ui
+    let mut page = Page(app: take app, clip: string.new())
+    frame(mut page, 0.0)
+    take page
+}
+
+fn diff_key(rr: ui.Root[DemoMsg]) -> u64 {
+    option.unwrap(ui.lookup(rr, ["review", "changes"]))
+}
+
+fn target(rr: ui.Root[DemoMsg], name: String) -> u64 {
+    option.unwrap(ui.lookup(rr, [string.from(name)]))
+}
+
+fn resolve_key(rr: ui.Root[DemoMsg], id: u64) -> u64 {
+    option.unwrap(ui.lookup(rr, ["review", "resolve \(id)"]))
+}
+
+fn count(rr: ui.Root[DemoMsg]) -> u64 {
+    int.widen(rr.tree.sems[int.widen(ui_core.root.node_of_key(rr, diff_key(rr)))].count)
+}
+
+fn scrolled(rr: ui.Root[DemoMsg]) -> ui_core.arena.ScrollState {
+    rr.tree.scrolls[int.widen(ui_core.root.node_of_key(rr, diff_key(rr)))]
+}
+
+fn max_x(rr: ui.Root[DemoMsg]) -> f32 {
+    scrolled(rr).content_w - rect_of(rr, diff_key(rr)).w
+}
+
+fn active(rr: ui.Root[DemoMsg], name: String) -> bool {
+    rr.tree.sems[int.widen(ui_core.root.node_of_key(rr, target(rr, name)))].pressed == SemOn
+}
+
+fn line_rect(rr: ui.Root[DemoMsg], at: u64) -> ui_core.geom.Rect {
+    for i in 0u64 .. list.len(rr.tree.sems) {
+        let sem = rr.tree.sems[i]
+        if rr.tree.links[i].alive
+            && sem.role == RoleListItem
+            && int.widen(sem.pos) == at + 1
+            && int.widen(sem.count) == count(rr) {
+            return rr.tree.window_rects[i]
+        }
+    }
+    fail("Missing displayed change")
+
 }
 
 // The children of a node, in order.
@@ -1269,12 +1065,18 @@ fn release(mut rr: ui_core.root.RenderRoot[DemoMsg], x: f32, y: f32) {
     ui_core.root.handle_pointer_event(mut rr, PointerUp(x: x, y: y, button: 0u32, mods: 0u32))
 }
 
-fn click_key(mut rr: ui_core.root.RenderRoot[DemoMsg], mut d: Demo, key: u64, now: f64) {
-    let r = rect_of(rr, key)
+fn click_key(mut page: Page, key: u64, now: f64) {
+    let r = rect_of(page.app.root, key)
     assert(float.gt(r.w, 1.0f32) && float.gt(r.h, 1.0f32))
-    press(mut rr, r.x + r.w / 2.0, r.y + r.h / 2.0)
-    release(mut rr, r.x + r.w / 2.0, r.y + r.h / 2.0)
-    route(mut rr, mut d, now)
+    press(mut page.app.root, r.x + r.w / 2.0, r.y + r.h / 2.0)
+    release(mut page.app.root, r.x + r.w / 2.0, r.y + r.h / 2.0)
+    frame(mut page, now)
+}
+
+fn click(mut page: Page, name: String) {
+    let key = target(page.app.root, name)
+    let now = page.app.root.now
+    click_key(mut page, key, now)
 }
 
 fn bg_of(rr: ui_core.root.RenderRoot[DemoMsg], key: u64) -> ui_core.geom.Color {
@@ -1285,35 +1087,48 @@ fn same_color(a: ui_core.geom.Color, b: ui_core.geom.Color) -> bool {
     float.lt(float.abs(a.r - b.r) + float.abs(a.g - b.g) + float.abs(a.b - b.b), 0.004f32)
 }
 
-fn settle_stage(mut rr: ui_core.root.RenderRoot[DemoMsg], mut d: Demo) {
-    let mut guard: u64 = 0
-    while ui_widgets.zoom.animating(d.zoom) && guard < 2000 {
-        let now = d.zoom.now + 0.016
-        let _ = tick(mut d, now)
+fn settle_stage(mut page: Page) {
+    let mut guard = 0u64
+    while page.app.root.widgets.moving && guard < 2000 {
+        let now = page.app.root.now + 0.016
+        frame(mut page, now)
         guard += 1
     }
-    mount(mut rr, mut d, TEST_W, TEST_H)
+    assert(!page.app.root.widgets.moving)
+}
+
+fn pixels(rr: ui.Root[DemoMsg]) -> ui_core.geom.Rect {
+    rect_of(rr, ui_core.vnode.key_indexed("zoom_pixels", zoom_key(rr)))
+}
+
+fn zoom_button(mut page: Page, which: u64, now: f64) {
+    let key = ui.zoom.control_key(zoom_key(page.app.root), which)
+    click_key(mut page, key, now)
 }
 
 @test
 fn views_theme_card_regenerates_its_palette_from_the_seeds_and_the_mode() -> Result[(), ()] {
-    let mut rr: ui_core.root.RenderRoot[DemoMsg] = ui_core.root.root_checked(TEST_W, TEST_H, 1.0f32)
-    let mut d = demo_new()
-    mount(mut rr, mut d, TEST_W, TEST_H)
+    let mut page = mounted(TEST_W, TEST_H)
     // The sample is drawn on the generated background.
-    assert(same_color(bg_of(rr, sample_key()), ui_core.geom.hex(0x0a0a0a)))
+    assert(same_color(
+        bg_of(page.app.root, target(page.app.root, "sample")),
+        ui_core.geom.hex(0x0a0a0a),
+    ))
 
-    click_key(mut rr, mut d, seed_key(0), 0.0)
-    assert(d.bg_i == 1)
-    assert(same_color(bg_of(rr, sample_key()), ui_core.geom.hex(0x101826)))
-    click_key(mut rr, mut d, seed_key(2), 0.0)
-    assert(same_color(generated(d).accent, ui_core.geom.hex(0x3b82f6)))
+    click(mut page, "seed 0")
+    assert(page.app.state.bg_i == 1)
+    assert(same_color(
+        bg_of(page.app.root, target(page.app.root, "sample")),
+        ui_core.geom.hex(0x101826),
+    ))
+    click(mut page, "seed 2")
+    assert(same_color(generated(page.app.state).accent, ui_core.geom.hex(0x3b82f6)))
 
     // Light mode: the same seeds change places, and the floors still hold.
-    click_key(mut rr, mut d, mode_key(), 0.0)
-    assert(!d.dark)
-    let p = generated(d)
-    assert(!p.dark && same_color(bg_of(rr, sample_key()), p.bg))
+    click(mut page, "mode")
+    assert(!page.app.state.dark)
+    let p = generated(page.app.state)
+    assert(!p.dark && same_color(bg_of(page.app.root, target(page.app.root, "sample")), p.bg))
     assert(float.gt(ui_widgets.palette.luminance(p.bg), ui_widgets.palette.luminance(p.fg)))
     assert(float.ge(ui_widgets.palette.contrast(p.bg, p.text_muted), 4.5f32))
     Ok(())
@@ -1321,62 +1136,56 @@ fn views_theme_card_regenerates_its_palette_from_the_seeds_and_the_mode() -> Res
 
 @test
 fn views_diff_card_switches_layout_opens_gaps_and_follows_the_wheel() -> Result[(), ()] {
-    let mut rr: ui_core.root.RenderRoot[DemoMsg] = ui_core.root.root_checked(TEST_W, TEST_H, 1.0f32)
-    let mut d = demo_new()
-    mount(mut rr, mut d, TEST_W, TEST_H)
-    let slot = rect_of(rr, diff_slot_key())
-    let shown = rect_of(rr, diff_key())
+    let mut page = mounted(TEST_W, TEST_H)
+    let slot = rect_of(page.app.root, target(page.app.root, "diff_slot"))
+    let shown = rect_of(page.app.root, diff_key(page.app.root))
     assert(
         float.gt(slot.h, 300.0f32)
             && float.lt(float.abs(shown.w - slot.w), 0.5f32)
             && float.lt(float.abs(shown.h - slot.h), 0.5f32),
     )
     // Six files: the pipeline from its two texts, the rest from a patch.
-    assert(list.len(d.review.files) == 6 && list.len(d.review.files[0].diff.gaps) > 0)
-    assert(d.review.files[2].status == FileRenamed && d.review.files[5].binary)
+    assert(list.len(page.app.state.files) == 6 && list.len(page.app.state.files[0].diff.gaps) > 0)
+    assert(page.app.state.files[2].status == FileRenamed && page.app.state.files[5].binary)
 
-    let unified = list.len(d.review.rows)
-    click_key(mut rr, mut d, layout_key(true), 0.0)
-    assert(d.review.split)
+    let unified = count(page.app.root)
+    click(mut page, "split")
+    assert(active(page.app.root, "split"))
     // Paired lines share a row, so the split layout is shorter.
-    assert(list.len(d.review.rows) < unified)
-    click_key(mut rr, mut d, layout_key(false), 0.0)
+    assert(count(page.app.root) < unified)
+    click(mut page, "unified")
 
     // A press on the first gap's count opens it.
-    let hidden = ui_widgets.diff.gap_hidden(d.review.files[0].diff.gaps[0])
+    let hidden = ui_widgets.diff.gap_hidden(page.app.state.files[0].diff.gaps[0])
     assert(hidden > 0)
-    click_key(mut rr, mut d, ui_widgets.diff_review.gap_key(diff_key(), 0, 0, ExpandAll), 0.0)
-    assert(ui_widgets.diff.gap_hidden(d.review.files[0].diff.gaps[0]) == 0)
-    assert(list.len(d.review.rows) == unified + hidden - 1)
+    let gap = ui.review.gap_key(diff_key(page.app.root), 0, 0, ExpandAll)
+    click_key(mut page, gap, 0.0)
+    assert(
+        ui_core.root.node_of_key(
+            page.app.root,
+            ui.review.gap_key(diff_key(page.app.root), 0, 0, ExpandAll),
+        )
+            == ui_core.arena.NONE_NODE,
+    )
+    assert(count(page.app.root) == unified + hidden - 1)
 
-    click_key(mut rr, mut d, expand_all_key(), 0.0)
-    assert(list.len(d.review.rows) > unified + hidden)
+    click(mut page, "expand")
+    assert(count(page.app.root) > unified + hidden)
     // The wheel scrolls it, and the header of the file being read stays on top.
     ui_core.root.handle_pointer_event(
-        mut rr,
+        mut page.app.root,
         PointerWheel(x: shown.x + 40.0, y: shown.y + 80.0, dx: 0.0f32, dy: -200.0f32),
     )
-    route(mut rr, mut d, 0.0)
-    assert(float.gt(ui_widgets.vrows.scroll_y(d.review.vr), 150.0))
-    let pinned = rect_of(rr, ui_widgets.diff_review.file_key(diff_key(), 0))
+    frame(mut page, 0.0)
+    assert(float.gt(scrolled(page.app.root).offset_y, 150.0))
+    let pinned = rect_of(page.app.root, ui.review.file_key(diff_key(page.app.root), 0))
     assert(
         float.lt(float.abs(pinned.y - shown.y), 0.5f32)
             && float.lt(float.abs(pinned.h - ui_widgets.diff_review.HEADER_H), 0.5f32),
     )
-    click_key(mut rr, mut d, collapse_all_key(), 0.0)
-    assert(list.len(d.review.rows) == unified)
+    click(mut page, "fold")
+    assert(count(page.app.root) == unified)
     Ok(())
-}
-
-// The text the demo asked the clipboard to take.
-fn clipboard_of(mut rr: ui_core.root.RenderRoot[DemoMsg]) -> String {
-    let mut out = string.new()
-    for take s in ui_core.root.drain_commands(mut rr) {
-        if let CmdClipboardStore(take taken) = s {
-            out = take taken
-        }
-    }
-    out
 }
 
 fn label_in(rr: ui_core.root.RenderRoot[DemoMsg], key: u64) -> String {
@@ -1387,145 +1196,168 @@ fn label_in(rr: ui_core.root.RenderRoot[DemoMsg], key: u64) -> String {
 
 @test
 fn views_diff_card_wraps_selects_and_copies_lines_and_takes_comments() -> Result[(), ()] {
-    let mut rr: ui_core.root.RenderRoot[DemoMsg] = ui_core.root.root_checked(TEST_W, TEST_H, 1.0f32)
-    let mut d = demo_new()
-    mount(mut rr, mut d, TEST_W, TEST_H)
-    let k = diff_key()
+    let mut page = mounted(TEST_W, TEST_H)
+    let k = diff_key(page.app.root)
     // The comment the card opens with is under the constant's new line, with its button.
-    let note: ui_widgets.diff_review.Row = RowComment(file: 0u64, id: 1u64)
-    let mut note_row: u64 = 0
-    for i in 0u64 .. list.len(d.review.rows) {
-        if d.review.rows[i] == note {
-            note_row = i
-        }
-    }
-    assert(note_row > 0 && d.review.rows[note_row - 1] == RowLine(file: 0u64, line: 6u64))
-    assert(float.gt(rect_of(rr, resolve_key(1)).w, 10.0f32))
-    assert(float.gt(ui_widgets.vrows.row_height(d.review.vr, note_row), 30.0f32))
+    let note = rect_of(page.app.root, resolve_key(page.app.root, 1))
+    let preceding = rect_of(page.app.root, ui_widgets.diff_review.number_key(k, 7, SideNew))
+    assert(float.gt(note.w, 10.0f32) && float.gt(note.y, preceding.y))
+    assert(float.gt(line_rect(page.app.root, 8).h, 30.0f32))
 
     // A drag down the new line numbers selects a range, and the line under the review says so.
-    let from = rect_of(rr, ui_widgets.diff_review.number_key(k, 5, SideNew))
-    let to = rect_of(rr, ui_widgets.diff_review.number_key(k, 7, SideNew))
-    press(mut rr, from.x + 10.0, from.y + 10.0)
-    route(mut rr, mut d, 0.0)
-    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: to.x + 10.0, y: to.y + 10.0))
-    route(mut rr, mut d, 0.0)
-    release(mut rr, to.x + 10.0, to.y + 10.0)
-    route(mut rr, mut d, 0.0)
-    assert(label_in(rr, readout_key()) == "src/pipeline.rs, new line 2 to 4: 3 rows selected")
+    let from = rect_of(page.app.root, ui_widgets.diff_review.number_key(k, 5, SideNew))
+    let to = rect_of(page.app.root, ui_widgets.diff_review.number_key(k, 7, SideNew))
+    press(mut page.app.root, from.x + 10.0, from.y + 10.0)
+    frame(mut page, 0.0)
+    ui_core.root.handle_pointer_event(
+        mut page.app.root,
+        PointerMove(x: to.x + 10.0, y: to.y + 10.0),
+    )
+    frame(mut page, 0.0)
+    release(mut page.app.root, to.x + 10.0, to.y + 10.0)
+    frame(mut page, 0.0)
+    assert(
+        label_in(page.app.root, target(page.app.root, "readout"))
+            == "src/pipeline.rs, new line 2 to 4: 3 rows selected",
+    )
     // Copy puts the new side's lines on the clipboard and says how many.
-    let _ = clipboard_of(mut rr)
-    click_key(mut rr, mut d, copy_key(), 0.0)
-    let copied = clipboard_of(mut rr)
+    assert(page.clip == "")
+    click(mut page, "copy")
+    let copied = replace(mut page.clip, string.new())
     assert(
         string.starts_with(copied, "// Greeting shown in the title bar: \"thé servi\"\n")
             && string.ends_with(copied, "\nconst MAX_ATTEMPTS = 5"),
     )
-    assert(label_in(rr, readout_key()) == "Copied 3 lines")
+    assert(label_in(page.app.root, target(page.app.root, "readout")) == "Copied 3 lines")
     // The keys copy too, once the review has the focus: with Shift, as a patch.
-    assert(ui_core.root.focus_key(mut rr, ui_widgets.diff_review.focus_key(k)))
+    assert(ui_core.root.focus_key(mut page.app.root, ui.review.focus_key(k)))
     ui_core.root.handle_key_event(
-        mut rr,
+        mut page.app.root,
         KeyDown(
             codepoint: 0x43u32,
             key_code: ui_core.root.KEY_C,
             mods: ui_core.root.MOD_CTRL | ui_core.root.MOD_SHIFT,
         ),
     )
-    route(mut rr, mut d, 0.0)
-    assert(string.starts_with(clipboard_of(mut rr), "+// Greeting shown"))
+    frame(mut page, 0.0)
+    assert(string.starts_with(replace(mut page.clip, string.new()), "+// Greeting shown"))
 
     // Wrapped, the long line takes several lines and nothing scrolls sideways.
-    let one_line = ui_widgets.vrows.row_height(d.review.vr, 6)
-    click_key(mut rr, mut d, wrap_key(), 0.0)
-    mount(mut rr, mut d, TEST_W, TEST_H)
-    assert(d.review.wrap && float.gt(ui_widgets.vrows.row_height(d.review.vr, 6), one_line * 1.9))
-    assert(float.lt(ui_widgets.diff_review.max_scroll_x(d.review, d.diff_w), 0.01f32))
-    let _ = ui_core.root.sync_a11y(mut rr)
-    assert(option.unwrap(listed(rr, RoleButton, "Wrap long lines")).pressed == SemOn)
-    click_key(mut rr, mut d, wrap_key(), 0.0)
-    assert(!d.review.wrap)
+    let one_line = line_rect(page.app.root, 6).h
+    click(mut page, "wrap")
+    frame(mut page, 0.0)
+    assert(active(page.app.root, "wrap") && float.gt(line_rect(page.app.root, 6).h, one_line * 1.9))
+    assert(float.lt(max_x(page.app.root), 0.01f32))
+    let _ = ui_core.root.sync_a11y(mut page.app.root)
+    assert(option.unwrap(listed(page.app.root, RoleButton, "Wrap long lines")).pressed == SemOn)
+    click(mut page, "wrap")
+    assert(!active(page.app.root, "wrap"))
 
     // The line under the pointer offers a comment; a press adds one, and Resolve takes it out.
-    let line = rect_of(rr, ui_widgets.vrows.row_key(k, 1))
-    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: line.x + 200.0, y: line.y + 10.0))
-    route(mut rr, mut d, 0.0)
-    let rows = list.len(d.review.rows)
-    click_key(mut rr, mut d, ui_widgets.diff_review.add_key(k), 0.0)
-    assert(
-        list.len(d.review.rows) == rows + 1
-            && d.review.rows[2] == RowComment(file: 0u64, id: 2u64)
-            && d.next_note == 3,
+    let line = rect_of(page.app.root, ui_widgets.vrows.row_key(k, 1))
+    ui_core.root.handle_pointer_event(
+        mut page.app.root,
+        PointerMove(x: line.x + 200.0, y: line.y + 10.0),
     )
-    let _ = ui_core.root.sync_a11y(mut rr)
-    assert(list.len(ui_core.a11y.audit(rr.a11y)) == 0)
-    assert(is_listed(rr, RoleButton, "Resolve comment 2") && is_listed(rr, RoleList, "Changes"))
-    click_key(mut rr, mut d, resolve_key(2), 0.0)
-    assert(list.len(d.review.rows) == rows)
+    frame(mut page, 0.0)
+    let rows = count(page.app.root)
+    click_key(mut page, ui.review.add_key(k), 0.0)
+    assert(
+        count(page.app.root) == rows + 1
+            && page.app.state.notes[1].id == 2
+            && page.app.state.notes[1].file == 0
+            && float.gt(rect_of(page.app.root, resolve_key(page.app.root, 2)).y, line.y)
+            && page.app.state.next_note == 3,
+    )
+    let _ = ui_core.root.sync_a11y(mut page.app.root)
+    assert(list.len(ui_core.a11y.audit(page.app.root.a11y)) == 0)
+    assert(
+        is_listed(page.app.root, RoleButton, "Resolve comment 2")
+            && is_listed(page.app.root, RoleList, "Changes"),
+    )
+    let remove = resolve_key(page.app.root, 2)
+    click_key(mut page, remove, 0.0)
+    assert(count(page.app.root) == rows)
     Ok(())
 }
 
 @test
 fn views_diff_card_takes_escape_and_the_comment_key_and_selects_text() -> Result[(), ()] {
-    let mut rr: ui_core.root.RenderRoot[DemoMsg] = ui_core.root.root_checked(TEST_W, TEST_H, 1.0f32)
-    let mut d = demo_new()
-    mount(mut rr, mut d, TEST_W, TEST_H)
-    let k = diff_key()
+    let mut page = mounted(TEST_W, TEST_H)
+    let k = diff_key(page.app.root)
     // A press on a line number selects the line and gives the review the keys.
-    let num = rect_of(rr, ui_widgets.diff_review.number_key(k, 5, SideNew))
-    press(mut rr, num.x + 10.0, num.y + 10.0)
-    route(mut rr, mut d, 0.0)
-    release(mut rr, num.x + 10.0, num.y + 10.0)
-    route(mut rr, mut d, 0.0)
-    assert(ui_widgets.diff_review.selected_rows(d.review) == 1)
-    assert(ui_core.root.focused_key(rr) == ui_widgets.diff_review.focus_key(k))
+    let num = rect_of(page.app.root, ui_widgets.diff_review.number_key(k, 5, SideNew))
+    press(mut page.app.root, num.x + 10.0, num.y + 10.0)
+    frame(mut page, 0.0)
+    release(mut page.app.root, num.x + 10.0, num.y + 10.0)
+    frame(mut page, 0.0)
+    assert(string.ends_with(
+        label_in(page.app.root, target(page.app.root, "readout")),
+        "1 row selected",
+    ))
+    assert(ui_core.root.focused_key(page.app.root) == ui.review.focus_key(k))
     // `c` puts a comment under it, as the button on the line does.
-    let rows = list.len(d.review.rows)
-    let line = d.review.rows[5]
+    let rows = count(page.app.root)
+    let line = rect_of(page.app.root, ui_widgets.diff_review.number_key(k, 5, SideNew))
     ui_core.root.handle_key_event(
-        mut rr,
+        mut page.app.root,
         KeyDown(codepoint: 0x63u32, key_code: ui_core.root.KEY_C, mods: 0u32),
     )
-    route(mut rr, mut d, 0.0)
+    frame(mut page, 0.0)
     assert(
-        list.len(d.review.rows) == rows + 1
-            && d.review.rows[5] == line
-            && d.review.rows[6] == RowComment(file: 0u64, id: 2u64),
+        count(page.app.root) == rows + 1
+            && float.eq(
+                rect_of(page.app.root, ui_widgets.diff_review.number_key(k, 5, SideNew)).y,
+                line.y,
+            )
+            && page.app.state.notes[1].id == 2
+            && page.app.state.notes[1].file == 0
+            && page.app.state.notes[1].at == ui.review.LineRef(side: SideNew, line: 2)
+            && float.gt(rect_of(page.app.root, resolve_key(page.app.root, 2)).y, line.y),
     )
     // Escape drops the selection.
     ui_core.root.handle_key_event(
-        mut rr,
+        mut page.app.root,
         KeyDown(codepoint: 0u32, key_code: ui_core.root.KEY_ESCAPE, mods: 0u32),
     )
-    route(mut rr, mut d, 0.0)
-    assert(ui_widgets.diff_review.selected_rows(d.review) == 0)
+    frame(mut page, 0.0)
+    assert(string.starts_with(
+        label_in(page.app.root, target(page.app.root, "readout")),
+        "Press a line number",
+    ))
 
     // A drag over the code of a line selects its text, and Ctrl+C copies it.
-    let cell = rect_of(rr, ui_widgets.diff_review.code_key(k, 1, SideNew))
-    press(mut rr, cell.x + 1.0, cell.y + 10.0)
-    route(mut rr, mut d, 0.0)
-    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: cell.x + 60.0, y: cell.y + 10.0))
-    route(mut rr, mut d, 0.0)
-    release(mut rr, cell.x + 60.0, cell.y + 10.0)
-    route(mut rr, mut d, 0.0)
-    let picked = ui_widgets.diff_review.picked_text(d.review)
-    assert(
-        string.byte_len(picked) > 3
-            && string.starts_with(d.review.files[0].diff.lines[0].text, picked),
+    let cell = rect_of(page.app.root, ui.review.code_key(k, 1, SideNew))
+    press(mut page.app.root, cell.x + 1.0, cell.y + 10.0)
+    frame(mut page, 0.0)
+    ui_core.root.handle_pointer_event(
+        mut page.app.root,
+        PointerMove(x: cell.x + 60.0, y: cell.y + 10.0),
     )
-    let _ = clipboard_of(mut rr)
+    frame(mut page, 0.0)
+    release(mut page.app.root, cell.x + 60.0, cell.y + 10.0)
+    frame(mut page, 0.0)
     ui_core.root.handle_key_event(
-        mut rr,
+        mut page.app.root,
         KeyDown(codepoint: 0x63u32, key_code: ui_core.root.KEY_C, mods: ui_core.root.MOD_CTRL),
     )
-    route(mut rr, mut d, 0.0)
-    assert(clipboard_of(mut rr) == picked)
+    frame(mut page, 0.0)
+    let picked = replace(mut page.clip, string.new())
+    assert(
+        string.byte_len(picked) > 3
+            && string.starts_with(page.app.state.files[0].diff.lines[0].text, picked),
+    )
     ui_core.root.handle_key_event(
-        mut rr,
+        mut page.app.root,
         KeyDown(codepoint: 0u32, key_code: ui_core.root.KEY_ESCAPE, mods: 0u32),
     )
-    route(mut rr, mut d, 0.0)
-    assert(ui_widgets.diff_review.picked_text(d.review) == "")
+    frame(mut page, 0.0)
+    ui_core.root.handle_key_event(
+        mut page.app.root,
+        KeyDown(codepoint: 0x63u32, key_code: ui_core.root.KEY_C, mods: ui_core.root.MOD_CTRL),
+    )
+    frame(mut page, 0.0)
+    assert(page.clip == "")
     Ok(())
 }
 
@@ -1534,86 +1366,85 @@ fn views_zoom_card_zooms_at_the_pointer_pans_by_drag_and_takes_keys_and_buttons(
     (),
     (),
 ] {
-    let mut rr: ui_core.root.RenderRoot[DemoMsg] = ui_core.root.root_checked(TEST_W, TEST_H, 1.0f32)
-    let mut d = demo_new()
-    mount(mut rr, mut d, TEST_W, TEST_H)
-    let stage = rect_of(rr, zoom_key())
+    let mut page = mounted(TEST_W, TEST_H)
+    let stage = rect_of(page.app.root, zoom_key(page.app.root))
     assert(float.gt(stage.w, 150.0f32) && float.gt(stage.h, 100.0f32))
-    let pixels = ui_core.vnode.key_indexed("zoom_pixels", zoom_key())
-    let fitted = rect_of(rr, pixels)
+    let pixels = ui_core.vnode.key_indexed("zoom_pixels", zoom_key(page.app.root))
+    let fitted = rect_of(page.app.root, pixels)
     assert(float.ge(fitted.x, stage.x) && float.le(fitted.x + fitted.w, stage.x + stage.w + 0.5))
 
     // A pinch near the stage's corner grows the picture about that point.
-    ui_core.root.set_held_mods(mut rr, ui_core.root.MOD_CTRL)
+    ui_core.root.set_held_mods(mut page.app.root, ui_core.root.MOD_CTRL)
     for _ in 0u32 .. 3 {
         ui_core.root.handle_pointer_event(
-            mut rr,
+            mut page.app.root,
             PointerWheel(x: stage.x + 30.0, y: stage.y + 30.0, dx: 0.0f32, dy: 30.0f32),
         )
     }
-    ui_core.root.set_held_mods(mut rr, 0u32)
-    route(mut rr, mut d, 0.0)
-    assert(ui_widgets.zoom.is_zoomed(d.zoom))
-    let grown = rect_of(rr, pixels)
+    ui_core.root.set_held_mods(mut page.app.root, 0u32)
+    frame(mut page, 0.0)
+    let grown = rect_of(page.app.root, pixels)
     assert(float.gt(grown.w, fitted.w * 2.0))
 
     // A drag pans it.
-    let before_x = d.zoom.goal.x
-    press(mut rr, stage.x + 100.0, stage.y + 60.0)
-    route(mut rr, mut d, 1.0)
-    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: stage.x + 70.0, y: stage.y + 60.0))
-    route(mut rr, mut d, 1.5)
-    assert(ui_widgets.zoom.is_panning(d.zoom))
-    release(mut rr, stage.x + 70.0, stage.y + 60.0)
-    route(mut rr, mut d, 2.0)
-    assert(float.lt(d.zoom.goal.x, before_x - 20.0))
-    assert(float.lt(float.abs(rect_of(rr, pixels).x - (grown.x - 30.0)), 1.0f32))
+    let before_x = grown.x
+    press(mut page.app.root, stage.x + 100.0, stage.y + 60.0)
+    frame(mut page, 1.0)
+    ui_core.root.handle_pointer_event(
+        mut page.app.root,
+        PointerMove(x: stage.x + 70.0, y: stage.y + 60.0),
+    )
+    frame(mut page, 1.5)
+    assert(
+        page.app.root.drag_key == zoom_key(page.app.root)
+            && float.lt(rect_of(page.app.root, pixels).x, before_x - 20.0),
+    )
+    release(mut page.app.root, stage.x + 70.0, stage.y + 60.0)
+    frame(mut page, 2.0)
+    assert(
+        float.lt(rect_of(page.app.root, pixels).x, before_x - 20.0) && page.app.root.drag_key == 0,
+    )
+    assert(float.lt(float.abs(rect_of(page.app.root, pixels).x - (grown.x - 30.0)), 1.0f32))
 
     // The press gave the stage the keyboard: 0 fits it again.
-    assert(d.zoom_focused)
-    ui_core.root.handle_key_event(mut rr, KeyDown(codepoint: 0x30u32, key_code: 48u32, mods: 0u32))
-    route(mut rr, mut d, 3.0)
-    assert(wants_frames(d, 3.0))
-    settle_stage(mut rr, mut d)
-    assert(!ui_widgets.zoom.is_zoomed(d.zoom))
-    assert(float.lt(float.abs(rect_of(rr, pixels).w - fitted.w), 0.5f32))
+    assert(ui_core.root.focused_key(page.app.root) == ui.zoom.focus_key(zoom_key(page.app.root)))
+    ui_core.root.handle_key_event(
+        mut page.app.root,
+        KeyDown(codepoint: 0x30u32, key_code: 48u32, mods: 0u32),
+    )
+    frame(mut page, 3.0)
+    assert(page.app.root.widgets.moving)
+    settle_stage(mut page)
+    assert(!page.app.root.widgets.moving && close_width(rect_of(page.app.root, pixels), fitted.w))
+    assert(float.lt(float.abs(rect_of(page.app.root, pixels).w - fitted.w), 0.5f32))
 
     // The bar's buttons: actual size, then the fit.
-    click_key(
-        mut rr,
-        mut d,
-        ui_widgets.zoom.control_key(zoom_key(), ui_widgets.zoom.CTL_ACTUAL),
-        4.0,
-    )
-    settle_stage(mut rr, mut d)
-    assert(ui_widgets.zoom.percent(d.zoom) == 100)
-    assert(float.lt(float.abs(rect_of(rr, pixels).w - 480.0), 0.5f32))
-    click_key(mut rr, mut d, ui_widgets.zoom.control_key(zoom_key(), ui_widgets.zoom.CTL_FIT), 5.0)
-    settle_stage(mut rr, mut d)
-    assert(!ui_widgets.zoom.is_zoomed(d.zoom))
+    zoom_button(mut page, ui.zoom.CTL_ACTUAL, 4.0)
+    settle_stage(mut page)
+    assert(close_width(rect_of(page.app.root, pixels), 480.0))
+    assert(float.lt(float.abs(rect_of(page.app.root, pixels).w - 480.0), 0.5f32))
+    zoom_button(mut page, ui.zoom.CTL_FIT, 5.0)
+    settle_stage(mut page)
+    assert(!page.app.root.widgets.moving && close_width(rect_of(page.app.root, pixels), fitted.w))
 
     // Two quick presses in one place go to actual size.
-    press(mut rr, stage.x + 50.0, stage.y + 50.0)
-    release(mut rr, stage.x + 50.0, stage.y + 50.0)
-    route(mut rr, mut d, 8.0)
-    press(mut rr, stage.x + 50.0, stage.y + 50.0)
-    release(mut rr, stage.x + 50.0, stage.y + 50.0)
-    route(mut rr, mut d, 8.2)
-    settle_stage(mut rr, mut d)
-    assert(ui_widgets.zoom.percent(d.zoom) == 100)
+    press(mut page.app.root, stage.x + 50.0, stage.y + 50.0)
+    release(mut page.app.root, stage.x + 50.0, stage.y + 50.0)
+    frame(mut page, 8.0)
+    press(mut page.app.root, stage.x + 50.0, stage.y + 50.0)
+    release(mut page.app.root, stage.x + 50.0, stage.y + 50.0)
+    frame(mut page, 8.2)
+    settle_stage(mut page)
+    assert(close_width(rect_of(page.app.root, pixels), 480.0))
     Ok(())
 }
 
 @test
 fn views_demo_holds_together_in_a_small_pane() -> Result[(), ()] {
-    let mut rr: ui_core.root.RenderRoot[
-        DemoMsg,
-    ] = ui_core.root.root_checked(700.0f32, 420.0f32, 1.0f32)
-    let mut d = demo_new()
-    mount(mut rr, mut d, 700.0, 420.0)
-    let stage = rect_of(rr, zoom_key())
-    let shown = rect_of(rr, diff_key())
-    let sample = rect_of(rr, sample_key())
+    let mut page = mounted(700.0, 420.0)
+    let stage = rect_of(page.app.root, zoom_key(page.app.root))
+    let shown = rect_of(page.app.root, diff_key(page.app.root))
+    let sample = rect_of(page.app.root, target(page.app.root, "sample"))
     // Every card is inside the pane, and the stage and the diff still have room to work in.
     for r in [stage, shown, sample] {
         assert(
@@ -1634,15 +1465,13 @@ fn views_demo_holds_together_in_a_small_pane() -> Result[(), ()] {
 
 @test
 fn views_diff_card_scrolls_long_lines_sideways_under_fixed_line_numbers() -> Result[(), ()] {
-    let mut rr: ui_core.root.RenderRoot[DemoMsg] = ui_core.root.root_checked(TEST_W, TEST_H, 1.0f32)
-    let mut d = demo_new()
-    mount(mut rr, mut d, TEST_W, TEST_H)
-    let shown = rect_of(rr, diff_key())
-    let far = ui_widgets.diff_review.max_scroll_x(d.review, d.diff_w)
+    let mut page = mounted(TEST_W, TEST_H)
+    let shown = rect_of(page.app.root, diff_key(page.app.root))
+    let far = max_x(page.app.root)
     assert(float.gt(far, 100.0f32))
     // The row of the long line.
-    let row = ui_widgets.vrows.row_key(diff_key(), 3)
-    let row_before = rect_of(rr, row)
+    let row = ui_widgets.vrows.row_key(diff_key(page.app.root), 3)
+    let row_before = rect_of(page.app.root, row)
     assert(
         float.lt(float.abs(row_before.x - shown.x), 0.5f32)
             && float.lt(float.abs(row_before.w - shown.w), 0.5f32),
@@ -1650,65 +1479,71 @@ fn views_diff_card_scrolls_long_lines_sideways_under_fixed_line_numbers() -> Res
 
     // A sideways wheel moves the text and leaves the row, with its numbers, where it was.
     ui_core.root.handle_pointer_event(
-        mut rr,
+        mut page.app.root,
         PointerWheel(x: shown.x + 200.0, y: shown.y + 40.0, dx: -80.0f32, dy: 0.0f32),
     )
-    route(mut rr, mut d, 0.0)
-    assert(float.lt(float.abs(d.review.x - 80.0), 0.5f32))
-    let row_after = rect_of(rr, row)
+    frame(mut page, 0.0)
+    assert(float.lt(float.abs(scrolled(page.app.root).offset_x - 80.0), 0.5f32))
+    let row_after = rect_of(page.app.root, row)
     assert(float.lt(float.abs(row_after.x - row_before.x), 0.5f32))
     // Its numbers stay at the row's start, after the bar that says what happened to the line.
-    let number = rect_of(rr, ui_widgets.diff_review.number_key(diff_key(), 3, SideOld))
+    let number = rect_of(
+        page.app.root,
+        ui_widgets.diff_review.number_key(diff_key(page.app.root), 3, SideOld),
+    )
     assert(float.lt(float.abs(number.x - shown.x - 3.0), 0.5f32))
     // The text's strip is 80 to the left of where its clipping cell starts.
-    let code = ui_core.root.node_of_key(rr, ui_widgets.diff_review.code_key(diff_key(), 3, SideOld))
+    let code = ui_core.root.node_of_key(
+        page.app.root,
+        ui.review.code_key(diff_key(page.app.root), 3, SideOld),
+    )
     assert(code != ui_core.arena.NONE_NODE)
-    let cell = rr.tree.window_rects[int.widen(code)]
-    let strip = rr.tree.window_rects[int.widen(kids_of(rr, code)[0])]
+    let cell = page.app.root.tree.window_rects[int.widen(code)]
+    let strip = page.app.root.tree.window_rects[int.widen(kids_of(page.app.root, code)[0])]
     assert(float.lt(float.abs((cell.x - strip.x) - 80.0), 0.5f32))
 
     // It stops at the end of the longest line.
     ui_core.root.handle_pointer_event(
-        mut rr,
+        mut page.app.root,
         PointerWheel(x: shown.x + 200.0, y: shown.y + 40.0, dx: -5000.0f32, dy: 0.0f32),
     )
-    route(mut rr, mut d, 0.1)
-    assert(float.lt(float.abs(d.review.x - far), 0.5f32))
+    frame(mut page, 0.1)
+    assert(float.lt(float.abs(scrolled(page.app.root).offset_x - far), 0.5f32))
 
     // The bar along the bottom: a press on its track before the thumb pages back.
-    let bar = rect_of(rr, ui_widgets.diff_review.bar_key(diff_key()))
+    let bar = rect_of(page.app.root, ui.review.bar_key(diff_key(page.app.root)))
     assert(
         float.lt(float.abs(bar.w - shown.w), 0.5f32)
             && float.lt(float.abs((bar.y + bar.h) - (shown.y + shown.h)), 0.5f32),
     )
-    press(mut rr, bar.x + 4.0, bar.y + bar.h / 2.0)
-    route(mut rr, mut d, 0.2)
-    release(mut rr, bar.x + 4.0, bar.y + bar.h / 2.0)
-    route(mut rr, mut d, 0.3)
-    assert(float.lt(d.review.x, far - 50.0))
+    press(mut page.app.root, bar.x + 4.0, bar.y + bar.h / 2.0)
+    frame(mut page, 0.2)
+    release(mut page.app.root, bar.x + 4.0, bar.y + bar.h / 2.0)
+    frame(mut page, 0.3)
+    assert(float.lt(scrolled(page.app.root).offset_x, far - 50.0))
 
     // Both halves of the split layout move by the same amount, and less room means more to scroll.
-    click_key(mut rr, mut d, layout_key(true), 0.4)
-    assert(float.gt(ui_widgets.diff_review.max_scroll_x(d.review, d.diff_w), far))
+    click(mut page, "split")
+    assert(float.gt(max_x(page.app.root), far))
     ui_core.root.handle_pointer_event(
-        mut rr,
+        mut page.app.root,
         PointerWheel(x: shown.x + 200.0, y: shown.y + 40.0, dx: -5000.0f32, dy: 0.0f32),
     )
-    route(mut rr, mut d, 0.5)
-    let at = d.review.x
+    frame(mut page, 0.5)
+    let at = scrolled(page.app.root).offset_x
     let old_code = ui_core.root.node_of_key(
-        rr,
-        ui_widgets.diff_review.code_key(diff_key(), 3, SideOld),
+        page.app.root,
+        ui.review.code_key(diff_key(page.app.root), 3, SideOld),
     )
     let new_code = ui_core.root.node_of_key(
-        rr,
-        ui_widgets.diff_review.code_key(diff_key(), 3, SideNew),
+        page.app.root,
+        ui.review.code_key(diff_key(page.app.root), 3, SideNew),
     )
     assert(old_code != ui_core.arena.NONE_NODE && new_code != ui_core.arena.NONE_NODE)
-    let old_cell = rr.tree.window_rects[int.widen(old_code)]
-    let old_strip = rr.tree.window_rects[int.widen(kids_of(rr, old_code)[0])]
-    let new_cell = rr.tree.window_rects[int.widen(new_code)]
-    let new_strip = rr.tree.window_rects[int.widen(kids_of(rr, new_code)[0])]
+    let old_cell = page.app.root.tree.window_rects[int.widen(old_code)]
+    let old_strip = page.app.root.tree.window_rects[int.widen(kids_of(page.app.root, old_code)[0])]
+    let new_cell = page.app.root.tree.window_rects[int.widen(new_code)]
+    let new_strip = page.app.root.tree.window_rects[int.widen(kids_of(page.app.root, new_code)[0])]
     assert(float.gt(at, 100.0f32))
     assert(
         float.lt(float.abs((old_cell.x - old_strip.x) - at), 0.5f32)
@@ -1719,41 +1554,51 @@ fn views_diff_card_scrolls_long_lines_sideways_under_fixed_line_numbers() -> Res
 
 // Zooms in by `steps` pinches, then draws one frame of a smaller pane before the app has
 // measured anything, and checks the stage and the picture in it.
+fn close_width(r: ui_core.geom.Rect, w: f32) -> bool {
+    float.lt(float.abs(r.w - w), 0.51f32)
+}
+
 fn check_first_small_frame(steps: u32) {
-    let mut rr: ui_core.root.RenderRoot[DemoMsg] = ui_core.root.root_checked(TEST_W, TEST_H, 1.0f32)
-    let mut d = demo_new()
-    mount(mut rr, mut d, TEST_W, TEST_H)
-    let stage = rect_of(rr, zoom_key())
-    ui_core.root.set_held_mods(mut rr, ui_core.root.MOD_CTRL)
+    let mut page = mounted(TEST_W, TEST_H)
+    let stage = rect_of(page.app.root, zoom_key(page.app.root))
+    ui_core.root.set_held_mods(mut page.app.root, ui_core.root.MOD_CTRL)
+    let fitted = pixels(page.app.root)
     for _ in 0 .. steps {
         ui_core.root.handle_pointer_event(
-            mut rr,
+            mut page.app.root,
             PointerWheel(x: stage.x + 30.0, y: stage.y + 30.0, dx: 0.0f32, dy: 30.0f32),
         )
     }
-    ui_core.root.set_held_mods(mut rr, 0u32)
-    route(mut rr, mut d, 0.0)
-    settle_stage(mut rr, mut d)
-    assert(ui_widgets.zoom.is_zoomed(d.zoom) == (steps > 0))
+    ui_core.root.set_held_mods(mut page.app.root, 0u32)
+    frame(mut page, 0.0)
+    settle_stage(mut page)
+    assert(!close_width(pixels(page.app.root), fitted.w) == (steps > 0))
     // Panned to the far corner, where a smaller stage leaves the least room.
-    let _ = ui_widgets.zoom.wheel(mut d.zoom, 10.0, 10.0, -9000.0, -9000.0, 0)
-    settle_stage(mut rr, mut d)
+    ui_core.root.handle_pointer_event(
+        mut page.app.root,
+        PointerWheel(x: stage.x + 10.0, y: stage.y + 10.0, dx: -9000.0, dy: -9000.0),
+    )
+    frame(mut page, 0.0)
+    settle_stage(mut page)
 
     // The first frame of a smaller pane, before the app has measured anything.
-    let th = ui_widgets.theme.theme_dark()
-    ui_core.root.set_view(
-        mut rr,
-        ui_core.vnode.col([W(700.0), H(420.0)], [demo_view(th, d, PART_ALL, 700.0, 420.0)]),
-    )
-    ui_core.root.redraw(mut rr)
-    let slot = rect_of(rr, zoom_slot_key())
-    let small = rect_of(rr, zoom_key())
+    let th = page.app.cx.theme
+    let mut cx = ui.begin(mut page.app.root, th)
+    let shown = demo_view(mut cx, th, page.app.state, PART_ALL, 700.0, 420.0)
+    ui.finish(mut page.app.root, mut cx, program().widgets)
+    ui_core.root.set_view(mut page.app.root, ui_core.vnode.col([W(700.0), H(420.0)], [take shown]))
+    ui_core.root.redraw(mut page.app.root)
+    let slot = rect_of(page.app.root, option.unwrap(ui.lookup(page.app.root, ["zoom_slot"])))
+    let small = rect_of(page.app.root, zoom_key(page.app.root))
     assert(float.lt(slot.h, stage.h - 20.0))
     assert(float.ge(small.y, slot.y - 0.5) && float.le(small.y + small.h, slot.y + slot.h + 0.5))
     assert(float.ge(small.x, slot.x - 0.5) && float.le(small.x + small.w, slot.x + slot.w + 0.5))
     // The picture covers the stage along an axis it overflows, with no bare strip at
     // either end, and is centred (to the pixel it is drawn on) along one it fits in.
-    let pixels = rect_of(rr, ui_core.vnode.key_indexed("zoom_pixels", zoom_key()))
+    let pixels = rect_of(
+        page.app.root,
+        ui_core.vnode.key_indexed("zoom_pixels", zoom_key(page.app.root)),
+    )
     if float.ge(pixels.h, small.h) {
         assert(
             float.ge(pixels.y + pixels.h, small.y + small.h - 0.5)
@@ -1791,44 +1636,51 @@ fn views_zoom_stage_stays_in_its_slot_with_the_picture_placed_for_it_on_the_firs
 
 @test
 fn views_zoom_wheel_pans_a_zoomed_picture_to_its_edge_and_is_not_wanted_at_fit() -> Result[(), ()] {
-    let mut rr: ui_core.root.RenderRoot[DemoMsg] = ui_core.root.root_checked(TEST_W, TEST_H, 1.0f32)
-    let mut d = demo_new()
-    mount(mut rr, mut d, TEST_W, TEST_H)
-    let stage = rect_of(rr, zoom_key())
+    let mut page = mounted(TEST_W, TEST_H)
+    let stage = rect_of(page.app.root, zoom_key(page.app.root))
     // At fit a plain turn is the page's, and a pinch is the stage's.
-    assert(!ui_widgets.zoom.wheel_wanted(d.zoom, 0.0, -30.0, 0))
-    assert(ui_widgets.zoom.wheel_wanted(d.zoom, 0.0, -30.0, ui_core.root.MOD_CTRL))
+    let before = pixels(page.app.root)
     ui_core.root.handle_pointer_event(
-        mut rr,
+        mut page.app.root,
         PointerWheel(x: stage.x + 30.0, y: stage.y + 30.0, dx: 0.0f32, dy: -30.0f32),
     )
-    route(mut rr, mut d, 0.0)
-    assert(!ui_widgets.zoom.is_zoomed(d.zoom) && !ui_widgets.zoom.animating(d.zoom))
+    frame(mut page, 0.0)
+    assert(close_width(pixels(page.app.root), before.w) && !page.app.root.widgets.moving)
 
-    ui_core.root.set_held_mods(mut rr, ui_core.root.MOD_CTRL)
+    ui_core.root.set_held_mods(mut page.app.root, ui_core.root.MOD_CTRL)
     for _ in 0u32 .. 3 {
         ui_core.root.handle_pointer_event(
-            mut rr,
+            mut page.app.root,
             PointerWheel(x: stage.x + 30.0, y: stage.y + 30.0, dx: 0.0f32, dy: 30.0f32),
         )
     }
-    ui_core.root.set_held_mods(mut rr, 0u32)
-    route(mut rr, mut d, 0.0)
-    settle_stage(mut rr, mut d)
+    ui_core.root.set_held_mods(mut page.app.root, 0u32)
+    frame(mut page, 0.0)
+    settle_stage(mut page)
     // Zoomed, a plain turn pans until the edge, and then is the page's again.
-    assert(ui_widgets.zoom.wheel_wanted(d.zoom, 0.0, -30.0, 0))
-    let mut guard: u32 = 0
-    while ui_widgets.zoom.wheel_wanted(d.zoom, 0.0, -400.0, 0) && guard < 100 {
+    assert(float.gt(pixels(page.app.root).w, before.w))
+    let start = pixels(page.app.root).y
+    let mut guard = 0u32
+    while guard < 100 {
+        let at = pixels(page.app.root).y
         ui_core.root.handle_pointer_event(
-            mut rr,
+            mut page.app.root,
             PointerWheel(x: stage.x + 30.0, y: stage.y + 30.0, dx: 0.0f32, dy: -400.0f32),
         )
-        route(mut rr, mut d, 0.0)
+        frame(mut page, 0.0)
+        if float.eq(pixels(page.app.root).y, at) {
+            break
+        }
         guard += 1
     }
-    assert(guard > 0 && guard < 100)
-    assert(!ui_widgets.zoom.wheel_wanted(d.zoom, 0.0, -30.0, 0))
-    assert(ui_widgets.zoom.wheel_wanted(d.zoom, 0.0, 30.0, 0))
+    let end = pixels(page.app.root).y
+    assert(guard > 0 && guard < 100 && float.lt(end, start))
+    ui_core.root.handle_pointer_event(
+        mut page.app.root,
+        PointerWheel(x: stage.x + 30.0, y: stage.y + 30.0, dx: 0.0, dy: 30.0),
+    )
+    frame(mut page, 0.0)
+    assert(float.gt(pixels(page.app.root).y, end))
     Ok(())
 }
 
@@ -1861,23 +1713,24 @@ fn views_demo_passes_the_accessibility_audit_and_its_toggles_follow_their_state(
     (),
     (),
 ] {
-    let mut rr: ui_core.root.RenderRoot[DemoMsg] = ui_core.root.root_checked(TEST_W, TEST_H, 1.0f32)
-    let mut d = demo_new()
-    mount(mut rr, mut d, TEST_W, TEST_H)
-    let _ = ui_core.root.sync_a11y(mut rr)
-    assert(list.len(ui_core.a11y.audit(rr.a11y)) == 0)
+    let mut page = mounted(TEST_W, TEST_H)
+    let _ = ui_core.root.sync_a11y(mut page.app.root)
+    assert(list.len(ui_core.a11y.audit(page.app.root.a11y)) == 0)
 
     // The cards' headings, the seed buttons by what they do, and the palette as a list.
     assert(
-        is_listed(rr, RoleHeading, "Theme from three colours")
-            && is_listed(rr, RoleHeading, "Image zoom"),
+        is_listed(page.app.root, RoleHeading, "Theme from three colours")
+            && is_listed(page.app.root, RoleHeading, "Image zoom"),
     )
-    assert(is_listed(rr, RoleButton, "Next accent colour"))
-    assert(is_listed(rr, RoleList, "Generated colours"))
-    assert(is_listed(rr, RoleImage, "Sample image") && is_listed(rr, RoleToolbar, "Zoom"))
-    let was_dark = d.dark
+    assert(is_listed(page.app.root, RoleButton, "Next accent colour"))
+    assert(is_listed(page.app.root, RoleList, "Generated colours"))
+    assert(
+        is_listed(page.app.root, RoleImage, "Sample image")
+            && is_listed(page.app.root, RoleToolbar, "Zoom"),
+    )
+    let was_dark = page.app.state.dark
     assert(is_listed(
-        rr,
+        page.app.root,
         RoleButton,
         if was_dark {
             "Mode: dark. Switch to light"
@@ -1888,9 +1741,9 @@ fn views_demo_passes_the_accessibility_audit_and_its_toggles_follow_their_state(
 
     // The two layout pills are toggles: exactly the one in force is pressed, before and
     // after a click on the other.
-    let split_before = d.review.split
+    let split_before = active(page.app.root, "split")
     assert(
-        option.unwrap(listed(rr, RoleButton, "Split")).pressed
+        option.unwrap(listed(page.app.root, RoleButton, "Split")).pressed
             == (
                 if split_before {
                     SemOn
@@ -1900,7 +1753,7 @@ fn views_demo_passes_the_accessibility_audit_and_its_toggles_follow_their_state(
             ),
     )
     assert(
-        option.unwrap(listed(rr, RoleButton, "Unified")).pressed
+        option.unwrap(listed(page.app.root, RoleButton, "Unified")).pressed
             == (
                 if split_before {
                     SemOff
@@ -1909,13 +1762,20 @@ fn views_demo_passes_the_accessibility_audit_and_its_toggles_follow_their_state(
                 }
             ),
     )
-    click_key(mut rr, mut d, layout_key(!split_before), 0.0)
-    click_key(mut rr, mut d, mode_key(), 0.0)
-    mount(mut rr, mut d, TEST_W, TEST_H)
-    let _ = ui_core.root.sync_a11y(mut rr)
-    assert(d.review.split != split_before && d.dark != was_dark)
+    click(
+        mut page,
+        if split_before {
+            "unified"
+        } else {
+            "split"
+        },
+    )
+    click(mut page, "mode")
+    frame(mut page, 0.0)
+    let _ = ui_core.root.sync_a11y(mut page.app.root)
+    assert(active(page.app.root, "split") != split_before && page.app.state.dark != was_dark)
     assert(
-        option.unwrap(listed(rr, RoleButton, "Split")).pressed
+        option.unwrap(listed(page.app.root, RoleButton, "Split")).pressed
             == (
                 if split_before {
                     SemOff
@@ -1925,7 +1785,7 @@ fn views_demo_passes_the_accessibility_audit_and_its_toggles_follow_their_state(
             ),
     )
     assert(
-        option.unwrap(listed(rr, RoleButton, "Unified")).pressed
+        option.unwrap(listed(page.app.root, RoleButton, "Unified")).pressed
             == (
                 if split_before {
                     SemOn
@@ -1935,7 +1795,7 @@ fn views_demo_passes_the_accessibility_audit_and_its_toggles_follow_their_state(
             ),
     )
     assert(is_listed(
-        rr,
+        page.app.root,
         RoleButton,
         if was_dark {
             "Mode: light. Switch to dark"
@@ -1943,6 +1803,6 @@ fn views_demo_passes_the_accessibility_audit_and_its_toggles_follow_their_state(
             "Mode: dark. Switch to light"
         },
     ))
-    assert(list.len(ui_core.a11y.audit(rr.a11y)) == 0)
+    assert(list.len(ui_core.a11y.audit(page.app.root.a11y)) == 0)
     Ok(())
 }

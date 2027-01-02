@@ -2361,6 +2361,12 @@ fn run_modal(st: WorkbenchState, p: Pal, fonts: FontSet) -> ui_core.vnode.Elemen
 fn widgets() -> List[ui.Definition[WorkbenchMsg]] {
     [
         ui.rows.bind(),
+        ui.zoom.bind(),
+        ui.review.bind(
+            fn(_, take request) {
+                PgViews(Comment(take request))
+            },
+        ),
         ui.table.bind(
             fn(name: String, take result: ui.table.Out) -> WorkbenchMsg {
                 if name == "passes" {
@@ -2745,7 +2751,7 @@ fn page_view(mut cx: ui.Cx, st: WorkbenchState, p: Pal) -> ui_core.vnode.Element
             wrap_data,
         ),
         ModViews => ui_core.vnode.map_msg(
-            demo_views.demo_view(p.th, st.pg_views, part, w, h),
+            demo_views.demo_view(mut cx, p.th, st.pg_views, part, w, h),
             wrap_views,
         ),
         ModFeedback => ui_core.vnode.map_msg(
@@ -2792,7 +2798,7 @@ fn page_key(mut st: WorkbenchState, codepoint: u32, key_code: u32, mods: u32) ->
         ModControls => false,
         ModInputs => false,
         ModData => false,
-        ModViews => demo_views.on_key(mut st.pg_views, focus, codepoint, key_code, mods, now),
+        ModViews => false,
         ModFeedback => demo_feedback.on_key(
             mut st.pg_feedback,
             focus,
@@ -2841,7 +2847,7 @@ fn page_drag(mut st: WorkbenchState, d: ui_core.root.PointerDrag) -> bool {
         ModControls => false,
         ModInputs => false,
         ModData => false,
-        ModViews => demo_views.on_drag(mut st.pg_views, d, now),
+        ModViews => false,
         ModFeedback => false,
         ModLists => demo_lists.on_drag(mut st.pg_lists, d, now),
         ModContainers => false,
@@ -2860,7 +2866,7 @@ fn page_drag_end(mut st: WorkbenchState, key: u64, cancelled: bool) -> bool {
         ModControls => false,
         ModInputs => false,
         ModData => false,
-        ModViews => demo_views.on_drag_end(mut st.pg_views, key, cancelled),
+        ModViews => false,
         ModFeedback => false,
         ModLists => demo_lists.on_drag_end(mut st.pg_lists, key, cancelled),
         ModContainers => false,
@@ -2879,7 +2885,7 @@ fn page_text(mut st: WorkbenchState, key: u64, value: String) -> bool {
         ModControls => false,
         ModInputs => false,
         ModData => false,
-        ModViews => demo_views.on_text(mut st.pg_views, key, value),
+        ModViews => false,
         ModFeedback => false,
         ModLists => demo_lists.on_text(mut st.pg_lists, key, value),
         ModContainers => false,
@@ -2898,7 +2904,7 @@ fn page_right_click(mut st: WorkbenchState, key: u64, x: f32, y: f32) -> bool {
         ModControls => false,
         ModInputs => false,
         ModData => false,
-        ModViews => demo_views.on_right_click(mut st.pg_views, key, x, y),
+        ModViews => false,
         ModFeedback => false,
         ModLists => false,
         ModContainers => false,
@@ -2963,7 +2969,7 @@ fn page_sync(mut rr: ui_core.root.RenderRoot[WorkbenchMsg], mut st: WorkbenchSta
         ModControls => false,
         ModInputs => false,
         ModData => false,
-        ModViews => demo_views.sync(mut st.pg_views, mut rr, now),
+        ModViews => false,
         ModFeedback => demo_feedback.sync(mut st.pg_feedback, mut rr, now),
         ModLists => demo_lists.sync(mut st.pg_lists, mut rr, now),
         ModContainers => false,
@@ -2983,7 +2989,7 @@ fn page_tick(mut st: WorkbenchState) -> bool {
         ModControls => false,
         ModInputs => false,
         ModData => false,
-        ModViews => demo_views.tick(mut st.pg_views, now),
+        ModViews => false,
         ModFeedback => demo_feedback.tick(mut st.pg_feedback, now),
         ModLists => demo_lists.tick(mut st.pg_lists, now),
         ModContainers => false,
@@ -3002,7 +3008,7 @@ fn page_wants_frames(st: WorkbenchState) -> bool {
         ModControls => false,
         ModInputs => false,
         ModData => false,
-        ModViews => demo_views.wants_frames(st.pg_views, st.now_s),
+        ModViews => false,
         ModFeedback => demo_feedback.wants_frames(st.pg_feedback, st.now_s),
         ModLists => demo_lists.wants_frames(st.pg_lists, st.now_s),
         ModContainers => false,
@@ -3023,7 +3029,7 @@ fn page_wheel_wanted(st: WorkbenchState, turn: ui_core.root.WheelTurn) -> bool {
         ModControls => false,
         ModInputs => false,
         ModData => false,
-        ModViews => demo_views.wheel_wanted(st.pg_views, turn),
+        ModViews => false,
         ModFeedback => false,
         ModLists => false,
         ModContainers => false,
@@ -3043,7 +3049,7 @@ fn page_wheel(mut st: WorkbenchState, turn: ui_core.root.WheelTurn) -> bool {
         ModControls => false,
         ModInputs => false,
         ModData => false,
-        ModViews => demo_views.on_wheel(mut st.pg_views, turn, now),
+        ModViews => false,
         ModFeedback => false,
         ModLists => false,
         ModContainers => false,
@@ -3084,7 +3090,7 @@ fn page_msg(mut st: WorkbenchState, msg: WorkbenchMsg) -> bool {
             true
         },
         PgViews(m) => {
-            demo_views.update(mut st.pg_views, m, now);
+            demo_views.update(mut st.pg_views, m);
             true
         },
         PgFeedback(m) => {
@@ -5782,7 +5788,7 @@ fn demo_pages_take_clicks_keys_and_the_wheel_through_the_app() -> Result[(), ()]
             "tooltips" => ui_core.vnode.key_str("controls_scroll"),
             "number_field" => option.unwrap(ui.lookup(rr, ["inputs_scroll"])),
             "log" => option.unwrap(ui.lookup(rr, ["log", "list"])),
-            "diff" => ui_core.vnode.key_str("views_diff"),
+            "diff" => option.unwrap(ui.lookup(rr, ["review", "changes"])),
             "dialogs_and_popups" => demo_feedback.popup_button_key(demo_feedback.POPUP_CARD),
             "keyboard_list" => demo_lists.keys_scroll_key(),
             "cards" => option.unwrap(ui.lookup(rr, ["containers"])),
@@ -5834,9 +5840,11 @@ fn demo_pages_take_clicks_keys_and_the_wheel_through_the_app() -> Result[(), ()]
             ui_core.keymap.Keystroke(code: 75u32, mods: ui_core.root.MOD_CTRL),
         ),
     )
-    let stage = rect_of(rr, ui_core.vnode.key_str("views_zoom"))
+    let id = option.unwrap(ui.lookup(rr, ["zoom"]))
+    let stage = rect_of(rr, id)
+    let picture = ui_core.vnode.key_indexed("zoom_pixels", id)
     assert(float.gt(stage.w, 50.0f32))
-    let before = st.pg_views.zoom.scale.target
+    let before = rect_of(rr, picture).w
     ui_core.root.set_held_mods(mut rr, ui_core.root.MOD_CTRL)
     ui_core.root.handle_pointer_event(mut rr, PointerMove(x: mid_x(stage), y: mid_y(stage)))
     ui_core.root.handle_pointer_event(
@@ -5844,7 +5852,7 @@ fn demo_pages_take_clicks_keys_and_the_wheel_through_the_app() -> Result[(), ()]
         PointerWheel(x: mid_x(stage), y: mid_y(stage), dx: 0.0f32, dy: -40.0f32),
     )
     route(mut rr, mut st, fonts, live, mut clip, string.new())
-    assert(float.gt(float.abs(st.pg_views.zoom.scale.target - before), 0.001f32))
+    assert(float.gt(float.abs(rect_of(rr, picture).w - before), 0.001f32))
     ui_core.root.set_held_mods(mut rr, 0)
     Ok(())
 }

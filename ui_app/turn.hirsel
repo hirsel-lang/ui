@@ -55,10 +55,10 @@ pub fn open[S: codec, M: codec + shareable](
     )
 }
 
-fn run[M](defs: List[Definition[M]], mut slot: Slot, take event: Event) -> Option[M] {
+fn run[M](defs: List[Definition[M]], mut slot: Slot, take event: Event, now: f64) -> Option[M] {
     for d in defs {
         if d.name == slot.kind {
-            return d.deliver(mut slot.state, slot.input, slot.owner, take event)
+            return d.deliver(mut slot.state, slot.input, slot.owner, take event, now)
         }
     }
     fail("Widget not registered: \(slot.kind)")
@@ -94,7 +94,7 @@ fn deliver[M](
         false
     }
     let old = clone(slot.state)
-    let out = run(defs, mut slot, take ev)
+    let out = run(defs, mut slot, take ev, rr.now)
     if edited || old != slot.state {
         mark(mut rr.widgets, entry.parent)
         rr.view_due = true
@@ -110,6 +110,7 @@ fn deliver[M](
 fn start[M](mut rr: ui_core.root.RenderRoot[M], mut cx: Cx) {
     cx.now = rr.now
     cx.reduce_motion = rr.reduce_motion
+    cx.images = replace(mut rr.images, ui_core.image.store_new())
     cx.springs = replace(mut rr.springs, list.new())
     cx.meter_visible = rr.meter.visible
     cx.focus = ui_core.root.focused_key(rr)
@@ -142,6 +143,7 @@ pub fn finish[M: shareable](
     let old = replace(mut cx.tree.roots, replace(mut cx.children, list.new()))
     sweep(mut cx, old)
     rr.tree.regions = replace(mut cx.regions, ui_core.reuse.regions_new())
+    rr.images = replace(mut cx.images, ui_core.image.store_new())
     rr.springs = replace(mut cx.springs, list.new())
     for take cmd in replace(mut cx.commands, list.new()) {
         list.push(mut rr.commands, take cmd)
@@ -160,7 +162,7 @@ pub fn finish[M: shareable](
             continue
         }
         let mut slot = take saved
-        if let Some(take msg) = run(defs, mut slot, Cancel) {
+        if let Some(take msg) = run(defs, mut slot, Cancel, rr.now) {
             list.push(mut rr.signals, SigAction(take msg))
         }
     }
@@ -208,6 +210,35 @@ fn focused_owner[M](rr: ui_core.root.RenderRoot[M]) -> u64 {
     ui_core.root.focused_key(rr)
 }
 
+fn wheel[M](mut rr: Root[M], defs: List[Definition[M]], turn: ui_core.root.WheelTurn) -> bool {
+    let target = ui_core.widget.owner(rr.widgets, turn.key)
+    let Some(take node) = map.remove(mut rr.widgets.nodes, target) else {
+        return false
+    }
+    let mut entry = take node
+    let mut handled = false
+    if let Some(take part) = replace(mut entry.slot, None) {
+        let mut slot = take part
+        for d in defs {
+            if d.name == slot.kind {
+                if let Some(handle) = d.wheel {
+                    handled = true
+                    if handle(mut slot.state, slot.input, turn) {
+                        mark(mut rr.widgets, entry.parent)
+                        rr.view_due = true
+                    } else {
+                        ui_core.root.pass_wheel(mut rr, turn)
+                    }
+                }
+                break
+            }
+        }
+        entry.slot = Some(take slot)
+    }
+    map.insert(mut rr.widgets.nodes, target, take entry)
+    handled
+}
+
 // Resolve input against the mounted path before handing the typed output to the parent.
 // The delivery order matters when one gesture cancels another in the same turn.
 pub fn dispatch[M](mut rr: ui_core.root.RenderRoot[M], defs: List[Definition[M]]) {
@@ -222,7 +253,9 @@ pub fn dispatch[M](mut rr: ui_core.root.RenderRoot[M], defs: List[Definition[M]]
         }
         index += 1
         let mut used = false
-        if let SigTextChanged(key, value, ..) = sig {
+        if let SigWheel(turn) = sig {
+            used = wheel(mut rr, defs, turn)
+        } else if let SigTextChanged(key, value, ..) = sig {
             used = deliver(mut rr, defs, key, Edit(string.from(value)))
         } else if let SigDoubleClick(key) = sig {
             used = deliver(mut rr, defs, key, DoubleTap)
@@ -339,6 +372,15 @@ pub fn observed[S: codec, I: codec, O: codec, M: codec + shareable](
 
 // A passive measurement can arm a timer without a visual change. The
 // callback reports whether the view actually needs another layout.
+pub fn animated[S: codec, I: codec, M: codec + shareable](
+    kind: Kind[S, I, ()],
+    advance: fn(mut S, f64) nowait,
+    sample: fn(mut S, I, mut Root[M], u64) -> (Schedule, bool) nowait,
+) -> Definition[M] {
+    let none: Option[fn(String, take ()) -> M nowait] = None
+    tracking(definition(kind, none, Some(advance)), sample)
+}
+
 pub fn passive[S: codec, I: codec, M: codec + shareable](
     kind: Kind[S, I, ()],
     sample: fn(mut S, I, mut Root[M], u64) -> (Schedule, bool) nowait,
@@ -444,8 +486,12 @@ fn settle[S: codec, M: codec + shareable](mut s: Session[S, M], p: Program[S, M]
         if !list.is_empty(s.root.signals) {
             continue
         }
-        if !s.changed && !s.root.view_due && s.cx.focus == ui_core.root.focused_key(s.root) {
-            if !measure(mut s.root, p.widgets) {
+        // A wheel or fling can move the previous layout on the same turn
+        // as a scheduled frame. Consume the movement before replacing it.
+        if !s.changed
+            && s.cx.focus == ui_core.root.focused_key(s.root)
+            && (!s.root.view_due || s.root.widgets.moving) {
+            if !measure(mut s.root, p.widgets) && !s.root.view_due {
                 if !list.is_empty(s.root.signals) {
                     continue
                 }

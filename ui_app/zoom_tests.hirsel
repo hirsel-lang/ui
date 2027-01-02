@@ -1,0 +1,459 @@
+type ViewsMsg: key = Expand(u64) | Control(u64)
+
+fn control_msg(_: u64, c: u64) -> ui_core.vnode.Activation[ViewsMsg] noalloc {
+    Send(Control(c))
+}
+
+fn near(a: f32, b: f32, eps: f32) -> bool noalloc {
+    float.lt(float.abs(a - b), eps)
+}
+
+fn rect_of(rr: ui_core.root.RenderRoot[ViewsMsg], key: u64) -> ui_core.geom.Rect {
+    match ui_core.root.rect_of_key(rr, key) {
+        Some(r) => r,
+        None => ui_core.geom.Rect(x: -1.0f32, y: -1.0f32, w: 0.0f32, h: 0.0f32),
+    }
+}
+
+fn click(mut rr: ui_core.root.RenderRoot[ViewsMsg], x: f32, y: f32) {
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: x, y: y))
+    ui_core.root.handle_pointer_event(
+        mut rr,
+        PointerDown(x: x, y: y, button: 0u32, mods: 0u32, clicks: 1u32),
+    )
+    ui_core.root.handle_pointer_event(mut rr, PointerUp(x: x, y: y, button: 0u32, mods: 0u32))
+}
+
+// ============================================================================
+// Zoom
+// ============================================================================
+
+// A 1600 by 1200 image in a 424 by 324 stage: fitted at a quarter of its size, so zoom runs
+// from 0.25 to 8 and actual size is zoom 4.
+fn stage() -> Zoom {
+    let mut z = zoom_new(1600.0, 1200.0)
+    assert(measure(mut z, 424.0, 324.0))
+    z
+}
+
+fn settle_zoom(mut z: Zoom) {
+    let mut now = z.now
+    let mut guard: u64 = 0
+    while animating(z) && guard < 2000 {
+        now += 0.016
+        let _ = tick(mut z, now)
+        guard += 1
+    }
+}
+
+// The stage's drag at `now`, as an app that tells it the time first.
+fn drag_zoom(mut z: Zoom, x: f32, y: f32, dx: f32, dy: f32, now: f64) -> bool {
+    let _ = tick(mut z, now)
+    dragged(mut z, x, y, dx, dy)
+}
+
+fn end_zoom_drag(mut z: Zoom, cancelled: bool, now: f64) -> bool {
+    let _ = tick(mut z, now)
+    drag_ended(mut z, cancelled)
+}
+
+@test
+fn zoom_fits_with_a_margin_and_an_extreme_pinch_is_one_bounded_step() -> Result[(), ()] {
+    let mut z = stage()
+    assert(near(z.fit, 0.25, 0.0001))
+    let r = image_rect(z)
+    assert(
+        near(r.x, 12.0, 0.01)
+            && near(r.y, 12.0, 0.01)
+            && near(r.w, 400.0, 0.01)
+            && near(r.h, 300.0, 0.01),
+    )
+    assert(percent(z) == 25 && near(min_zoom(z), 0.25, 0.0001) && near(max_zoom(z), 8.0, 0.0001))
+
+    assert(wheel(mut z, 212.0, 162.0, 0.0, 1.0e6, ui_core.root.MOD_META))
+    assert(near(z.goal.scale, std.float.exp_f32(0.3f32), 0.0001))
+    let inf = 1.0e30f32 * 1.0e30
+    for dy in [inf, -1.0e9f32, -inf, inf - inf] {
+        let _ = wheel(mut z, 212.0, 162.0, 0.0, dy, ui_core.root.MOD_CTRL)
+        assert(
+            std.float.is_finite(z.goal.scale)
+                && float.ge(z.goal.scale, min_zoom(z))
+                && float.le(z.goal.scale, max_zoom(z)),
+        )
+        assert(std.float.is_finite(z.goal.x) && std.float.is_finite(z.goal.y))
+    }
+
+    // An ordinary pinch keeps its factor, and the same back undoes it.
+    let mut y = stage()
+    let _ = wheel(mut y, 212.0, 162.0, 0.0, 10.0, ui_core.root.MOD_CTRL)
+    assert(near(y.goal.scale, std.float.exp_f32(0.1f32), 0.0001))
+    let _ = wheel(mut y, 212.0, 162.0, 0.0, -10.0, ui_core.root.MOD_CTRL)
+    assert(near(y.goal.scale, 1.0, 0.0001))
+    Ok(())
+}
+
+@test
+fn zoom_keeps_the_point_under_the_pointer_and_the_image_over_the_stage() -> Result[(), ()] {
+    let mut z = stage()
+    // The image point under (100, 80) before the pinch is still there after it.
+    let before = image_rect(z)
+    let u = (100.0 - before.x) / before.w
+    let v = (80.0 - before.y) / before.h
+    for _ in 0u32 .. 4 {
+        let _ = wheel(mut z, 100.0, 80.0, 0.0, 30.0, ui_core.root.MOD_CTRL)
+    }
+    let after = image_rect(z)
+    assert(float.gt(z.goal.scale, 3.0f32))
+    assert(near(after.x + u * after.w, 100.0, 0.05) && near(after.y + v * after.h, 80.0, 0.05))
+
+    // The plain wheel pans a zoomed image, and no further than its edge.
+    assert(wheel(mut z, 100.0, 80.0, 5000.0, 5000.0, 0))
+    let edge = image_rect(z)
+    assert(near(edge.x, 0.0, 0.01) && near(edge.y, 0.0, 0.01))
+    assert(!wheel(mut z, 100.0, 80.0, 50.0, 50.0, 0))
+    let _ = wheel(mut z, 100.0, 80.0, -50000.0, -50000.0, 0)
+    let far = image_rect(z)
+    assert(near(far.x + far.w, 424.0, 0.01) && near(far.y + far.h, 324.0, 0.01))
+
+    // At the fit the plain wheel is not the stage's.
+    let mut y = stage()
+    assert(!wheel(mut y, 100.0, 80.0, 0.0, 40.0, 0))
+
+    // A smaller stage refits the image and brings the pan back inside.
+    assert(measure(mut z, 224.0, 174.0))
+    let small = image_rect(z)
+    assert(float.le(small.x, 0.01f32) && float.ge(small.x + small.w, 223.99f32))
+    assert(!measure(mut z, 224.0, 174.0))
+    Ok(())
+}
+
+@test
+fn zoom_buttons_and_keys_ease_to_fit_fill_actual_size_and_steps() -> Result[(), ()] {
+    let mut z = stage()
+    zoom_in(mut z)
+    assert(animating(z) && near(shown(z).scale, 1.0, 0.0001))
+    // Part of the way after a frame, there once it settles.
+    let _ = tick(mut z, 0.05)
+    assert(float.gt(shown(z).scale, 1.0f32) && float.lt(shown(z).scale, 1.25f32))
+    settle_zoom(mut z)
+    assert(near(shown(z).scale, 1.25, 0.001) && !animating(z))
+    zoom_out(mut z)
+    settle_zoom(mut z)
+    assert(near(shown(z).scale, 1.0, 0.001))
+
+    zoom_actual(mut z)
+    settle_zoom(mut z)
+    assert(percent(z) == 100 && near(shown(z).scale, 4.0, 0.001))
+    zoom_fill(mut z)
+    settle_zoom(mut z)
+    let filled = image_rect(z)
+    assert(float.le(filled.x, 0.01f32) && float.le(filled.y, 0.01f32))
+    assert(float.ge(filled.x + filled.w, 423.99f32) && float.ge(filled.y + filled.h, 323.99f32))
+    assert(near(filled.w, 432.0, 0.1) || near(filled.h, 324.0, 0.1))
+    zoom_fit(mut z)
+    settle_zoom(mut z)
+    assert(near(shown(z).scale, 1.0, 0.001) && !is_zoomed(z))
+
+    // Keys: + and - step, 1 is actual size, 0 the fit, arrows pan, and a chord is not ours.
+    assert(key_pressed(mut z, 0x2B, 0, 0))
+    settle_zoom(mut z)
+    assert(near(z.goal.scale, 1.25, 0.001))
+    assert(key_pressed(mut z, 0x2D, 0, 0))
+    assert(key_pressed(mut z, 0x31, 0, 0))
+    settle_zoom(mut z)
+    assert(percent(z) == 100)
+    assert(key_pressed(mut z, 0, ui_core.root.KEY_RIGHT, 0))
+    settle_zoom(mut z)
+    assert(near(z.goal.x, -40.0, 0.01))
+    assert(key_pressed(mut z, 0, ui_core.root.KEY_DOWN, ui_core.root.MOD_SHIFT))
+    settle_zoom(mut z)
+    assert(near(z.goal.y, -160.0, 0.01))
+    assert(!key_pressed(mut z, 0x2B, 0, ui_core.root.MOD_CTRL))
+    assert(!key_pressed(mut z, 0x61, 65, 0))
+    assert(key_pressed(mut z, 0x30, 0, 0))
+    settle_zoom(mut z)
+    assert(!is_zoomed(z) && near(z.goal.x, 0.0, 0.01))
+    Ok(())
+}
+
+@test
+fn zoom_drag_pans_past_a_threshold_is_thrown_on_release_and_escape_puts_it_back() -> Result[
+    (),
+    (),
+] {
+    let mut z = stage()
+    zoom_actual(mut z)
+    settle_zoom(mut z)
+
+    // A press and a small wobble pan nothing.
+    assert(!drag_zoom(mut z, 200.0, 150.0, 0.0, 0.0, 1.0))
+    assert(!drag_zoom(mut z, 201.0, 151.0, 1.0, 1.0, 1.01))
+    assert(!is_panning(z))
+    // Past the threshold the held-back travel is taken up.
+    assert(drag_zoom(mut z, 220.0, 160.0, 19.0, 9.0, 1.02))
+    assert(is_panning(z) && near(z.goal.x, 20.0, 0.01) && near(z.goal.y, 10.0, 0.01))
+    assert(drag_zoom(mut z, 250.0, 160.0, 30.0, 0.0, 1.03))
+    // Escape puts the image back where the press found it.
+    assert(end_zoom_drag(mut z, true, 1.04))
+    assert(near(z.goal.x, 0.0, 0.01) && near(z.goal.y, 0.0, 0.01) && !animating(z))
+
+    // A quick drag let go carries on and slows to a stop.
+    let _ = drag_zoom(mut z, 200.0, 150.0, 0.0, 0.0, 2.0)
+    let _ = drag_zoom(mut z, 230.0, 150.0, 30.0, 0.0, 2.016)
+    let _ = drag_zoom(mut z, 260.0, 150.0, 30.0, 0.0, 2.032)
+    assert(end_zoom_drag(mut z, false, 2.04))
+    let let_go = z.goal.x
+    assert(animating(z))
+    settle_zoom(mut z)
+    assert(float.gt(z.goal.x, let_go + 20.0) && !animating(z))
+
+    // A drag that rests before the release throws nothing.
+    let _ = drag_zoom(mut z, 200.0, 150.0, 0.0, 0.0, 5.0)
+    let _ = drag_zoom(mut z, 170.0, 150.0, -30.0, 0.0, 5.016)
+    assert(end_zoom_drag(mut z, false, 6.0))
+    assert(!animating(z))
+
+    // A thrown pan stops at the image's edge.
+    let _ = drag_zoom(mut z, 200.0, 150.0, 0.0, 0.0, 7.0)
+    let _ = drag_zoom(mut z, 600.0, 150.0, 400.0, 0.0, 7.005)
+    let _ = end_zoom_drag(mut z, false, 7.006)
+    settle_zoom(mut z)
+    assert(near(image_rect(z).x, 0.0, 0.01))
+    Ok(())
+}
+
+@test
+fn a_double_click_goes_to_actual_size_about_the_pointer_and_back_to_the_fit() -> Result[(), ()] {
+    let mut z = stage()
+    let before = image_rect(z)
+    let u = (300.0 - before.x) / before.w
+    assert(!drag_zoom(mut z, 300.0, 100.0, 0.0, 0.0, 1.0))
+    assert(!end_zoom_drag(mut z, false, 1.05))
+    assert(drag_zoom(mut z, 300.0, 100.0, 0.0, 0.0, 1.2))
+    let _ = end_zoom_drag(mut z, false, 1.25)
+    settle_zoom(mut z)
+    assert(percent(z) == 100)
+    let after = image_rect(z)
+    assert(near(after.x + u * after.w, 300.0, 0.5))
+
+    // Two more quick presses fit it again; slow or distant presses do nothing.
+    let _ = drag_zoom(mut z, 300.0, 100.0, 0.0, 0.0, 3.0)
+    let _ = end_zoom_drag(mut z, false, 3.05)
+    assert(drag_zoom(mut z, 300.0, 100.0, 0.0, 0.0, 3.2))
+    let _ = end_zoom_drag(mut z, false, 3.25)
+    settle_zoom(mut z)
+    assert(!is_zoomed(z))
+    let _ = drag_zoom(mut z, 300.0, 100.0, 0.0, 0.0, 5.0)
+    let _ = end_zoom_drag(mut z, false, 5.05)
+    assert(!drag_zoom(mut z, 300.0, 100.0, 0.0, 0.0, 5.9))
+    let _ = end_zoom_drag(mut z, false, 5.95)
+    assert(!drag_zoom(mut z, 340.0, 100.0, 0.0, 0.0, 6.0))
+    let _ = end_zoom_drag(mut z, false, 6.05)
+    assert(!is_zoomed(z) && !animating(z))
+
+    // A small image whose actual size is close to the fit doubles instead.
+    let mut small = zoom_new(100.0, 80.0)
+    let _ = measure(mut small, 424.0, 324.0)
+    assert(near(small.fit, 1.0, 0.0001) && near(detail_zoom(small), 2.0, 0.0001))
+    Ok(())
+}
+
+@test
+fn the_zoom_stage_hears_its_wheel_and_drag_and_its_buttons_do_not_drag_it() -> Result[(), ()] {
+    let key = ui_core.vnode.key_str("zv")
+    let th = ui_widgets.theme.theme_dark()
+    let mut z = zoom_new(64.0, 48.0)
+    let _ = measure(mut z, 300.0, 200.0)
+    let mut rr: ui_core.root.RenderRoot[
+        ViewsMsg,
+    ] = ui_core.root.root_checked(400.0f32, 300.0f32, 1.0f32)
+    let mut px: Bytes = list.new()
+    list.fill(mut px, 64u64 * 48 * 4, 200u8)
+    let image_id = match ui_core.image.register_rgba8(mut rr.images, 64, 48, px) {
+        Ok(id) => id,
+        Error(_) => 0u32,
+    }
+    ui_core.root.set_view(
+        mut rr,
+        ui_core.vnode.col(
+            [W(400.0), H(300.0), Pad(10.0)],
+            [zoom_view(th, key, "Test card", z, image_id, 300.0f32, 200.0f32, false, control_msg)],
+        ),
+    )
+    ui_core.root.redraw(mut rr)
+    let _ = ui_core.root.drain_signals(mut rr)
+    let st = rect_of(rr, key)
+    assert(near(st.w, 300.0, 0.5) && near(st.h, 200.0, 0.5))
+    // The picture is where the zoom says, inside the stage.
+    let pic = rect_of(rr, ui_core.vnode.key_indexed("zoom_pixels", key))
+    let want = image_rect(z)
+    assert(near(pic.x - st.x, want.x, 0.6) && near(pic.w, want.w, 0.6))
+
+    // A pinch over the stage reaches the app with its place in the stage.
+    ui_core.root.set_held_mods(mut rr, ui_core.root.MOD_CTRL)
+    ui_core.root.handle_pointer_event(
+        mut rr,
+        PointerWheel(x: st.x + 60.0, y: st.y + 50.0, dx: 0.0f32, dy: 20.0f32),
+    )
+    let mut wheels: u64 = 0
+    for s in ui_core.root.drain_signals(mut rr) {
+        if let SigWheel(t) = s {
+            wheels += 1
+            assert(t.key == key)
+            assert(wheel(mut z, t.rel_x * 300.0, t.rel_y * 200.0, t.dx, t.dy, t.mods))
+        }
+    }
+    assert(wheels == 1 && is_zoomed(z))
+
+    // A press on the stage is a drag; a press on a button is its message and no drag.
+    click(mut rr, st.x + 20.0, st.y + 20.0)
+    let plus = rect_of(rr, control_key(key, CTL_IN))
+    assert(float.gt(plus.w, 4.0f32))
+    click(mut rr, plus.x + plus.w / 2.0, plus.y + plus.h / 2.0)
+    let mut drags: u64 = 0
+    let mut controls: u64 = 0
+    for s in ui_core.root.drain_signals(mut rr) {
+        match s {
+            SigPointerDrag(d) => {
+                if d.key == key {
+                    drags += 1
+                }
+            },
+            SigAction(m) => {
+                if m == Control(CTL_IN) {
+                    controls += 1
+                }
+            },
+            ui_core.root.SigKeyAction(..)
+                | ui_core.root.SigKey(..)
+                | ui_core.root.SigEscape
+                | ui_core.root.SigRightClick(..)
+                | ui_core.root.SigTextChanged(..)
+                | ui_core.root.SigPointerDragEnd(..)
+                | ui_core.root.SigWheel(..)
+                | ui_core.root.SigImeInput(..)
+                | ui_core.root.SigPaste(..)
+                | ui_core.root.SigDoubleClick(..)
+                | ui_core.root.SigMiddleClick(..)
+                | ui_core.root.SigNotifyClick(..)
+                | ui_core.root.SigNotifyPermissionIs(..)
+                | ui_core.root.SigDesktop(..) => {},
+        }
+    }
+    assert(drags == 1 && controls == 1)
+    // The stage takes the keyboard when pressed.
+    click(mut rr, st.x + 20.0, st.y + 20.0)
+    assert(ui_core.root.focused_key(rr) == focus_key(key))
+    Ok(())
+}
+
+fn show_ax(
+    mut rr: ui_core.root.RenderRoot[ViewsMsg],
+    w: f32,
+    h: f32,
+    take v: ui_core.vnode.Element[ViewsMsg],
+) {
+    ui_core.root.set_view(
+        mut rr,
+        ui_core.vnode.col([W(w), H(h), Pad(10.0), AlignItems(AlignStart)], [take v]),
+    )
+    ui_core.root.redraw(mut rr)
+    let _ = ui_core.root.sync_a11y(mut rr)
+}
+
+fn find(
+    rr: ui_core.root.RenderRoot[ViewsMsg],
+    role: ui_core.a11y.A11yRole,
+    name: String,
+) -> Option[u64] {
+    for i in 0u64 .. list.len(rr.a11y.nodes) {
+        if rr.a11y.nodes[i].role == role && rr.a11y.nodes[i].label == name {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn at(rr: ui_core.root.RenderRoot[ViewsMsg], role: ui_core.a11y.A11yRole, name: String) -> u64 {
+    option.unwrap(find(rr, role, name))
+}
+
+fn has(rr: ui_core.root.RenderRoot[ViewsMsg], role: ui_core.a11y.A11yRole, name: String) -> bool {
+    match find(rr, role, name) {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+fn count(rr: ui_core.root.RenderRoot[ViewsMsg], role: ui_core.a11y.A11yRole) -> u64 {
+    let mut n: u64 = 0
+    for node in rr.a11y.nodes {
+        if node.role == role {
+            n += 1
+        }
+    }
+    n
+}
+
+fn clean(rr: ui_core.root.RenderRoot[ViewsMsg]) -> bool {
+    list.len(ui_core.a11y.audit(rr.a11y)) == 0
+}
+
+@test
+fn a_zoom_stage_is_a_named_image_with_a_toolbar_whose_buttons_say_what_they_do() -> Result[(), ()] {
+    let th = ui_widgets.theme.theme_dark()
+    let key_z = ui_core.vnode.key_str("ax_zoom")
+    let mut z = zoom_new(64.0, 48.0)
+    let _ = measure(mut z, 300.0, 200.0)
+    let mut rr: ui_core.root.RenderRoot[
+        ViewsMsg,
+    ] = ui_core.root.root_checked(400.0f32, 300.0f32, 1.0f32)
+    let mut px: Bytes = list.new()
+    list.fill(mut px, 64u64 * 48 * 4, 200u8)
+    let image_id = result.unwrap(ui_core.image.register_rgba8(mut rr.images, 64, 48, px))
+    show_ax(
+        mut rr,
+        400.0,
+        300.0,
+        zoom_view(th, key_z, "Test card", z, image_id, 300.0f32, 200.0f32, false, control_msg),
+    )
+    assert(clean(rr))
+    assert(has(rr, RoleImage, "Test card"))
+    // The overlays that place the picture and the bar are not dialogs.
+    assert(count(rr, RoleDialog) == 0)
+    let bar = at(rr, RoleToolbar, "Zoom")
+    assert(list.len(rr.a11y.nodes[bar].children) == 6)
+    assert(has(rr, RoleButton, "Zoom out") && has(rr, RoleButton, "Fit to view"))
+    assert(has(rr, RoleButton, "Fill view") && has(rr, RoleButton, "Actual size"))
+
+    // The stage's focus is reported on the image.
+    assert(ui_core.root.focus_key(mut rr, focus_key(key_z)))
+    let _ = ui_core.root.sync_a11y(mut rr)
+    let pic = at(rr, RoleImage, "Test card")
+    assert(rr.a11y.nodes[pic].focused && rr.a11y.focused_id == rr.a11y.nodes[pic].node_id)
+
+    // Zoom in until the limit: the button that would go further is then disabled.
+    let plus = at(rr, RoleButton, "Zoom in")
+    assert(!rr.a11y.nodes[plus].disabled)
+    let b = rr.a11y.nodes[plus].bounds
+    click(mut rr, b.x + b.w * 0.5, b.y + b.h * 0.5)
+    let mut sent: List[ViewsMsg] = list.new()
+    for signal in ui_core.root.drain_signals(mut rr) {
+        if let SigAction(m) = signal {
+            list.push(mut sent, m)
+        }
+    }
+    assert(list.len(sent) == 1 && sent[0] == Control(CTL_IN))
+    for _ in 0u64 .. 40 {
+        zoom_in(mut z)
+    }
+    show_ax(
+        mut rr,
+        400.0,
+        300.0,
+        zoom_view(th, key_z, "Test card", z, image_id, 300.0f32, 200.0f32, false, control_msg),
+    )
+    assert(rr.a11y.nodes[at(rr, RoleButton, "Zoom in")].disabled)
+    assert(!rr.a11y.nodes[at(rr, RoleButton, "Zoom out")].disabled)
+    Ok(())
+}

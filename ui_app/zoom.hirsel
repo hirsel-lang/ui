@@ -8,14 +8,7 @@
 // the fit. The buttons and keys (+, -, 0 for the fit, 1 for actual size, arrows to pan) ease
 // to where they are going; wheel, pinch and drag follow the hand at once.
 //
-// The app keeps a `Zoom`, gives it the time (`tick`) before it hands over what has happened by
-// then, tells it the stage's size (`measure`), hands it the stage's drag (`dragged`,
-// `drag_ended`), wheel (`wheel`) and keys (`key_pressed`), keeps frames coming while
-// `animating`, and shows it with `zoom_view`.
-//
-// The zoom-about-a-point and clamp rules and the stage's limits are ported
-// from anomalyco/rune (MIT, Copyright (c) 2026 Anomaly): crates/rune-kit/src/image_zoom/
-// math.rs, stage.rs, gesture.rs and glide.rs.
+// Zoom geometry adapted under MIT, Copyright (c) 2026 Anomaly.
 
 // One step of the zoom buttons and keys.
 pub const STEP: f32 = 1.25
@@ -45,7 +38,7 @@ const FLING_STOP: f32 = 12.0
 const KEY_PAN: f32 = 40.0
 
 // Zoom relative to the fit, and the image centre's offset from the stage's centre in points.
-pub type ZoomAt {
+type ZoomAt: codec {
     scale: f32,
     x: f32,
     y: f32,
@@ -56,17 +49,17 @@ fn at_rest(v: f32) -> ui_core.motion.Motion noalloc {
 }
 
 // A pan let go while moving.
-type Throw {
+type Throw: codec {
     x: ui_core.motion.Coast,
     y: ui_core.motion.Coast,
 }
 
-pub type ZoomGesture: key =
+type ZoomGesture: key + codec =
     ZoomIdle
     // A press is held. `moved`: it has gone past the drag threshold and is panning.
     | ZoomPressed(moved: bool)
 
-pub type Zoom {
+type Zoom: codec {
     // The image's own size in pixels.
     natural_w: f32,
     natural_h: f32,
@@ -100,7 +93,7 @@ pub type Zoom {
     last_move_s: f64,
 }
 
-pub fn zoom_new(natural_w: f32, natural_h: f32) -> Zoom noalloc {
+fn zoom_new(natural_w: f32, natural_h: f32) -> Zoom noalloc {
     Zoom(
         natural_w: std.float.max_f32(natural_w, 1.0f32),
         natural_h: std.float.max_f32(natural_h, 1.0f32),
@@ -130,21 +123,21 @@ pub fn zoom_new(natural_w: f32, natural_h: f32) -> Zoom noalloc {
 
 // The least and most zoom: a quarter of the fit (or actual size, if that is smaller) up to
 // eight times it (or actual size, if that is larger).
-pub fn min_zoom(z: Zoom) -> f32 noalloc {
+fn min_zoom(z: Zoom) -> f32 noalloc {
     std.float.min_f32(0.25f32, 1.0 / z.fit)
 }
 
-pub fn max_zoom(z: Zoom) -> f32 noalloc {
+fn max_zoom(z: Zoom) -> f32 noalloc {
     std.float.max_f32(8.0f32, 1.0 / z.fit)
 }
 
 // The zoom at which one image pixel is one point.
-pub fn actual_zoom(z: Zoom) -> f32 noalloc {
+fn actual_zoom(z: Zoom) -> f32 noalloc {
     1.0 / z.fit
 }
 
 // The zoom at which the image covers the whole stage.
-pub fn fill_zoom(z: Zoom) -> f32 noalloc {
+fn fill_zoom(z: Zoom) -> f32 noalloc {
     let fw = z.natural_w * z.fit
     let fh = z.natural_h * z.fit
     std.float.max_f32(
@@ -155,7 +148,7 @@ pub fn fill_zoom(z: Zoom) -> f32 noalloc {
 
 // What a double click zooms to: actual size, or twice the fit when actual size is barely
 // larger than the fit.
-pub fn detail_zoom(z: Zoom) -> f32 noalloc {
+fn detail_zoom(z: Zoom) -> f32 noalloc {
     let actual = actual_zoom(z)
     if float.ge(actual, 1.5f32) {
         actual
@@ -166,7 +159,7 @@ pub fn detail_zoom(z: Zoom) -> f32 noalloc {
 
 // The zoom factor of one wheel event of `dy` points: bounded, so a coarse wheel notch is a
 // step and not a jump. A `dy` that is not a number changes nothing.
-pub fn wheel_factor(dy: f32) -> f32 noalloc {
+fn wheel_factor(dy: f32) -> f32 noalloc {
     if std.float.is_nan_f32(dy) {
         return 1.0
     }
@@ -175,7 +168,7 @@ pub fn wheel_factor(dy: f32) -> f32 noalloc {
 
 // Keeps one axis of an image of `size` covering a `viewport` it overflows, and centred in
 // one it fits.
-pub fn clamp_axis(offset: f32, size: f32, viewport: f32) -> f32 noalloc {
+fn clamp_axis(offset: f32, size: f32, viewport: f32) -> f32 noalloc {
     let limit = std.float.max_f32((size - viewport) / 2.0, 0.0f32)
     if std.float.is_nan_f32(offset) {
         return 0.0
@@ -200,7 +193,7 @@ fn scaled_about(z: Zoom, from: ZoomAt, scale: f32, ax: f32, ay: f32) -> ZoomAt n
 }
 
 // What is on screen now.
-pub fn shown(z: Zoom) -> ZoomAt noalloc {
+fn shown(z: Zoom) -> ZoomAt noalloc {
     ZoomAt(
         scale: ui_core.motion.value(z.scale, z.now),
         x: ui_core.motion.value(z.x, z.now),
@@ -209,7 +202,7 @@ pub fn shown(z: Zoom) -> ZoomAt noalloc {
 }
 
 // The image's box in the stage, as it shows now.
-pub fn image_rect(z: Zoom) -> ui_core.geom.Rect noalloc {
+fn image_rect(z: Zoom) -> ui_core.geom.Rect noalloc {
     let at = shown(z)
     let w = z.natural_w * z.fit * at.scale
     let h = z.natural_h * z.fit * at.scale
@@ -217,7 +210,7 @@ pub fn image_rect(z: Zoom) -> ui_core.geom.Rect noalloc {
 }
 
 // The image's size on screen as a percentage of its own pixels.
-pub fn percent(z: Zoom) -> u32 noalloc {
+fn percent(z: Zoom) -> u32 noalloc {
     let res: Result[u32, FloatError] = float.to_int(float.round(z.goal.scale * z.fit * 100.0))
     match res {
         Ok(v) => v,
@@ -225,16 +218,16 @@ pub fn percent(z: Zoom) -> u32 noalloc {
     }
 }
 
-pub fn is_zoomed(z: Zoom) -> bool noalloc {
+fn is_zoomed(z: Zoom) -> bool noalloc {
     float.gt(z.goal.scale, 1.0001f32)
 }
 
-pub fn is_panning(z: Zoom) -> bool noalloc {
+fn is_panning(z: Zoom) -> bool noalloc {
     z.gesture == ZoomPressed(moved: true)
 }
 
 // The view is still moving: an eased zoom or a thrown pan. The app keeps frames coming.
-pub fn animating(z: Zoom) -> bool noalloc {
+fn animating(z: Zoom) -> bool noalloc {
     option.is_some(z.thrown)
         || ui_core.motion.moving(z.scale, z.now)
         || ui_core.motion.moving(z.x, z.now)
@@ -265,7 +258,7 @@ fn glide(mut z: Zoom, at: ZoomAt) noalloc {
 
 // The stage is `stage_w` by `stage_h` points. Refits the image and keeps the view inside its
 // limits. Returns true when anything changed.
-pub fn measure(mut z: Zoom, stage_w: f32, stage_h: f32) -> bool noalloc {
+fn measure(mut z: Zoom, stage_w: f32, stage_h: f32) -> bool noalloc {
     if float.to_bits32(stage_w) == float.to_bits32(z.stage_w)
         && float.to_bits32(stage_h) == float.to_bits32(z.stage_h) {
         return false
@@ -282,7 +275,7 @@ pub fn measure(mut z: Zoom, stage_w: f32, stage_h: f32) -> bool noalloc {
 }
 
 // Eases to `scale` about the stage's centre.
-pub fn zoom_to(mut z: Zoom, scale: f32) noalloc {
+fn zoom_to(mut z: Zoom, scale: f32) noalloc {
     if std.float.is_nan_f32(scale) {
         return
     }
@@ -290,22 +283,22 @@ pub fn zoom_to(mut z: Zoom, scale: f32) noalloc {
     glide(mut z, to)
 }
 
-pub fn zoom_in(mut z: Zoom) noalloc {
+fn zoom_in(mut z: Zoom) noalloc {
     let to = z.goal.scale * STEP
     zoom_to(mut z, to)
 }
 
-pub fn zoom_out(mut z: Zoom) noalloc {
+fn zoom_out(mut z: Zoom) noalloc {
     let to = z.goal.scale / STEP
     zoom_to(mut z, to)
 }
 
 // Back to the fit, centred.
-pub fn zoom_fit(mut z: Zoom) noalloc {
+fn zoom_fit(mut z: Zoom) noalloc {
     glide(mut z, ZoomAt(scale: 1.0f32, x: 0.0f32, y: 0.0f32))
 }
 
-pub fn zoom_fill(mut z: Zoom) noalloc {
+fn zoom_fill(mut z: Zoom) noalloc {
     let to = clamped(
         z,
         ZoomAt(
@@ -317,14 +310,14 @@ pub fn zoom_fill(mut z: Zoom) noalloc {
     glide(mut z, to)
 }
 
-pub fn zoom_actual(mut z: Zoom) noalloc {
+fn zoom_actual(mut z: Zoom) noalloc {
     let to = actual_zoom(z)
     zoom_to(mut z, to)
 }
 
 // The wheel turned at (`x`, `y`) of the stage. With Ctrl or Cmd held (a pinch arrives so) it
 // zooms about that point; otherwise it pans a zoomed image. Returns true when the view moved.
-pub fn wheel(mut z: Zoom, x: f32, y: f32, dx: f32, dy: f32, mods: u32) -> bool noalloc {
+fn wheel(mut z: Zoom, x: f32, y: f32, dx: f32, dy: f32, mods: u32) -> bool noalloc {
     let before = shown(z)
     if (mods & (ui_core.root.MOD_CTRL | ui_core.root.MOD_META)) != 0 {
         let next = scaled_about(
@@ -359,7 +352,7 @@ pub fn wheel(mut z: Zoom, x: f32, y: f32, dx: f32, dy: f32, mods: u32) -> bool n
 // Whether the stage has a use for a wheel turn: with Ctrl or Cmd held it zooms; otherwise it
 // pans a zoomed image as far as its edge. A turn it has no use for belongs to whatever
 // scrolls around the stage (`ui_core.root.pass_wheel`).
-pub fn wheel_wanted(z: Zoom, dx: f32, dy: f32, mods: u32) -> bool noalloc {
+fn wheel_wanted(z: Zoom, dx: f32, dy: f32, mods: u32) -> bool noalloc {
     if (mods & (ui_core.root.MOD_CTRL | ui_core.root.MOD_META)) != 0 {
         return true
     }
@@ -373,7 +366,7 @@ pub fn wheel_wanted(z: Zoom, dx: f32, dy: f32, mods: u32) -> bool noalloc {
 // One step of the stage's drag: the press (the first step after `drag_ended`) at (`x`, `y`)
 // of the stage, or the pointer's travel (`dx`, `dy`) since the last step. Returns true when
 // the view changed.
-pub fn dragged(mut z: Zoom, x: f32, y: f32, dx: f32, dy: f32) -> bool noalloc {
+fn dragged(mut z: Zoom, x: f32, y: f32, dx: f32, dy: f32) -> bool noalloc {
     let now = z.now
     match z.gesture {
         ZoomIdle => {
@@ -455,7 +448,7 @@ fn throw_axis(from: f32, along: f32, speed: f32, now: f64) -> ui_core.motion.Coa
 
 // The drag ended. A pan let go while moving carries on; a cancelled one goes back to where it
 // started. Returns true when the view changed or will move.
-pub fn drag_ended(mut z: Zoom, cancelled: bool) -> bool noalloc {
+fn drag_ended(mut z: Zoom, cancelled: bool) -> bool noalloc {
     let was = z.gesture
     z.gesture = ZoomIdle
     match was {
@@ -485,7 +478,7 @@ pub fn drag_ended(mut z: Zoom, cancelled: bool) -> bool noalloc {
 }
 
 // A key press with the stage focused. Returns true when the key was the stage's.
-pub fn key_pressed(mut z: Zoom, codepoint: u32, key_code: u32, mods: u32) -> bool noalloc {
+fn key_pressed(mut z: Zoom, codepoint: u32, key_code: u32, mods: u32) -> bool noalloc {
     if (mods & (ui_core.root.MOD_CTRL | ui_core.root.MOD_META | ui_core.root.MOD_ALT)) != 0 {
         return false
     }
@@ -531,7 +524,7 @@ pub fn key_pressed(mut z: Zoom, codepoint: u32, key_code: u32, mods: u32) -> boo
 }
 
 // It is `now`, in seconds. Returns true when the view had been moving.
-pub fn tick(mut z: Zoom, now: f64) -> bool noalloc {
+fn tick(mut z: Zoom, now: f64) -> bool noalloc {
     let moved = animating(z)
     z.now = now
     if let Some(t) = z.thrown {
@@ -553,7 +546,7 @@ pub fn tick(mut z: Zoom, now: f64) -> bool noalloc {
 }
 
 // Whether the view goes straight to where it is sent. One on its way is there at once.
-pub fn set_still(mut z: Zoom, still: bool) noalloc {
+fn set_still(mut z: Zoom, still: bool) noalloc {
     if replace(mut z.still, still) != still && still {
         z.thrown = None
         let to = z.goal
@@ -568,19 +561,19 @@ pub fn focus_key(key: u64) -> u64 noalloc {
 }
 
 fn bar_button[Msg](
-    th: theme.Theme,
+    th: ui_widgets.theme.Theme,
     key: u64,
     take text: String,
     name: String,
     disabled: bool,
-    take msg: Msg,
+    take msg: ui_core.vnode.Activation[Msg],
 ) -> ui_core.vnode.Element[Msg] {
     let mut ops: List[
         ui_core.style.StyleOp,
     ] = [
         PadXY(x: 8.0, y: 4.0),
         Radius(th.radius_sm),
-        FontSize(theme.size(th, Detail)),
+        FontSize(ui_widgets.theme.size(th, Detail)),
         FontId(th.font_ui),
         TextColor(
             if disabled {
@@ -602,7 +595,7 @@ fn bar_button[Msg](
         list.push(mut ops, SemDisabled)
     }
     ui_core.vnode.named(
-        ui_core.vnode.button(key, take text, ops, [Bg(th.surface_raised)], take msg),
+        ui_core.vnode.trigger(key, take text, ops, [Bg(th.surface_raised)], take msg),
         string.from(name),
     )
 }
@@ -627,10 +620,10 @@ pub fn control_key(key: u64, which: u64) -> u64 noalloc {
 // bottom right. The image is fitted and kept inside its limits for this `w` and `h` even
 // when `measure` has not yet heard of them, so a stage that has just changed size never
 // shows the image where the old size put it. The node with `key` is the stage: it is `Draggable`, `TakesWheel` and can
-// take focus. `on_control(CTL_*)` is the message a control's press sends. `name` says what
+// take focus. `on_control(key, CTL_*)` is the message a control's press sends. `name` says what
 // the image shows, for a screen reader.
-pub fn zoom_view[Msg](
-    th: theme.Theme,
+fn zoom_view[Msg](
+    th: ui_widgets.theme.Theme,
     key: u64,
     take name: String,
     z: Zoom,
@@ -638,7 +631,7 @@ pub fn zoom_view[Msg](
     w: f32,
     h: f32,
     focused: bool,
-    on_control: fn(u64) -> Msg,
+    on_control: fn(u64, u64) -> ui_core.vnode.Activation[Msg],
 ) -> ui_core.vnode.Element[Msg] {
     let mut fitted = z
     let _ = measure(mut fitted, w, h)
@@ -676,6 +669,7 @@ pub fn zoom_view[Msg](
                 Clip,
                 Draggable,
                 TakesWheel,
+                Pinch,
                 Cursor(cursor),
                 Radius(th.radius_sm),
                 Bg(th.surface_alt),
@@ -717,14 +711,18 @@ pub fn zoom_view[Msg](
                     "\u{2212}",
                     "Zoom out",
                     at_min,
-                    on_control(CTL_OUT),
+                    on_control(key, CTL_OUT),
                 ),
                 ui_core.vnode.row(
                     [W(44.0), JustifyContent(JustifyCenter)],
                     [
                         ui_core.vnode.text_v(
                             take label,
-                            [FontSize(theme.size(th, Detail)), FontId(th.font_mono), TextColor(th.text_muted)],
+                            [
+                                FontSize(ui_widgets.theme.size(th, Detail)),
+                                FontId(th.font_mono),
+                                TextColor(th.text_muted),
+                            ],
                         ),
                     ],
                 ),
@@ -734,7 +732,7 @@ pub fn zoom_view[Msg](
                     "+",
                     "Zoom in",
                     at_max,
-                    on_control(CTL_IN),
+                    on_control(key, CTL_IN),
                 ),
                 bar_button(
                     th,
@@ -742,7 +740,7 @@ pub fn zoom_view[Msg](
                     "Fit",
                     "Fit to view",
                     false,
-                    on_control(CTL_FIT),
+                    on_control(key, CTL_FIT),
                 ),
                 bar_button(
                     th,
@@ -750,7 +748,7 @@ pub fn zoom_view[Msg](
                     "Fill",
                     "Fill view",
                     false,
-                    on_control(CTL_FILL),
+                    on_control(key, CTL_FILL),
                 ),
                 bar_button(
                     th,
@@ -758,7 +756,7 @@ pub fn zoom_view[Msg](
                     "1:1",
                     "Actual size",
                     false,
-                    on_control(CTL_ACTUAL),
+                    on_control(key, CTL_ACTUAL),
                 ),
             ],
         ),
@@ -772,4 +770,131 @@ pub fn zoom_view[Msg](
     )
     // The bar sits beside the stage, not inside it, so a press on a button is not a drag.
     ui_core.vnode.box_v([W(w), H(h)], [take stage, take controls])
+}
+
+type Source: codec {
+    image: u32,
+    width: u32,
+    height: u32,
+}
+
+type State: codec {
+    stage: Zoom,
+    pinch: Option[ZoomAt],
+}
+
+fn kind() -> ui_app.Kind[State, Source, ()] {
+    ui_app.Kind(
+        name: "zoom",
+        initial: fn(i: Source) -> State {
+            State(stage: zoom_new(float.from_int(i.width), float.from_int(i.height)), pinch: None)
+        },
+        update: fn(mut s: State, _: Source, take e: ui_app.Event) -> Option[()] {
+            if let Choice(n) = e {
+                let which: u64 = int.widen(n)
+                if which == CTL_OUT {
+                    zoom_out(mut s.stage)
+                } else if which == CTL_IN {
+                    zoom_in(mut s.stage)
+                } else if which == CTL_FIT {
+                    zoom_fit(mut s.stage)
+                } else if which == CTL_FILL {
+                    zoom_fill(mut s.stage)
+                } else if which == CTL_ACTUAL {
+                    zoom_actual(mut s.stage)
+                }
+            } else if let Key(code, mods, part: _, point) = e {
+                let _ = key_pressed(mut s.stage, point, code, mods)
+            } else if let Drag(d, _) = e {
+                let x = d.rel_x * s.stage.stage_w
+                let y = d.rel_y * s.stage.stage_h
+                let _ = dragged(mut s.stage, x, y, d.dx, d.dy)
+            } else if let Pinch(ratio) = e {
+                if float.is_finite(ratio) && float.gt(ratio, 0.0f32) {
+                    let start = option.unwrap_or(s.pinch, shown(s.stage))
+                    s.pinch = Some(start)
+                    let at = scaled_about(s.stage, start, start.scale * ratio, 0.0, 0.0)
+                    snap(mut s.stage, at)
+                }
+            } else if let Release = e {
+                s.pinch = None
+                let _ = drag_ended(mut s.stage, false)
+            } else if let Cancel = e {
+                if let Some(at) = replace(mut s.pinch, None) {
+                    snap(mut s.stage, at)
+                }
+                let _ = drag_ended(mut s.stage, true)
+            }
+            None
+        },
+    )
+}
+
+pub fn bind[M: codec + shareable]() -> ui_app.Definition[M] {
+    let def: ui_app.Definition[M] = ui_app.animated(
+        kind(),
+        fn(mut s: State, now: f64) {
+            let _ = tick(mut s.stage, now)
+        },
+        fn(mut s: State, _: Source, mut rr: ui_app.Root[M], _: u64) -> (ui_app.Schedule, bool) {
+            let moving = animating(s.stage)
+            let changed = moving
+                && (!float.eq(s.stage.now, rr.now) || s.stage.still != rr.reduce_motion)
+            set_still(mut s.stage, rr.reduce_motion)
+            let _ = tick(mut s.stage, rr.now)
+            let next: ui_app.Schedule = if animating(s.stage) {
+                Animate
+            } else {
+                Still
+            }
+            (next, changed)
+        },
+    )
+    ui_app.scrollable(
+        take def,
+        kind(),
+        fn(mut s: State, _: Source, t: ui_core.root.WheelTurn) -> bool {
+            if !wheel_wanted(s.stage, t.dx, t.dy, t.mods) {
+                return false
+            }
+            let x = t.rel_x * s.stage.stage_w
+            let y = t.rel_y * s.stage.stage_h
+            let _ = wheel(mut s.stage, x, y, t.dx, t.dy, t.mods)
+            true
+        },
+    )
+}
+
+pub fn show[M](
+    mut cx: ui_app.Cx,
+    name: String,
+    take label: String,
+    image: u32,
+    w: f32,
+    h: f32,
+) -> ui_app.Element[M] {
+    let info = option.unwrap(ui_core.image.lookup(cx.images, image))
+    let (
+        id,
+        mut s,
+    ) = ui_app.derived(mut cx, name, kind(), Source(image, width: info.width, height: info.height))
+    ui_app.attach(mut cx, id, focus_key(id), 0)
+    ui_app.watch(mut cx, id)
+    let _ = measure(mut s.stage, w, h)
+    set_still(mut s.stage, cx.reduce_motion)
+    let _ = tick(mut s.stage, cx.now)
+    ui_app.retain(mut cx, id, s)
+    zoom_view(
+        cx.theme,
+        id,
+        take label,
+        s.stage,
+        image,
+        w,
+        h,
+        cx.focus == focus_key(id),
+        fn(key: u64, n: u64) -> ui_core.vnode.Activation[M] {
+            Select(key, int.narrow(n))
+        },
+    )
 }
