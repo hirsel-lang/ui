@@ -7,13 +7,11 @@ fn shader(os: Service, c: Context, spv: Bytes) -> Result[u64, Failure] {
     create_handle(os, VK_CREATE_SHADER_MODULE, c.device, mut p)
 }
 
-fn stage(mut p: Packet, at: u64, flag: u32, handle: u64) {
+fn stage(mut p: Packet, at: u64, flag: u32, handle: u64, entry: String) {
     word(mut p, at, 18)
     word(mut p, at + 20, flag)
     wide(mut p, at + 24, handle)
-    let offset = list.len(p.data)
-    ptr(mut p, at + 32, offset)
-    list.append(mut p.data, b"main\x00")
+    cstring(mut p, at + 32, entry)
 }
 
 fn graphics_info(layout: u64, format: u32, mode: u32) -> Packet {
@@ -113,6 +111,8 @@ const POST_BLEND: u32 = 4
 
 const POST_RESTORE: u32 = 5
 
+const POST_BYTES: u32 = 96
+
 fn pipeline(os: Service, c: Context, vs: u64, fs: u64, mode: u32) -> Result[u64, Failure] {
     let post = mode >= POST_COPY
     let mut p = graphics_info(
@@ -124,11 +124,13 @@ fn pipeline(os: Service, c: Context, vs: u64, fs: u64, mode: u32) -> Result[u64,
         c.format,
         mode,
     )
-    stage(mut p, 184, 1, vs)
-    stage(mut p, 232, 16, fs)
     let out: u64 = if post {
+        stage(mut p, 184, 1, vs, "vs_vk")
+        stage(mut p, 232, 16, fs, "fs_vk")
         808
     } else {
+        stage(mut p, 184, 1, vs, "main")
+        stage(mut p, 232, 16, fs, "main")
         864
     }
     let extra = out + 8 - list.len(p.data)
@@ -202,7 +204,7 @@ fn layout(os: Service, c: Context, post: bool) -> Result[Layout, Failure] {
         mut info,
         56,
         if post {
-            [16, 0, 80]
+            [16, 0, POST_BYTES]
         } else {
             [17, 0, 24]
         },

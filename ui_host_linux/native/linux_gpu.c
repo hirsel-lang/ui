@@ -157,7 +157,7 @@ typedef void   (*PFN_vkVoidFunction)(void);
 #define VK_DESCRIPTOR_TYPE_SAMPLER        0u
 #define VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE  2u
 #define VK_DESCRIPTOR_TYPE_STORAGE_BUFFER 7u
-#define VK_FILTER_LINEAR                  1u
+#define VK_FILTER_NEAREST                 0u
 #define VK_SAMPLER_MIPMAP_MODE_NEAREST    0u
 #define VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE 2u
 #define VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST  3u
@@ -913,18 +913,20 @@ typedef struct {
 } VkImageCopy;
 
 typedef struct {
+    uint32_t src, taps;
+    float src_w, src_h;
     float rect[4];
     float radii[4];
-    float viewport_w;
-    float viewport_h;
-    float scale_factor;
-    float sigma;
+    float origin_x, origin_y;
+    float scale, opacity;
     uint32_t mode;
     uint32_t inset;
     uint32_t clip_flags;
     uint32_t radius;
     float clip[4];
 } PostParams;
+
+_Static_assert(sizeof(PostParams) == 96, "post_vulkan push layout");
 
 typedef VkResult (*PFN_vkCreateSampler)(VkDevice, const VkSamplerCreateInfo *, const void *, VkSampler *);
 typedef void (*PFN_vkDestroySampler)(VkDevice, VkSampler, const void *);
@@ -1014,6 +1016,7 @@ typedef struct {
     VkDeviceMemory memory;
     VkImageView view;
     VkDescriptorSet desc_set;
+    VkExtent2D extent;
 } OffscreenTarget;
 
 // A buffer that only grows at its end: its first `held` words are the caller's.
@@ -1646,6 +1649,7 @@ static void destroy_post_targets(LinuxGpuState *st) {
 
 // An image that can be drawn into and copied from. The caller destroys what a failure left behind.
 static VkResult create_color_target(LinuxGpuState *st, OffscreenTarget *t, uint32_t w, uint32_t h, uint32_t fmt) {
+    t->extent = (VkExtent2D){w, h};
     VkImageCreateInfo ici = {0};
     ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
     ici.imageType = VK_IMAGE_TYPE_2D;
@@ -1774,8 +1778,8 @@ static int ensure_post_targets(LinuxGpuState *st, uint32_t w, uint32_t h, uint32
 static int create_post_pipelines(LinuxGpuState *st, VkShaderModule vert, VkShaderModule frag) {
     VkSamplerCreateInfo sci = {0};
     sci.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
-    sci.magFilter = VK_FILTER_LINEAR;
-    sci.minFilter = VK_FILTER_LINEAR;
+    sci.magFilter = VK_FILTER_NEAREST;
+    sci.minFilter = VK_FILTER_NEAREST;
     sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
     sci.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     sci.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
@@ -1813,11 +1817,11 @@ static int create_post_pipelines(LinuxGpuState *st, VkShaderModule vert, VkShade
     stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
     stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
     stages[0].module = vert;
-    stages[0].pName = "main";
+    stages[0].pName = "vs_vk";
     stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
     stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
     stages[1].module = frag;
-    stages[1].pName = "main";
+    stages[1].pName = "fs_vk";
 
     VkPipelineVertexInputStateCreateInfo vi = {0};
     vi.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
@@ -1976,7 +1980,9 @@ static void flush_uber_batch(
 }
 
 static void draw_post(LinuxGpuState *st, VkCommandBuffer cmd, VkPipeline pipe,
-                      OffscreenTarget *texture, const PostParams *params) {
+                      OffscreenTarget *texture, PostParams *params) {
+    params->src_w = texture->extent.width;
+    params->src_h = texture->extent.height;
     st->pfn_cmd_bind_pipe(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
     st->pfn_cmd_bind_ds(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, st->post_pl, 0, 1, &texture->desc_set, 0, NULL);
     st->pfn_cmd_push(cmd, st->post_pl, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(*params), params);
@@ -2121,7 +2127,7 @@ static void record_scene_passes(
             if (st->vert_spv.words != k_uber_vert_spv || st->frag_spv.words != k_uber_frag_spv)
                 panel->hit = 0;
             OffscreenTarget *source = st->crops + index * 2, *horizontal = source + 1;
-            PostParams pp = {.viewport_w = box.sx, .viewport_h = box.sy, .scale_factor = scale_factor,
+            PostParams pp = {.origin_x = box.sx, .origin_y = box.sy, .scale = scale_factor,
                 .inset = box.x - box.sx, .clip_flags = w[30] & ~15u, .radius = box.radius};
             memcpy(pp.rect, w, 16);
             memcpy(pp.radii, w + 4, 16);
@@ -2250,12 +2256,7 @@ static void record_scene_passes(
             st->pfn_cmd_viewport(cmd, 0u, 1u, &vp);
             st->pfn_cmd_scissor(cmd, 0u, 1u, &sc);
 
-            PostParams pp = {0};
-            pp.viewport_w = viewport_w;
-            pp.viewport_h = viewport_h;
-            pp.scale_factor = scale_factor;
-            pp.sigma = layer_op;
-            pp.mode = 2u;
+            PostParams pp = {.opacity = layer_op, .mode = 2u};
             draw_post(st, cmd, st->pipe_post_blend, lt, &pp);
         }
     }

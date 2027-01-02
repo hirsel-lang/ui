@@ -78,7 +78,11 @@ hirsel test --workspace . --all   # every package
 tools/ci/macos.sh                 # macOS host, bundles and reference images
 ```
 
-After changing native code or shaders, rebuild with `ui_host_linux/native/build.sh`, `ui_host_darwin/native/build.sh` or `shaders/build.sh`.
+Run `shaders/build.sh --hirsel` to refresh both WebGPU passes and the [Linux Vulkan post pass](ui_host_web/post_vulkan.gpu.json). They share the [blur, clip and layer compositing code](ui_host_web/web/shaders/post.hirsel). Use a Hirsel compiler supporting `--emit vulkan`, Node and `spirv-val`. The two Linux hosts embed the same [linked product](shaders/post.vulkan.json). The build validates the entry points, bindings and parameter layout before replacing it.
+
+Run `shaders/build.sh` without flags to also rebuild the Linux scene with glslc, glslangValidator or naga. CI uses `shaders/build.sh --check` to check the packaged Vulkan post pass against the source files and compile the Linux scene without rewriting the assets.
+
+After changing Linux native code or SPIR-V, run `ui_host_linux/native/build.sh` to update both hosts and archive pins. Rebuild Darwin native code with `ui_host_darwin/native/build.sh`.
 
 ## Documentation
 

@@ -225,6 +225,25 @@ fn copy_region(c: Context) -> Packet {
     p
 }
 
+fn draw_post(
+    os: Service,
+    c: Context,
+    cmd: u64,
+    src: Target,
+    pipeline: u32,
+    mode: u32,
+    mut pp: Packet,
+) -> Result[(), Failure] {
+    bind(os, cmd, c.post.layout, src.set)?
+    words(
+        mut pp,
+        8,
+        [float.to_bits32(float.from_int(src.width)), float.to_bits32(float.from_int(src.height))],
+    )
+    word(mut pp, 64, mode)
+    draw(os, c, cmd, pipeline, mut pp, 0, 1)
+}
+
 fn blur(
     os: Service,
     c: Context,
@@ -241,11 +260,11 @@ fn blur(
     let box = pass.bounds
     let cmd = f.cmd
     let inset = box.x - box.sx
-    let mut pp = block(80)
-    words(mut pp, 0, list.slice(record, 0, 8))
+    let mut pp = block(int.widen(POST_BYTES))
+    words(mut pp, 16, list.slice(record, 0, 8))
     words(
         mut pp,
-        32,
+        48,
         [
             float.to_bits32(float.from_int(box.sx)),
             float.to_bits32(float.from_int(box.sy)),
@@ -257,7 +276,7 @@ fn blur(
             box.radius,
         ],
     )
-    words(mut pp, 64, list.slice(record, 24, 28))
+    words(mut pp, 80, list.slice(record, 24, 28))
     if pass.reuse {
         stats.reuse_hits += 1
     } else {
@@ -270,17 +289,13 @@ fn blur(
         transition(os, cmd, current.image, COLOR, SAMPLED)?
         transition(os, cmd, a.image, UNDEFINED, COLOR)?
         begin_area(os, box.sw, box.sh, f, a, true, 0, false)?
-        bind(os, cmd, c.post.layout, current.set)?
-        word(mut pp, 48, 4)
-        draw(os, c, cmd, POST_COPY, mut pp, 0, 1)?
+        draw_post(os, c, cmd, current, POST_COPY, 4, mut pp)?
         simple(os, VK_CMD_END_RENDERING, [cmd])?
         stats.blur_copied_bytes += int.widen(box.sw) * int.widen(box.sh) * 4
         transition(os, cmd, a.image, COLOR, SAMPLED)?
-        word(mut pp, 48, 0)
         transition(os, cmd, b.image, UNDEFINED, COLOR)?
         begin_area(os, box.w, box.sh, f, b, true, 0, false)?
-        bind(os, cmd, c.post.layout, a.set)?
-        draw(os, c, cmd, POST_COPY, mut pp, 0, 1)?
+        draw_post(os, c, cmd, a, POST_COPY, 0, mut pp)?
         stats.blur_horizontal_pixels += int.widen(box.w) * int.widen(box.sh)
         simple(os, VK_CMD_END_RENDERING, [cmd])?
         transition(os, cmd, b.image, COLOR, SAMPLED)?
@@ -289,9 +304,7 @@ fn blur(
         transition(os, cmd, a.image, SAMPLED, COLOR)?
         begin_area(os, box.sw, box.sh, f, a, false, 0, true)?
         scissor(os, cmd, inset, box.y - box.sy, box.w, box.h)?
-        word(mut pp, 48, 1)
-        bind(os, cmd, c.post.layout, b.set)?
-        draw(os, c, cmd, POST_BLEND, mut pp, 0, 1)?
+        draw_post(os, c, cmd, b, POST_BLEND, 1, mut pp)?
         stats.blur_vertical_pixels += int.widen(box.w) * int.widen(box.h)
         simple(os, VK_CMD_END_RENDERING, [cmd])?
         transition(os, cmd, a.image, COLOR, SAMPLED)?
@@ -302,9 +315,7 @@ fn blur(
         begin_render(os, c, f, current, false, 0, true)?
     }
     scissor(os, cmd, box.x, box.y, box.w, box.h)?
-    word(mut pp, 48, 3)
-    bind(os, cmd, c.post.layout, a.set)?
-    draw(os, c, cmd, POST_RESTORE, mut pp, 0, 1)?
+    draw_post(os, c, cmd, a, POST_RESTORE, 3, mut pp)?
     scissor(os, cmd, 0, 0, c.width, c.height)
 }
 
@@ -387,10 +398,9 @@ fn record_scene(
             transition(os, cmd, source.image, COLOR, SAMPLED)?
             transition(os, cmd, f.colors[layer].image, COLOR, COLOR)?
             begin_render(os, c, f, f.colors[layer], false, 0, true)?
-            let mut pp = block(80)
-            words(mut pp, 44, [option.unwrap(list.pop(mut opacity)), 2])
-            bind(os, cmd, c.post.layout, source.set)?
-            draw(os, c, cmd, POST_BLEND, mut pp, 0, 1)?
+            let mut pp = block(int.widen(POST_BYTES))
+            word(mut pp, 60, option.unwrap(list.pop(mut opacity)))
+            draw_post(os, c, cmd, source, POST_BLEND, 2, mut pp)?
         }
     }
     if layer != 0 {

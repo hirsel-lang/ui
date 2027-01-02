@@ -4,14 +4,11 @@ Edit [scene.hirsel](web/shaders/scene.hirsel) for scene geometry and painting
 or [post.hirsel](web/shaders/post.hirsel) for group opacity and backdrop blur.
 Both passes use [geometry.hirsel](web/shaders/geometry.hirsel) for clipping.
 The [scene plan](scene.gpu.json) also imports the glyph, paint and card helpers.
-Each plan links vertex and fragment stages into one `web` product. From
-`ui_host_web`, regenerate both packaged assets with
-
-```sh
-for pass in scene post; do
-  hirsel build . --gpu "$pass.gpu.json" -o "web/shaders/$pass.json"
-done
-```
+Each plan links vertex and fragment stages into one `web` product.
+The Linux host shares the post shader and the geometry helper. From
+the repository root, run `shaders/build.sh --hirsel` to regenerate the
+two browser assets and the linked Vulkan pair. See the [native build
+instructions](../README.md) to refresh the embedded copies.
 
 The renderer takes entry names, resource slots and parameter word offsets
 from the compiler. It verifies the interface digest and every named host

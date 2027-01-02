@@ -404,6 +404,33 @@ static void frames_without_a_window_can_be_read(void) {
     }
 }
 
+static void cropped_blur_and_layer_keep_pixel_coordinates(void) {
+    LinuxGpuState *st = open_without_window(W, H);
+    uint32_t rows[6][INSTANCE_WORDS];
+    rect(rows[0], 0, 0, W, H, 0, 0, 0);
+    rect(rows[1], 0, 0, 160, 100, 1, 1, 1);
+    rect(rows[2], 151, 93, 19, 17, 0, 0, 0);
+    rows[2][17] = KIND_BACKDROP_BLUR;
+    rows[2][18] = bits(2.0f);
+    rect(rows[3], 0, 0, W, H, 0, 0, 0);
+    rows[3][17] = KIND_LAYER;
+    rows[3][18] = bits(0.4f);
+    rect(rows[4], 245, 23, 13, 6, 0, 1, 0);
+    rect(rows[5], 0, 0, W, H, 0, 0, 0);
+    rows[5][17] = KIND_LAYER_END;
+
+    static uint8_t rgba[H][W][4];
+    for (unsigned i = 0; i < 3; ++i) {
+        CHECK(hling_submit_frame(st, rows[0], 6 * INSTANCE_WORDS, W, H, 1, 0xff) == HLING_SHOWN);
+        CHECK(hling_read_frame(st, rgba[0][0], sizeof(rgba)) == 0);
+        // The 5x5 box covers 9 white texels at the inside corner and 4 just outside.
+        CHECK(rgba[99][159][0] == 92 && rgba[100][160][0] == 41);
+        CHECK(rgba[92][159][0] == 255 && rgba[92][160][0] == 0);
+        CHECK(rgba[25][250][1] == 102 && rgba[H - 26][250][1] == 0);
+    }
+    hling_destroy(st);
+}
+
 // Layers and blurs draw into targets both frames in flight share, and a resize replaces them.
 static void effects_survive_resizing(void) {
     LinuxGpuState *st = open_renderer();
@@ -499,6 +526,7 @@ int main(int argc, char **argv) {
     stores_send_what_was_added();
     losses_end_in_a_whole_frame();
     frames_without_a_window_can_be_read();
+    cropped_blur_and_layer_keep_pixel_coordinates();
     effects_survive_resizing();
     recorded_frames_keep_their_times();
     printf(failures ? "%d failures\n" : "gpu_test: ok\n", failures);
