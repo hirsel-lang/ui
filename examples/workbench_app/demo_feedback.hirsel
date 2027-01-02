@@ -49,8 +49,6 @@ pub type DemoMsg: key + codec =
     | FbMenuItem(u64)
     | FbOpenModal
     | FbCloseModal
-    | FbToggleChoice
-    | FbCloseChoice
     | FbChoose(u32)
     // Post a system notification of this kind, take them all back, ask whether posting
     // is allowed.
@@ -77,8 +75,6 @@ pub type Demo {
     menu_last: u32,
     modal: bool,
     choice: u32,
-    choice_sel: ui_widgets.select.SelectState,
-    focus_key: u64,
     // System notifications: what waits to go to the host at the next `sync`, the ids
     // posted so far, what the host said about permission, and the last click. `note_run`
     // is the clock at the first post, in milliseconds (0 before it): it makes this run's
@@ -120,8 +116,6 @@ pub fn demo_new() -> Demo {
         menu_last: 0u32,
         modal: false,
         choice: 0u32,
-        choice_sel: ui_widgets.select.select_new(),
-        focus_key: 0u64,
         note_out: list.new(),
         note_clear: false,
         note_ask: false,
@@ -178,10 +172,6 @@ pub fn modal_key() -> u64 noalloc {
 
 pub fn modal_done_key() -> u64 noalloc {
     ui_core.vnode.key_str("feedback_modal_done")
-}
-
-pub fn choice_key() -> u64 noalloc {
-    ui_core.vnode.key_str("feedback_choice")
 }
 
 fn menu_label(id: u32) -> String {
@@ -307,28 +297,12 @@ pub fn update(mut d: Demo, msg: DemoMsg, now: f64) {
         },
         FbOpenModal => {
             d.modal = true
-            ui_widgets.select.close_select(mut d.choice_sel)
         },
         FbCloseModal => {
             d.modal = false
-            ui_widgets.select.close_select(mut d.choice_sel)
-        },
-        FbToggleChoice => {
-            let none_off: List[bool] = list.new()
-            let cur: u64 = int.widen(d.choice)
-            // Enter on the focused trigger with the list open picks the highlighted option.
-            if let Some(
-                i,
-            ) = ui_widgets.select.trigger_pressed(mut d.choice_sel, Some(cur), 3, none_off) {
-                d.choice = int.narrow(i)
-            }
-        },
-        FbCloseChoice => {
-            ui_widgets.select.close_select(mut d.choice_sel)
         },
         FbChoose(i) => {
             d.choice = i
-            ui_widgets.select.close_select(mut d.choice_sel)
         },
         FbNotify(kind) => {
             d.note_count += 1
@@ -403,16 +377,8 @@ pub fn notify_permission_is(mut d: Demo, p: ui_core.notify.Permission) {
 }
 
 // An open menu takes the keys: arrows, Home, End, Right and Left for its submenu, Enter,
-// Space, typed letters, and Escape, which closes one level. In the dialog the select takes
-// them while its list is open or its trigger has the keyboard.
-pub fn on_key(
-    mut d: Demo,
-    focus_key: u64,
-    codepoint: u32,
-    key_code: u32,
-    mods: u32,
-    now: f64,
-) -> bool {
+// Space, typed letters, and Escape, which closes one level.
+pub fn on_key(mut d: Demo, _: u64, codepoint: u32, key_code: u32, mods: u32, now: f64) -> bool {
     if d.menu_st.open {
         let o = ui_widgets.menu.key_pressed(
             d.menu_model,
@@ -424,29 +390,6 @@ pub fn on_key(
         )
         return menu_outcome(mut d, o)
     }
-    if d.modal
-        && key_code != ui_core.root.KEY_ESCAPE
-        && (d.choice_sel.open || focus_key == choice_key()) {
-        let none_off: List[bool] = list.new()
-        let cur: u64 = int.widen(d.choice)
-        return match ui_widgets.select.key_pressed(
-            mut d.choice_sel,
-            Some(cur),
-            choice_labels(),
-            none_off,
-            codepoint,
-            key_code,
-            mods,
-            now,
-        ) {
-            SelectPicked(i) => {
-                d.choice = int.narrow(i)
-                true
-            },
-            SelectChanged => true,
-            SelectIgnored => false,
-        }
-    }
     false
 }
 
@@ -457,11 +400,6 @@ pub fn left(mut d: Demo) {
 
 pub fn sync[Msg](mut d: Demo, mut rr: ui_core.root.RenderRoot[Msg], now: f64) -> bool {
     let mut changed = false
-    let focus = ui_core.root.focused_key(rr)
-    if focus != d.focus_key {
-        d.focus_key = focus
-        changed = true
-    }
     if d.menu_st.open {
         d.menu_shown = d.popup
     }
@@ -469,9 +407,6 @@ pub fn sync[Msg](mut d: Demo, mut rr: ui_core.root.RenderRoot[Msg], now: f64) ->
         if ui_widgets.menu.sync(d.menu_model, mut d.menu_st, mut rr, menu_key(d.menu_shown), now) {
             changed = true
         }
-    }
-    if d.modal && ui_widgets.select.sync(mut d.choice_sel, mut rr, choice_key(), now) {
-        changed = true
     }
     // What the notification buttons asked for goes to the host through the root.
     let posts = replace(mut d.note_out, list.new())
@@ -502,7 +437,7 @@ pub fn wants_frames(d: Demo, now: f64) -> bool {
         Some(_) => true,
         None => false,
     }
-    due || ui_widgets.menu.moving(d.menu_st) || ui_widgets.select.moving(d.choice_sel)
+    due || ui_widgets.menu.moving(d.menu_st)
 }
 
 // ============================================================================
@@ -653,30 +588,27 @@ fn menu_button(
     }
 }
 
-fn choice_pick(i: u64) -> DemoMsg {
-    FbChoose(int.narrow(i))
-}
-
-fn modal_view(th: ui_widgets.theme.Theme, d: Demo) -> ui_core.vnode.Element[DemoMsg] {
+fn modal_view(
+    mut cx: ui.Cx,
+    th: ui_widgets.theme.Theme,
+    d: Demo,
+) -> ui_core.vnode.Element[DemoMsg] {
     let none_off: List[bool] = list.new()
-    let field = ui_core.vnode.row(
+    let field: ui.Element[
+        DemoMsg,
+    ] = ui_core.vnode.row(
         [JustifyContent(JustifyBetween), AlignItems(AlignCenter)],
         [
             text(th, "Run the suite", 12.5, th.text_muted),
-            ui_widgets.select.select_view(
-                th,
-                choice_key(),
+            ui.select.show(
+                mut cx,
+                "schedule",
                 170.0f32,
                 "Run the suite",
                 choice_labels(),
                 none_off,
                 Some(int.widen(d.choice)),
                 string.new(),
-                d.choice_sel,
-                d.focus_key == choice_key(),
-                FbToggleChoice,
-                FbCloseChoice,
-                choice_pick,
             ),
         ],
     )
@@ -790,6 +722,7 @@ fn notify_page(th: ui_widgets.theme.Theme, d: Demo, w: f32) -> ui_core.vnode.Ele
 }
 
 fn popups_page(
+    mut cx: ui.Cx,
     th: ui_widgets.theme.Theme,
     d: Demo,
     w: f32,
@@ -843,13 +776,14 @@ fn popups_page(
         ui_core.vnode.Element[DemoMsg],
     ] = [take head, take popups, ui_core.vnode.box_v([HGrow(1.0)], list.new()), take foot]
     if d.modal {
-        list.push(mut kids, modal_view(th, d))
+        list.push(mut kids, modal_view(mut cx, th, d))
     }
     ui_core.vnode.col([W(w), H(h), Gap(16.0)], take kids)
 }
 
 // Named `demo_view` because `view` is a reserved word.
 pub fn demo_view(
+    mut cx: ui.Cx,
     th: ui_widgets.theme.Theme,
     d: Demo,
     part: u32,
@@ -862,7 +796,7 @@ pub fn demo_view(
     if part == PART_NOTIFY {
         return ui_core.vnode.col([W(w), H(h)], [notify_page(th, d, w)])
     }
-    popups_page(th, d, w, h)
+    popups_page(mut cx, th, d, w, h)
 }
 
 // ============================================================================

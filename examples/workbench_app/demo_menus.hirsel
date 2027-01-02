@@ -18,11 +18,8 @@ pub type DemoMsg: codec + shareable =
     | MnFileDismiss
     | MnCtxItem(u64)
     | MnCtxDismiss
-    | MnSelToggle
     | MnSelPick(u64)
-    | MnSelDismiss
-    | MnComboPick(u64)
-    | MnComboDismiss
+    | MnCity(ui.select.Selection)
 
 const ID_WRAP: u32 = 30
 
@@ -50,9 +47,8 @@ pub type Demo {
     langs: List[String],
     langs_off: List[bool],
     lang: Option[u64],
-    lang_state: ui_widgets.select.SelectState,
     cities: List[String],
-    city: ui_widgets.combobox.ComboState,
+    city: String,
     city_note: u32,
     // Key of the node with the keyboard, as of the last `sync`.
     focus: u64,
@@ -72,14 +68,6 @@ fn ctx_key() -> u64 {
 
 fn ctx_area_key() -> u64 {
     ui_core.vnode.key_str("menus_ctx_area")
-}
-
-fn lang_key() -> u64 {
-    ui_core.vnode.key_str("menus_lang_select")
-}
-
-fn city_key() -> u64 {
-    ui_core.vnode.key_str("menus_city_combo")
 }
 
 fn build_file_menu() -> ui_widgets.menu.MenuModel {
@@ -130,13 +118,6 @@ fn build_ctx_menu() -> ui_widgets.menu.MenuModel {
 }
 
 pub fn demo_new() -> Demo {
-    let mut d = demo_init()
-    // The city list also opens when its input takes the keyboard.
-    ui_widgets.combobox.set_open_on_focus(mut d.city, true)
-    d
-}
-
-fn demo_init() -> Demo {
     Demo(
         file_menu: build_file_menu(),
         file_state: ui_widgets.menu.menu_new(),
@@ -166,7 +147,6 @@ fn demo_init() -> Demo {
         // Haskell and Java cannot be chosen.
         langs_off: [false, false, false, true, false, true],
         lang: Some(4u64),
-        lang_state: ui_widgets.select.select_new(),
         cities: [
             "Amsterdam",
             "Athens",
@@ -187,7 +167,7 @@ fn demo_init() -> Demo {
             "Vienna",
             "Warsaw",
         ],
-        city: ui_widgets.combobox.combo_new(true),
+        city: "",
         city_note: COMBO_NONE,
         focus: 0u64,
     )
@@ -201,15 +181,6 @@ fn ctx_item(i: u64) -> DemoMsg noalloc {
     MnCtxItem(i)
 }
 
-fn sel_pick(i: u64) -> DemoMsg noalloc {
-    MnSelPick(i)
-}
-
-fn combo_pick(i: u64) -> DemoMsg noalloc {
-    MnComboPick(i)
-}
-
-// Takes in what the File menu did: remembers the chosen row and flips the ticked one.
 fn file_outcome(mut d: Demo, o: ui_widgets.menu.MenuOutcome) -> bool {
     match o {
         MenuActivated(id) => {
@@ -238,25 +209,6 @@ fn ctx_outcome(mut d: Demo, o: ui_widgets.menu.MenuOutcome) -> bool {
     }
 }
 
-fn city_outcome(mut d: Demo, o: ui_widgets.combobox.ComboOutcome) -> bool {
-    match o {
-        ComboPicked(_) => {
-            d.city_note = COMBO_PICKED;
-            true
-        },
-        ComboFreeText => {
-            d.city_note = COMBO_TYPED;
-            true
-        },
-        ComboCleared => {
-            d.city_note = COMBO_CLEARED;
-            true
-        },
-        ComboChanged => true,
-        ComboIgnored => false,
-    }
-}
-
 pub fn update(mut d: Demo, msg: DemoMsg, now: f64) {
     let _ = now
     match msg {
@@ -282,49 +234,27 @@ pub fn update(mut d: Demo, msg: DemoMsg, now: f64) {
         MnCtxDismiss => {
             ui_widgets.menu.close_menu(mut d.ctx_state)
         },
-        MnSelToggle => {
-            let picked = ui_widgets.select.trigger_pressed(
-                mut d.lang_state,
-                d.lang,
-                list.len(d.langs),
-                d.langs_off,
-            )
-            if let Some(i) = picked {
-                d.lang = Some(i)
-            }
-        },
         MnSelPick(i) => {
-            let picked = ui_widgets.select.pick(mut d.lang_state, i, d.langs_off)
-            if let Some(p) = picked {
-                d.lang = Some(p)
-            }
+            d.lang = Some(i)
         },
-        MnSelDismiss => {
-            ui_widgets.select.close_select(mut d.lang_state)
-        },
-        MnComboPick(i) => {
-            let none: List[bool] = list.new()
-            let picked = ui_widgets.combobox.pick(mut d.city, d.cities, none, i)
-            if let Some(_) = picked {
+        MnCity(out) => match out {
+            Picked(i) => {
+                d.city = string.from(d.cities[i])
                 d.city_note = COMBO_PICKED
-            }
-        },
-        MnComboDismiss => {
-            ui_widgets.combobox.close_combo(mut d.city)
+            },
+            Submitted(text) => {
+                d.city = string.from(text)
+                d.city_note = COMBO_TYPED
+            },
+            Cleared => {
+                d.city = ""
+                d.city_note = COMBO_CLEARED
+            },
         },
     }
 }
 
-// Keys go to an open menu first, then to whichever of the select and the combobox has the
-// keyboard. Escape arrives here as KEY_ESCAPE.
-pub fn on_key(
-    mut d: Demo,
-    focus_key: u64,
-    codepoint: u32,
-    key_code: u32,
-    mods: u32,
-    now: f64,
-) -> bool {
+pub fn on_key(mut d: Demo, _: u64, codepoint: u32, key_code: u32, mods: u32, now: f64) -> bool {
     if d.file_state.open {
         let o = ui_widgets.menu.key_pressed(
             d.file_menu,
@@ -347,30 +277,6 @@ pub fn on_key(
         )
         return ctx_outcome(mut d, o)
     }
-    if d.lang_state.open || focus_key == lang_key() {
-        return match ui_widgets.select.key_pressed(
-            mut d.lang_state,
-            d.lang,
-            d.langs,
-            d.langs_off,
-            codepoint,
-            key_code,
-            mods,
-            now,
-        ) {
-            SelectPicked(i) => {
-                d.lang = Some(i);
-                true
-            },
-            SelectChanged => true,
-            SelectIgnored => false,
-        }
-    }
-    if d.city.open || focus_key == city_key() {
-        let none: List[bool] = list.new()
-        let o = ui_widgets.combobox.key_pressed(mut d.city, d.cities, none, key_code, mods)
-        return city_outcome(mut d, o)
-    }
     false
 }
 
@@ -386,16 +292,6 @@ pub fn on_drag_end(mut d: Demo, key: u64, cancelled: bool) -> bool {
     let _ = key
     let _ = cancelled
     false
-}
-
-pub fn on_text(mut d: Demo, key: u64, value: String) -> bool {
-    if key != city_key() {
-        return false
-    }
-    let none: List[bool] = list.new()
-    ui_widgets.combobox.text_changed(mut d.city, d.cities, none, string.from(value))
-    d.city_note = COMBO_NONE
-    true
 }
 
 // A secondary press on the context area opens its menu at the pointer.
@@ -426,13 +322,6 @@ pub fn sync[Msg](mut d: Demo, mut rr: ui_core.root.RenderRoot[Msg], now: f64) ->
     if ui_widgets.menu.sync(d.ctx_menu, mut d.ctx_state, mut rr, ctx_key(), now) {
         changed = true
     }
-    if ui_widgets.select.sync(mut d.lang_state, mut rr, lang_key(), now) {
-        changed = true
-    }
-    let none: List[bool] = list.new()
-    if ui_widgets.combobox.sync(mut d.city, mut rr, city_key(), d.cities, none, now) {
-        changed = true
-    }
     changed
 }
 
@@ -444,10 +333,7 @@ pub fn tick(mut d: Demo, now: f64) -> bool {
 
 // A submenu is waiting to open or close, or a popup is fading in or out.
 pub fn wants_frames(d: Demo, now: f64) -> bool {
-    if ui_widgets.menu.moving(d.file_state)
-        || ui_widgets.menu.moving(d.ctx_state)
-        || ui_widgets.select.moving(d.lang_state)
-        || ui_widgets.combobox.moving(d.city) {
+    if ui_widgets.menu.moving(d.file_state) || ui_widgets.menu.moving(d.ctx_state) {
         return true
     }
     let _ = now
@@ -624,25 +510,23 @@ fn ctx_card(th: ui_widgets.theme.Theme, d: Demo, w: f32, h: f32) -> ui_core.vnod
 }
 
 fn lang_card(
+    mut cx: ui.Cx,
     th: ui_widgets.theme.Theme,
     d: Demo,
     w: f32,
     h: f32,
 ) -> ui_core.vnode.Element[DemoMsg] {
-    let sel = ui_widgets.select.select_view(
-        th,
-        lang_key(),
+    let sel: ui.Element[
+        DemoMsg,
+    ] = ui.select.show(
+        mut cx,
+        "language",
         std.float.min_f32(220.0f32, w - 28.0),
         "Language",
         d.langs,
         d.langs_off,
         d.lang,
         "Choose a language",
-        d.lang_state,
-        d.focus == lang_key(),
-        MnSelToggle,
-        MnSelDismiss,
-        sel_pick,
     )
     let status = match d.lang {
         Some(i) => "Chosen: \(d.langs[i])",
@@ -652,28 +536,30 @@ fn lang_card(
 }
 
 fn city_card(
+    mut cx: ui.Cx,
     th: ui_widgets.theme.Theme,
     d: Demo,
     w: f32,
     h: f32,
 ) -> ui_core.vnode.Element[DemoMsg] {
     let none: List[bool] = list.new()
-    let cb = ui_widgets.combobox.combo_view(
-        th,
-        city_key(),
+    let cb: ui.Element[
+        DemoMsg,
+    ] = ui.select.combo(
+        mut cx,
+        "city",
         std.float.min_f32(240.0f32, w - 28.0),
         "City",
         d.cities,
         none,
         "Type a city",
-        d.city,
-        combo_pick,
-        MnComboDismiss,
+        true,
+        true,
     )
     let status = if d.city_note == COMBO_PICKED {
-        "Picked: \(d.city.query)"
+        "Picked: \(d.city)"
     } else if d.city_note == COMBO_TYPED {
-        "Kept as typed: \(d.city.query)"
+        "Kept as typed: \(d.city)"
     } else if d.city_note == COMBO_CLEARED {
         "Cleared"
     } else {
@@ -692,6 +578,7 @@ fn city_card(
 
 // The page `part` shows: one family's card, or all four in a grid (`PART_ALL`, the tests).
 pub fn demo_view(
+    mut cx: ui.Cx,
     th: ui_widgets.theme.Theme,
     d: Demo,
     part: u32,
@@ -708,9 +595,9 @@ pub fn demo_view(
         } else if part == PART_CONTEXT {
             ctx_card(th, d, cw, ch)
         } else if part == PART_SELECT {
-            lang_card(th, d, cw, ch)
+            lang_card(mut cx, th, d, cw, ch)
         } else {
-            city_card(th, d, cw, ch)
+            city_card(mut cx, th, d, cw, ch)
         }
         return ui_core.vnode.keyed_box(
             ui_core.vnode.key_str("menus_page"),
@@ -721,7 +608,10 @@ pub fn demo_view(
     let cw = float.floor((w - gap) / 2.0)
     let ch = float.floor((h - gap) / 2.0)
     let top = ui_core.vnode.row([Gap(gap)], [file_card(th, d, cw, ch), ctx_card(th, d, cw, ch)])
-    let bottom = ui_core.vnode.row([Gap(gap)], [lang_card(th, d, cw, ch), city_card(th, d, cw, ch)])
+    let bottom = ui_core.vnode.row(
+        [Gap(gap)],
+        [lang_card(mut cx, th, d, cw, ch), city_card(mut cx, th, d, cw, ch)],
+    )
     ui_core.vnode.keyed_box(
         ui_core.vnode.key_str("menus_page"),
         [Col, W(w), H(h), Gap(gap)],
@@ -733,17 +623,42 @@ pub fn demo_view(
 // Tests: the page mounted in a root and driven by pointer and key events.
 // ============================================================================
 
+fn widgets() -> List[ui.Definition[DemoMsg]] {
+    [
+        ui.select.bind(
+            fn(_, take n) {
+                MnSelPick(n)
+            },
+        ),
+        ui.select.bind_combo(
+            fn(_, take out) {
+                MnCity(take out)
+            },
+        ),
+    ]
+}
+
 fn mount(mut rr: ui_core.root.RenderRoot[DemoMsg], mut d: Demo, w: f32, h: f32, now: f64) {
     for _ in 0u64 .. 3 {
-        ui_core.root.set_view(mut rr, demo_view(ui_widgets.theme.theme_dark(), d, PART_ALL, w, h))
+        rr.now = now
+        let mut th = ui_widgets.theme.theme_dark()
+        th.font_mono = th.font_ui
+        let mut cx = ui.begin(mut rr, th)
+        let page = demo_view(mut cx, th, d, PART_ALL, w, h)
+        ui.finish(mut rr, mut cx, widgets())
+        ui_core.root.set_view(mut rr, take page)
         ui_core.root.redraw(mut rr)
+        let _ = ui.measure(mut rr, widgets())
         let _ = sync(mut d, mut rr, now)
         let _ = tick(mut d, now)
     }
+    let _ = ui_core.root.sync_a11y(mut rr)
 }
 
 // Hands the root's signals to the page as the app does, then lays it out again.
 fn route(mut rr: ui_core.root.RenderRoot[DemoMsg], mut d: Demo, now: f64) {
+    rr.now = now
+    ui.dispatch(mut rr, widgets())
     for take s in ui_core.root.drain_signals(mut rr) {
         match take s {
             SigAction(m) => {
@@ -757,9 +672,7 @@ fn route(mut rr: ui_core.root.RenderRoot[DemoMsg], mut d: Demo, now: f64) {
                     let _ = on_key(mut d, d.focus, cp, kc, m, now)
                 }
             },
-            SigTextChanged(key: k, value: take v, ..) => {
-                let _ = on_text(mut d, k, v)
-            },
+            SigTextChanged(..) => {},
             SigRightClick(key: k, x: rx, y: ry) => {
                 let _ = on_right_click(mut d, k, rx, ry)
             },
@@ -939,18 +852,29 @@ fn menus_page_select_picks_by_press_and_by_typing_at_the_closed_trigger() -> Res
     ] = ui_core.root.root_checked(1000.0f32, 600.0f32, 1.0f32)
     mount(mut rr, mut d, 1000.0, 600.0, 0.0)
 
-    let trigger = rect_of(rr, lang_key())
+    let trigger = rect_of(rr, option.unwrap(ui.lookup(rr, ["language"])))
     press(mut rr, trigger)
     route(mut rr, mut d, 0.0)
-    assert(d.lang_state.open && d.focus == lang_key())
+    assert(
+        role_count(rr, RoleListBox) == 1 && d.focus == option.unwrap(ui.lookup(rr, ["language"])),
+    )
     // Fourteen options do not fit below the trigger in the lower card: the list is bounded
     // to the window and the chosen option shows inside it.
-    let popup = rect_of(rr, ui_core.vnode.key_indexed("select_popup", lang_key()))
+    let popup = rect_of(
+        rr,
+        ui_core.vnode.key_indexed("select_popup", option.unwrap(ui.lookup(rr, ["language"]))),
+    )
     assert(float.ge(popup.y, 0.0f32) && float.le(popup.y + popup.h, 600.0f32))
-    let option = rect_of(rr, ui_widgets.select.option_key(lang_key(), 2))
-    press(mut rr, option)
+    let mut option_bounds = ui_core.geom.rect(0.0, 0.0, 0.0, 0.0)
+    for node in rr.a11y.nodes {
+        if node.role == RoleOption && node.label == d.langs[2] {
+            option_bounds = node.bounds
+        }
+    }
+    assert(float.gt(option_bounds.w, 0.0f32))
+    press(mut rr, option_bounds)
     route(mut rr, mut d, 0.0)
-    assert(!d.lang_state.open)
+    assert(role_count(rr, RoleListBox) == 0)
     let after_press = match d.lang {
         Some(i) => i,
         None => 99u64,
@@ -959,7 +883,7 @@ fn menus_page_select_picks_by_press_and_by_typing_at_the_closed_trigger() -> Res
 
     // Focus came back to the trigger, so typing "r" then "u" goes to Ruby then Rust.
     route(mut rr, mut d, 0.0)
-    assert(d.focus == lang_key())
+    assert(d.focus == option.unwrap(ui.lookup(rr, ["language"])))
     key_down(mut rr, 114, 82)
     route(mut rr, mut d, 1.0)
     key_down(mut rr, 117, 85)
@@ -983,7 +907,7 @@ fn menus_page_combobox_filters_picks_and_fits_a_small_window() -> Result[(), ()]
     mount(mut rr, mut d, 700.0, 420.0, 0.0)
 
     // At the small size every card is inside the page.
-    let input = rect_of(rr, city_key())
+    let input = rect_of(rr, option.unwrap(ui.lookup(rr, ["city"])))
     assert(float.le(input.x + input.w, 700.0f32) && float.le(input.y + input.h, 420.0f32))
     let area = rect_of(rr, ctx_area_key())
     assert(float.le(area.x + area.w, 700.0f32) && float.gt(area.h, 40.0f32))
@@ -995,28 +919,37 @@ fn menus_page_combobox_filters_picks_and_fits_a_small_window() -> Result[(), ()]
     key_down(mut rr, 101, 69)
     route(mut rr, mut d, 0.0)
     // "be": Berlin and Bern.
-    assert(d.city.open && list.len(d.city.shown) == 2)
-    let popup = rect_of(rr, ui_core.vnode.key_indexed("combo_popup", city_key()))
+    assert(role_count(rr, RoleListBox) == 1 && role_count(rr, RoleOption) == 2)
+    let popup = rect_of(
+        rr,
+        ui_core.vnode.key_indexed("combo_popup", option.unwrap(ui.lookup(rr, ["city"]))),
+    )
     assert(float.ge(popup.y, 0.0f32) && float.le(popup.y + popup.h, 420.0f32))
+    key_down(mut rr, 0, ui_core.root.KEY_ESCAPE)
+    route(mut rr, mut d, 0.0)
+    assert(role_count(rr, RoleListBox) == 0 && d.city_note == COMBO_NONE)
+    key_down(mut rr, 0, ui_core.root.KEY_DOWN)
+    route(mut rr, mut d, 0.0)
+    assert(role_count(rr, RoleOption) == 2)
     key_down(mut rr, 0, ui_core.root.KEY_DOWN)
     route(mut rr, mut d, 0.0)
     key_down(mut rr, 0, ui_core.root.KEY_ENTER)
     route(mut rr, mut d, 0.0)
-    assert(!d.city.open && d.city.query == "Bern" && d.city_note == COMBO_PICKED)
+    assert(role_count(rr, RoleListBox) == 0 && d.city == "Bern" && d.city_note == COMBO_PICKED)
 
     // Escape clears it; text with no match is kept on Enter.
     key_down(mut rr, 0, ui_core.root.KEY_ESCAPE)
     route(mut rr, mut d, 0.0)
-    assert(d.city.query == "" && d.city_note == COMBO_CLEARED)
+    assert(d.city == "" && d.city_note == COMBO_CLEARED)
     key_down(mut rr, 120, 88)
     route(mut rr, mut d, 0.0)
-    assert(d.city.open && list.len(d.city.shown) == 1)
+    assert(role_count(rr, RoleListBox) == 1 && role_count(rr, RoleOption) == 1)
     key_down(mut rr, 121, 89)
     route(mut rr, mut d, 0.0)
-    assert(list.len(d.city.shown) == 0)
+    assert(role_count(rr, RoleOption) == 0)
     key_down(mut rr, 0, ui_core.root.KEY_ENTER)
     route(mut rr, mut d, 0.0)
-    assert(!d.city.open && d.city.query == "xy" && d.city_note == COMBO_TYPED)
+    assert(role_count(rr, RoleListBox) == 0 && d.city == "xy" && d.city_note == COMBO_TYPED)
     Ok(())
 }
 
@@ -1070,22 +1003,22 @@ fn menus_page_passes_the_accessibility_audit_closed_and_with_each_popup_open() -
     assert(!d.ctx_state.open)
 
     // The select's list.
-    let lang = rect_of(rr, lang_key())
+    let lang = rect_of(rr, option.unwrap(ui.lookup(rr, ["language"])))
     press(mut rr, lang)
     route(mut rr, mut d, 0.0)
-    assert(d.lang_state.open && audit_clean(mut rr) && role_count(rr, RoleListBox) == 1)
+    assert(audit_clean(mut rr) && role_count(rr, RoleListBox) == 1)
     key_down(mut rr, 0, ui_core.root.KEY_ESCAPE)
     route(mut rr, mut d, 0.0)
-    assert(!d.lang_state.open)
+    assert(role_count(rr, RoleListBox) == 0)
 
     // The combobox's list.
-    let city = rect_of(rr, city_key())
+    let city = rect_of(rr, option.unwrap(ui.lookup(rr, ["city"])))
     press(mut rr, city)
     route(mut rr, mut d, 0.0)
     key_down(mut rr, 98, 66)
     route(mut rr, mut d, 0.0)
     assert(
-        d.city.open
+        role_count(rr, RoleListBox) == 1
             && audit_clean(mut rr)
             && role_count(rr, RoleListBox) == 1
             && role_count(rr, RoleOption) > 0,

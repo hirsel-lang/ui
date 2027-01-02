@@ -275,12 +275,14 @@ pub fn dispatch[M](mut rr: ui_core.root.RenderRoot[M], defs: List[Definition[M]]
     let signals = ui_core.root.drain_signals(mut rr)
     let mut at = 0u64
     let mut index = 0u64
+    let mut cancelled = false
     for take sig in take signals {
         while at < list.len(controls) && controls[at].before <= index {
             control(mut rr, defs, controls[at])
             at += 1
         }
         index += 1
+        let just_cancelled = replace(mut cancelled, false)
         let mut used = false
         if let SigWheel(turn) = sig {
             used = wheel(mut rr, defs, turn)
@@ -317,6 +319,11 @@ pub fn dispatch[M](mut rr: ui_core.root.RenderRoot[M], defs: List[Definition[M]]
                 },
             )
         } else if let SigKey(codepoint: point, key_code: code, mods) = sig {
+            // The root also reports the physical key after SigEscape.
+            // A widget which consumed the cancellation has had this press already.
+            if just_cancelled && code == ui_core.root.KEY_ESCAPE {
+                continue
+            }
             let key = focused_owner(rr)
             let mut part = ui_core.widget.part(rr.widgets, key)
             if rr.focused_node != ui_core.arena.NONE_NODE {
@@ -328,6 +335,7 @@ pub fn dispatch[M](mut rr: ui_core.root.RenderRoot[M], defs: List[Definition[M]]
         } else if let SigEscape = sig {
             let key = focused_owner(rr)
             used = deliver(mut rr, defs, key, Cancel)
+            cancelled = used
         }
         if !used {
             list.push(mut rr.signals, take sig)

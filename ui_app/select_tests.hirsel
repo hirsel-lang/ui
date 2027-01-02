@@ -1,0 +1,1277 @@
+type MenusMsg = TmItem(u64) | TmDismiss | TmToggle | TmPick(u64)
+
+fn tm_pick(i: u64) -> ui_core.vnode.Activation[MenusMsg] noalloc {
+    ui_core.vnode.Send(TmPick(i))
+}
+
+fn rect_of(rr: ui_core.root.RenderRoot[MenusMsg], key: u64) -> ui_core.geom.Rect {
+    match ui_core.root.rect_of_key(rr, key) {
+        Some(r) => r,
+        None => ui_core.geom.Rect(x: -1.0f32, y: -1.0f32, w: 0.0f32, h: 0.0f32),
+    }
+}
+
+fn press_at(mut rr: ui_core.root.RenderRoot[MenusMsg], r: ui_core.geom.Rect) {
+    let x = r.x + r.w / 2.0
+    let y = r.y + r.h / 2.0
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: x, y: y))
+    ui_core.root.handle_pointer_event(
+        mut rr,
+        PointerDown(x: x, y: y, button: 0u32, mods: 0u32, clicks: 1u32),
+    )
+    ui_core.root.handle_pointer_event(mut rr, PointerUp(x: x, y: y, button: 0u32, mods: 0u32))
+}
+
+fn key_down(mut rr: ui_core.root.RenderRoot[MenusMsg], codepoint: u32, key_code: u32) {
+    ui_core.root.handle_key_event(
+        mut rr,
+        KeyDown(codepoint: codepoint, key_code: key_code, mods: 0u32),
+    )
+}
+
+fn fruit() -> List[String] {
+    [
+        "Apple",
+        "Apricot",
+        "Banana",
+        "Blueberry",
+        "Cherry",
+        "Date",
+        "Elderberry",
+        "Fig",
+        "Grape",
+        "Kiwi",
+        "Lemon",
+        "Pineapple",
+    ]
+}
+
+// 0 ignored, 1 changed, 100 + option picked.
+fn select_code(o: SelectOutcome) -> u64 noalloc {
+    match o {
+        SelectIgnored => 0,
+        SelectChanged => 1,
+        SelectPicked(i) => 100 + i,
+    }
+}
+
+fn select_key(
+    mut st: SelectState,
+    selected: Option[u64],
+    disabled: List[bool],
+    codepoint: u32,
+    key_code: u32,
+    now: f64,
+) -> u64 {
+    select_code(key_pressed(mut st, selected, fruit(), disabled, codepoint, key_code, 0, now))
+}
+
+fn at_of(a: Option[u64]) -> u64 noalloc {
+    match a {
+        Some(i) => i,
+        None => 999,
+    }
+}
+
+@test
+fn select_types_ahead_while_closed_and_escape_keeps_the_old_choice() -> Result[(), ()] {
+    let mut st = select_new()
+    // Banana is disabled.
+    let disabled: List[bool] = [false, false, true]
+    let chosen: Option[u64] = Some(0u64)
+
+    // Closed: typing picks straight away; "b" passes the disabled Banana.
+    assert(select_key(mut st, chosen, disabled, 98, 66, 0.0) == 103)
+    assert(!st.open)
+    // The same letter again moves on, and wraps to the first match.
+    assert(select_key(mut st, Some(3u64), disabled, 98, 66, 0.2) == 0)
+    assert(select_key(mut st, Some(3u64), disabled, 99, 67, 5.0) == 104)
+
+    // Down opens with the choice highlighted; the arrows skip the disabled option.
+    assert(select_key(mut st, Some(1u64), disabled, 0, ui_core.root.KEY_DOWN, 9.0) == 1)
+    assert(st.open && at_of(st.at) == 1)
+    assert(select_key(mut st, Some(1u64), disabled, 0, ui_core.root.KEY_DOWN, 9.0) == 1)
+    assert(at_of(st.at) == 3)
+    assert(select_key(mut st, Some(1u64), disabled, 0, ui_core.root.KEY_END, 9.0) == 1)
+    assert(at_of(st.at) == 11)
+    // No wrap at the end.
+    assert(select_key(mut st, Some(1u64), disabled, 0, ui_core.root.KEY_DOWN, 9.0) == 1)
+    assert(at_of(st.at) == 11)
+    // Typing while open moves the highlight only.
+    assert(select_key(mut st, Some(1u64), disabled, 102, 70, 20.0) == 1)
+    assert(at_of(st.at) == 7)
+
+    // Escape closes without a pick; Enter picks.
+    assert(select_key(mut st, Some(1u64), disabled, 0, ui_core.root.KEY_ESCAPE, 30.0) == 1)
+    assert(!st.open)
+    assert(select_key(mut st, Some(1u64), disabled, 0, ui_core.root.KEY_ENTER, 30.0) == 1)
+    assert(st.open && at_of(st.at) == 1)
+    assert(select_key(mut st, Some(1u64), disabled, 0, ui_core.root.KEY_UP, 30.0) == 1)
+    assert(select_key(mut st, Some(1u64), disabled, 0, ui_core.root.KEY_SPACE, 40.0) == 100)
+    assert(!st.open)
+
+    // A press on a disabled option picks nothing and leaves the list open.
+    let opened = trigger_pressed(mut st, Some(0u64), 12, disabled)
+    assert(st.open && at_of(opened) == 999)
+    let refused = pick(mut st, 2, disabled)
+    assert(at_of(refused) == 999 && st.open)
+    let taken = pick(mut st, 4, disabled)
+    assert(at_of(taken) == 4 && !st.open)
+
+    // Enter on a trigger focused with Tab arrives as its press: open, that picks the
+    // highlighted option.
+    let _ = trigger_pressed(mut st, Some(4u64), 12, disabled)
+    assert(select_key(mut st, Some(4u64), disabled, 0, ui_core.root.KEY_DOWN, 50.0) == 1)
+    let entered = trigger_pressed(mut st, Some(4u64), 12, disabled)
+    assert(at_of(entered) == 5 && !st.open)
+    Ok(())
+}
+
+fn select_probe(st: SelectState, chosen: Option[u64], top: f32) -> ui_core.vnode.Element[MenusMsg] {
+    let th = ui_widgets.theme.theme_dark()
+    let none: List[bool] = list.new()
+    let gap: List[ui_core.vnode.Element[MenusMsg]] = list.new()
+    let sel = select_view(
+        th,
+        ui_core.vnode.key_str("sel"),
+        180.0f32,
+        "Fruit",
+        fruit(),
+        none,
+        chosen,
+        "Pick a fruit",
+        st,
+        false,
+        ui_core.vnode.Send(TmToggle),
+        ui_core.vnode.Send(TmDismiss),
+        tm_pick,
+    )
+    ui_core.vnode.col(
+        [W(300.0), H(200.0)],
+        [ui_core.vnode.box_v([W(10.0), H(top)], take gap), take sel],
+    )
+}
+
+fn settle_select(
+    mut rr: ui_core.root.RenderRoot[MenusMsg],
+    mut st: SelectState,
+    chosen: Option[u64],
+    top: f32,
+) {
+    for _ in 0u64 .. 3 {
+        ui_core.root.set_view(mut rr, select_probe(st, chosen, top))
+        ui_core.root.redraw(mut rr)
+        let _ = sync(mut st, mut rr, ui_core.vnode.key_str("sel"), 0.0f64)
+    }
+}
+
+@test
+fn a_list_too_long_for_its_room_ends_half_way_through_a_row() -> Result[(), ()] {
+    // Everything that fits shows whole.
+    assert(float.eq(list_height(3, 0.0), 3.0 * ROW_H + 8.0))
+    // Twelve rows under the 240pt cap: seven whole rows and half the eighth.
+    assert(float.eq(list_height(12, 0.0), 7.5 * ROW_H + 8.0))
+    // A short room: two and a half rows, never a row cut at its very edge.
+    assert(float.eq(list_height(12, 100.0), 2.5 * ROW_H + 8.0))
+    Ok(())
+}
+
+@test
+fn a_moving_pointer_takes_the_select_highlight_and_a_resting_one_leaves_it() -> Result[(), ()] {
+    let key = ui_core.vnode.key_str("sel")
+    let none: List[bool] = list.new()
+    let mut st = select_new()
+    let chosen: Option[u64] = Some(0u64)
+    let mut rr: ui_core.root.RenderRoot[
+        MenusMsg,
+    ] = ui_core.root.root_checked(300.0f32, 200.0f32, 1.0f32)
+    settle_select(mut rr, mut st, chosen, 0.0)
+    let _ = trigger_pressed(mut st, chosen, 12, none)
+    settle_select(mut rr, mut st, chosen, 0.0)
+    assert(at_of(st.at) == 0)
+
+    // The pointer moves onto the third option: the highlight goes with it, so only one row
+    // is lit and Enter would pick the row under the pointer.
+    let r = rect_of(rr, option_key(key, 2))
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: r.x + 20.0, y: r.y + r.h / 2.0))
+    settle_select(mut rr, mut st, chosen, 0.0)
+    assert(at_of(st.at) == 2)
+
+    // The keys move it on, and the pointer resting where it was does not take it back.
+    let _ = key_pressed(mut st, chosen, fruit(), none, 0, ui_core.root.KEY_DOWN, 0, 0.0)
+    settle_select(mut rr, mut st, chosen, 0.0)
+    assert(at_of(st.at) == 3)
+    Ok(())
+}
+
+@test
+fn select_list_fits_the_room_under_its_trigger_and_shows_the_chosen_option() -> Result[(), ()] {
+    let key = ui_core.vnode.key_str("sel")
+    let none: List[bool] = list.new()
+    let mut st = select_new()
+    let chosen: Option[u64] = Some(10u64)
+    let mut rr: ui_core.root.RenderRoot[
+        MenusMsg,
+    ] = ui_core.root.root_checked(300.0f32, 200.0f32, 1.0f32)
+    settle_select(mut rr, mut st, chosen, 0.0)
+
+    // A press on the trigger asks to toggle and gives it the keyboard.
+    let target = rect_of(rr, key)
+    press_at(mut rr, target)
+    let mut toggled = false
+    for s in ui_core.root.drain_signals(mut rr) {
+        if let SigAction(TmToggle) = s {
+            toggled = true
+        }
+    }
+    assert(toggled)
+    assert(ui_core.root.focused_key(rr) == key)
+    let _ = trigger_pressed(mut st, chosen, 12, none)
+    settle_select(mut rr, mut st, chosen, 0.0)
+
+    // Twelve rows do not fit under the trigger: the list takes the room there is and has
+    // scrolled the chosen option into view.
+    let trig = rect_of(rr, key)
+    let lst = rect_of(rr, list_key(key))
+    assert(float.ge(lst.y, trig.y + trig.h))
+    assert(float.le(lst.y + lst.h, 200.0f32 - 4.0))
+    assert(float.gt(st.scroll, 0.0f32))
+    let opt = rect_of(rr, option_key(key, 10))
+    assert(float.ge(opt.y, lst.y - 0.5) && float.le(opt.y + opt.h, lst.y + lst.h + 0.5))
+
+    // Home brings the first option back into view.
+    let _ = key_pressed(mut st, chosen, fruit(), none, 0, ui_core.root.KEY_HOME, 0, 0.0)
+    settle_select(mut rr, mut st, chosen, 0.0)
+    assert(float.lt(st.scroll, 0.5f32))
+
+    // A press on an option sends its number.
+    let target2 = rect_of(rr, option_key(key, 2))
+    press_at(mut rr, target2)
+    let mut picked: u64 = 999
+    for s in ui_core.root.drain_signals(mut rr) {
+        if let SigAction(TmPick(i)) = s {
+            picked = i
+        }
+    }
+    assert(picked == 2)
+
+    // With the trigger low in the window the list opens above it.
+    let mut st2 = select_new()
+    let mut rr2: ui_core.root.RenderRoot[
+        MenusMsg,
+    ] = ui_core.root.root_checked(300.0f32, 200.0f32, 1.0f32)
+    settle_select(mut rr2, mut st2, chosen, 150.0)
+    let _ = trigger_pressed(mut st2, chosen, 12, none)
+    settle_select(mut rr2, mut st2, chosen, 150.0)
+    let trig2 = rect_of(rr2, key)
+    let pop2 = rect_of(rr2, ui_core.vnode.key_indexed("select_popup", key))
+    assert(float.le(pop2.y + pop2.h, trig2.y + 0.5))
+    assert(float.ge(pop2.y, 0.0f32))
+    Ok(())
+}
+
+fn combo_code(o: ComboOutcome) -> u64 noalloc {
+    match o {
+        ComboIgnored => 0,
+        ComboChanged => 1,
+        ComboFreeText => 2,
+        ComboCleared => 3,
+        ComboPicked(i) => 100 + i,
+    }
+}
+
+fn combo_key(mut st: ComboState, disabled: List[bool], key_code: u32) -> u64 {
+    combo_code(combo_key_pressed(mut st, fruit(), disabled, key_code, 0))
+}
+
+@test
+fn combobox_ranks_prefix_matches_first_and_escape_closes_then_clears() -> Result[(), ()] {
+    let shown = filter(fruit(), "AP")
+    // Apple and Apricot start with it; Grape and Pineapple only contain it.
+    assert(list.len(shown) == 4)
+    assert(shown[0] == 0 && shown[1] == 1 && shown[2] == 8 && shown[3] == 11)
+    assert(list.len(filter(fruit(), "")) == 12)
+    assert(list.len(filter(fruit(), "xyz")) == 0)
+
+    // Apple is disabled: the highlight starts on Apricot.
+    let disabled: List[bool] = [true]
+    let mut st = combo_new(false)
+    text_changed(mut st, fruit(), disabled, "ap")
+    assert(st.open && at_of(st.at) == 1)
+    assert(combo_key(mut st, disabled, ui_core.root.KEY_DOWN) == 1)
+    assert(at_of(st.at) == 2)
+    // Down from the last row goes round to the first enabled one.
+    assert(combo_key(mut st, disabled, ui_core.root.KEY_DOWN) == 1)
+    assert(combo_key(mut st, disabled, ui_core.root.KEY_DOWN) == 1)
+    assert(at_of(st.at) == 1)
+    assert(combo_key(mut st, disabled, ui_core.root.KEY_UP) == 1)
+    assert(at_of(st.at) == 3)
+    // Enter picks Pineapple and the input shows it.
+    assert(combo_key(mut st, disabled, ui_core.root.KEY_ENTER) == 111)
+    assert(!st.open && st.query == "Pineapple" && at_of(st.picked) == 11)
+
+    // Down reopens on every option with the pick highlighted.
+    assert(combo_key(mut st, disabled, ui_core.root.KEY_DOWN) == 1)
+    assert(st.open && list.len(st.shown) == 12 && at_of(st.at) == 11)
+    // Escape closes first, then clears the text.
+    assert(combo_key(mut st, disabled, ui_core.root.KEY_ESCAPE) == 1)
+    assert(!st.open && st.query == "Pineapple")
+    assert(combo_key(mut st, disabled, ui_core.root.KEY_ESCAPE) == 3)
+    assert(st.query == "" && at_of(st.picked) == 999)
+    assert(combo_key(mut st, disabled, ui_core.root.KEY_ESCAPE) == 0)
+
+    // Nothing matches: Enter does nothing, unless free text is allowed.
+    text_changed(mut st, fruit(), disabled, "quince")
+    assert(st.open && list.len(st.shown) == 0)
+    assert(combo_key(mut st, disabled, ui_core.root.KEY_ENTER) == 0)
+    let mut free = combo_new(true)
+    text_changed(mut free, fruit(), disabled, "quince")
+    assert(combo_key(mut free, disabled, ui_core.root.KEY_ENTER) == 2)
+    assert(!free.open && free.query == "quince")
+
+    // A press on a disabled row picks nothing.
+    text_changed(mut st, fruit(), disabled, "a")
+    assert(at_of(combo_pick(mut st, fruit(), disabled, 0)) == 999)
+    assert(at_of(combo_pick(mut st, fruit(), disabled, 2)) == 2)
+    assert(st.query == "Banana")
+    Ok(())
+}
+
+fn combo_probe(st: ComboState) -> ui_core.vnode.Element[MenusMsg] {
+    let th = ui_widgets.theme.theme_dark()
+    let none: List[bool] = list.new()
+    let cb = combo_view(
+        th,
+        ui_core.vnode.key_str("cb"),
+        200.0f32,
+        "Fruit",
+        fruit(),
+        none,
+        "Search fruit",
+        st,
+        tm_pick,
+        ui_core.vnode.Send(TmDismiss),
+    )
+    let under: ui_core.vnode.Element[
+        MenusMsg,
+    ] = ui_core.vnode.button(
+        ui_core.vnode.key_str("under"),
+        "under",
+        [W(300.0), H(200.0)],
+        [],
+        TmToggle,
+    )
+    ui_core.vnode.col([W(300.0), H(300.0)], [take cb, take under])
+}
+
+// Takes the root's signals into the combobox as an app would. Returns 100 + option for a
+// pick, 3 for a clear, else 0.
+fn combo_route(mut rr: ui_core.root.RenderRoot[MenusMsg], mut st: ComboState) -> u64 {
+    let none: List[bool] = list.new()
+    let key = ui_core.vnode.key_str("cb")
+    let mut got: u64 = 0
+    for _ in 0u64 .. 3 {
+        for take s in ui_core.root.drain_signals(mut rr) {
+            match take s {
+                SigTextChanged(key: k, value: take v, ..) => {
+                    if k == key {
+                        text_changed(mut st, fruit(), none, take v)
+                    }
+                },
+                SigEscape => {
+                    let c = combo_code(combo_key_pressed(
+                        mut st,
+                        fruit(),
+                        none,
+                        ui_core.root.KEY_ESCAPE,
+                        0,
+                    ))
+                    if c > 1 {
+                        got = c
+                    }
+                },
+                SigKey(codepoint: _, key_code: kc, mods: m) => {
+                    if kc != ui_core.root.KEY_ESCAPE {
+                        let c = combo_code(combo_key_pressed(mut st, fruit(), none, kc, m))
+                        if c > 1 {
+                            got = c
+                        }
+                    }
+                },
+                SigAction(TmPick(i)) => {
+                    if let Some(p) = combo_pick(mut st, fruit(), none, i) {
+                        got = 100 + p
+                    }
+                },
+                SigAction(TmDismiss) => {
+                    close_combo(mut st)
+                },
+                ui_core.root.SigAction(TmItem(..) | TmDismiss | TmToggle | TmPick(..))
+                    | ui_core.root.SigKeyAction(..)
+                    | ui_core.root.SigKey(..)
+                    | ui_core.root.SigEscape
+                    | ui_core.root.SigRightClick(..)
+                    | ui_core.root.SigTextChanged(..)
+                    | ui_core.root.SigPointerDrag(..)
+                    | ui_core.root.SigPointerDragEnd(..)
+                    | ui_core.root.SigWheel(..)
+                    | ui_core.root.SigImeInput(..)
+                    | ui_core.root.SigPaste(..)
+                    | ui_core.root.SigDoubleClick(..)
+                    | ui_core.root.SigMiddleClick(..)
+                    | ui_core.root.SigNotifyClick(..)
+                    | ui_core.root.SigNotifyPermissionIs(..)
+                    | ui_core.root.SigDesktop(..) => {},
+            }
+        }
+        ui_core.root.set_view(mut rr, combo_probe(st))
+        ui_core.root.redraw(mut rr)
+        let _ = combo_sync(mut st, mut rr, key, fruit(), none, 0.0f64)
+    }
+    got
+}
+
+@test
+fn combobox_input_filters_as_it_is_typed_in_and_keeps_the_keyboard() -> Result[(), ()] {
+    let key = ui_core.vnode.key_str("cb")
+    let mut st = combo_new(false)
+    let mut rr: ui_core.root.RenderRoot[
+        MenusMsg,
+    ] = ui_core.root.root_checked(300.0f32, 300.0f32, 1.0f32)
+    let _ = combo_route(mut rr, mut st)
+
+    let target = rect_of(rr, key)
+    press_at(mut rr, target)
+    let _ = combo_route(mut rr, mut st)
+    assert(ui_core.root.focused_key(rr) == key && !st.open)
+
+    // Typing opens the list on the matches.
+    key_down(mut rr, 98, 66)
+    let _ = combo_route(mut rr, mut st)
+    assert(st.open && st.query == "b" && list.len(st.shown) == 3)
+    let banana = rect_of(rr, combo_option_key(key, 2))
+    let input = rect_of(rr, key)
+    assert(float.ge(banana.y, input.y + input.h))
+    assert(float.lt(rect_of(rr, combo_option_key(key, 0)).w, 1.0f32))
+
+    // The arrows move the highlight while the input keeps the focus; Enter picks.
+    key_down(mut rr, 0, ui_core.root.KEY_DOWN)
+    let _ = combo_route(mut rr, mut st)
+    assert(at_of(st.at) == 1 && ui_core.root.focused_key(rr) == key)
+    key_down(mut rr, 0, ui_core.root.KEY_ENTER)
+    assert(combo_route(mut rr, mut st) == 103)
+    assert(!st.open && st.query == "Blueberry")
+    assert(ui_core.root.text_input_value(rr, ui_core.root.node_of_key(rr, key)) == "Blueberry")
+
+    // Escape with the list closed clears the text.
+    key_down(mut rr, 0, ui_core.root.KEY_ESCAPE)
+    assert(combo_route(mut rr, mut st) == 3)
+    assert(ui_core.root.text_input_value(rr, ui_core.root.node_of_key(rr, key)) == "")
+
+    // No match shows the empty row; Escape closes the list and keeps the text.
+    key_down(mut rr, 122, 90)
+    let _ = combo_route(mut rr, mut st)
+    assert(st.open && list.len(st.shown) == 0)
+    assert(float.gt(rect_of(rr, ui_core.vnode.key_indexed("combo_empty", key)).w, 1.0f32))
+    key_down(mut rr, 0, ui_core.root.KEY_ESCAPE)
+    let _ = combo_route(mut rr, mut st)
+    assert(!st.open && st.query == "z")
+
+    // A press on a row picks it; a press outside closes the list without reaching the
+    // button underneath.
+    key_down(mut rr, 0, ui_core.root.KEY_BACKSPACE)
+    let _ = combo_route(mut rr, mut st)
+    assert(st.open && list.len(st.shown) == 12)
+    let target2 = rect_of(rr, combo_option_key(key, 1))
+    press_at(mut rr, target2)
+    assert(combo_route(mut rr, mut st) == 101)
+    key_down(mut rr, 0, ui_core.root.KEY_DOWN)
+    let _ = combo_route(mut rr, mut st)
+    assert(st.open)
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: 280.0f32, y: 280.0f32))
+    ui_core.root.handle_pointer_event(
+        mut rr,
+        PointerDown(x: 280.0f32, y: 280.0f32, button: 0u32, mods: 0u32, clicks: 1u32),
+    )
+    let mut reached = false
+    let sigs = ui_core.root.drain_signals(mut rr)
+    for s in sigs {
+        match s {
+            SigAction(TmToggle) => {
+                reached = true
+            },
+            SigAction(TmDismiss) => {
+                close_combo(mut st)
+            },
+            ui_core.root.SigAction(TmItem(..) | TmDismiss | TmToggle | TmPick(..))
+                | ui_core.root.SigKeyAction(..)
+                | ui_core.root.SigKey(..)
+                | ui_core.root.SigEscape
+                | ui_core.root.SigRightClick(..)
+                | ui_core.root.SigTextChanged(..)
+                | ui_core.root.SigPointerDrag(..)
+                | ui_core.root.SigPointerDragEnd(..)
+                | ui_core.root.SigWheel(..)
+                | ui_core.root.SigImeInput(..)
+                | ui_core.root.SigPaste(..)
+                | ui_core.root.SigDoubleClick(..)
+                | ui_core.root.SigMiddleClick(..)
+                | ui_core.root.SigNotifyClick(..)
+                | ui_core.root.SigNotifyPermissionIs(..)
+                | ui_core.root.SigDesktop(..) => {},
+        }
+    }
+    assert(!reached && !st.open)
+    Ok(())
+}
+
+type OvMsg = OvItem(u64) | OvDismiss | OvToggle | OvPick(u64) | OvOther
+
+fn ov_pick(i: u64) -> ui_core.vnode.Activation[OvMsg] noalloc {
+    ui_core.vnode.Send(OvPick(i))
+}
+
+fn ov_rect_of(rr: ui_core.root.RenderRoot[OvMsg], key: u64) -> ui_core.geom.Rect {
+    match ui_core.root.rect_of_key(rr, key) {
+        Some(r) => r,
+        None => ui_core.geom.Rect(x: -1.0f32, y: -1.0f32, w: 0.0f32, h: 0.0f32),
+    }
+}
+
+fn ov_has(rr: ui_core.root.RenderRoot[OvMsg], key: u64) -> bool {
+    ui_core.root.node_of_key(rr, key) != ui_core.arena.NONE_NODE
+}
+
+fn ov_move_to(mut rr: ui_core.root.RenderRoot[OvMsg], x: f32, y: f32) {
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: x, y: y))
+}
+
+fn ov_press_at(mut rr: ui_core.root.RenderRoot[OvMsg], x: f32, y: f32) {
+    ov_move_to(mut rr, x, y)
+    ui_core.root.handle_pointer_event(
+        mut rr,
+        PointerDown(x: x, y: y, button: 0u32, mods: 0u32, clicks: 1u32),
+    )
+    ui_core.root.handle_pointer_event(mut rr, PointerUp(x: x, y: y, button: 0u32, mods: 0u32))
+}
+
+fn ov_press_mid(mut rr: ui_core.root.RenderRoot[OvMsg], r: ui_core.geom.Rect) {
+    ov_press_at(mut rr, r.x + r.w / 2.0, r.y + r.h / 2.0)
+}
+
+fn ov_press_key(mut rr: ui_core.root.RenderRoot[OvMsg], key: u64) {
+    let r = ov_rect_of(rr, key)
+    ov_press_mid(mut rr, r)
+}
+
+fn ov_key_down(mut rr: ui_core.root.RenderRoot[OvMsg], codepoint: u32, key_code: u32) {
+    ui_core.root.handle_key_event(
+        mut rr,
+        KeyDown(codepoint: codepoint, key_code: key_code, mods: 0u32),
+    )
+}
+
+fn towns() -> List[String] {
+    ["Aarhus", "Århus", "Évora", "Łódź", "Zürich", "ÉCOLE"]
+}
+
+fn ov_combo_probe(st: ComboState) -> ui_core.vnode.Element[OvMsg] {
+    let th = ui_widgets.theme.theme_dark()
+    let none: List[bool] = list.new()
+    let cb = combo_view(
+        th,
+        ui_core.vnode.key_str("cb"),
+        200.0f32,
+        "Town",
+        towns(),
+        none,
+        "Town",
+        st,
+        ov_pick,
+        ui_core.vnode.Send(OvDismiss),
+    )
+    let other: ui_core.vnode.Element[
+        OvMsg,
+    ] = ui_core.vnode.button(
+        ui_core.vnode.key_str("other"),
+        "other",
+        [W(80.0), H(24.0)],
+        [],
+        OvOther,
+    )
+    ui_core.vnode.row([Grow, AlignItems(AlignStart), Gap(40.0)], [take cb, take other])
+}
+
+// Takes the root's signals into the combobox as an app would. Returns 100 + option for a
+// pick, else 0.
+fn ov_combo_route(mut rr: ui_core.root.RenderRoot[OvMsg], mut st: ComboState, now: f64) -> u64 {
+    let none: List[bool] = list.new()
+    let key = ui_core.vnode.key_str("cb")
+    let mut got: u64 = 0
+    for _ in 0u64 .. 3 {
+        for take s in ui_core.root.drain_signals(mut rr) {
+            match take s {
+                SigTextChanged(key: k, value: take v, ..) => {
+                    if k == key {
+                        text_changed(mut st, towns(), none, take v)
+                    }
+                },
+                SigEscape => {
+                    let _ = combo_key_pressed(mut st, towns(), none, ui_core.root.KEY_ESCAPE, 0)
+                },
+                SigKey(codepoint: _, key_code: kc, mods: mods) => {
+                    if kc != ui_core.root.KEY_ESCAPE {
+                        let _ = combo_key_pressed(mut st, towns(), none, kc, mods)
+                    }
+                },
+                SigAction(OvPick(i)) => {
+                    if let Some(p) = combo_pick(mut st, towns(), none, i) {
+                        got = 100 + p
+                    }
+                },
+                SigAction(OvDismiss) => {
+                    close_combo(mut st)
+                },
+                ui_core.root.SigAction(OvItem(..) | OvDismiss | OvToggle | OvPick(..) | OvOther)
+                    | ui_core.root.SigKeyAction(..)
+                    | ui_core.root.SigKey(..)
+                    | ui_core.root.SigEscape
+                    | ui_core.root.SigRightClick(..)
+                    | ui_core.root.SigTextChanged(..)
+                    | ui_core.root.SigPointerDrag(..)
+                    | ui_core.root.SigPointerDragEnd(..)
+                    | ui_core.root.SigWheel(..)
+                    | ui_core.root.SigImeInput(..)
+                    | ui_core.root.SigPaste(..)
+                    | ui_core.root.SigDoubleClick(..)
+                    | ui_core.root.SigMiddleClick(..)
+                    | ui_core.root.SigNotifyClick(..)
+                    | ui_core.root.SigNotifyPermissionIs(..)
+                    | ui_core.root.SigDesktop(..) => {},
+            }
+        }
+        ui_core.root.set_view(mut rr, ov_combo_probe(st))
+        ui_core.root.redraw(mut rr)
+        let _ = combo_sync(mut st, mut rr, key, towns(), none, now)
+    }
+    got
+}
+
+@test
+fn combobox_set_to_open_on_focus_drops_its_list_when_the_input_takes_the_keyboard() -> Result[
+    (),
+    (),
+] {
+    let key = ui_core.vnode.key_str("cb")
+    let mut rr: ui_core.root.RenderRoot[
+        OvMsg,
+    ] = ui_core.root.root_checked(500.0f32, 400.0f32, 1.0f32)
+
+    // Without the option a press on the input only focuses it.
+    let mut plain = combo_new(false)
+    let _ = ov_combo_route(mut rr, mut plain, 1.0)
+    ov_press_key(mut rr, key)
+    let _ = ov_combo_route(mut rr, mut plain, 1.1)
+    assert(ui_core.root.focused_key(rr) == key && !plain.open)
+
+    let mut rr2: ui_core.root.RenderRoot[
+        OvMsg,
+    ] = ui_core.root.root_checked(500.0f32, 400.0f32, 1.0f32)
+    let mut st = combo_new(false)
+    set_open_on_focus(mut st, true)
+    let _ = ov_combo_route(mut rr2, mut st, 1.0)
+    assert(!st.open)
+    ov_press_key(mut rr2, key)
+    let _ = ov_combo_route(mut rr2, mut st, 1.1)
+    assert(ui_core.root.focused_key(rr2) == key)
+    assert(st.open && list.len(st.shown) == 6)
+    assert(float.gt(ov_rect_of(rr2, combo_option_key(key, 2)).w, 1.0f32))
+
+    // Picking closes the list, and the focus the input keeps does not open it again.
+    ov_press_key(mut rr2, combo_option_key(key, 2))
+    assert(ov_combo_route(mut rr2, mut st, 1.5) == 102)
+    let _ = ov_combo_route(mut rr2, mut st, 2.0)
+    assert(!st.open && st.query == "Évora")
+    // Escape likewise leaves it closed while focused.
+    ov_key_down(mut rr2, 0, ui_core.root.KEY_DOWN)
+    let _ = ov_combo_route(mut rr2, mut st, 2.1)
+    assert(st.open)
+    ov_key_down(mut rr2, 0, ui_core.root.KEY_ESCAPE)
+    let _ = ov_combo_route(mut rr2, mut st, 2.2)
+    let _ = ov_combo_route(mut rr2, mut st, 2.6)
+    assert(!st.open)
+
+    // Leaving and coming back by Tab opens it again.
+    ov_key_down(mut rr2, 0, ui_core.root.KEY_TAB)
+    let _ = ov_combo_route(mut rr2, mut st, 3.0)
+    assert(ui_core.root.focused_key(rr2) == ui_core.vnode.key_str("other") && !st.open)
+    ui_core.root.handle_key_event(
+        mut rr2,
+        KeyDown(codepoint: 0u32, key_code: ui_core.root.KEY_TAB, mods: ui_core.root.MOD_SHIFT),
+    )
+    let _ = ov_combo_route(mut rr2, mut st, 3.1)
+    assert(ui_core.root.focused_key(rr2) == key && st.open)
+    Ok(())
+}
+
+fn shown_has(shown: List[u64], i: u64) -> bool noalloc {
+    for s in shown {
+        if s == i {
+            return true
+        }
+    }
+    false
+}
+
+@test
+fn letters_outside_ascii_match_whatever_their_case_in_filters_and_type_ahead() -> Result[(), ()] {
+    // The combobox's filter.
+    let hits = filter(towns(), "éco")
+    assert(list.len(hits) == 1 && hits[0] == 5)
+    let upper = filter(towns(), "ÉV")
+    assert(list.len(upper) == 1 && upper[0] == 2)
+    let zur = filter(towns(), "zÜR")
+    assert(list.len(zur) == 1 && zur[0] == 4)
+    let lodz = filter(towns(), "łó")
+    assert(list.len(lodz) == 1 && lodz[0] == 3)
+
+    // Typed into a real input, with the list drawn from the matches.
+    let key = ui_core.vnode.key_str("cb")
+    let mut st = combo_new(false)
+    let mut rr: ui_core.root.RenderRoot[
+        OvMsg,
+    ] = ui_core.root.root_checked(500.0f32, 400.0f32, 1.0f32)
+    let _ = ov_combo_route(mut rr, mut st, 1.0)
+    ov_press_key(mut rr, key)
+    let _ = ov_combo_route(mut rr, mut st, 1.1)
+    ov_key_down(mut rr, 0xE5, 0)
+    let _ = ov_combo_route(mut rr, mut st, 1.2)
+    assert(st.open && st.query == "å")
+    assert(list.len(st.shown) == 1 && shown_has(st.shown, 1))
+    assert(float.gt(ov_rect_of(rr, combo_option_key(key, 1)).w, 1.0f32))
+
+    // Type-ahead: a lower-case letter finds the row that begins with its capital, and back.
+    let none: List[bool] = list.new()
+    let mut ta = ui_widgets.list_nav.type_ahead_new()
+    ui_widgets.list_nav.type_ahead_step(mut ta, 0xE9, 1.0)
+    assert(some_is(ui_widgets.list_nav.type_select(ta.prefix, None, towns(), none), 2))
+    let mut tb = ui_widgets.list_nav.type_ahead_new()
+    ui_widgets.list_nav.type_ahead_step(mut tb, 0x141, 1.0)
+    assert(some_is(ui_widgets.list_nav.type_select(tb.prefix, None, towns(), none), 3))
+
+    // The select's closed trigger and the menu take the same letters.
+    let mut sel = select_new()
+    let chosen: Option[u64] = None
+    let typed = if let SelectPicked(
+        i,
+    ) = key_pressed(mut sel, chosen, towns(), none, 0xE9, 0, 0, 1.0) {
+        i
+    } else {
+        999u64
+    }
+    assert(typed == 2)
+    let mut sel2 = select_new()
+    open_select(mut sel2, chosen, 6, none)
+    let _ = key_pressed(mut sel2, chosen, towns(), none, 0xC5, 0, 0, 1.0)
+    assert(some_is(sel2.at, 1))
+
+    Ok(())
+}
+
+fn some_is(a: Option[u64], want: u64) -> bool noalloc {
+    match a {
+        Some(i) => i == want,
+        None => false,
+    }
+}
+
+fn ov_select_probe(st: SelectState) -> ui_core.vnode.Element[OvMsg] {
+    let th = ui_widgets.theme.theme_dark()
+    let none: List[bool] = list.new()
+    let chosen: Option[u64] = None
+    let sel = select_view(
+        th,
+        ui_core.vnode.key_str("sel"),
+        180.0f32,
+        "Town",
+        towns(),
+        none,
+        chosen,
+        "Town",
+        st,
+        false,
+        ui_core.vnode.Send(OvToggle),
+        ui_core.vnode.Send(OvDismiss),
+        ov_pick,
+    )
+    ui_core.vnode.col([Grow], [take sel])
+}
+
+fn ov_settle_select(mut rr: ui_core.root.RenderRoot[OvMsg], mut st: SelectState, now: f64) {
+    for _ in 0u64 .. 3 {
+        ui_core.root.set_view(mut rr, ov_select_probe(st))
+        ui_core.root.redraw(mut rr)
+        let _ = sync(mut st, mut rr, ui_core.vnode.key_str("sel"), now)
+    }
+}
+
+@test
+fn select_list_fades_out_on_a_layer_that_lets_the_pointer_through() -> Result[(), ()] {
+    let key = ui_core.vnode.key_str("sel")
+    let popup = ui_core.vnode.key_indexed("select_popup", key)
+    let leaving = ui_core.vnode.key_indexed("list_leaving", popup)
+    let none: List[bool] = list.new()
+    let chosen: Option[u64] = None
+    let mut st = select_new()
+    let mut rr: ui_core.root.RenderRoot[
+        OvMsg,
+    ] = ui_core.root.root_checked(400.0f32, 400.0f32, 1.0f32)
+    open_select(mut st, chosen, 6, none)
+    ov_settle_select(mut rr, mut st, 1.0)
+    assert(ov_has(rr, popup) && moving(st))
+    ov_settle_select(mut rr, mut st, 1.5)
+    assert(!moving(st) && float.gt(st.fade.alpha, 0.999f32))
+    let row = ov_rect_of(rr, option_key(key, 2))
+    assert(float.gt(row.w, 100.0f32))
+
+    close_select(mut st)
+    ov_settle_select(mut rr, mut st, 1.5)
+    assert(!ov_has(rr, popup) && ov_has(rr, leaving) && moving(st))
+    let _ = ui_core.root.drain_signals(mut rr)
+    ov_press_mid(mut rr, row)
+    for event in ui_core.root.drain_signals(mut rr) {
+        if let SigAction(_) = event {
+            fail("Press reached a fading option")
+        }
+    }
+    ov_settle_select(mut rr, mut st, 2.0)
+    ov_settle_select(mut rr, mut st, 2.0)
+    assert(!ov_has(rr, leaving) && !moving(st))
+    Ok(())
+}
+
+type AmMsg = AmNop | AmToggle | AmDismiss | AmItem(u64) | AmPick(u64) | AmClose(u64)
+
+fn am_pick(i: u64) -> ui_core.vnode.Activation[AmMsg] noalloc {
+    ui_core.vnode.Send(AmPick(i))
+}
+
+type Rr = ui_core.root.RenderRoot[AmMsg]
+
+fn am_show(mut rr: Rr, take v: ui_core.vnode.Element[AmMsg]) {
+    ui_core.root.set_view(mut rr, take v)
+    ui_core.root.redraw(mut rr)
+    let _ = ui_core.root.sync_a11y(mut rr)
+}
+
+// Index of the node with `role` and name `label`, or 9999.
+fn node_at(rr: Rr, role: ui_core.a11y.A11yRole, label: String) -> u64 {
+    for i in 0u64 .. list.len(rr.a11y.nodes) {
+        if rr.a11y.nodes[i].role == role && rr.a11y.nodes[i].label == label {
+            return i
+        }
+    }
+    9999
+}
+
+fn am_has(rr: Rr, role: ui_core.a11y.A11yRole, label: String) -> bool {
+    node_at(rr, role, label) != 9999
+}
+
+fn count_role(rr: Rr, role: ui_core.a11y.A11yRole) -> u64 {
+    let mut n: u64 = 0
+    for node in rr.a11y.nodes {
+        if node.role == role {
+            n += 1
+        }
+    }
+    n
+}
+
+// The focused node of the tree is the one with `role` and `label`.
+fn focus_is(rr: Rr, role: ui_core.a11y.A11yRole, label: String) -> bool {
+    let i = node_at(rr, role, label)
+    i != 9999 && rr.a11y.nodes[i].node_id == rr.a11y.focused_id && rr.a11y.nodes[i].focused
+}
+
+fn clean(rr: Rr) -> bool {
+    list.len(ui_core.a11y.audit(rr.a11y)) == 0
+}
+
+fn click_at(mut rr: Rr, r: ui_core.geom.Rect) {
+    let x = r.x + r.w / 2.0
+    let y = r.y + r.h / 2.0
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: x, y: y))
+    ui_core.root.handle_pointer_event(
+        mut rr,
+        PointerDown(x: x, y: y, button: 0u32, mods: 0u32, clicks: 1u32),
+    )
+    ui_core.root.handle_pointer_event(mut rr, PointerUp(x: x, y: y, button: 0u32, mods: 0u32))
+}
+
+fn click_node(mut rr: Rr, role: ui_core.a11y.A11yRole, label: String) {
+    let i = node_at(rr, role, label)
+    assert(i != 9999)
+    let r = rr.a11y.nodes[i].bounds
+    click_at(mut rr, r)
+}
+
+fn key(mut rr: Rr, key_code: u32) {
+    ui_core.root.handle_key_event(mut rr, KeyDown(codepoint: 0u32, key_code: key_code, mods: 0u32))
+}
+
+// ---------------------------------------------------------------------------------------
+// Menu
+// Select and combobox
+// ---------------------------------------------------------------------------------------
+
+fn am_fruit() -> List[String] {
+    ["Apple", "Banana", "Cherry", "Damson"]
+}
+
+fn select_scene(st: SelectState, chosen: Option[u64]) -> ui_core.vnode.Element[AmMsg] {
+    let off: List[bool] = [false, false, true, false]
+    let sel = select_view(
+        ui_widgets.theme.theme_dark(),
+        ui_core.vnode.key_str("am_sel"),
+        180.0f32,
+        "Fruit",
+        am_fruit(),
+        off,
+        chosen,
+        "Pick a fruit",
+        st,
+        false,
+        ui_core.vnode.Send(AmToggle),
+        ui_core.vnode.Send(AmDismiss),
+        am_pick,
+    )
+    ui_core.vnode.col([W(300.0), H(300.0)], [take sel])
+}
+
+fn select_frame(mut rr: Rr, mut st: SelectState, chosen: Option[u64]) -> Option[u64] {
+    let off: List[bool] = [false, false, true, false]
+    let mut now_chosen = chosen
+    for take s in ui_core.root.drain_signals(mut rr) {
+        match take s {
+            SigAction(AmToggle) => {
+                if let Some(i) = trigger_pressed(mut st, now_chosen, 4, off) {
+                    now_chosen = Some(i)
+                }
+            },
+            SigAction(AmPick(i)) => {
+                if let Some(p) = pick(mut st, i, off) {
+                    now_chosen = Some(p)
+                }
+            },
+            SigAction(AmDismiss) => close_select(mut st),
+            ui_core.root.SigAction(
+                AmNop | AmToggle | AmDismiss | AmItem(..) | AmPick(..) | AmClose(..),
+            )
+                | ui_core.root.SigKeyAction(..)
+                | ui_core.root.SigKey(..)
+                | ui_core.root.SigEscape
+                | ui_core.root.SigRightClick(..)
+                | ui_core.root.SigTextChanged(..)
+                | ui_core.root.SigPointerDrag(..)
+                | ui_core.root.SigPointerDragEnd(..)
+                | ui_core.root.SigWheel(..)
+                | ui_core.root.SigImeInput(..)
+                | ui_core.root.SigPaste(..)
+                | ui_core.root.SigDoubleClick(..)
+                | ui_core.root.SigMiddleClick(..)
+                | ui_core.root.SigNotifyClick(..)
+                | ui_core.root.SigNotifyPermissionIs(..)
+                | ui_core.root.SigDesktop(..) => {},
+        }
+    }
+    for _ in 0u64 .. 3 {
+        ui_core.root.set_view(mut rr, select_scene(st, now_chosen))
+        ui_core.root.redraw(mut rr)
+        let _ = sync(mut st, mut rr, ui_core.vnode.key_str("am_sel"), 100.0f64)
+    }
+    let _ = ui_core.root.sync_a11y(mut rr)
+    now_chosen
+}
+
+@test
+fn select_is_a_combo_box_whose_list_box_opens_and_whose_value_is_the_choice() -> Result[(), ()] {
+    let mut st = select_new()
+    let mut rr: Rr = ui_core.root.root_checked(300.0f32, 300.0f32, 1.0f32)
+    let mut chosen: Option[u64] = None
+    chosen = select_frame(mut rr, mut st, chosen)
+    let closed = node_at(rr, RoleComboBox, "Fruit")
+    // The placeholder is not a value.
+    assert(
+        rr.a11y.nodes[closed].value == ""
+            && rr.a11y.nodes[closed].sem.expanded == SemOff
+            && rr.a11y.nodes[closed].sem.has_popup,
+    )
+    assert(count_role(rr, RoleListBox) == 0 && clean(rr))
+
+    click_node(mut rr, RoleComboBox, "Fruit")
+    chosen = select_frame(mut rr, mut st, chosen)
+    assert(st.open)
+    assert(rr.a11y.nodes[node_at(rr, RoleComboBox, "Fruit")].sem.expanded == SemOn)
+    let lb = node_at(rr, RoleListBox, "Fruit")
+    assert(list.len(rr.a11y.nodes[lb].children) == 4 && count_role(rr, RoleDialog) == 0)
+    let cherry = node_at(rr, RoleOption, "Cherry")
+    assert(rr.a11y.nodes[cherry].disabled && rr.a11y.nodes[cherry].sem.selected == SemOff)
+    assert(rr.a11y.nodes[cherry].sem.pos == 3 && rr.a11y.nodes[cherry].sem.count == 4)
+    // The highlighted option is the focused one while the trigger keeps the keyboard.
+    assert(focus_is(rr, RoleOption, "Apple"))
+    assert(clean(rr))
+
+    click_node(mut rr, RoleOption, "Banana")
+    chosen = select_frame(mut rr, mut st, chosen)
+    assert(!st.open)
+    let after = node_at(rr, RoleComboBox, "Fruit")
+    assert(rr.a11y.nodes[after].value == "Banana" && rr.a11y.nodes[after].sem.expanded == SemOff)
+    // The list fading out is not listed, and its highlight does not hold the focus.
+    assert(count_role(rr, RoleListBox) == 0 && count_role(rr, RoleOption) == 0)
+
+    click_node(mut rr, RoleComboBox, "Fruit")
+    chosen = select_frame(mut rr, mut st, chosen)
+    assert(rr.a11y.nodes[node_at(rr, RoleOption, "Banana")].sem.selected == SemOn)
+    assert(focus_is(rr, RoleOption, "Banana"))
+    Ok(())
+}
+
+fn combo_scene(st: ComboState) -> ui_core.vnode.Element[AmMsg] {
+    let none: List[bool] = list.new()
+    let cb = combo_view(
+        ui_widgets.theme.theme_dark(),
+        ui_core.vnode.key_str("am_cb"),
+        200.0f32,
+        "Fruit",
+        am_fruit(),
+        none,
+        "Search fruit",
+        st,
+        am_pick,
+        ui_core.vnode.Send(AmDismiss),
+    )
+    ui_core.vnode.col([W(300.0), H(300.0)], [take cb])
+}
+
+fn combo_frame(mut rr: Rr, mut st: ComboState) {
+    let none: List[bool] = list.new()
+    let k = ui_core.vnode.key_str("am_cb")
+    for _ in 0u64 .. 3 {
+        for take s in ui_core.root.drain_signals(mut rr) {
+            match take s {
+                SigTextChanged(key: tk, value: take v, ..) => {
+                    if tk == k {
+                        text_changed(mut st, am_fruit(), none, take v)
+                    }
+                },
+                SigKey(codepoint: _, key_code: kc, mods: md) => {
+                    let _ = combo_key_pressed(mut st, am_fruit(), none, kc, md)
+                },
+                ui_core.root.SigAction(..)
+                    | ui_core.root.SigKeyAction(..)
+                    | ui_core.root.SigEscape
+                    | ui_core.root.SigRightClick(..)
+                    | ui_core.root.SigPointerDrag(..)
+                    | ui_core.root.SigPointerDragEnd(..)
+                    | ui_core.root.SigWheel(..)
+                    | ui_core.root.SigImeInput(..)
+                    | ui_core.root.SigPaste(..)
+                    | ui_core.root.SigDoubleClick(..)
+                    | ui_core.root.SigMiddleClick(..)
+                    | ui_core.root.SigNotifyClick(..)
+                    | ui_core.root.SigNotifyPermissionIs(..)
+                    | ui_core.root.SigDesktop(..) => {},
+            }
+        }
+        ui_core.root.set_view(mut rr, combo_scene(st))
+        ui_core.root.redraw(mut rr)
+        let _ = combo_sync(mut st, mut rr, k, am_fruit(), none, 100.0f64)
+    }
+    let _ = ui_core.root.sync_a11y(mut rr)
+}
+
+@test
+fn combobox_input_is_a_named_combo_box_and_its_matches_are_options() -> Result[(), ()] {
+    let mut st = combo_new(false)
+    let mut rr: Rr = ui_core.root.root_checked(300.0f32, 300.0f32, 1.0f32)
+    combo_frame(mut rr, mut st)
+    let input = node_at(rr, RoleComboBox, "Fruit")
+    assert(input != 9999 && rr.a11y.nodes[input].sem.expanded == SemOff && clean(rr))
+
+    // Typing in the focused input filters the list and opens it.
+    click_node(mut rr, RoleComboBox, "Fruit")
+    ui_core.root.handle_key_event(
+        mut rr,
+        KeyDown(codepoint: 97u32, key_code: ui_core.root.KEY_A, mods: 0u32),
+    )
+    combo_frame(mut rr, mut st)
+    assert(st.open)
+    let typed = node_at(rr, RoleComboBox, "Fruit")
+    assert(rr.a11y.nodes[typed].value == "a" && rr.a11y.nodes[typed].sem.expanded == SemOn)
+    let lb = node_at(rr, RoleListBox, "Fruit")
+    assert(lb != 9999 && list.len(rr.a11y.nodes[lb].children) == list.len(st.shown))
+    assert(am_has(rr, RoleOption, "Apple") && !am_has(rr, RoleOption, "Cherry"))
+    assert(clean(rr))
+
+    // The highlight follows the arrow keys and is what assistive technology calls focused.
+    key(mut rr, ui_core.root.KEY_DOWN)
+    combo_frame(mut rr, mut st)
+    let lit = match st.at {
+        Some(r) => r,
+        None => 99u64,
+    }
+    assert(lit < list.len(st.shown))
+    assert(focus_is(rr, RoleOption, am_fruit()[st.shown[lit]]))
+
+    // Nothing matches: the list says so as a status, not as an option.
+    text_changed(mut st, am_fruit(), [], "zzz")
+    combo_frame(mut rr, mut st)
+    assert(count_role(rr, RoleOption) == 0 && am_has(rr, RoleStatus, "No matches"))
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------
+type WidgetMsg =
+    ToggleCheck
+    | ToggleSwitch
+    | ToggleSelect
+    | CloseCtx
+    | DismissToast(u64)
+    | PickOption(u32)
+    | CloseModal
+    | SelectTab(u32)
+    | SortColumn(u32)
+    | SelectTree(u32)
+    | MenuAction(u32)
+    | Noop
+
+@test
+fn theme_dark_and_light_controls_layout_and_click_routing() -> Result[(), ()] {
+    let dark = ui_widgets.theme.theme_dark()
+    let light = ui_widgets.theme.theme_light()
+    assert(float.gt(light.bg.r, dark.bg.r))
+
+    let mut rr: ui_core.root.RenderRoot[
+        WidgetMsg,
+    ] = ui_core.root.root_checked(640.0f32, 420.0f32, 1.0f32)
+    let backends: List[String] = ["Vulkan 1.3", "Metal"]
+    let none_off: List[bool] = list.new()
+    let mut sel = select_new()
+    open_select(mut sel, Some(0u64), 2, none_off)
+
+    let mut left_kids: List[
+        ui_core.vnode.Element[WidgetMsg],
+    ] = [
+        ui_widgets.controls.badge(dark, "LIVE", dark.success),
+        ui_widgets.controls.checkbox(
+            dark,
+            ui_core.vnode.key_str("chk"),
+            "Enable VSync",
+            true,
+            ui_core.vnode.Send(ToggleCheck),
+        ),
+        ui_widgets.controls.toggle_switch(
+            dark,
+            ui_core.vnode.key_str("sw"),
+            "Tone mapping",
+            true,
+            ToggleSwitch,
+        ),
+        ui_widgets.controls.track(
+            dark,
+            ui_core.vnode.key_str("sl"),
+            "Blur",
+            8.0f32,
+            0.0f32,
+            16.0f32,
+            180.0f32,
+        ),
+        ui_widgets.controls.progress_bar(
+            dark,
+            "Frame budget",
+            180.0f32,
+            8.0f32,
+            0.65f32,
+            dark.accent,
+        ),
+        select_view(
+            dark,
+            ui_core.vnode.key_str("sel"),
+            180.0f32,
+            "Backend",
+            backends,
+            none_off,
+            Some(0u64),
+            string.new(),
+            sel,
+            false,
+            ui_core.vnode.Send(ToggleSelect),
+            ui_core.vnode.Send(ToggleSelect),
+            make_pick_msg,
+        ),
+    ]
+    let left_pane = ui_core.vnode.col([Pad(12.0), Gap(10.0)], take left_kids)
+
+    let ta = ui_widgets.textarea.textarea_from_string("fn main() {\n    0\n}")
+    let mut right_kids: List[ui_core.vnode.Element[WidgetMsg]] = list.new()
+    list.push(
+        mut right_kids,
+        ui_widgets.tooltip.tooltip_view(
+            dark,
+            ui_core.vnode.key_str("tip"),
+            "Multi-line editor",
+            true,
+            true,
+            ui_widgets.fade.fade_new(),
+            TipAbove,
+            ui_widgets.textarea.textarea_view(
+                ui_core.vnode.key_str("ta"),
+                "Notes",
+                ta,
+                true,
+                ui_widgets.textarea.look_of(dark),
+                [W(360.0), H(160.0)],
+                ui_widgets.textarea.plain_spans,
+                Noop,
+            ),
+        ),
+    )
+    let right_pane = ui_core.vnode.col([Pad(12.0), Gap(10.0)], take right_kids)
+
+    let mut root_kids: List[
+        ui_core.vnode.Element[WidgetMsg],
+    ] = [
+        ui_widgets.split.split_view(
+            dark,
+            ui_core.vnode.key_str("split_handle"),
+            "Pane sizes",
+            ui_widgets.split.split_new(0.4, 80.0, 80.0, false),
+            true,
+            555.0f32,
+            false,
+            take left_pane,
+            take right_pane,
+        ),
+        ui_widgets.controls.modal_dialog(
+            dark,
+            ui_core.vnode.key_str("dlg"),
+            "Preferences",
+            280.0f32,
+            CloseModal,
+            ui_core.vnode.text_v("Ready", [FontSize(13.0), TextColor(dark.text)]),
+        ),
+    ]
+
+    ui_core.root.set_view(
+        mut rr,
+        ui_core.vnode.col([W(640.0), H(420.0), Bg(dark.bg)], take root_kids),
+    )
+    ui_core.root.redraw(mut rr)
+    assert(ui_core.scene.scene_instance_count(rr.scene) > 20)
+    Ok(())
+}
+
+fn make_pick_msg(i: u64) -> ui_core.vnode.Activation[WidgetMsg] {
+    ui_core.vnode.Send(PickOption(int.narrow(i)))
+}

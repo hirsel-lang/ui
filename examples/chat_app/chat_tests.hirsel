@@ -18,12 +18,13 @@ fn fonts() -> content.Fonts noalloc {
 // Runs frames until nothing asks for another one. The clock stands still.
 fn settle(mut a: App) {
     for _ in 0u64 .. 8 {
+        chat.dispatch(mut a.rr)
         let sigs = ui_core.root.drain_signals(mut a.rr)
         for take s in take sigs {
             let _ = chat.on_signal(mut a.st, mut a.rr, take s, a.now)
         }
         let _ = chat.sync(mut a.st, mut a.rr, a.now)
-        let shown = chat.render(mut a.rr.tree.regions, a.st, W, H)
+        let shown = chat.render(mut a.rr, a.st, W, H)
         ui_core.root.set_view(mut a.rr, take shown)
         ui_core.root.redraw(mut a.rr)
         let _ = chat.sync(mut a.st, mut a.rr, a.now)
@@ -111,6 +112,21 @@ fn contains(hay: String, needle: String) -> bool {
 }
 
 // Whether something on screen reads `s`, as assistive technology is told it.
+fn option_rect(mut a: App, index: u32) -> Option[ui_core.geom.Rect] {
+    let _ = ui_core.root.sync_a11y(mut a.rr)
+    for n in a.rr.a11y.nodes {
+        if n.role == RoleOption && n.sem.pos == index + 1 {
+            return Some(n.bounds)
+        }
+    }
+    None
+}
+
+fn choose_option(mut a: App, index: u32) {
+    let r = option.unwrap(option_rect(mut a, index))
+    click_at(mut a, r.x + r.w * 0.5, r.y + r.h * 0.5)
+}
+
 fn shows(mut a: App, s: String) -> bool {
     let _ = ui_core.root.sync_a11y(mut a.rr)
     for n in a.rr.a11y.nodes {
@@ -189,14 +205,15 @@ fn the_wheel_scrolls_past_the_first_turn() -> Result[(), ()] {
 @test
 fn the_model_picker_opens_and_changes_the_model() -> Result[(), ()] {
     let mut a = app_new(chat.SEED_TURNS)
-    assert(!in_view(a, chat.option_key(chat.PICK_MODEL, 2)))
-    assert(click_key(mut a, chat.picker_key(chat.PICK_MODEL)))
+    assert(!option.is_some(option_rect(mut a, 2)))
+    let key_model = chat.picker_key(a.rr, chat.PICK_MODEL)
+    assert(click_key(mut a, key_model))
     wait(mut a)
     assert(shows(mut a, "Claude Opus 4.6"))
-    assert(click_key(mut a, chat.option_key(chat.PICK_MODEL, 2)))
+    choose_option(mut a, 2)
     wait(mut a)
     assert(chat.picked_label(a.st, chat.PICK_MODEL) == "Claude Opus 4.6")
-    assert(!in_view(a, chat.option_key(chat.PICK_MODEL, 2)))
+    assert(!option.is_some(option_rect(mut a, 2)))
     assert(!shows(mut a, "DeepSeek V4 Flash"))
     Ok(())
 }
@@ -204,22 +221,24 @@ fn the_model_picker_opens_and_changes_the_model() -> Result[(), ()] {
 @test
 fn a_picker_follows_the_keyboard() -> Result[(), ()] {
     let mut a = app_new(chat.SEED_TURNS)
-    assert(ui_core.root.focus_key(mut a.rr, chat.picker_key(chat.PICK_REASONING)))
+    let key_reasoning = chat.picker_key(a.rr, chat.PICK_REASONING)
+    assert(ui_core.root.focus_key(mut a.rr, key_reasoning))
     settle(mut a)
     press(mut a, ui_core.root.KEY_DOWN)
     wait(mut a)
-    assert(in_view(a, chat.option_key(chat.PICK_REASONING, 1)))
+    assert(option.is_some(option_rect(mut a, 1)))
     press(mut a, ui_core.root.KEY_DOWN)
     press(mut a, ui_core.root.KEY_ENTER)
     wait(mut a)
     assert(chat.picked_label(a.st, chat.PICK_REASONING) == "Medium")
     // Escape closes an open list and chooses nothing.
-    assert(click_key(mut a, chat.picker_key(chat.PICK_ACCESS)))
+    let key_access = chat.picker_key(a.rr, chat.PICK_ACCESS)
+    assert(click_key(mut a, key_access))
     wait(mut a)
-    assert(in_view(a, chat.option_key(chat.PICK_ACCESS, 0)))
+    assert(option.is_some(option_rect(mut a, 0)))
     press(mut a, ui_core.root.KEY_ESCAPE)
     wait(mut a)
-    assert(!in_view(a, chat.option_key(chat.PICK_ACCESS, 0)))
+    assert(!option.is_some(option_rect(mut a, 0)))
     assert(chat.picked_label(a.st, chat.PICK_ACCESS) == "Full access")
     Ok(())
 }
@@ -235,6 +254,7 @@ fn reply_signals(mut a: App, focused: bool) -> List[ui_core.root.Command] {
     for _ in 0u64 .. 4 {
         a.now += 1.0
         let _ = chat.sync(mut a.st, mut a.rr, a.now)
+        chat.dispatch(mut a.rr)
         let sigs = ui_core.root.drain_signals(mut a.rr)
         for take s in take sigs {
             let _ = chat.on_signal(mut a.st, mut a.rr, take s, a.now)
@@ -614,7 +634,8 @@ fn plan_mode_and_the_project_filter_toggle() -> Result[(), ()] {
 fn the_window_passes_the_accessibility_audit() -> Result[(), ()] {
     let mut a = app_new(chat.SEED_TURNS)
     assert(audit_clean(mut a))
-    assert(click_key(mut a, chat.picker_key(chat.PICK_ACCESS)))
+    let key_access = chat.picker_key(a.rr, chat.PICK_ACCESS)
+    assert(click_key(mut a, key_access))
     wait(mut a)
     assert(audit_clean(mut a))
     press(mut a, ui_core.root.KEY_ESCAPE)
@@ -649,7 +670,7 @@ fn a_thousand_turns_mount_only_the_ones_on_screen() -> Result[(), ()] {
     // A frame with nothing changed rebuilds no turn: every one is kept.
     let kept = a.rr.tree.regions.kept
     let built = a.rr.tree.regions.built
-    let shown = chat.render(mut a.rr.tree.regions, a.st, W, H)
+    let shown = chat.render(mut a.rr, a.st, W, H)
     ui_core.root.set_view(mut a.rr, take shown)
     assert(a.rr.tree.regions.built == built && a.rr.tree.regions.kept >= kept + deep)
 
@@ -682,6 +703,7 @@ fn chord_copies(mut a: App, mods: u32) -> String {
         KeyDown(codepoint: 99u32, key_code: ui_core.root.KEY_C, mods: mods),
     )
     let mut copied = string.new()
+    chat.dispatch(mut a.rr)
     let sigs = ui_core.root.drain_signals(mut a.rr)
     for take s in take sigs {
         let _ = chat.on_signal(mut a.st, mut a.rr, take s, a.now)
@@ -874,7 +896,8 @@ fn same_msg(a: chat.Msg, b: chat.Msg) -> bool {
 fn expect_fresh(mut a: App, after: String) {
     wait(mut a)
     let mut anew: ui_core.root.RenderRoot[chat.Msg] = ui_core.root.root_checked(W, H, 1.0)
-    let shown = chat.render(mut anew.tree.regions, a.st, W, H)
+    anew.widgets = clone(a.rr.widgets)
+    let shown = chat.render(mut anew, a.st, W, H)
     ui_core.root.set_view(mut anew, take shown)
     ui_test.fresh.follow(a.rr, mut anew)
     if let Some(d) = ui_test.fresh.drift(mut a.rr, mut anew, 24.0, same_msg) {
@@ -914,9 +937,10 @@ fn a_kept_part_is_the_part_built_from_nothing_whatever_changed() -> Result[(), (
     expect_fresh(mut a, "a reply")
     chat.update(mut a.st, Retry, a.now)
     expect_fresh(mut a, "a retry")
-    chat.update(mut a.st, TogglePicker(chat.PICK_PROJECT), a.now)
+    let key_project = chat.picker_key(a.rr, chat.PICK_PROJECT)
+    assert(click_key(mut a, key_project))
     expect_fresh(mut a, "a picker opened")
-    chat.update(mut a.st, PickOption(picker: chat.PICK_PROJECT, index: 1), a.now)
+    choose_option(mut a, 1)
     expect_fresh(mut a, "another project")
     chat.update(mut a.st, ToggleFilter, a.now)
     expect_fresh(mut a, "the threads of one project")

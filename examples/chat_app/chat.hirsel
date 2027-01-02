@@ -173,7 +173,7 @@ const FEEDBACK_DOWN: u32 = 2
 
 pub type Dialog: key = DialogNone | DialogSearch | DialogSettings
 
-// The pickers, in the order of `State.picks` and `State.sels`.
+// The pickers, in the order of `State.picks`.
 pub const PICK_MODEL: u32 = 0
 
 pub const PICK_REASONING: u32 = 1
@@ -188,10 +188,7 @@ pub const PICK_BRANCH: u32 = 5
 
 const PICKERS: u32 = 6
 
-// `State.open_picker` while every picker is closed.
-const NO_PICKER: u32 = 0xFFFFFFFF
-
-pub type Msg: key =
+pub type Msg: key + codec + shareable =
     Collapse
     | Expand
     | NewTask
@@ -217,8 +214,6 @@ pub type Msg: key =
     | ThumbDown
     | Share
     | More
-    | TogglePicker(u32)
-    | ClosePicker(u32)
     | PickOption(picker: u32, index: u64)
     | ToggleMode
     | CycleFrameOverlay
@@ -254,10 +249,8 @@ pub type State {
     // The composer is being dragged across: each step stretches the selection.
     composer_dragging: bool,
     plan: bool,
-    // The chosen option of each picker, and its dropped list.
+    // The chosen option of each picker.
     picks: List[u64],
-    sels: List[ui_widgets.select.SelectState],
-    open_picker: u32,
     // Which of the frame overlays the settings button has cycled to.
     frame_overlay: u32,
     // Key of the node that has the keyboard, as `sync` last found it.
@@ -563,8 +556,6 @@ pub fn init_with(turns: u64, safe_mdx: bool, fonts: content.Fonts) -> State {
         composer_dragging: false,
         plan: false,
         picks: [0u64, 0u64, 3u64, 0u64, 0u64, 0u64],
-        sels: list.new(),
-        open_picker: NO_PICKER,
         frame_overlay: 0u32,
         focus_key: 0u64,
         focus_want: Some(composer_key()),
@@ -588,10 +579,6 @@ pub fn init_with(turns: u64, safe_mdx: bool, fonts: content.Fonts) -> State {
         stream_sent: 0u64,
         stream_started: 0.0f64,
     )
-    for _ in 0 .. PICKERS {
-        list.push(mut st.sels, ui_widgets.select.select_new())
-    }
-
     let mut first: List[Row] = list.with_capacity(turns + 2)
     if safe_mdx {
         push_row(
@@ -963,20 +950,43 @@ fn chip_icon(st: PickerBar, p: u32) -> u32 noalloc {
     option_icon(p, i)
 }
 
-// Key of the chip of picker `p`: the node that takes the keyboard for it.
-pub fn picker_key(p: u32) -> u64 noalloc {
-    ui_core.vnode.key_indexed("chat_picker", int.widen(p))
+fn widgets() -> List[ui.Definition[Msg]] {
+    [
+        ui.select.bind(
+            fn(source: ui.Source, take index: u64) -> Msg {
+                for p in 0 .. PICKERS {
+                    if source.name == picker_name(p) {
+                        return PickOption(picker: p, index)
+                    }
+                }
+                fail("Unknown chat picker")
+            },
+        ),
+    ]
 }
 
-// Key of option `i` in the dropped list of picker `p`.
-pub fn option_key(p: u32, i: u64) -> u64 noalloc {
-    ui_widgets.select.option_key(picker_key(p), i)
+pub fn dispatch(mut rr: ui.Root[Msg]) {
+    ui.dispatch(mut rr, widgets())
 }
 
-fn menu_row(st: PickerBar, p: u32, i: u64) -> ui_core.vnode.Element[Msg] {
+pub fn picker_key(rr: ui.Root[Msg], p: u32) -> u64 {
+    option.unwrap(ui.lookup(
+        rr,
+        [
+            if p < PICK_PROJECT {
+                "chips"
+            } else {
+                "footer"
+            },
+            picker_name(p),
+        ],
+    ))
+}
+
+fn menu_row(st: PickerBar, p: u32, i: u64, part: ui.select.Layout) -> ui.Element[Msg] {
     let pi: u64 = int.widen(p)
     let chosen = st.picks[pi] == i
-    let lit = match st.sels[pi].at {
+    let lit = match part.at {
         Some(a) => a == i,
         None => false,
     }
@@ -1028,14 +1038,9 @@ fn menu_row(st: PickerBar, p: u32, i: u64) -> ui_core.vnode.Element[Msg] {
     if chosen {
         list.push(mut kids, ui_core.vnode.icon(ui_text.outline.ICON_CHECK, 11.0f32, c_tertiary()))
     }
-    let pos: u32 = int.narrow(i + 1)
-    let count: u32 = int.narrow(option_count(p))
-    let mut ops: List[
+    let ops: List[
         ui_core.style.StyleOp,
     ] = [
-        SemRole(RoleOption),
-        SemSelected(chosen),
-        SemPos(pos: pos, count: count),
         Row,
         AlignItems(AlignCenter),
         Gap(10.0),
@@ -1059,21 +1064,11 @@ fn menu_row(st: PickerBar, p: u32, i: u64) -> ui_core.vnode.Element[Msg] {
             },
         ),
         Cursor(CursorPointer),
-        NoTabStop,
     ]
-    if lit {
-        list.push(mut ops, SemActive)
-    }
-    ui_core.vnode.clickable(
-        option_key(p, i),
-        ops,
-        [Bg(c_menu_lit())],
-        PickOption(picker: p, index: i),
-        take kids,
-    )
+    ui.select.row(part, i, ui.face(take ops, [Bg(c_menu_lit())], [], take kids))
 }
 
-fn menu_panel(st: PickerBar, p: u32) -> ui_core.vnode.Element[Msg] {
+fn menu_panel(st: PickerBar, p: u32, part: ui.select.Layout) -> ui.Element[Msg] {
     let n = option_count(p)
     let width = picker_width(p)
     let mut rows: List[ui_core.vnode.Element[Msg]] = list.with_capacity(n * 2)
@@ -1102,7 +1097,7 @@ fn menu_panel(st: PickerBar, p: u32) -> ui_core.vnode.Element[Msg] {
                 ),
             )
         }
-        list.push(mut rows, menu_row(st, p, i))
+        list.push(mut rows, menu_row(st, p, i, part))
     }
     let mut ops: List[
         ui_core.style.StyleOp,
@@ -1117,7 +1112,7 @@ fn menu_panel(st: PickerBar, p: u32) -> ui_core.vnode.Element[Msg] {
         Shadow(blur: 16.0, dy: 8.0, color: ui_core.geom.rgba(0.0, 0.0, 0.0, 0.45)),
         BlockMouse,
     ]
-    for op in ui_widgets.fade.fade_ops(st.sels[int.widen(p)].fade) {
+    for op in ui_widgets.fade.fade_ops(part.fade) {
         list.push(mut ops, op)
     }
     ui_core.vnode.named(ui_core.vnode.box_v(ops, take rows), picker_name(p))
@@ -1125,9 +1120,10 @@ fn menu_panel(st: PickerBar, p: u32) -> ui_core.vnode.Element[Msg] {
 
 // A picker: its chip, and its list above the chip while open. `caret` draws the chevron that
 // says the chip opens something.
-fn chip_select(st: PickerBar, p: u32, caret: bool) -> ui_core.vnode.Element[Msg] {
+fn chip_select(mut cx: ui.Cx, st: PickerBar, p: u32, caret: bool) -> ui_core.vnode.Element[Msg] {
     let pi: u64 = int.widen(p)
-    let open = st.sels[pi].open
+    let part = ui.select.layout(mut cx, picker_name(p), option_labels(p), [], Some(st.picks[pi]))
+    let open = part.open
     let label = option_label(p, st.picks[pi])
     let mut chip: List[
         ui_core.vnode.Element[Msg],
@@ -1144,12 +1140,10 @@ fn chip_select(st: PickerBar, p: u32, caret: bool) -> ui_core.vnode.Element[Msg]
             ui_core.vnode.icon(ui_text.outline.ICON_CHEVRON_DOWN, 10.5f32, c_ghost()),
         )
     }
-    let trigger = ui_core.vnode.clickable(
-        picker_key(p),
+    let trigger: ui.Face[
+        Msg,
+    ] = ui.face(
         [
-            SemRole(RoleComboBox),
-            SemPopup,
-            SemExpanded(open),
             Row,
             AlignItems(AlignCenter),
             Gap(6.0),
@@ -1166,56 +1160,15 @@ fn chip_select(st: PickerBar, p: u32, caret: bool) -> ui_core.vnode.Element[Msg]
             Cursor(CursorPointer),
         ],
         [Bg(c_overlay())],
-        TogglePicker(p),
+        [],
         take chip,
     )
-    let mut kids: List[
-        ui_core.vnode.Element[Msg],
-    ] = [ui_core.vnode.described(take trigger, picker_name(p), take label)]
-    if ui_widgets.fade.fade_visible(st.sels[pi].fade, open) {
-        let layer_key = ui_core.vnode.key_indexed("chat_picker_list", pi)
-        if open {
-            let spec = ui_core.vnode.spec_popup(
-                AnchorTopLeft,
-                AnchorBottomLeft,
-                0.0,
-                -4.0,
-                60,
-                DismissLight,
-            )
-            list.push(
-                mut kids,
-                ui_core.vnode.popup(
-                    layer_key,
-                    spec,
-                    [SemRole(RoleGroup)],
-                    ClosePicker(p),
-                    menu_panel(st, p),
-                ),
-            )
-        } else {
-            // Fading out: it lets the pointer through and is gone for assistive technology.
-            let spec = ui_core.vnode.spec_popup(
-                AnchorTopLeft,
-                AnchorBottomLeft,
-                0.0,
-                -4.0,
-                60,
-                DismissNone,
-            )
-            list.push(mut kids, ui_widgets.fade.fade_gap(layer_key))
-            list.push(
-                mut kids,
-                ui_core.vnode.overlay(
-                    ui_core.vnode.key_indexed("chat_picker_leaving", pi),
-                    spec,
-                    [NoPointer, SemHidden],
-                    menu_panel(st, p),
-                ),
-            )
-        }
+    let panel = if part.visible {
+        Some(menu_panel(st, p, part))
+    } else {
+        None
     }
-    ui_core.vnode.box_v([], take kids)
+    ui.select.draw(part, picker_name(p), label, true, take trigger, take panel)
 }
 
 // ============================================================================
@@ -2455,37 +2408,19 @@ fn send_button(on: bool) -> ui_core.vnode.Element[Msg] {
     )
 }
 
-type Popup: codec {
-    open: bool,
-    at: Option[u64],
-    fade: ui_widgets.fade.Fade,
-}
-
 type PickerBar: codec {
     width: f32,
     fonts: content.Fonts,
     picks: List[u64],
-    sels: List[Popup],
     plan: bool,
     can_send: bool,
 }
 
 fn picker_bar(st: State, width: f32, can_send: bool) -> PickerBar {
-    let mut sels: List[Popup] = list.new()
-    for sel in st.sels {
-        list.push(mut sels, Popup(open: sel.open, at: sel.at, fade: sel.fade))
-    }
-    PickerBar(
-        width,
-        fonts: st.fonts,
-        picks: clone(st.picks),
-        sels: take sels,
-        plan: st.plan,
-        can_send,
-    )
+    PickerBar(width, fonts: st.fonts, picks: clone(st.picks), plan: st.plan, can_send)
 }
 
-fn chips(mut _: ui_core.reuse.Regions, st: PickerBar) -> ui_core.vnode.Element[Msg] {
+fn chips(mut cx: ui.Cx, st: PickerBar) -> ui_core.vnode.Element[Msg] {
     let width = st.width
     let can_send = st.can_send
     ui_core.vnode.row(
@@ -2496,9 +2431,9 @@ fn chips(mut _: ui_core.reuse.Regions, st: PickerBar) -> ui_core.vnode.Element[M
             PadEdges(ui_core.geom.Edges(top: 8.0, right: 10.0, bottom: 0.0, left: 10.0)),
         ],
         [
-            chip_select(st, PICK_MODEL, true),
-            chip_select(st, PICK_REASONING, false),
-            chip_select(st, PICK_ACCESS, false),
+            chip_select(mut cx, st, PICK_MODEL, true),
+            chip_select(mut cx, st, PICK_REASONING, false),
+            chip_select(mut cx, st, PICK_ACCESS, false),
             mode_toggle(st),
             attach_button(),
             spacer(),
@@ -2507,7 +2442,7 @@ fn chips(mut _: ui_core.reuse.Regions, st: PickerBar) -> ui_core.vnode.Element[M
     )
 }
 
-fn composer(mut held: ui_core.reuse.Regions, st: State, pane_w: f32) -> ui_core.vnode.Element[Msg] {
+fn composer(mut cx: ui.Cx, st: State, pane_w: f32) -> ui_core.vnode.Element[Msg] {
     let width = content_width(pane_w)
     let mut extras = ui_widgets.textarea.no_extras()
     extras.placeholder = "Do anything..."
@@ -2522,12 +2457,7 @@ fn composer(mut held: ui_core.reuse.Regions, st: State, pane_w: f32) -> ui_core.
         PressComposer,
     )
     let can_send = ready(st)
-    let under = ui_core.reuse.scope(
-        mut held,
-        ui_core.vnode.key_str("chat_chips"),
-        picker_bar(st, width, can_send),
-        chips,
-    )
+    let under = ui.scope(mut cx, "chips", picker_bar(st, width, can_send), chips)
     ui_core.vnode.col(
         [W(pane_w), AlignItems(AlignCenter), PadXY(x: 20.0, y: 0.0)],
         [
@@ -2546,15 +2476,18 @@ fn composer(mut held: ui_core.reuse.Regions, st: State, pane_w: f32) -> ui_core.
 }
 
 // Everything `footer` draws from.
-fn footer(mut _: ui_core.reuse.Regions, st: PickerBar) -> ui_core.vnode.Element[Msg] {
+fn footer(mut cx: ui.Cx, st: PickerBar) -> ui_core.vnode.Element[Msg] {
     let pane_w = st.width
     let width = content_width(pane_w)
     let mut kids: List[
         ui_core.vnode.Element[Msg],
-    ] = [chip_select(st, PICK_PROJECT, false), chip_select(st, PICK_WORKSPACE, false)]
+    ] = [
+        chip_select(mut cx, st, PICK_PROJECT, false),
+        chip_select(mut cx, st, PICK_WORKSPACE, false),
+    ]
     // "No project" has no branch to work on.
     if st.picks[int.widen(PICK_PROJECT)] != 2 {
-        list.push(mut kids, chip_select(st, PICK_BRANCH, true))
+        list.push(mut kids, chip_select(mut cx, st, PICK_BRANCH, true))
     }
     list.push(mut kids, spacer())
     list.push(
@@ -2849,12 +2782,8 @@ fn settings_dialog(st: State, w: f32, h: f32) -> ui_core.vnode.Element[Msg] {
 // ============================================================================
 
 // The whole window, `w` by `h`.
-pub fn render(
-    mut held: ui_core.reuse.Regions,
-    st: State,
-    w: f32,
-    h: f32,
-) -> ui_core.vnode.Element[Msg] {
+pub fn render(mut rr: ui.Root[Msg], st: State, w: f32, h: f32) -> ui_core.vnode.Element[Msg] {
+    let mut cx = ui.begin(mut rr, chat_theme(st.fonts))
     let t = st.threads[active_index(st)]
     let side_w = sidebar_width(st)
     let inspector_w = if st.inspector {
@@ -2870,7 +2799,7 @@ pub fn render(
     let mut side: List[ui_core.vnode.Element[Msg]] = list.with_capacity(2)
     if float.gt(side_w, 0.5f32) {
         let shown = ui_core.reuse.scope(
-            mut held,
+            mut cx.regions,
             ui_core.vnode.key_str("chat_sidebar"),
             sidebar_input(st, h),
             sidebar,
@@ -2881,7 +2810,7 @@ pub fn render(
     list.push(mut kids, ui_core.vnode.row([W(side_w), H(h), Clip], take side))
     let mut pane: List[ui_core.vnode.Element[Msg]] = list.with_capacity(5)
     let head = ui_core.reuse.scope(
-        mut held,
+        mut cx.regions,
         ui_core.vnode.key_str("chat_header"),
         Heading(
             chrome: chrome(st),
@@ -2903,14 +2832,9 @@ pub fn render(
             ui_core.vnode.box_v([W(pane_w)], [])
         },
     )
-    list.push(mut pane, transcript(mut held, st, t, pane_w))
-    list.push(mut pane, composer(mut held, st, pane_w))
-    let foot = ui_core.reuse.scope(
-        mut held,
-        ui_core.vnode.key_str("chat_footer"),
-        picker_bar(st, pane_w, false),
-        footer,
-    )
+    list.push(mut pane, transcript(mut cx.regions, st, t, pane_w))
+    list.push(mut pane, composer(mut cx, st, pane_w))
+    let foot = ui.scope(mut cx, "footer", picker_bar(st, pane_w, false), footer)
     list.push(mut pane, take foot)
     list.push(mut kids, ui_core.vnode.col([W(pane_w), H(h), Bg(c_canvas())], take pane))
     if st.inspector {
@@ -2927,6 +2851,7 @@ pub fn render(
             },
         )
     }
+    ui.finish(mut rr, mut cx, widgets())
     ui_core.vnode.row([W(w), H(h), Bg(c_canvas())], take kids)
 }
 
@@ -3401,13 +3326,6 @@ fn retry(mut st: State) {
     st.threads[ti].note = "Ran the demo reply again."
 }
 
-fn close_pickers(mut st: State) {
-    if st.open_picker != NO_PICKER {
-        ui_widgets.select.close_select(mut st.sels[int.widen(st.open_picker)])
-        st.open_picker = NO_PICKER
-    }
-}
-
 fn focus_composer(mut st: State) noalloc {
     st.focus_want = Some(composer_key())
     st.focus_tries = 0
@@ -3460,7 +3378,6 @@ fn new_task(mut st: State) {
 
 fn picked(mut st: State, p: u32, i: u64) {
     st.picks[int.widen(p)] = i
-    st.open_picker = NO_PICKER
 }
 
 // Applies one message at `now` (seconds).
@@ -3477,7 +3394,6 @@ pub fn update(mut st: State, take msg: Msg, now: f64) {
             new_task(mut st)
         },
         OpenSearch => {
-            close_pickers(mut st)
             st.query = string.new()
             st.hits_scroll = 0.0
             st.dialog = DialogSearch
@@ -3485,7 +3401,6 @@ pub fn update(mut st: State, take msg: Msg, now: f64) {
             st.focus_tries = 0
         },
         OpenSettings => {
-            close_pickers(mut st)
             st.dialog = DialogSettings
         },
         CloseDialog => {
@@ -3570,48 +3485,9 @@ pub fn update(mut st: State, take msg: Msg, now: f64) {
             let ti = active_index(st)
             st.threads[ti].note = "More actions are a demo."
         },
-        TogglePicker(p) => {
-            if p >= PICKERS {
-                return
-            }
-            let pi: u64 = int.widen(p)
-            if st.open_picker != NO_PICKER && st.open_picker != p {
-                close_pickers(mut st)
-            }
-            let none_off: List[bool] = list.new()
-            match ui_widgets.select.trigger_pressed(
-                mut st.sels[pi],
-                Some(st.picks[pi]),
-                option_count(p),
-                none_off,
-            ) {
-                Some(i) => {
-                    picked(mut st, p, i)
-                },
-                None => {
-                    st.open_picker = if st.sels[pi].open {
-                        p
-                    } else {
-                        NO_PICKER
-                    }
-                },
-            }
-        },
-        ClosePicker(p) => {
-            if p < PICKERS && st.open_picker == p {
-                close_pickers(mut st)
-            }
-        },
         PickOption(picker: p, index: i) => {
-            if p >= PICKERS || i >= option_count(p) {
-                return
-            }
-            let none_off: List[bool] = list.new()
-            match ui_widgets.select.pick(mut st.sels[int.widen(p)], i, none_off) {
-                Some(at) => {
-                    picked(mut st, p, at)
-                },
-                None => {},
+            if p < PICKERS && i < option_count(p) {
+                picked(mut st, p, i)
             }
         },
         ToggleMode => {
@@ -3621,7 +3497,6 @@ pub fn update(mut st: State, take msg: Msg, now: f64) {
             st.frame_overlay = (st.frame_overlay + 1) % 3
         },
         OpenFind => {
-            close_pickers(mut st)
             st.find_open = true
             st.focus_want = Some(find_input_key())
             st.focus_tries = 0
@@ -3639,47 +3514,6 @@ pub fn update(mut st: State, take msg: Msg, now: f64) {
             ui_widgets.md_find.previous(mut st.find)
             st.find_jump = true
             st.find_tries = 0
-        },
-    }
-}
-
-// A key no node took: the open picker's, or that of the picker whose chip has the keyboard.
-fn handle_key(mut st: State, codepoint: u32, key_code: u32, mods: u32) -> bool {
-    let mut p = st.open_picker
-    if p == NO_PICKER {
-        for q in 0 .. PICKERS {
-            if st.focus_key == picker_key(q) {
-                p = q
-            }
-        }
-    }
-    if p == NO_PICKER {
-        return false
-    }
-    let pi: u64 = int.widen(p)
-    let none_off: List[bool] = list.new()
-    match ui_widgets.select.key_pressed(
-        mut st.sels[pi],
-        Some(st.picks[pi]),
-        option_labels(p),
-        none_off,
-        codepoint,
-        key_code,
-        mods,
-        st.now,
-    ) {
-        SelectIgnored => false,
-        SelectChanged => {
-            st.open_picker = if st.sels[pi].open {
-                p
-            } else {
-                NO_PICKER
-            }
-            true
-        },
-        SelectPicked(i) => {
-            picked(mut st, p, i)
-            true
         },
     }
 }
@@ -3733,7 +3567,7 @@ pub fn on_signal(
         // Escape closes whatever is open through its own dismissal; the key itself is spent.
         // With nothing else open it closes the find bar, and then drops the selection.
         SigEscape => {
-            if st.dialog == DialogNone && st.open_picker == NO_PICKER {
+            if st.dialog == DialogNone {
                 if st.find_open {
                     update(mut st, CloseFind, now)
                 } else {
@@ -3771,10 +3605,8 @@ pub fn on_signal(
                 }
             }
             st.focus_key = ui_core.root.focused_key(rr)
-            if st.focus_key == composer_key() && st.open_picker == NO_PICKER {
+            if st.focus_key == composer_key() {
                 composer_key_pressed(mut st, mut rr, cp, kc, m)
-            } else {
-                let _ = handle_key(mut st, cp, kc, m)
             }
             None
         },
@@ -3982,14 +3814,9 @@ pub fn sync(mut st: State, mut rr: ui_core.root.RenderRoot[Msg], now: f64) -> bo
     read_scroll(rr, sidebar_scroll_key(), mut st.side_scroll)
     read_scroll(rr, hits_scroll_key(), mut st.hits_scroll)
 
-    for p in 0 .. PICKERS {
-        let pi: u64 = int.widen(p)
-        if ui_widgets.select.sync(mut st.sels[pi], mut rr, picker_key(p), now) {
-            again = true
-        }
-        if ui_widgets.select.moving(st.sels[pi]) {
-            again = true
-        }
+    rr.now = now
+    if ui.measure(mut rr, widgets()) || rr.widgets.moving || rr.view_due {
+        again = true
     }
 
     match st.focus_want {

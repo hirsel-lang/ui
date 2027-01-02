@@ -1,66 +1,50 @@
-// A select: a trigger that shows the current option and a list of options that drops from it.
-//
-// The app owns the chosen option (an index into its labels) and a `SelectState`. While the
-// trigger (the node with the select's `key`) has the keyboard, it feeds key presses to
-// `key_pressed`:
-//   - closed: Down, Up, Enter or Space opens the list with the chosen option highlighted;
-//     typing changes the choice directly to the next option starting with what was typed.
-//   - open: Up, Down, Home, End and the page keys move the highlight past disabled options,
-//     typing jumps, Enter or Space picks the highlighted option, Escape closes and keeps the
-//     old choice.
-// The view sends `on_toggle` for a press on the trigger (`trigger_pressed`), `on_pick(i)` for a press
-// on an option (`pick`) and `on_dismiss` for Escape or a press outside (`close_select`).
-// `sync` runs after layout: it bounds the list to the room the window leaves, moves the
-// highlight to the option under a moving pointer, scrolls the highlighted option into view,
-// reads back the list's scroll offset and steps the list's fade in and out (`moving` while
-// that runs).
-//
-// The open and closed key rules follow anomalyco/rune (MIT, Copyright (c) 2026 Anomaly):
-// crates/rune-kit/src/overlays/select.rs and overlays/popup_list.rs.
+// Keyboard and pointer selection. MIT, Copyright (c) 2026 Anomaly.
 
-pub const ROW_H: f32 = 28.0
+const ROW_H: f32 = 28.0
 
 // The tallest the list gets, whatever room there is.
-pub const MAX_LIST_H: f32 = 240.0
+const MAX_LIST_H: f32 = 240.0
 
-pub const PANEL_PAD: f32 = 4.0
+const PANEL_PAD: f32 = 4.0
 
 const GAP: f32 = 4.0
 
 // Text size of the field and of its options, the same so a picked option reads unchanged.
-pub const FONT_SIZE: f32 = 13.0
+const FONT_SIZE: f32 = 13.0
 
 // Room left of the field's text: the panel's padding plus a row's, so the field's text
 // lines up with the options' text below it.
-pub const FIELD_PAD_X: f32 = 12.0
+const FIELD_PAD_X: f32 = 12.0
 
-pub type SelectState {
+type SelectState: codec {
     open: bool,
     // The highlighted option while open.
     at: Option[u64],
-    typed: list_nav.TypeAhead,
+    now: f64,
+    typed: ui_widgets.list_nav.TypeAhead,
     // The highlighted option is to be scrolled into view at the next `sync`.
     reveal: bool,
     scroll: f32,
     // Height the window leaves the list on the roomier side of the trigger; 0 until measured.
     room: f32,
-    fade: fade.Fade,
+    fade: ui_widgets.fade.Fade,
     // Which options are disabled, one entry per option, as the list last opened with them:
     // `sync` needs them to tell which row under the pointer can take the highlight.
     off: List[bool],
     // Where the pointer was at the last `sync` while open (`pointer_moved`).
-    seen: Option[ui_core.geom.Point],
+    seen: Option[(f32, f32)],
 }
 
-pub fn select_new() -> SelectState {
+fn select_new() -> SelectState {
     SelectState(
         open: false,
         at: None,
-        typed: list_nav.type_ahead_new(),
+        now: 0.0,
+        typed: ui_widgets.list_nav.type_ahead_new(),
         reveal: false,
         scroll: 0.0f32,
         room: 0.0f32,
-        fade: fade.fade_new(),
+        fade: ui_widgets.fade.fade_new(),
         off: list.new(),
         seen: None,
     )
@@ -71,18 +55,18 @@ fn off(disabled: List[bool], i: u64) -> bool noalloc {
 }
 
 // Opens the list with `selected` highlighted, or the first enabled option when there is none.
-pub fn open_select(mut st: SelectState, selected: Option[u64], len: u64, disabled: List[bool]) {
+fn open_select(mut st: SelectState, selected: Option[u64], len: u64, disabled: List[bool]) {
     st.open = true
     st.at = match selected {
         Some(i) => if i < len && !off(disabled, i) {
             Some(i)
         } else {
-            list_nav.step_target(StepHome, None, len, false, disabled)
+            ui_widgets.list_nav.step_target(StepHome, None, len, false, disabled)
         },
-        None => list_nav.step_target(StepHome, None, len, false, disabled),
+        None => ui_widgets.list_nav.step_target(StepHome, None, len, false, disabled),
     }
     st.reveal = true
-    list_nav.type_ahead_reset(mut st.typed)
+    ui_widgets.list_nav.type_ahead_reset(mut st.typed)
     st.off = list.new()
     for i in 0 .. len {
         list.push(mut st.off, off(disabled, i))
@@ -90,18 +74,18 @@ pub fn open_select(mut st: SelectState, selected: Option[u64], len: u64, disable
     st.seen = None
 }
 
-pub fn close_select(mut st: SelectState) {
+fn close_select(mut st: SelectState) {
     st.open = false
     st.at = None
     st.reveal = false
-    list_nav.type_ahead_reset(mut st.typed)
+    ui_widgets.list_nav.type_ahead_reset(mut st.typed)
     st.seen = None
 }
 
 // The trigger's `on_toggle`. Closed, it opens the list. Open, it is Enter or Space on a
 // trigger focused with Tab (a pointer press there is outside the list and arrives as
 // `on_dismiss`): the highlighted option is picked and returned.
-pub fn trigger_pressed(
+fn trigger_pressed(
     mut st: SelectState,
     selected: Option[u64],
     len: u64,
@@ -124,7 +108,7 @@ pub fn trigger_pressed(
 }
 
 // A press on option `i`: the new choice, or None when the option is disabled.
-pub fn pick(mut st: SelectState, i: u64, disabled: List[bool]) -> Option[u64] {
+fn pick(mut st: SelectState, i: u64, disabled: List[bool]) -> Option[u64] {
     if off(disabled, i) {
         return None
     }
@@ -132,7 +116,7 @@ pub fn pick(mut st: SelectState, i: u64, disabled: List[bool]) -> Option[u64] {
     Some(i)
 }
 
-pub type SelectOutcome =
+type SelectOutcome =
     SelectIgnored
     // The list opened, closed or its highlight moved.
     | SelectChanged
@@ -140,7 +124,7 @@ pub type SelectOutcome =
     | SelectPicked(u64)
 
 // A key press with the trigger focused or the list open.
-pub fn key_pressed(
+fn key_pressed(
     mut st: SelectState,
     selected: Option[u64],
     labels: List[String],
@@ -155,7 +139,7 @@ pub fn key_pressed(
         return SelectIgnored
     }
     if !st.open {
-        let typing = st.typed.typing && float.le(now - st.typed.at, list_nav.TYPE_PAUSE)
+        let typing = st.typed.typing && float.le(now - st.typed.at, ui_widgets.list_nav.TYPE_PAUSE)
         let opens = key_code == ui_core.root.KEY_DOWN
             || key_code == ui_core.root.KEY_UP
             || key_code == ui_core.root.KEY_ENTER
@@ -169,8 +153,13 @@ pub fn key_pressed(
         }
         let printable = codepoint > 32 || (codepoint == 32 && typing)
         if printable && codepoint != 127 {
-            list_nav.type_ahead_step(mut st.typed, codepoint, now)
-            return match list_nav.type_select(st.typed.prefix, selected, labels, disabled) {
+            ui_widgets.list_nav.type_ahead_step(mut st.typed, codepoint, now)
+            return match ui_widgets.list_nav.type_select(
+                st.typed.prefix,
+                selected,
+                labels,
+                disabled,
+            ) {
                 Some(i) => match selected {
                     Some(cur) => if cur == i {
                         SelectIgnored
@@ -185,15 +174,15 @@ pub fn key_pressed(
         return SelectIgnored
     }
     let shown = list_height(len, st.room) - 2.0 * PANEL_PAD
-    let cfg = list_nav.RovingConfig(
+    let cfg = ui_widgets.list_nav.RovingConfig(
         vertical: true,
         rtl: false,
         wrap: false,
         space_activates: true,
         type_ahead: true,
-        page: list_nav.page_size(shown, ROW_H),
+        page: ui_widgets.list_nav.page_size(shown, ROW_H),
     )
-    match list_nav.roving_key(
+    match ui_widgets.list_nav.roving_key(
         cfg,
         mut st.typed,
         st.at,
@@ -222,18 +211,18 @@ pub fn key_pressed(
 }
 
 // Key of the scrolling list of the select with `key`.
-pub fn list_key(key: u64) -> u64 noalloc {
+fn list_key(key: u64) -> u64 noalloc {
     ui_core.vnode.key_indexed("select_list", key)
 }
 
-pub fn option_key(key: u64, i: u64) -> u64 noalloc {
+fn option_key(key: u64, i: u64) -> u64 noalloc {
     ui_core.vnode.key_indexed("select_option", (key % 0xFFFFFFFFFFFF) * 65536 + i % 65536)
 }
 
 // Height of a dropped list of `rows` options: all of them when they fit in `room` and
 // MAX_LIST_H, else as many whole rows as fit and half of the next, so the cut-off row at the
 // edge shows that the list scrolls. `room` 0 means not yet measured.
-pub fn list_height(rows: u64, room: f32) -> f32 noalloc {
+fn list_height(rows: u64, room: f32) -> f32 noalloc {
     let n: f32 = float.from_int(rows)
     let want = n * ROW_H + 2.0 * PANEL_PAD
     let cap = if float.gt(room, 0.0f32) {
@@ -249,7 +238,7 @@ pub fn list_height(rows: u64, room: f32) -> f32 noalloc {
 }
 
 // Height the window leaves a list dropped from the node with `key`, on the side with more.
-pub fn popup_room[Msg](rr: ui_core.root.RenderRoot[Msg], key: u64) -> f32 {
+fn popup_room[Msg](rr: ui_core.root.RenderRoot[Msg], key: u64) -> f32 {
     match ui_core.root.rect_of_key(rr, key) {
         Some(r) => {
             let below = rr.viewport.h - (r.y + r.h) - GAP - ui_core.placement.MARGIN
@@ -262,7 +251,7 @@ pub fn popup_room[Msg](rr: ui_core.root.RenderRoot[Msg], key: u64) -> f32 {
 
 // Brings a dropped list in step with the layout: its room, a pending reveal of the node with
 // `item_key`, and its scroll offset. Shared with the combobox. True when a value changed.
-pub fn sync_list[Msg](
+fn sync_list[Msg](
     mut rr: ui_core.root.RenderRoot[Msg],
     anchor_key: u64,
     scroll_key: u64,
@@ -300,22 +289,22 @@ pub fn sync_list[Msg](
 // a pointer at rest leave the keyboard's highlight alone. `seen` is None until the list
 // first looks after opening: a list opened from the keyboard under the pointer keeps its
 // highlight until the pointer moves.
-pub fn pointer_moved[Msg](
+fn pointer_moved[Msg](
     rr: ui_core.root.RenderRoot[Msg],
-    mut seen: Option[ui_core.geom.Point],
+    mut seen: Option[(f32, f32)],
 ) -> bool noalloc {
     let p = rr.mouse_pos
     let moved = match seen {
-        Some(q) => !float.eq(p.x, q.x) || !float.eq(p.y, q.y),
+        Some((x, y)) => !float.eq(p.x, x) || !float.eq(p.y, y),
         None => false,
     }
-    seen = Some(p)
+    seen = Some((p.x, p.y))
     moved && rr.mouse_inside
 }
 
 // The highlight the pointer gives the row it moved onto: the row itself, or None when the
 // row is disabled, as in a menu.
-pub fn pointed_row(row: u64, row_off: bool) -> Option[u64] noalloc {
+fn pointed_row(row: u64, row_off: bool) -> Option[u64] noalloc {
     if row_off {
         None
     } else {
@@ -323,7 +312,7 @@ pub fn pointed_row(row: u64, row_off: bool) -> Option[u64] noalloc {
     }
 }
 
-pub fn same_row(a: Option[u64], b: Option[u64]) -> bool noalloc {
+fn same_row(a: Option[u64], b: Option[u64]) -> bool noalloc {
     match (a, b) {
         (Some(x), Some(y)) => x == y,
         (None, None) => true,
@@ -332,7 +321,7 @@ pub fn same_row(a: Option[u64], b: Option[u64]) -> bool noalloc {
 }
 
 // Call once per frame after layout.
-pub fn sync[Msg](
+fn sync[Msg](
     mut st: SelectState,
     mut rr: ui_core.root.RenderRoot[Msg],
     key: u64,
@@ -345,7 +334,7 @@ pub fn sync[Msg](
             if ui_core.root.hover_within(rr, option_key(key, i)) && !same_row(st.at, next) {
                 st.at = next
                 lit = true
-                list_nav.type_ahead_reset(mut st.typed)
+                ui_widgets.list_nav.type_ahead_reset(mut st.typed)
             }
         }
     }
@@ -354,20 +343,20 @@ pub fn sync[Msg](
         None => None,
     }
     let a = sync_list(mut rr, key, list_key(key), item, mut st.reveal, mut st.scroll, mut st.room)
-    let b = fade.fade_step(mut st.fade, st.open, now, rr.reduce_motion)
+    let b = ui_widgets.fade.fade_step(mut st.fade, st.open, now, rr.reduce_motion)
     lit || a || b
 }
 
 // The list is fading in or out: keep frames coming.
-pub fn moving(st: SelectState) -> bool noalloc {
-    fade.fade_moving(st.fade, st.open)
+fn moving(st: SelectState) -> bool noalloc {
+    ui_widgets.fade.fade_moving(st.fade, st.open)
 }
 
 // One row of a dropped list. `lit`: the highlight is on it (the pointer moves it too, in
 // `sync`, so a row has no separate hover fill); `ticked`: it is the current choice. Row
 // `pos` (from 1) of `count`.
-pub fn option_row[Msg](
-    th: theme.Theme,
+fn option_row[Msg](
+    th: ui_widgets.theme.Theme,
     key: u64,
     take label: String,
     width: f32,
@@ -376,7 +365,7 @@ pub fn option_row[Msg](
     disabled: bool,
     pos: u64,
     count: u64,
-    take on_pick: Msg,
+    take on_pick: ui_core.vnode.Activation[Msg],
 ) -> ui_core.vnode.Element[Msg] {
     let pos32: u32 = int.narrow(pos)
     let count32: u32 = int.narrow(count)
@@ -433,7 +422,7 @@ pub fn option_row[Msg](
         list.push(mut base, SemDisabled)
         return ui_core.vnode.keyed_box(key, base, take kids)
     }
-    ui_core.vnode.clickable(key, base, [], take on_pick, take kids)
+    ui_core.vnode.on_press(key, base, [], take on_pick, take kids)
 }
 
 // The panel a dropped list sits in: `rows` scroll inside a box `height` tall. `f` is the
@@ -441,19 +430,19 @@ pub fn option_row[Msg](
 // right edge, shaped as the scroll bar's, shows how much more there is and where the list
 // is. It only shows: it lets the pointer through to the rows, and the wheel and the keys
 // scroll the list.
-pub fn list_panel[Msg](
-    th: theme.Theme,
+fn list_panel[Msg](
+    th: ui_widgets.theme.Theme,
     scroll_key: u64,
     width: f32,
     height: f32,
     scroll: f32,
-    f: fade.Fade,
+    f: ui_widgets.fade.Fade,
     take name: String,
     take rows: List[ui_core.vnode.Element[Msg]],
 ) -> ui_core.vnode.Element[Msg] {
     let n: f32 = float.from_int(list.len(rows))
     let view_h = height - 2.0 * PANEL_PAD
-    let at = scrollbar.scroll_pos_f32(view_h, n * ROW_H, scroll)
+    let at = ui_widgets.scrollbar.scroll_pos_f32(view_h, n * ROW_H, scroll)
     let body = ui_core.vnode.col([W(width - 2.0 * PANEL_PAD)], take rows)
     let inner = ui_core.vnode.named(
         ui_core.vnode.scroll(
@@ -466,14 +455,14 @@ pub fn list_panel[Msg](
         take name,
     )
     let mut kids: List[ui_core.vnode.Element[Msg]] = [take inner]
-    if scrollbar.shows(at, view_h) {
-        let t = scrollbar.thumb(at, view_h, scrollbar.MIN_THUMB)
+    if ui_widgets.scrollbar.shows(at, view_h) {
+        let t = ui_widgets.scrollbar.thumb(at, view_h, ui_widgets.scrollbar.MIN_THUMB)
         let none: List[ui_core.vnode.Element[Msg]] = list.new()
         let thumb = ui_core.vnode.box_v(
             [
-                W(scrollbar.THUMB),
+                W(ui_widgets.scrollbar.THUMB),
                 H(t.len),
-                Radius(scrollbar.THUMB / 2.0),
+                Radius(ui_widgets.scrollbar.THUMB / 2.0),
                 Bg(th.text_muted),
                 Opacity(0.6),
             ],
@@ -509,7 +498,7 @@ pub fn list_panel[Msg](
         Shadow(blur: 12.0, dy: 6.0, color: th.shadow),
         BlockMouse,
     ]
-    for op in fade.fade_ops(f) {
+    for op in ui_widgets.fade.fade_ops(f) {
         list.push(mut ops, op)
     }
     ui_core.vnode.box_v(ops, take kids)
@@ -517,25 +506,48 @@ pub fn list_panel[Msg](
 
 // Adds the layer a dropped list is on to `kids`: a popup that takes presses outside it while
 // `open`, or a plain overlay that lets the pointer through while the list fades out.
-pub fn push_list_layer[Msg](
+fn push_list_layer[Msg](
     mut kids: List[ui_core.vnode.Element[Msg]],
     key: u64,
     open: bool,
     dismiss: ui_core.vnode.OverlayDismiss,
-    take on_dismiss: Msg,
+    above: bool,
+    take on_dismiss: ui_core.vnode.Activation[Msg],
     take panel: ui_core.vnode.Element[Msg],
 ) {
+    let spec = ui_core.vnode.spec_popup(
+        if above {
+            AnchorTopLeft
+        } else {
+            AnchorBottomLeft
+        },
+        if above {
+            AnchorBottomLeft
+        } else {
+            AnchorTopLeft
+        },
+        0.0,
+        if above {
+            -GAP
+        } else {
+            GAP
+        },
+        60,
+        if open {
+            dismiss
+        } else {
+            DismissNone
+        },
+    )
     if open {
-        let spec = ui_core.vnode.spec_popup(AnchorBottomLeft, AnchorTopLeft, 0.0, GAP, 60, dismiss)
         // The layer only places the list: the list box is the scroller inside the panel.
         list.push(
             mut kids,
-            ui_core.vnode.popup(key, spec, [SemRole(RoleGroup)], take on_dismiss, take panel),
+            ui_core.vnode.dismissible(key, spec, [SemRole(RoleGroup)], take on_dismiss, take panel),
         )
         return
     }
-    let spec = ui_core.vnode.spec_popup(AnchorBottomLeft, AnchorTopLeft, 0.0, GAP, 60, DismissNone)
-    list.push(mut kids, fade.fade_gap(key))
+    list.push(mut kids, ui_widgets.fade.fade_gap(key))
     // A list that is fading out is no longer there for assistive technology.
     list.push(
         mut kids,
@@ -551,8 +563,8 @@ pub fn push_list_layer[Msg](
 // The trigger (the node with `key`), `width` wide, and its list while open. `focused`: the
 // trigger has the keyboard. `placeholder` shows while nothing is chosen. `name` is what the
 // choice is of ("Language"): the trigger and the list are read out under it.
-pub fn select_view[Msg](
-    th: theme.Theme,
+fn select_view[Msg](
+    th: ui_widgets.theme.Theme,
     key: u64,
     width: f32,
     take name: String,
@@ -562,9 +574,9 @@ pub fn select_view[Msg](
     take placeholder: String,
     st: SelectState,
     focused: bool,
-    take on_toggle: Msg,
-    take on_dismiss: Msg,
-    on_pick: fn(u64) -> Msg,
+    take on_toggle: ui_core.vnode.Activation[Msg],
+    take on_dismiss: ui_core.vnode.Activation[Msg],
+    on_pick: scoped fn(u64) -> ui_core.vnode.Activation[Msg],
 ) -> ui_core.vnode.Element[Msg] {
     let len = list.len(labels)
     let (shown, has_value) = match selected {
@@ -599,7 +611,7 @@ pub fn select_view[Msg](
         ),
         ui_core.vnode.icon(ui_text.outline.ICON_CHEVRON_DOWN, 12.0f32, th.text_muted),
     ]
-    let trigger = ui_core.vnode.clickable(
+    let trigger = ui_core.vnode.on_press(
         key,
         [
             SemRole(RoleComboBox),
@@ -629,7 +641,7 @@ pub fn select_view[Msg](
     let mut kids: List[
         ui_core.vnode.Element[Msg],
     ] = [ui_core.vnode.described(take trigger, string.from(name), take current)]
-    if fade.fade_visible(st.fade, st.open) {
+    if ui_widgets.fade.fade_visible(st.fade, st.open) {
         let mut rows: List[ui_core.vnode.Element[Msg]] = list.new()
         for i in 0 .. len {
             let lit = match st.at {
@@ -671,9 +683,221 @@ pub fn select_view[Msg](
             ui_core.vnode.key_indexed("select_popup", key),
             st.open,
             DismissLight,
+            false,
             take on_dismiss,
             take panel,
         )
     }
     ui_core.vnode.box_v([], take kids)
+}
+
+type Settings: codec {
+    labels: List[String],
+    disabled: List[bool],
+    selected: Option[u64],
+}
+
+fn kind() -> ui_app.Kind[SelectState, Settings, u64] {
+    ui_app.Kind(
+        name: "select",
+        initial: fn(_: Settings) -> SelectState {
+            select_new()
+        },
+        update: fn(mut st: SelectState, i: Settings, take ev: ui_app.Event) -> Option[u64] {
+            let n = list.len(i.labels)
+            if let Activate = ev {
+                return trigger_pressed(mut st, i.selected, n, i.disabled)
+            } else if let Choice(row, _) = ev {
+                let r: u64 = int.widen(row)
+                if st.open && r < n {
+                    return pick(mut st, r, i.disabled)
+                }
+            } else if let Cancel = ev {
+                close_select(mut st)
+            } else if let Key(code, mods, part: _, point) = ev {
+                let now = st.now
+                if let SelectPicked(
+                    r,
+                ) = key_pressed(mut st, i.selected, i.labels, i.disabled, point, code, mods, now) {
+                    return Some(r)
+                }
+            }
+            None
+        },
+    )
+}
+
+pub fn bind[M: codec + shareable](
+    send: fn(ui_app.Source, take u64) -> M nowait,
+) -> ui_app.Definition[M] {
+    ui_app.timed(
+        kind(),
+        send,
+        fn(mut st: SelectState, now: f64) {
+            st.now = now
+        },
+        fn(
+            mut st: SelectState,
+            _: Settings,
+            mut rr: ui_app.Root[M],
+            key: u64,
+        ) -> (ui_app.Schedule, bool) {
+            let now = rr.now
+            let changed = sync(mut st, mut rr, key, now)
+            (
+                if moving(st) {
+                    Animate
+                } else {
+                    Still
+                },
+                changed,
+            )
+        },
+    )
+}
+
+pub type Layout {
+    key: u64,
+    focused: bool,
+    open: bool,
+    at: Option[u64],
+    fade: ui_widgets.fade.Fade,
+    visible: bool,
+    count: u64,
+    selected: Option[u64],
+    disabled: List[bool],
+}
+
+fn mount(
+    mut cx: ui_app.Cx,
+    name: String,
+    labels: List[String],
+    disabled: List[bool],
+    selected: Option[u64],
+) -> (u64, SelectState) {
+    let i = Settings(labels: clone(labels), disabled: clone(disabled), selected)
+    let (key, take saved) = ui_app.mount(mut cx, name, kind(), i)
+    let mut st = take saved
+    if st.open {
+        let n = list.len(labels)
+        let mut reset = list.len(st.off) != n
+        if !reset {
+            for j in 0 .. n {
+                if st.off[j] != off(disabled, j) {
+                    reset = true
+                    break
+                }
+            }
+        }
+        if reset {
+            open_select(mut st, selected, n, disabled)
+            ui_app.retain(mut cx, key, st)
+        }
+    }
+    ui_app.watch(mut cx, key)
+    (key, take st)
+}
+
+pub fn layout(
+    mut cx: ui_app.Cx,
+    name: String,
+    labels: List[String],
+    disabled: List[bool],
+    selected: Option[u64],
+) -> Layout {
+    let (key, st) = mount(mut cx, name, labels, disabled, selected)
+    Layout(
+        key,
+        focused: key == cx.focus,
+        open: st.open,
+        at: st.at,
+        fade: st.fade,
+        visible: ui_widgets.fade.fade_visible(st.fade, st.open),
+        count: list.len(labels),
+        selected,
+        disabled: clone(disabled),
+    )
+}
+
+pub fn row[M](part: Layout, index: u64, take face: ui_app.Face[M]) -> ui_app.Element[M] {
+    assert(index < part.count)
+    let mut ops: List[
+        ui_core.style.StyleOp,
+    ] = [
+        SemRole(RoleOption),
+        SemSelected(same_row(part.selected, Some(index))),
+        SemPos(pos: int.narrow(index + 1), count: int.narrow(part.count)),
+        NoTabStop,
+    ]
+    if same_row(part.at, Some(index)) {
+        list.push(mut ops, SemActive)
+    }
+    let mut action: Option[ui_core.vnode.Activation[M]] = Some(Select(part.key, int.narrow(index)))
+    if off(part.disabled, index) {
+        action = None
+        list.push(mut ops, SemDisabled)
+    }
+    ui_widgets.controls.target(option_key(part.key, index), "", take face, ops, take action)
+}
+
+pub fn draw[M](
+    part: Layout,
+    name: String,
+    value: String,
+    above: bool,
+    take face: ui_app.Face[M],
+    take panel: Option[ui_app.Element[M]],
+) -> ui_app.Element[M] {
+    let trigger = ui_widgets.controls.target(
+        part.key,
+        name,
+        take face,
+        [SemRole(RoleComboBox), SemPopup, SemExpanded(part.open)],
+        Some(Invoke(part.key)),
+    )
+    let mut kids: List[
+        ui_app.Element[M],
+    ] = [ui_core.vnode.described(take trigger, string.from(name), string.from(value))]
+    if let Some(take body) = take panel {
+        push_list_layer(
+            mut kids,
+            ui_core.vnode.key_indexed("select_popup", part.key),
+            part.open,
+            DismissLight,
+            above,
+            Dismiss(part.key),
+            take body,
+        )
+    }
+    ui_core.vnode.box_v([], take kids)
+}
+
+pub fn show[M](
+    mut cx: ui_app.Cx,
+    name: String,
+    width: f32,
+    take label: String,
+    labels: List[String],
+    disabled: List[bool],
+    selected: Option[u64],
+    take placeholder: String,
+) -> ui_app.Element[M] {
+    let (key, st) = mount(mut cx, name, labels, disabled, selected)
+    select_view(
+        cx.theme,
+        key,
+        width,
+        take label,
+        labels,
+        disabled,
+        selected,
+        take placeholder,
+        st,
+        cx.focus == key,
+        Invoke(key),
+        Dismiss(key),
+        scoped fn(i: u64) -> ui_core.vnode.Activation[M] {
+            Select(key, int.narrow(i))
+        },
+    )
 }

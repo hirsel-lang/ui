@@ -61,8 +61,6 @@ pub type WorkbenchMsg: codec + shareable =
     | CloseModal
     | ToggleTheme
     | Corner(ui.slider.Out)
-    | ToggleDensityMenu
-    | CloseDensityMenu
     | SelectDensity(u32)
     | FocusEditor
     | ToggleEditorMode
@@ -154,7 +152,6 @@ pub type WorkbenchState {
     light: bool,
     corner: f32,
     density: u32,
-    density_sel: ui_widgets.select.SelectState,
     modal: u32,
     run_progress: f32,
     run_at: f64,
@@ -1638,39 +1635,21 @@ fn tree_row(
     )
 }
 
-fn density_key() -> u64 noalloc {
-    ui_core.vnode.key_str("density")
-}
-
-fn density_labels() -> List[String] {
-    ["Comfortable", "Compact"]
-}
-
-fn density_pick(i: u64) -> WorkbenchMsg {
-    let d: u32 = int.narrow(i)
-    SelectDensity(d)
-}
-
-fn density_select(st: WorkbenchState, p: Pal) -> ui_core.vnode.Element[WorkbenchMsg] {
-    let none_off: List[bool] = list.new()
-    ui_widgets.select.select_view(
-        p.th,
-        density_key(),
+fn density_select(mut cx: ui.Cx, st: WorkbenchState) -> ui.Element[WorkbenchMsg] {
+    ui.select.show(
+        mut cx,
+        "density",
         150.0f32,
         "Density",
-        density_labels(),
-        none_off,
+        ["Comfortable", "Compact"],
+        [],
         Some(int.widen(st.density)),
-        string.new(),
-        st.density_sel,
-        st.focus_key == density_key(),
-        ToggleDensityMenu,
-        CloseDensityMenu,
-        density_pick,
+        "",
     )
 }
 
 fn tree_tab(
+    mut cx: ui.Cx,
     st: WorkbenchState,
     p: Pal,
     fonts: FontSet,
@@ -1698,7 +1677,7 @@ fn tree_tab(
         ui_core.vnode.Element[WorkbenchMsg],
     ] = [
         ui_core.vnode.row([Gap(8.0), AlignItems(AlignCenter)], take hdr_left),
-        density_select(st, p),
+        density_select(mut cx, st),
     ]
 
     let vr = ui_widgets.vlist.window(tree_list(st, live))
@@ -2360,6 +2339,21 @@ fn run_modal(st: WorkbenchState, p: Pal, fonts: FontSet) -> ui_core.vnode.Elemen
 fn widgets() -> List[ui.Definition[WorkbenchMsg]] {
     [
         ui.rows.bind(),
+        ui.select.bind(
+            fn(source: ui.Source, take i: u64) -> WorkbenchMsg {
+                match source.name {
+                    "density" => SelectDensity(int.narrow(i)),
+                    "schedule" => PgFeedback(FbChoose(int.narrow(i))),
+                    "language" => PgMenus(MnSelPick(i)),
+                    _ => fail("Unknown select"),
+                }
+            },
+        ),
+        ui.select.bind_combo(
+            fn(_, take out) {
+                PgMenus(MnCity(take out))
+            },
+        ),
         ui.toast.bind(),
         ui.code_editor.bind(
             fn(_, take out) {
@@ -2516,7 +2510,7 @@ pub fn render(
     let mut cx = ui.begin(mut rr, p.th)
     cx.rebuild = !st.reuse_enabled
     let content = if st.page == nav.PAGE_TREE {
-        tree_tab(st, p, fonts, live)
+        tree_tab(mut cx, st, p, fonts, live)
     } else if st.page == nav.PAGE_METRICS {
         metrics_tab(mut cx, st, p, fonts, live)
     } else if st.page == nav.PAGE_LAB {
@@ -2757,7 +2751,7 @@ fn page_view(mut cx: ui.Cx, st: WorkbenchState, p: Pal) -> ui_core.vnode.Element
     match nav.module_of(st.page) {
         ModStudio => empty_view(),
         ModMenus => ui_core.vnode.map_msg(
-            demo_menus.demo_view(p.th, st.pg_menus, part, w, h),
+            demo_menus.demo_view(mut cx, p.th, st.pg_menus, part, w, h),
             wrap_menus,
         ),
         ModControls => ui_core.vnode.map_msg(
@@ -2777,7 +2771,7 @@ fn page_view(mut cx: ui.Cx, st: WorkbenchState, p: Pal) -> ui_core.vnode.Element
             wrap_views,
         ),
         ModFeedback => ui_core.vnode.map_msg(
-            demo_feedback.demo_view(p.th, st.pg_feedback, part, w, h),
+            demo_feedback.demo_view(mut cx, p.th, st.pg_feedback, part, w, h),
             wrap_feedback,
         ),
         ModLists => ui_core.vnode.map_msg(
@@ -2888,7 +2882,7 @@ fn page_drag_end(mut st: WorkbenchState, key: u64, cancelled: bool) -> bool {
 fn page_text(mut st: WorkbenchState, key: u64, value: String) -> bool {
     match nav.module_of(st.page) {
         ModStudio => false,
-        ModMenus => demo_menus.on_text(mut st.pg_menus, key, value),
+        ModMenus => false,
         ModControls => false,
         ModInputs => false,
         ModData => false,
@@ -3160,8 +3154,6 @@ fn page_msg(mut st: WorkbenchState, msg: WorkbenchMsg) -> bool {
             | CloseModal
             | ToggleTheme
             | Corner(..)
-            | ToggleDensityMenu
-            | CloseDensityMenu
             | SelectDensity(..)
             | FocusEditor
             | ToggleEditorMode
@@ -3275,8 +3267,6 @@ pub fn on_signal(
                 | CloseModal
                 | ToggleTheme
                 | Corner(..)
-                | ToggleDensityMenu
-                | CloseDensityMenu
                 | SelectDensity(..)
                 | FocusEditor
                 | ToggleEditorMode
@@ -3575,10 +3565,6 @@ pub fn sync_from_root(
     if ui_widgets.menu.sync(st.ctx_model, mut st.ctx, mut rr, ctx_key(), now_s) {
         changed = true
     }
-    if st.page == nav.PAGE_TREE
-        && ui_widgets.select.sync(mut st.density_sel, mut rr, density_key(), now_s) {
-        changed = true
-    }
     let metrics_node = ui_core.root.node_of_key(rr, metrics_scroll_key())
     if st.page == nav.PAGE_METRICS && metrics_node != ui_core.arena.NONE_NODE {
         let off = rr.tree.scrolls[int.widen(metrics_node)].offset_y
@@ -3667,7 +3653,7 @@ pub fn wants_frames(rr: ui.Root[WorkbenchMsg], st: WorkbenchState) -> bool {
         None => false,
     }
     // And any of those popups fading in or out.
-    let fading = ui_widgets.menu.moving(st.ctx) || ui_widgets.select.moving(st.density_sel)
+    let fading = ui_widgets.menu.moving(st.ctx)
     st.modal == MODAL_RUNNING
         || bars
         || frame
@@ -3823,7 +3809,6 @@ fn open_page(mut st: WorkbenchState, i: u32) {
         return
     }
     st.page = i
-    ui_widgets.select.close_select(mut st.density_sel)
     st.inspect_on = false
     demo_feedback.left(mut st.pg_feedback)
 }
@@ -3887,36 +3872,6 @@ pub fn handle_key(mut st: WorkbenchState, codepoint: u32, key_code: u32, mods: u
         let side = ui_widgets.shell_sidebar.key_pressed(mut st.side, codepoint, key_code, mods, now)
         if side_done(mut st, take side) {
             return true
-        }
-    }
-    // A select takes them while its list is open or its trigger has the keyboard. Escape
-    // closes an open list through the popup's own dismissal.
-    if key_code != ui_core.root.KEY_ESCAPE {
-        let none_off: List[bool] = list.new()
-        if st.page == nav.PAGE_TREE
-            && st.modal == MODAL_NONE
-            && (st.density_sel.open || st.focus_key == density_key()) {
-            let cur: u64 = int.widen(st.density)
-            match ui_widgets.select.key_pressed(
-                mut st.density_sel,
-                Some(cur),
-                density_labels(),
-                none_off,
-                codepoint,
-                key_code,
-                mods,
-                now,
-            ) {
-                SelectPicked(i) => {
-                    let d: u32 = int.narrow(i)
-                    set_density(mut st, d)
-                    return true
-                },
-                SelectChanged => {
-                    return true
-                },
-                SelectIgnored => {},
-            }
         }
     }
     // An open demo page has first refusal on the keys.
@@ -3992,8 +3947,6 @@ pub fn apply_msg(mut st: WorkbenchState, msg: WorkbenchMsg) {
             | CloseModal
             | ToggleTheme
             | Corner(..)
-            | ToggleDensityMenu
-            | CloseDensityMenu
             | SelectDensity(..)
             | ToggleEditorMode
             | SortMetrics(..)
@@ -4035,8 +3988,6 @@ pub fn apply_msg(mut st: WorkbenchState, msg: WorkbenchMsg) {
             | CloseModal
             | ToggleTheme
             | Corner(..)
-            | ToggleDensityMenu
-            | CloseDensityMenu
             | SelectDensity(..)
             | FocusEditor
             | ToggleEditorMode
@@ -4121,22 +4072,7 @@ pub fn apply_msg(mut st: WorkbenchState, msg: WorkbenchMsg) {
         Corner(result) => if let Commit(v) = result {
             st.corner = v
         },
-        ToggleDensityMenu => {
-            let none_off: List[bool] = list.new()
-            let cur: u64 = int.widen(st.density)
-            // Enter on the focused trigger with the list open picks the highlighted option.
-            if let Some(
-                i,
-            ) = ui_widgets.select.trigger_pressed(mut st.density_sel, Some(cur), 2, none_off) {
-                let d: u32 = int.narrow(i)
-                set_density(mut st, d)
-            }
-        },
-        CloseDensityMenu => {
-            ui_widgets.select.close_select(mut st.density_sel)
-        },
         SelectDensity(d) => {
-            ui_widgets.select.close_select(mut st.density_sel)
             set_density(mut st, d)
         },
         FocusEditor => {
@@ -4226,7 +4162,6 @@ pub fn initial_state() -> WorkbenchState {
         light: false,
         corner: 14.0f32,
         density: 0u32,
-        density_sel: ui_widgets.select.select_new(),
         modal: MODAL_NONE,
         run_progress: 0.0f32,
         run_at: 0.0f64,
@@ -4571,10 +4506,13 @@ fn popups_page_dialog_closes_its_menu_before_itself() -> Result[(), ()] {
     let live = live_new()
     apply_msg(mut st, SelectPage(nav.page_of("dialogs_and_popups")))
     apply_msg(mut st, PgFeedback(FbOpenModal))
-    apply_msg(mut st, PgFeedback(FbToggleChoice))
     settle(mut rr, mut st, fonts, live)
+    let trigger = option.unwrap(ui.lookup(rr, ["schedule"]))
+    click_key(mut rr, mut st, fonts, live, trigger)
+    let _ = ui_core.root.sync_a11y(mut rr)
+    assert(option.is_some(a11y_node(rr, RoleListBox, "Run the suite")))
     // The dropdown's menu is above the dialog it lives in: a click on an option lands.
-    let opt = rect_of(rr, ui_widgets.select.option_key(demo_feedback.choice_key(), 2))
+    let opt = rr.a11y.nodes[option.unwrap(a11y_node(rr, RoleOption, "On request"))].bounds
     assert(float.gt(opt.w, 0.0f32))
     let ox = opt.x + opt.w / 2.0
     let oy = opt.y + opt.h / 2.0
@@ -4584,18 +4522,27 @@ fn popups_page_dialog_closes_its_menu_before_itself() -> Result[(), ()] {
         PointerDown(x: ox, y: oy, button: 0u32, mods: 0u32, clicks: 1u32),
     )
     ui_core.root.handle_pointer_event(mut rr, PointerUp(x: ox, y: oy, button: 0u32, mods: 0u32))
-    let _ = pump(mut rr, mut st)
-    assert(st.pg_feedback.choice == 2 && !st.pg_feedback.choice_sel.open && st.pg_feedback.modal)
+    let mut clip = string.new()
+    route(mut rr, mut st, fonts, live, mut clip, string.new())
+    let _ = ui_core.root.sync_a11y(mut rr)
+    assert(
+        st.pg_feedback.choice == 2
+            && option.is_none(a11y_node(rr, RoleListBox, "Run the suite"))
+            && st.pg_feedback.modal,
+    )
 
     // Escape takes the menu first, then the dialog.
-    apply_msg(mut st, PgFeedback(FbToggleChoice))
     settle(mut rr, mut st, fonts, live)
+    click_key(mut rr, mut st, fonts, live, trigger)
+    let _ = ui_core.root.sync_a11y(mut rr)
+    assert(option.is_some(a11y_node(rr, RoleListBox, "Run the suite")))
     ui_core.root.handle_key_event(
         mut rr,
         KeyDown(codepoint: 0u32, key_code: ui_core.root.KEY_ESCAPE, mods: 0u32),
     )
-    let _ = pump(mut rr, mut st)
-    assert(!st.pg_feedback.choice_sel.open && st.pg_feedback.modal)
+    route(mut rr, mut st, fonts, live, mut clip, string.new())
+    let _ = ui_core.root.sync_a11y(mut rr)
+    assert(option.is_none(a11y_node(rr, RoleListBox, "Run the suite")) && st.pg_feedback.modal)
     settle(mut rr, mut st, fonts, live)
     ui_core.root.handle_key_event(
         mut rr,
