@@ -153,8 +153,9 @@ Run `node check-native.mjs` from `ui_host_web` with `HIRSEL` pointing to Hirsel,
 `VK_DRIVER_FILES` to the Vulkan driver's ICD manifest to select the adapter.
 The law requires a physical GPU and uses the headless Gfx harness.
 
-The check changes only the product field of each plan in a temporary
-directory. It validates the four submitted SPIR-V modules for Vulkan 1.3
+The check builds both committed web plans with `--emit native`, for example
+`hirsel build . --gpu scene.gpu.json --emit native -o target/scene_gpu.hirsel`.
+It validates the four submitted SPIR-V modules for Vulkan 1.3
 and compares every RGBA8 and D32 pixel against the same CPU fixtures as the
 browser checks. It also checks the encoded draw range for the clipped pair.
 The post fixtures use a full-size intermediate. Browser compositing,

@@ -172,10 +172,25 @@ try {
   const reload = events => page.evaluate(e => window.reloadShaders(e), events);
 
   // The fragment still reads UV, but its producer has been removed.
-  await save('post', post.replace('gpu.uv_out(gpu.vec2(x, y))', ''));
+  const unlinked = post.replace('gpu.uv_out(gpu.vec2(x, y))', '');
+  await save('post', unlinked);
   const failed = await watchers.post.read('failed');
   assert.match(failed.payload.error, /vs_main.*fs_main/);
   assert.match(failed.payload.error, /post\.hirsel/);
+  assert.deepEqual(failed.payload.inputs, [
+    [source('post'), 'scene', digest(unlinked)],
+    [source('geometry'), 'geometry', digest(geometry)],
+  ]);
+  const [diagnostic] = failed.payload.diagnostics;
+  const declaration = site => {
+    assert.equal(site.module, source('post'));
+    return Buffer.from(unlinked).subarray(site.span.start, site.span.end).toString();
+  };
+  assert.equal(declaration(diagnostic.primary), 'fs_main');
+  assert.deepEqual(diagnostic.secondary.map(({ site, role, label }) => [declaration(site), role, label]), [
+    ['vs_main', 'declared_here', 'vertex entry vs_main declared here'],
+    ['fs_main', 'declared_here', 'fragment entry fs_main declared here'],
+  ]);
   check({ ...blur, name: 'link diagnostic retained the original pair' }, await draw(blur));
 
   await save('post', post.replace('float.gt(coverage, 0.0001f32)', 'float.gt(coverage, 2.0f32)'));

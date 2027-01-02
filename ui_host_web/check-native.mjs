@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { copyFile, cp, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { fixtures, height, opaque, width } from './scene-cases.mjs';
@@ -43,26 +43,20 @@ function encode({ records, scale = 1, tolerance = 0, images = [], outlines = [],
   return bytes;
 }
 
-async function build(dir, pkg, pass) {
-  const plan = JSON.parse(await readFile(join(root, pass + '.gpu.json')));
-  for (const source of plan.sources) {
-    const path = Array.isArray(source) ? source[0] : source;
-    await copyFile(join(root, path), join(dir, path));
-  }
-  const input = pass + '.gpu.json';
-  await writeFile(join(dir, input), JSON.stringify({ ...plan, product: 'native' }));
-  execFileSync(hirsel, ['build', '.', '--gpu', input, '-o', join(pkg, pass + '_gpu.hirsel')],
-    { cwd: dir, stdio: 'inherit' });
+// Both backends read the same committed plan and helper files. Hirsel writes
+// inside the member, even when the caller exports fixtures to another volume.
+function build(pkg, pass) {
+  execFileSync(hirsel, ['build', '.', '--gpu', pass + '.gpu.json', '--emit', 'native',
+    '-o', join(pkg, pass + '_gpu.hirsel')], { cwd: root, stdio: 'inherit' });
 }
 
 async function prepare(dir) {
   const pkg = join(dir, 'consumer'), data = join(dir, 'cases');
-  await mkdir(join(dir, 'web/shaders'), { recursive: true });
   await mkdir(pkg);
   await mkdir(data);
   await copyFile(join(root, 'native/fixture.hdata'), join(pkg, 'hirsel.hdata'));
   for (const file of ['test.hirsel', 'render.hirsel']) await copyFile(join(root, 'native', file), join(pkg, file));
-  for (const pass of ['scene', 'post']) await build(dir, pkg, pass);
+  for (const pass of ['scene', 'post']) build(pkg, pass);
   const tests = [...fixtures, ...cases.map(panel)];
   assert.equal(width, 64);
   assert.equal(height, 48);
@@ -75,16 +69,22 @@ async function prepare(dir) {
   return { pkg, data, tests };
 }
 
+const target = join(root, 'target');
+await mkdir(target, { recursive: true });
 if (process.argv[2] === '--emit-native') {
   const dir = resolve(process.argv[3]);
   await mkdir(dir);
-  const { tests } = await prepare(dir);
-  await writeFile(join(dir, 'names.json'), JSON.stringify(tests.map(t => t.name)));
+  const stage = await mkdtemp(join(target, 'emit-native-'));
+  try {
+    const { tests } = await prepare(stage);
+    await cp(stage, dir, { recursive: true, force: false, errorOnExist: true });
+    await writeFile(join(dir, 'names.json'), JSON.stringify(tests.map(t => t.name)));
+  } finally {
+    await rm(stage, { recursive: true, force: true });
+  }
   process.exit(0);
 }
 
-const target = join(root, 'target');
-await mkdir(target, { recursive: true });
 const dir = await mkdtemp(join(target, 'check-native-'));
 try {
   const { pkg, data, tests } = await prepare(dir);

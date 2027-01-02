@@ -176,6 +176,7 @@ async function check(page) {
     const pane = page.locator('#shader-fault');
     await pane.waitFor({ state: 'visible' });
     assert.match(await pane.textContent(), /scene\.hirsel/);
+    assert.equal(await pane.locator('mark').textContent(), 'missing_shader_name');
     await page.evaluate(() => window.finishDelayed());
     assert(!events.some(e => e.kind === 'ready'));
     const retained = await magenta(page);
