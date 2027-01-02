@@ -452,8 +452,12 @@ fn render_root_spring_animation_schedules_and_settles() -> Result[(), ()] {
     let v_end = root.animate_spring(mut rr, k, 0.0f32, 16.0f32, 280.0f32, 28.0f32)
     assert(frames > 5 && frames < 120)
     assert(float.eq(v_end, 16.0f32))
-    // Asked for less movement, it is where it is sent at once.
+    // Asking for less movement in flight schedules the final view.
+    let _ = root.animate_spring(mut rr, k, 0.0f32, 90.0f32, 280.0f32, 28.0f32)
+    assert(root.in_motion(rr))
+    rr.view_due = false
     root.set_reduce_motion(mut rr, true)
+    assert(rr.view_due && !root.in_motion(rr))
     assert(float.eq(root.animate_spring(mut rr, k, 0.0f32, 90.0f32, 280.0f32, 28.0f32), 90.0f32))
     Ok(())
 }
@@ -4009,6 +4013,22 @@ fn assistive_text_requests_respect_the_live_field_and_unicode_boundaries() -> Re
 
 @test
 fn ime_replacements_commit_once_and_abandon_unfinished_compositions_on_blur() -> Result[(), ()] {
+    let mut single = focused_input("")
+    root.handle_ime_event(mut single, ImePreedit(text: "a\nb", cursor_start: 3, cursor_end: 3))
+    root.handle_ime_event(mut single, ImeCommit(text: "a\nb"))
+    let got = root.text_input_value(single, single.focused_node)
+    if got != "a b" {
+        fail("single-line composition produced [\(got)]")
+    }
+    root.handle_ime_event(mut single, ImePreedit(text: "にほ", cursor_start: 3, cursor_end: 6))
+    let _ = root.drain_commands(mut single)
+    root.handle_paste(mut single, "X")
+    assert(root.text_input_value(single, single.focused_node) == "a bX")
+    let Some(field) = single.tree.edits[int.widen(single.focused_node)] else {
+        return Error(())
+    }
+    assert(!ui_edit.edit.is_composing(field))
+    assert(count_ime(root.drain_commands(mut single)) == (1u64, 1u64))
     let mut rr = focused_input("a😀café!")
     root.handle_ime_replacement(mut rr, 2, 10, ImeCommit(text: "bad"))
     assert(root.text_input_value(rr, rr.focused_node) == "a😀café!")
