@@ -1212,7 +1212,26 @@ pub fn select_all(mut ed: TextEdit) noalloc {
     put(mut ed, 0, string.byte_len(ed.text), Downstream)
 }
 
+fn word_class_at(s: String, pos: u64) -> u32 noalloc {
+    let raw = string.as_bytes(s)
+    let b = raw[pos]
+    if b < 128 {
+        return if model.is_ascii_word_byte(b) {
+            ui_text.ucd.WD_WORD
+        } else {
+            ui_text.ucd.WD_OTHER
+        }
+    }
+    match string.next_scalar(s, pos) {
+        Some((ch, _)) => ui_text.ucd.word(char.to_u32(ch)),
+        None => ui_text.ucd.WD_OTHER,
+    }
+}
+
 // The word, or the run of other characters, around `pos`; a pill there whole.
+// Follows UAX #29 without a dictionary: letters/digits/`_` group together, Katakana
+// groups together, Han/Hiragana/complex-script letters are one cluster each, and
+// punctuation, spaces, symbols and emoji are non-word characters.
 pub fn word_range_at(ed: TextEdit, pos: u64) -> (u64, u64) noalloc {
     let raw = string.as_bytes(ed.text)
     let n = list.len(raw)
@@ -1235,16 +1254,56 @@ pub fn word_range_at(ed: TextEdit, pos: u64) -> (u64, u64) noalloc {
             return (m.start, m.end)
         }
     }
-    let want = model.is_word_byte(raw[at])
-    let mut lo = at
-    while lo > 0 && raw[lo - 1] != 10 && model.is_word_byte(raw[lo - 1]) == want {
-        lo -= 1
+    if raw[at] < 128 {
+        let want = model.is_ascii_word_byte(raw[at])
+        let mut lo = at
+        while lo > 0
+            && raw[lo - 1] < 128
+            && raw[lo - 1] != 10
+            && model.is_ascii_word_byte(raw[lo - 1]) == want {
+            lo -= 1
+        }
+        let mut hi = at + 1
+        while hi < n
+            && raw[hi] < 128
+            && raw[hi] != 10
+            && model.is_ascii_word_byte(raw[hi]) == want {
+            hi += 1
+        }
+        if (lo == 0 || raw[lo - 1] < 128) && (hi == n || raw[hi] < 128) {
+            return (lo, hi)
+        }
     }
-    let mut hi = at + 1
-    while hi < n && raw[hi] != 10 && model.is_word_byte(raw[hi]) == want {
-        hi += 1
+    let line = line_of(ed, at)
+    let line_lo = line_start(ed, line)
+    let line_hi = line_end(ed, line)
+    let mut lo = cluster_floor(ed, line_lo, line_hi, at)
+    let mut hi = if lo < line_hi {
+        cluster_next(ed, line_lo, line_hi, lo)
+    } else {
+        lo
     }
-    (model.floor_char(ed.text, lo), model.ceil_char(ed.text, hi))
+    if lo >= line_hi {
+        return (lo, hi)
+    }
+    let kind = word_class_at(ed.text, lo)
+    if kind == ui_text.ucd.WD_SINGLE {
+        return (lo, hi)
+    }
+    while lo > line_lo {
+        let prev = cluster_prev(ed, line_lo, line_hi, lo)
+        if word_class_at(ed.text, prev) != kind {
+            break
+        }
+        lo = prev
+    }
+    while hi < line_hi {
+        if word_class_at(ed.text, hi) != kind {
+            break
+        }
+        hi = cluster_next(ed, line_lo, line_hi, hi)
+    }
+    (lo, hi)
 }
 
 // Selects the word around `pos`, as a double click does.
@@ -1335,11 +1394,52 @@ pub fn prev_word(ed: TextEdit, pos: u64) -> u64 noalloc {
         return prev_stop(ed, pos)
     }
     let mut p = pos
-    while p > start && !model.is_word_byte(raw[p - 1]) {
+    while p > start && raw[p - 1] < 128 && !model.is_ascii_word_byte(raw[p - 1]) {
         p -= 1
     }
-    while p > start && model.is_word_byte(raw[p - 1]) {
-        p -= 1
+    if p == start || raw[p - 1] < 128 {
+        while p > start && raw[p - 1] < 128 && model.is_ascii_word_byte(raw[p - 1]) {
+            p -= 1
+        }
+        if p == start || raw[p - 1] < 128 {
+            let at = snap(ed, p)
+            return if at < pos {
+                at
+            } else {
+                prev_stop(ed, pos)
+            }
+        }
+    }
+    let end = line_end(ed, line)
+    p = cluster_floor(ed, start, end, pos)
+    if p < pos && word_class_at(ed.text, p) == ui_text.ucd.WD_SINGLE {
+        let at = snap(ed, p)
+        return if at < pos {
+            at
+        } else {
+            prev_stop(ed, pos)
+        }
+    }
+    while p > start {
+        let prev = cluster_prev(ed, start, end, p)
+        if word_class_at(ed.text, prev) != ui_text.ucd.WD_OTHER {
+            break
+        }
+        p = prev
+    }
+    if p > start {
+        let prev = cluster_prev(ed, start, end, p)
+        let kind = word_class_at(ed.text, prev)
+        p = prev
+        if kind != ui_text.ucd.WD_SINGLE {
+            while p > start {
+                let before = cluster_prev(ed, start, end, p)
+                if word_class_at(ed.text, before) != kind {
+                    break
+                }
+                p = before
+            }
+        }
     }
     let at = snap(ed, p)
     if at < pos {
@@ -1358,11 +1458,39 @@ pub fn next_word(ed: TextEdit, pos: u64) -> u64 noalloc {
         return next_stop(ed, pos)
     }
     let mut p = pos
-    while p < end && !model.is_word_byte(raw[p]) {
+    while p < end && raw[p] < 128 && !model.is_ascii_word_byte(raw[p]) {
         p += 1
     }
-    while p < end && model.is_word_byte(raw[p]) {
-        p += 1
+    if p == end || raw[p] < 128 {
+        while p < end && raw[p] < 128 && model.is_ascii_word_byte(raw[p]) {
+            p += 1
+        }
+        if p == end || raw[p] < 128 {
+            let at = snap(ed, p)
+            if at >= p && at > pos {
+                return at
+            }
+            let after = next_stop(ed, at)
+            return if after > pos {
+                after
+            } else {
+                next_stop(ed, pos)
+            }
+        }
+    }
+    let start = line_start(ed, line)
+    p = pos
+    while p < end && word_class_at(ed.text, p) == ui_text.ucd.WD_OTHER {
+        p = cluster_next(ed, start, end, p)
+    }
+    if p < end {
+        let kind = word_class_at(ed.text, p)
+        p = cluster_next(ed, start, end, p)
+        if kind != ui_text.ucd.WD_SINGLE {
+            while p < end && word_class_at(ed.text, p) == kind {
+                p = cluster_next(ed, start, end, p)
+            }
+        }
     }
     // Not into the middle of a cluster or a pill: on to its end.
     let at = snap(ed, p)
