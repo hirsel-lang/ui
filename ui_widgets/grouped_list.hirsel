@@ -1,7 +1,6 @@
 // A list of rows in titled groups: an optional search field over it, a header per group, rows
 // with an icon, a detail and a tick when chosen, rules between rows when asked, a message
-// when nothing matches, and a row at the foot that adds one. Pure views: the app keeps the
-// groups, the query and which row is active, and feeds key presses through `key_pressed`.
+// when nothing matches, and a row at the foot that adds one. The mounted list owns the search and active row.
 //
 // The other lists here are `vlist` (rows built only in view), `select` (a dropped list of
 // options) and `palette_cmd` (a ranked command list); this one is the plain grouped list they
@@ -14,7 +13,7 @@ pub const ROW_H: f32 = 30.0
 
 pub const HEADER_H: f32 = 24.0
 
-pub type Item {
+pub type Item: codec {
     id: u32,
     title: String,
     // Quieter text at the row's far end.
@@ -61,7 +60,7 @@ pub fn disabled(take it: Item) -> Item noalloc {
     out
 }
 
-pub type Group {
+pub type Group: codec {
     // Empty for a group with no header.
     title: String,
     items: List[Item],
@@ -176,58 +175,6 @@ pub fn filtered(groups: List[Group], query: String) -> List[Group] {
 }
 
 // What a key press asks of the list.
-pub type ListKey =
-// The active row is now the one with this id.
-    ListMoved(id: u32)
-    // Enter on the active row.
-    | ListPicked(id: u32)
-    | ListIgnored
-
-// A key press with the list (or its search field) focused: Up, Down, Home, End, Page Up and
-// Page Down move the active row among the enabled ones; Enter picks it.
-pub fn key_pressed(groups: List[Group], active: Option[u32], key_code: u32, mods: u32) -> ListKey {
-    let mut ids: List[u32] = list.new()
-    let mut off: List[bool] = list.new()
-    let mut at: Option[u64] = None
-    for g in groups {
-        for it in g.items {
-            if Some(it.id) == active {
-                at = Some(list.len(ids))
-            }
-            list.push(mut ids, it.id)
-            list.push(mut off, it.disabled)
-        }
-    }
-    match list_nav.decode(list_nav.policy_search_list(true), key_code, mods, 8) {
-        Some(
-            NavMove(step, extend: _),
-        ) => match list_nav.step_target(step, at, list.len(ids), false, off) {
-            Some(i) => ListMoved(id: ids[i]),
-            None => ListIgnored,
-        },
-        Some(NavActivate) => match at {
-            Some(i) => if off[i] {
-                ListIgnored
-            } else {
-                ListPicked(id: ids[i])
-            },
-            None => ListIgnored,
-        },
-        None
-            | Some(
-                list_nav.NavMove(..)
-                    | list_nav.NavSelectAll
-                    | list_nav.NavActivate
-                    | list_nav.NavEscape,
-            ) => ListIgnored,
-    }
-}
-
-// Key of the search field: compare it with the key of a text change.
-pub fn search_key(key: u64) -> u64 noalloc {
-    ui_core.vnode.key_indexed("glist_search", key)
-}
-
 // Key of the row that adds an item.
 pub fn add_key(key: u64) -> u64 noalloc {
     ui_core.vnode.key_indexed("glist_add", key)
@@ -254,6 +201,7 @@ fn rule[Msg](th: theme.Theme) -> ui_core.vnode.Element[Msg] {
 pub fn list_view[Msg](
     th: theme.Theme,
     key: u64,
+    search: u64,
     ops: List[ui_core.style.StyleOp],
     groups: List[Group],
     l: Look,
@@ -261,7 +209,7 @@ pub fn list_view[Msg](
     active: Option[u32],
     focused: bool,
     take name: String,
-    on_pick: fn(u32) -> Msg,
+    on_pick: scoped fn(u32) -> ui_core.vnode.Activation[Msg] nowait,
     take on_add: Option[Msg],
 ) -> ui_core.vnode.Element[Msg] {
     let mut rows: List[ui_core.vnode.Element[Msg]] = list.new()
@@ -284,7 +232,11 @@ pub fn list_view[Msg](
                 mut one,
                 ui_core.vnode.text_v(
                     string.from(g.title),
-                    [FontSize(theme.size(th, Caption)), FontId(th.font_ui), TextColor(th.text_muted)],
+                    [
+                        FontSize(theme.size(th, Caption)),
+                        FontId(th.font_ui),
+                        TextColor(th.text_muted),
+                    ],
                 ),
             )
             list.push(
@@ -328,7 +280,11 @@ pub fn list_view[Msg](
                     mut tail,
                     ui_core.vnode.text_v(
                         string.from(it.detail),
-                        [FontSize(theme.size(th, Detail)), FontId(th.font_ui), TextColor(th.text_muted)],
+                        [
+                            FontSize(theme.size(th, Detail)),
+                            FontId(th.font_ui),
+                            TextColor(th.text_muted),
+                        ],
                     ),
                 )
             }
@@ -401,7 +357,7 @@ pub fn list_view[Msg](
                     mut rows,
                     ui_core.vnode.described(
                         // The row the keyboard is on keeps its brighter fill under the pointer.
-                        ui_core.vnode.clickable(
+                        ui_core.vnode.press_target(
                             item_key(key, it.id),
                             base,
                             [
@@ -413,7 +369,8 @@ pub fn list_view[Msg](
                                     },
                                 ),
                             ],
-                            on_pick(it.id),
+                            [],
+                            Some(on_pick(it.id)),
                             take kids,
                         ),
                         string.from(it.title),
@@ -430,7 +387,7 @@ pub fn list_view[Msg](
             mut kids,
             ui_core.vnode.named(
                 ui_core.vnode.text_input(
-                    search_key(key),
+                    search,
                     string.from(query),
                     string.from(l.placeholder),
                     [
@@ -489,7 +446,12 @@ pub fn list_view[Msg](
                 mut one,
                 ui_core.vnode.text_v(
                     "+",
-                    [FontSize(theme.size(th, Control)), FontId(th.font_ui), TextColor(th.accent), SemHidden],
+                    [
+                        FontSize(theme.size(th, Control)),
+                        FontId(th.font_ui),
+                        TextColor(th.accent),
+                        SemHidden,
+                    ],
                 ),
             )
             list.push(

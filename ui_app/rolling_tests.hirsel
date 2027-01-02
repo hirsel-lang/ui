@@ -1,0 +1,172 @@
+fn near(a: f32, b: f32) -> bool {
+    float.lt(float.abs(a - b), 0.51f32)
+}
+
+fn find(
+    rr: ui_core.root.RenderRoot[String],
+    role: ui_core.a11y.A11yRole,
+    label: String,
+) -> Option[u64] {
+    for i in 0u64 .. list.len(rr.a11y.nodes) {
+        if rr.a11y.nodes[i].role == role && rr.a11y.nodes[i].label == label {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn clean(rr: ui_core.root.RenderRoot[String]) -> bool {
+    list.len(ui_core.a11y.audit(rr.a11y)) == 0
+}
+
+// Ticks at sixty frames a second until nothing moves; how many frames it took.
+fn roll_out(mut r: Rolling) -> u64 {
+    let mut frames: u64 = 0
+    let mut now = r.now
+    while animating(r) && frames < 600 {
+        now += 0.016
+        let _ = tick(mut r, now)
+        frames += 1
+    }
+    frames
+}
+
+fn alpha_of(r: Rolling, i: u64) -> f32 {
+    ui_core.motion.value(r.cells[i].alpha, r.now)
+}
+
+// `secs` more on its clock.
+fn roll_on(mut r: Rolling, secs: f64) {
+    let now = r.now + secs
+    let _ = tick(mut r, now)
+}
+
+fn digits_of(r: Rolling) -> String {
+    let mut out = string.new()
+    for i in 0u64 .. list.len(r.cells) {
+        match shown_digit(r, i) {
+            Some(d) => {
+                string.push(mut out, "\(d)")
+            },
+            None => {
+                string.push(mut out, r.cells[i].text)
+            },
+        }
+    }
+    out
+}
+
+@test
+fn a_wheel_rolls_the_way_the_number_moved_to_the_nearest_turn_that_shows_its_digit() -> Result[
+    (),
+    (),
+] {
+    assert(roll_target(8, 1, 1) == 11 && roll_target(8, 1, -1) == 1)
+    assert(roll_target(11, 9, -1) == 9 && roll_target(11, 9, 1) == 19)
+    assert(roll_target(3, 3, 1) == 3 && roll_target(3, 3, -1) == 3)
+    // With no way given, the short way round.
+    assert(roll_target(9, 1, 0) == 11 && roll_target(1, 9, 0) == 9 && roll_target(2, 6, 0) == 6)
+    // Below zero the turns still count in tens.
+    assert(roll_target(-3, 5, -1) == -5 && roll_target(-3, 5, 1) == 5)
+    Ok(())
+}
+
+@test
+fn digits_roll_in_their_places_new_ones_fade_in_and_those_gone_close_up() -> Result[(), ()] {
+    let mut r = rolling_new("128 ms")
+    assert(!animating(r) && list.len(r.cells) == 6 && digits_of(r) == "128 ms")
+    assert(!set_text(mut r, "128 ms") && !tick(mut r, 0.016))
+
+    // Up to 131: the hundreds stay, the tens go up one, the units go on past nine to one.
+    assert(set_text(mut r, "131 ms") && animating(r))
+    assert(
+        near(r.cells[0].wheel.target, 1.0)
+            && near(r.cells[1].wheel.target, 3.0)
+            && near(r.cells[2].wheel.target, 11.0),
+    )
+    assert(list.len(r.cells) == 6)
+    roll_on(mut r, 0.05)
+    let units = ui_core.motion.value(r.cells[2].wheel, r.now)
+    assert(float.gt(units, 8.0f32) && float.lt(units, 11.0f32))
+    let frames = roll_out(mut r)
+    // About half a second, and it ends on the text.
+    assert(frames > 15 && frames < 120 && digits_of(r) == "131 ms")
+
+    // Down to 99: the hundreds digit goes, the others roll down.
+    assert(set_text(mut r, "99 ms"))
+    assert(list.len(r.cells) == 6 && r.cells[0].leaving && near(r.cells[0].alpha.target, 0.0))
+    assert(float.lt(r.cells[1].wheel.target, 3.0f32) && near(r.cells[2].wheel.target, 9.0))
+    let _ = roll_out(mut r)
+    assert(list.len(r.cells) == 5 && digits_of(r) == "99 ms")
+
+    // Up to 1,204.5: new digits and the comma come in unseen, a moment apart, outward from
+    // the digits that stayed.
+    assert(set_text(mut r, "1,204.5 ms"))
+    assert(list.len(r.cells) == 10)
+    assert(near(alpha_of(r, 0), 0.0) && near(alpha_of(r, 1), 0.0) && near(alpha_of(r, 2), 0.0))
+    assert(near(alpha_of(r, 3), 1.0) && near(alpha_of(r, 4), 1.0))
+    assert(
+        float.gt(r.cells[0].alpha.since, r.cells[2].alpha.since)
+            && float.eq(r.cells[2].alpha.since, r.now),
+    )
+    roll_on(mut r, 0.016)
+    assert(float.gt(alpha_of(r, 2), 0.0f32) && near(alpha_of(r, 0), 0.0))
+    let _ = roll_out(mut r)
+    assert(digits_of(r) == "1,204.5 ms" && near(alpha_of(r, 0), 1.0))
+
+    // A new text before the last has settled starts from where things are; a slower roll
+    // takes longer.
+    set_duration(mut r, 1.0)
+    assert(set_text(mut r, "1,204.9 ms"))
+    roll_on(mut r, 0.1)
+    assert(set_text(mut r, "1,205.0 ms"))
+    let slow = roll_out(mut r)
+    assert(slow > frames && digits_of(r) == "1,205.0 ms")
+    // Words change letter by letter.
+    assert(set_text(mut r, "1,205.0 s"))
+    let _ = roll_out(mut r)
+    assert(digits_of(r) == "1,205.0 s")
+    Ok(())
+}
+
+@test
+fn rolling_text_reads_as_its_text_and_a_number_keeps_its_width_while_it_rolls() -> Result[(), ()] {
+
+    let p: ui_app.Program[String, String] = ui_app.Program(
+        init: fn() -> String {
+            "42%"
+        },
+        update: fn(mut s: String, take next: String) {
+            s = take next
+        },
+        view: fn(mut cx: ui_app.Cx, s: String) -> ui_app.Element[String] {
+            let color = cx.theme.text
+            ui_core.vnode.keyed_box(
+                ui_app.key(mut cx, "meter"),
+                [Row],
+                [show(mut cx, "value", s, 20.0, color)],
+            )
+        },
+        widgets: [bind()],
+    )
+    let mut s = ui_app.open(p, 400.0, 300.0, 1.0)
+    s.root = ui_core.root.root_checked(400.0, 300.0, 1.0)
+    let _ = ui_app.turn(mut s, p, [], 0.0)
+    let id = option.unwrap(ui_app.lookup(s.root, ["meter"]))
+    let at_rest = option.unwrap(ui_core.root.rect_of_key(s.root, id))
+    let _ = ui_core.root.sync_a11y(mut s.root)
+    let lbl = option.unwrap(find(s.root, RoleLabel, "42%"))
+    assert(list.len(s.root.a11y.nodes[lbl].children) == 0 && clean(s.root))
+    let _ = ui_app.turn(mut s, p, [Message("57%")], 0.1)
+    let _ = ui_app.turn(mut s, p, [], 0.18)
+    let _ = ui_core.root.sync_a11y(mut s.root)
+    assert(find(s.root, RoleLabel, "57%") != None && find(s.root, RoleLabel, "42%") == None)
+    let rolling_now = option.unwrap(ui_core.root.rect_of_key(s.root, id))
+    assert(
+        s.root.widgets.moving
+            && near(rolling_now.w, at_rest.w)
+            && near(rolling_now.h, at_rest.h)
+            && clean(s.root),
+    )
+    Ok(())
+}

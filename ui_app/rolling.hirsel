@@ -3,8 +3,7 @@
 // digits and characters that are new fade in a moment apart, and those that are gone fade
 // out and close up.
 //
-// The app keeps a `Rolling`, tells it the time (`tick`) before it gives it new text
-// (`set_text`) and on every frame while `animating`. `rolling_view` draws it; assistive technology reads the text itself.
+// The engine owns the wheels and their clock. Assistive technology reads the text itself.
 //
 // Ported from anomalyco/rune (MIT, Copyright (c) 2026 Anomaly):
 // crates/rune-kit/src/containers/rolling_text.rs, rolling_text/tokens.rs (numbers and digit
@@ -17,7 +16,7 @@ pub const DURATION: f32 = 0.5
 // Seconds between one new glyph starting to show and the next.
 const CASCADE: f32 = 0.03
 
-pub type Cell {
+type Cell: codec {
     // What says the cell is the same one in the next text: a digit's number and place, or a
     // character and where it stands between the numbers.
     id: u64,
@@ -31,7 +30,7 @@ pub type Cell {
     leaving: bool,
 }
 
-pub type Rolling {
+type Rolling: codec {
     text: String,
     cells: List[Cell],
     stiffness: f32,
@@ -229,7 +228,7 @@ fn trend(whole: String, frac: String, next_whole: String, next_frac: String) -> 
 
 // The wheel position nearest `position` that shows `digit`, going only the way `way` points
 // (the short way for 0).
-pub fn roll_target(position: i64, digit: i64, way: i32) -> i64 noalloc {
+fn roll_target(position: i64, digit: i64, way: i32) -> i64 noalloc {
     let turns = if position >= 0 {
         position / 10
     } else {
@@ -294,7 +293,7 @@ fn fresh(r: Rolling, tok: Token, shown: bool, wait: f32, way: i32) -> Cell {
 }
 
 // Text that shows `text` at rest.
-pub fn rolling_new(take text: String) -> Rolling {
+fn rolling_new(take text: String) -> Rolling {
     // Critically damped, and all but there after `DURATION`.
     let rate = 5.0 / DURATION
     let mut r = Rolling(
@@ -317,7 +316,7 @@ pub fn rolling_new(take text: String) -> Rolling {
 }
 
 // A roll takes about `seconds`.
-pub fn set_duration(mut r: Rolling, seconds: f32) {
+fn set_duration(mut r: Rolling, seconds: f32) {
     let rate = 5.0f32 / std.float.max_f32(seconds, 0.05f32)
     r.stiffness = rate * rate
     r.damping = 2.0 * rate
@@ -329,7 +328,7 @@ pub fn set_duration(mut r: Rolling, seconds: f32) {
 }
 
 // Whether digits change without rolling. Those on their way are there at once.
-pub fn set_still(mut r: Rolling, still: bool) {
+fn set_still(mut r: Rolling, still: bool) {
     r.still = still
     if still {
         settle(mut r)
@@ -344,12 +343,12 @@ fn settle(mut r: Rolling) {
 }
 
 // Something is still rolling or fading: keep frames coming and call `tick`.
-pub fn animating(r: Rolling) -> bool noalloc {
+fn animating(r: Rolling) -> bool noalloc {
     r.moving
 }
 
 // Shows `text` from now on, rolling to it from what is showing. True when the text changed.
-pub fn set_text(mut r: Rolling, take text: String) -> bool {
+fn set_text(mut r: Rolling, take text: String) -> bool {
     if text == r.text {
         return false
     }
@@ -473,7 +472,7 @@ fn unseen(c: Cell, now: f64) -> bool noalloc {
 }
 
 // It is `now`, in seconds. True when something had been moving.
-pub fn tick(mut r: Rolling, now: f64) -> bool {
+fn tick(mut r: Rolling, now: f64) -> bool {
     r.now = now
     if !r.moving {
         return false
@@ -509,7 +508,7 @@ fn face_of(position: i64) -> String {
 }
 
 // The digit the wheel of cell `i` is nearest to showing.
-pub fn shown_digit(r: Rolling, i: u64) -> Option[u32] {
+fn shown_digit(r: Rolling, i: u64) -> Option[u32] {
     if i >= list.len(r.cells) || !r.cells[i].digit {
         return None
     }
@@ -536,7 +535,7 @@ fn widest(text: String) -> f32 noalloc {
 // line takes the taller ascent and line height of the two, so the digits and the characters
 // around them, each laid out on its own, all stand on one baseline.
 fn glyph[Msg](
-    th: theme.Theme,
+    th: ui_widgets.theme.Theme,
     take text: String,
     font: u32,
     size: f32,
@@ -555,8 +554,8 @@ fn glyph[Msg](
 
 // The text, `size` high in `color`, digits in the theme's monospaced face so that a number
 // keeps its width as it rolls.
-pub fn rolling_view[Msg](
-    th: theme.Theme,
+fn rolling_view[Msg](
+    th: ui_widgets.theme.Theme,
     r: Rolling,
     size: f32,
     color: ui_core.geom.Color,
@@ -630,4 +629,56 @@ pub fn rolling_view[Msg](
         ui_core.vnode.box_v([Row, H(line), SemRole(RoleLabel)], take inner),
         string.from(r.text),
     )
+}
+
+fn kind() -> ui_app.Kind[Rolling, String, ()] {
+    ui_app.Kind(
+        name: "rolling",
+        initial: fn(text: String) -> Rolling {
+            rolling_new(string.from(text))
+        },
+        update: fn(mut _: Rolling, _: String, take _: ui_app.Event) -> Option[()] {
+            None
+        },
+    )
+}
+
+pub fn bind[M: codec + shareable]() -> ui_app.Definition[M] {
+    ui_app.passive(
+        kind(),
+        fn(
+            mut r: Rolling,
+            text: String,
+            mut rr: ui_app.Root[M],
+            _: u64,
+        ) -> (ui_app.Schedule, bool) {
+            let changed = r.text != text
+            let still = r.still != rr.reduce_motion
+            if still {
+                set_still(mut r, rr.reduce_motion)
+            }
+            let redraw = (changed || still || (r.moving && !float.eq(r.now, rr.now)))
+                && tick(mut r, rr.now)
+            if changed {
+                let _ = set_text(mut r, string.from(text))
+            }
+            if r.moving {
+                (Animate, changed || redraw)
+            } else {
+                (Still, changed || redraw)
+            }
+        },
+    )
+}
+
+pub fn show[M](
+    mut cx: ui_app.Cx,
+    name: String,
+    text: String,
+    size: f32,
+    color: ui_core.geom.Color,
+) -> ui_app.Element[M] {
+    let (id, r) = ui_app.mount(mut cx, name, kind(), text)
+    ui_app.watch(mut cx, id)
+    rolling_view(cx.theme, r, size, color)
 }

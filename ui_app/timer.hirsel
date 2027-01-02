@@ -1,0 +1,48 @@
+// Mount while enabled. A missed interval gives one message, with no catch-up burst.
+type Interval: codec {
+    name: String,
+    seconds: f64
+}
+
+fn kind() -> ui_app.Kind[Option[f64], Interval, ()] {
+    ui_app.Kind(
+        name: "interval",
+        initial: fn(_: Interval) -> Option[f64] {
+            None
+        },
+        update: fn(mut _: Option[f64], _: Interval, take _: ui_app.Event) -> Option[()] {
+            None
+        },
+    )
+}
+
+pub fn every(mut cx: ui_app.Cx, name: String, seconds: f64) {
+    if !float.gt(seconds, 0.0f64) {
+        return
+    }
+    let (id, _) = ui_app.mount(mut cx, name, kind(), Interval(name: string.from(name), seconds))
+    ui_app.watch(mut cx, id)
+}
+
+pub fn bind[M: codec + shareable](send: fn(String) -> M nowait) -> ui_app.Definition[M] {
+    let mut def: ui_app.Definition[M] = ui_app.local(kind())
+    def
+        .measure = fn(
+        mut rr: ui_app.Root[M],
+        _: u64,
+        mut raw: Bytes,
+        args: Bytes,
+    ) -> (ui_app.Schedule, bool) {
+        let start: Option[f64] = ui_app.unpack(raw)
+        let i: Interval = ui_app.unpack(args)
+        if let Some(at) = start {
+            if float.lt(rr.now, at + i.seconds) {
+                return (Wake(at + i.seconds), false)
+            }
+            list.push(mut rr.signals, SigAction(send(i.name)))
+        }
+        raw = ui_app.pack(Some(rr.now))
+        (Wake(rr.now + i.seconds), false)
+    }
+    take def
+}

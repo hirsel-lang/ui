@@ -1,5 +1,5 @@
 // Tests for the small containers: sections that open (`disclosure`), cards (`card`), key caps
-// (`keybind`), the grouped list (`grouped_list`) and rolling text (`rolling`).
+// (`keybind`), the grouped list (`grouped_list`).
 
 type CMsg = Flip | FlipSection(u32) | Act | PickItem(u32) | AddItem
 
@@ -338,8 +338,8 @@ fn sample_groups() -> List[grouped_list.Group] {
     out
 }
 
-fn pick_item(id: u32) -> CMsg {
-    PickItem(id)
+fn pick_item(id: u32) -> ui_core.vnode.Activation[CMsg] {
+    Send(PickItem(id))
 }
 
 fn glist_view(
@@ -353,6 +353,7 @@ fn glist_view(
     grouped_list.list_view(
         th,
         ckey(),
+        ui_core.vnode.key_str("filter"),
         [W(260.0)],
         groups,
         l,
@@ -363,14 +364,6 @@ fn glist_view(
         pick_item,
         take add,
     )
-}
-
-fn moved_to(k: grouped_list.ListKey) -> u32 {
-    if let ListMoved(id) = k {
-        id
-    } else {
-        0
-    }
 }
 
 @test
@@ -398,37 +391,6 @@ fn a_grouped_list_filters_steps_past_disabled_rows_and_says_where_each_row_stand
         list.len(grouped_list.filtered(groups, "")) == 2
             && list.len(grouped_list.filtered(groups, "zzz")) == 0,
     )
-
-    // Down from nothing lands on the first row; the disabled one is stepped over.
-    let none: Option[u32] = None
-    assert(moved_to(grouped_list.key_pressed(groups, none, ui_core.root.KEY_DOWN, 0)) == 1)
-    assert(moved_to(grouped_list.key_pressed(groups, Some(2u32), ui_core.root.KEY_DOWN, 0)) == 4)
-    assert(moved_to(grouped_list.key_pressed(groups, Some(4u32), ui_core.root.KEY_UP, 0)) == 2)
-    assert(moved_to(grouped_list.key_pressed(groups, Some(2u32), ui_core.root.KEY_END, 0)) == 5)
-    assert(moved_to(grouped_list.key_pressed(groups, Some(5u32), ui_core.root.KEY_HOME, 0)) == 1)
-    if let ListPicked(
-        id,
-    ) = grouped_list.key_pressed(groups, Some(4u32), ui_core.root.KEY_ENTER, 0) {
-        assert(id == 4)
-    } else {
-        fail("Enter picks the active row")
-    }
-    if let ListIgnored = grouped_list.key_pressed(
-        groups,
-        Some(3u32),
-        ui_core.root.KEY_ENTER,
-        0,
-    ) {} else {
-        fail("a disabled row is not picked")
-    }
-    if let ListIgnored = grouped_list.key_pressed(
-        groups,
-        Some(4u32),
-        ui_core.root.KEY_TAB,
-        0,
-    ) {} else {
-        fail("Tab is not the list's")
-    }
 
     let mut rr: ui_core.root.RenderRoot[
         CMsg,
@@ -480,14 +442,14 @@ fn a_grouped_list_filters_steps_past_disabled_rows_and_says_where_each_row_stand
         fail("the foot row adds")
     }
 
-    // Typing in the field reaches the app as a change to the field with `search_key`.
-    assert(ui_core.root.focus_key(mut rr, grouped_list.search_key(ckey())))
+    // Typing in the field reaches the app as a change to the field with the given key.
+    assert(ui_core.root.focus_key(mut rr, ui_core.vnode.key_str("filter")))
     ui_core.root.handle_key_event(mut rr, KeyDown(codepoint: 108, key_code: 76, mods: 0))
     let mut typed = string.new()
     let sigs = ui_core.root.drain_signals(mut rr)
     for take s in take sigs {
         if let SigTextChanged(key: k, value: take v, ..) = s {
-            if k == grouped_list.search_key(ckey()) {
+            if k == ui_core.vnode.key_str("filter") {
                 typed = take v
             }
         }
@@ -503,155 +465,12 @@ fn a_grouped_list_filters_steps_past_disabled_rows_and_says_where_each_row_stand
             grouped_list.filtered(groups, "zzz"),
             grouped_list.with_empty(take l, "Nothing here"),
             "zzz",
-            none,
+            None,
         ),
     )
     assert(
         find(rr, RoleStatus, "Nothing here") != None || find(rr, RoleLabel, "Nothing here") != None,
     )
     assert(find(rr, RoleListBox, "Produce") == None && clean(rr))
-    Ok(())
-}
-
-// ============================================================================
-// rolling
-// ============================================================================
-
-// Ticks at sixty frames a second until nothing moves; how many frames it took.
-fn roll_out(mut r: rolling.Rolling) -> u64 {
-    let mut frames: u64 = 0
-    let mut now = r.now
-    while rolling.animating(r) && frames < 600 {
-        now += 0.016
-        let _ = rolling.tick(mut r, now)
-        frames += 1
-    }
-    frames
-}
-
-fn alpha_of(r: rolling.Rolling, i: u64) -> f32 {
-    ui_core.motion.value(r.cells[i].alpha, r.now)
-}
-
-// `secs` more on its clock.
-fn roll_on(mut r: rolling.Rolling, secs: f64) {
-    let now = r.now + secs
-    let _ = rolling.tick(mut r, now)
-}
-
-fn digits_of(r: rolling.Rolling) -> String {
-    let mut out = string.new()
-    for i in 0u64 .. list.len(r.cells) {
-        match rolling.shown_digit(r, i) {
-            Some(d) => {
-                string.push(mut out, "\(d)")
-            },
-            None => {
-                string.push(mut out, r.cells[i].text)
-            },
-        }
-    }
-    out
-}
-
-@test
-fn a_wheel_rolls_the_way_the_number_moved_to_the_nearest_turn_that_shows_its_digit() -> Result[
-    (),
-    (),
-] {
-    assert(rolling.roll_target(8, 1, 1) == 11 && rolling.roll_target(8, 1, -1) == 1)
-    assert(rolling.roll_target(11, 9, -1) == 9 && rolling.roll_target(11, 9, 1) == 19)
-    assert(rolling.roll_target(3, 3, 1) == 3 && rolling.roll_target(3, 3, -1) == 3)
-    // With no way given, the short way round.
-    assert(
-        rolling.roll_target(9, 1, 0) == 11
-            && rolling.roll_target(1, 9, 0) == 9
-            && rolling.roll_target(2, 6, 0) == 6,
-    )
-    // Below zero the turns still count in tens.
-    assert(rolling.roll_target(-3, 5, -1) == -5 && rolling.roll_target(-3, 5, 1) == 5)
-    Ok(())
-}
-
-@test
-fn digits_roll_in_their_places_new_ones_fade_in_and_those_gone_close_up() -> Result[(), ()] {
-    let mut r = rolling.rolling_new("128 ms")
-    assert(!rolling.animating(r) && list.len(r.cells) == 6 && digits_of(r) == "128 ms")
-    assert(!rolling.set_text(mut r, "128 ms") && !rolling.tick(mut r, 0.016))
-
-    // Up to 131: the hundreds stay, the tens go up one, the units go on past nine to one.
-    assert(rolling.set_text(mut r, "131 ms") && rolling.animating(r))
-    assert(
-        near(r.cells[0].wheel.target, 1.0)
-            && near(r.cells[1].wheel.target, 3.0)
-            && near(r.cells[2].wheel.target, 11.0),
-    )
-    assert(list.len(r.cells) == 6)
-    roll_on(mut r, 0.05)
-    let units = ui_core.motion.value(r.cells[2].wheel, r.now)
-    assert(float.gt(units, 8.0f32) && float.lt(units, 11.0f32))
-    let frames = roll_out(mut r)
-    // About half a second, and it ends on the text.
-    assert(frames > 15 && frames < 120 && digits_of(r) == "131 ms")
-
-    // Down to 99: the hundreds digit goes, the others roll down.
-    assert(rolling.set_text(mut r, "99 ms"))
-    assert(list.len(r.cells) == 6 && r.cells[0].leaving && near(r.cells[0].alpha.target, 0.0))
-    assert(float.lt(r.cells[1].wheel.target, 3.0f32) && near(r.cells[2].wheel.target, 9.0))
-    let _ = roll_out(mut r)
-    assert(list.len(r.cells) == 5 && digits_of(r) == "99 ms")
-
-    // Up to 1,204.5: new digits and the comma come in unseen, a moment apart, outward from
-    // the digits that stayed.
-    assert(rolling.set_text(mut r, "1,204.5 ms"))
-    assert(list.len(r.cells) == 10)
-    assert(near(alpha_of(r, 0), 0.0) && near(alpha_of(r, 1), 0.0) && near(alpha_of(r, 2), 0.0))
-    assert(near(alpha_of(r, 3), 1.0) && near(alpha_of(r, 4), 1.0))
-    assert(
-        float.gt(r.cells[0].alpha.since, r.cells[2].alpha.since)
-            && float.eq(r.cells[2].alpha.since, r.now),
-    )
-    roll_on(mut r, 0.016)
-    assert(float.gt(alpha_of(r, 2), 0.0f32) && near(alpha_of(r, 0), 0.0))
-    let _ = roll_out(mut r)
-    assert(digits_of(r) == "1,204.5 ms" && near(alpha_of(r, 0), 1.0))
-
-    // A new text before the last has settled starts from where things are; a slower roll
-    // takes longer.
-    rolling.set_duration(mut r, 1.0)
-    assert(rolling.set_text(mut r, "1,204.9 ms"))
-    roll_on(mut r, 0.1)
-    assert(rolling.set_text(mut r, "1,205.0 ms"))
-    let slow = roll_out(mut r)
-    assert(slow > frames && digits_of(r) == "1,205.0 ms")
-    // Words change letter by letter.
-    assert(rolling.set_text(mut r, "1,205.0 s"))
-    let _ = roll_out(mut r)
-    assert(digits_of(r) == "1,205.0 s")
-    Ok(())
-}
-
-@test
-fn rolling_text_reads_as_its_text_and_a_number_keeps_its_width_while_it_rolls() -> Result[(), ()] {
-    let mut rr: ui_core.root.RenderRoot[
-        CMsg,
-    ] = ui_core.root.root_checked(400.0f32, 300.0f32, 1.0f32)
-    let th = theme.theme_dark()
-    let mut r = rolling.rolling_new("42%")
-    let mut row: List[ui_core.vnode.Element[CMsg]] = list.with_capacity(1)
-    list.push(mut row, rolling.rolling_view(th, r, 20.0, th.text))
-    show(mut rr, ui_core.vnode.keyed_box(ckey(), [Row], take row))
-    let at_rest = rect_of(rr, ckey())
-    let lbl = option.unwrap(find(rr, RoleLabel, "42%"))
-    assert(list.len(rr.a11y.nodes[lbl].children) == 0 && clean(rr))
-
-    let _ = rolling.set_text(mut r, "57%")
-    roll_on(mut r, 0.08)
-    let mut mid: List[ui_core.vnode.Element[CMsg]] = list.with_capacity(1)
-    list.push(mut mid, rolling.rolling_view(th, r, 20.0, th.text))
-    show(mut rr, ui_core.vnode.keyed_box(ckey(), [Row], take mid))
-    assert(find(rr, RoleLabel, "57%") != None && find(rr, RoleLabel, "42%") == None)
-    let rolling_now = rect_of(rr, ckey())
-    assert(near(rolling_now.w, at_rest.w) && near(rolling_now.h, at_rest.h) && clean(rr))
     Ok(())
 }

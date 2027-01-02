@@ -1,0 +1,142 @@
+type ListKey =
+// The active row is now the one with this id.
+    ListMoved(id: u32)
+    // Enter on the active row.
+    | ListPicked(id: u32)
+    | ListIgnored
+
+// A key press with the list (or its search field) focused: Up, Down, Home, End, Page Up and
+// Page Down move the active row among the enabled ones; Enter picks it.
+fn key_pressed(
+    groups: List[ui_widgets.grouped_list.Group],
+    active: Option[u32],
+    key_code: u32,
+    mods: u32,
+) -> ListKey {
+    let mut ids: List[u32] = list.new()
+    let mut off: List[bool] = list.new()
+    let mut at: Option[u64] = None
+    for g in groups {
+        for it in g.items {
+            if Some(it.id) == active {
+                at = Some(list.len(ids))
+            }
+            list.push(mut ids, it.id)
+            list.push(mut off, it.disabled)
+        }
+    }
+    match ui_widgets.list_nav.decode(
+        ui_widgets.list_nav.policy_search_list(true),
+        key_code,
+        mods,
+        8,
+    ) {
+        Some(
+            NavMove(step, extend: _),
+        ) => match ui_widgets.list_nav.step_target(step, at, list.len(ids), false, off) {
+            Some(i) => ListMoved(id: ids[i]),
+            None => ListIgnored,
+        },
+        Some(NavActivate) => match at {
+            Some(i) => if off[i] {
+                ListIgnored
+            } else {
+                ListPicked(id: ids[i])
+            },
+            None => ListIgnored,
+        },
+        None
+            | Some(
+                ui_widgets.list_nav.NavMove(..)
+                    | ui_widgets.list_nav.NavSelectAll
+                    | ui_widgets.list_nav.NavActivate
+                    | ui_widgets.list_nav.NavEscape,
+            ) => ListIgnored,
+    }
+}
+
+type State: codec {
+    query: String,
+    active: Option[u32]
+}
+
+type Groups = List[ui_widgets.grouped_list.Group]
+
+fn update(mut s: State, groups: Groups, take ev: ui_app.Event) -> Option[u32] {
+    if let Edit(text) = ev {
+        s.query = string.from(text)
+        s.active = None
+        if string.byte_len(text) != 0 {
+            let rows = ui_widgets.grouped_list.filtered(groups, text)
+            if let ListMoved(id) = key_pressed(rows, None, ui_core.root.KEY_DOWN, 0) {
+                s.active = Some(id)
+            }
+        }
+    } else if let Choice(id) = ev {
+        for g in groups {
+            for item in g.items {
+                if item.id == id && !item.disabled {
+                    s.active = Some(id)
+                    return Some(id)
+                }
+            }
+        }
+    } else if let Key(code, mods, ..) = ev {
+        let rows = ui_widgets.grouped_list.filtered(groups, s.query)
+        match key_pressed(rows, s.active, code, mods) {
+            ListMoved(id) => {
+                s.active = Some(id)
+            },
+            ListPicked(id) => return Some(id),
+            ListIgnored => {},
+        }
+    } else if let Cancel = ev {
+        s.query = string.new()
+        s.active = None
+    }
+    None
+}
+
+fn kind() -> ui_app.Kind[State, Groups, u32] {
+    ui_app.Kind(
+        name: "grouped-list",
+        initial: fn(_: Groups) -> State {
+            State(query: string.new(), active: None)
+        },
+        update,
+    )
+}
+
+pub fn bind[M: codec + shareable](send: fn(String, take u32) -> M nowait) -> ui_app.Definition[M] {
+    ui_app.bind(kind(), send)
+}
+
+pub fn show[M](
+    mut cx: ui_app.Cx,
+    name: String,
+    groups: Groups,
+    look: ui_widgets.grouped_list.Look,
+    take label: String,
+    take on_add: Option[M],
+) -> ui_app.Element[M] {
+    let path = ui_app.group(mut cx, name)
+    let key = ui_app.key(mut cx, "rows")
+    let (id, s) = ui_app.mount(mut cx, "search", kind(), groups)
+    ui_app.leave(mut cx, take path)
+    ui_widgets.grouped_list.list_view(
+        cx.theme,
+        key,
+        id,
+        [],
+        ui_widgets.grouped_list.filtered(groups, s.query),
+        look,
+        s.query,
+        s.active,
+        cx.focus == id,
+        take label,
+        scoped fn(row: u32) -> ui_core.vnode.Activation[M] {
+            Select(id, row)
+        },
+        take on_add,
+    )
+}
