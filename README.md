@@ -78,11 +78,13 @@ hirsel test --workspace . --all   # every package
 tools/ci/macos.sh                 # macOS host, bundles and reference images
 ```
 
-Run `shaders/build.sh` with a Hirsel compiler supporting `--emit vulkan`, Node and `spirv-val`. It compiles the browser and Linux passes from the same [scene](ui_host_web/web/shaders/scene.hirsel), [paint](ui_host_web/web/shaders/paint.hirsel) and [post-processing](ui_host_web/web/shaders/post.hirsel) sources. The build checks the source digests, bindings, parameter layouts and SPIR-V before replacing the packaged shaders. Use `shaders/build.sh --check` to validate the existing Vulkan products.
+Run `shaders/build.sh` with a Hirsel compiler supporting `--emit vulkan` and `--emit metal`, Node 22 or newer and `spirv-val`. WebGPU, Vulkan and Metal share [scene](ui_host_web/web/shaders/scene.hirsel), [paint](ui_host_web/web/shaders/paint.hirsel) and [post-processing](ui_host_web/web/shaders/post.hirsel) code. The build checks source digests, bindings, parameter layouts, source maps and SPIR-V before replacing the packaged shaders. Use `shaders/build.sh --check` to validate the checked-in products without recompiling.
 
-The Linux window and offscreen hosts embed all seven modules. An app using the built-in shaders passes two empty byte lists to `open_window` or `open_offscreen` and needs no shader directory grant. For a custom alpha shader pair, match the entries and layout in [the scene product](shaders/scene.vulkan.json). The UI pass shares its vertex stage.
+The Linux window and offscreen hosts embed all eight modules. An app using the built-in shaders passes two empty byte lists to `open_window` or `open_offscreen` and needs no shader directory grant. For a custom alpha shader pair, match the entries and layout in [the scene product](shaders/scene.vulkan.json). The UI, paint and full scene passes share its vertex stage. The paint pass handles effects and images without paying for the field of animated cards.
 
-After changing Linux native code or SPIR-V, run `ui_host_linux/native/build.sh` to update both hosts and archive pins. Rebuild Darwin native code with `ui_host_darwin/native/build.sh`.
+The macOS host embeds the generated Metal source for opaque shapes, translucent scenes, live frames and post-processing. Apps can supply the precompiled library to skip source compilation on launch. The [live frame fragment](ui_host_web/video.hirsel) reads up to eight BGRA or NV12 surfaces. The host retains both planes until completion and uses the ordinary image when no matching surface is available.
+
+After changing Linux native code or SPIR-V, run `ui_host_linux/native/build.sh` to update both hosts and archive pins. After changing Darwin native code or Metal shaders, run `ui_host_darwin/native/build.sh`. Rebuild on a Mac with the Metal toolchain to update the offline library as well as the embedded source.
 
 ## Documentation
 

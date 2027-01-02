@@ -14,31 +14,31 @@ const index = (i, length) => Number.isSafeInteger(i) && i >= 0 && i < length;
 const positive = n => Number.isSafeInteger(n) && n > 0;
 const tuple = (row, n) => Array.isArray(row) && row.length === n;
 
-function checkMap({ frames, sites, origins, source }, inputs) {
+export function validateSourceMap({ frames, sites, origins, source }, inputs, target) {
   function valid(file, start, end, line, column) {
     return index(file, inputs.length) && index(start, end) && positive(end) && positive(line) && positive(column);
   }
   if (!Array.isArray(frames) || !frames.length || !Array.isArray(sites) || !Array.isArray(origins)) {
-    throw Error('Missing WebGPU source map');
+    throw Error(`Missing ${target} source map`);
   }
   for (let i = 0; i < frames.length; i++) {
-    if (!tuple(frames[i], 4)) throw Error('Invalid WebGPU call frame');
+    if (!tuple(frames[i], 4)) throw Error(`Invalid ${target} call frame`);
     const [stack, parent, decl, call] = frames[i];
     if (typeof stack !== 'string' || !stack || !tuple(decl, 5) || !valid(...decl) ||
         (i === 0 ? parent !== null || call !== null : !index(parent, i) || !tuple(call, 5) || !valid(...call))) {
-      throw Error('Invalid WebGPU call frame');
+      throw Error(`Invalid ${target} call frame`);
     }
   }
   for (const site of sites) {
     if (!tuple(site, 7) || !index(site[0], frames.length) || !valid(site[1], site[2], site[3], site[4], site[5]) ||
-        typeof site[6] !== 'boolean') throw Error('Invalid WebGPU source site');
+        typeof site[6] !== 'boolean') throw Error(`Invalid ${target} source site`);
   }
   let end = 0;
   const bytes = utf8.encode(source);
   for (const row of origins) {
     if (!tuple(row, 3) || !index(row[0], row[1]) || !positive(row[1]) || end > row[0] || row[1] > bytes.length ||
         !index(row[2], sites.length) || (bytes[row[0]] & 0xc0) === 0x80 || (bytes[row[1]] & 0xc0) === 0x80) {
-      throw Error('Invalid WebGPU source range');
+      throw Error(`Invalid ${target} source range`);
     }
     end = row[1];
   }
@@ -68,7 +68,7 @@ function reflect(stage, inputs) {
         typeof port[1] !== 'string' || !['f32', 'u32', 'i32', 'bool'].includes(port[2]) ||
         !Number.isInteger(port[3]) || port[3] < 1 || port[3] > 4) throw Error('Invalid WebGPU stage port');
   }
-  checkMap(stage, inputs);
+  validateSourceMap(stage, inputs, 'WebGPU');
   return JSON.stringify({ entry, fields, ports, uses, push_bytes });
 }
 

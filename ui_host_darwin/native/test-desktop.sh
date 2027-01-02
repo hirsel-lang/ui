@@ -18,7 +18,7 @@ case "${1:-}" in
         # release archives alone. objc_msgSend has many function types.
         flags+=(-O1 -g -fno-omit-frame-pointer "-fsanitize=address,undefined"
                 -fno-sanitize=function -fno-sanitize-recover=all)
-        python3 "$root/native/embed-metal.py" "$root/../shaders/uber.metal" >"$stage/uber_metal_src.h"
+        python3 "$root/native/embed-metal.py" "$root/../shaders" "$stage" >"$stage/uber_metal_src.h"
         ;;
     "") ;;
     *) echo "usage: $0 [--sanitize]" >&2; exit 2 ;;

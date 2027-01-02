@@ -53,6 +53,19 @@ static void publishSurface(uint64_t token, uint32_t pixel) {
 }
 
 static void nv12Frames(Fixture *f, void *gpu, uint64_t token) {
+    // Keep the first seven slots busy so both planes of slot eight are sampled.
+    PluginProbe others[7] = {0};
+    for (uint32_t i = 0; i < 7; ++i) {
+        HirselPluginV1 desc = {&others[i], NULL, probeCall, NULL, probeDispose};
+        uint64_t other = hdarw_register_plugin_v1(f->meta[3], 50 + i, &desc);
+        assert(other);
+        publishSurface(other, bluePixel);
+        assert(hdarw_take_texture(f->host, 50 + i, 16, 16, i + 3, posterDims));
+    }
+    publishSurface(token, redPixel);
+    assert(hdarw_take_texture(f->host, 10, 16, 16, 1, (2 << 16) | 1));
+    assert(samplePosters(gpu, white) == green); // Same base, different dimensions.
+
     // Encodings of saturated red in BT.601 and BT.709, full and video
     // ranges. A black/white test alone misses swapped Cr and Cb.
     const uint8_t colors[][3] = {{76, 85, 255}, {81, 90, 240}, {54, 99, 255}, {63, 102, 240}};
@@ -95,6 +108,8 @@ static void nv12Frames(Fixture *f, void *gpu, uint64_t token) {
                    ((color >> 16) & 255) < 4 && color >> 24 == 255);
         }
     }
+    for (uint32_t i = 0; i < 7; ++i)
+        assert(hdarw_plugin_remove(f->host, 50 + i) && others[i].disposed);
 }
 
 static void metalFrames(Fixture *a, Fixture *b, uint64_t ta, uint64_t tb) {

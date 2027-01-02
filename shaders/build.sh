@@ -14,9 +14,13 @@ trap 'rm -rf "$tmp"' EXIT
 for pass in scene post; do
     "${HIRSEL:-hirsel}" build ui_host_web --gpu "$pass.gpu.json" -o "$tmp/$pass.json"
 done
-for pass in scene ui opaque post; do
+for pass in scene ui paint opaque post; do
     "${HIRSEL:-hirsel}" build ui_host_web --gpu "${pass}_vulkan.gpu.json" -o "$tmp/$pass.vulkan.json"
 done
+for pass in scene opaque frames; do
+    "${HIRSEL:-hirsel}" build ui_host_web --gpu "${pass}_metal.gpu.json" -o "$tmp/$pass.metal.json"
+done
+"${HIRSEL:-hirsel}" build ui_host_web --gpu post.gpu.json --emit metal -o "$tmp/post.metal.json"
 node shaders/check.mjs "$tmp"
-mv "$tmp"/*.vulkan.json shaders/
+mv "$tmp"/*.{vulkan,metal}.json shaders/
 mv "$tmp"/{scene,post}.json ui_host_web/web/shaders/

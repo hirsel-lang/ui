@@ -72,8 +72,9 @@ static VkResult test_create_pipes(VkDevice d, VkPipelineCache cache, uint32_t n,
 {
     VkResult r = real_create_pipes(d, cache, n, infos, alloc, out);
     if (!pipes.batch) return r;
-    CHECK(r == VK_SUCCESS && n == 3u);
-    if (r != VK_SUCCESS || n != 3u) return r;
+    const uint32_t expected = pipes.seen ? 3u : 4u;
+    CHECK(r == VK_SUCCESS && n == expected);
+    if (r != VK_SUCCESS || n != expected) return r;
     pipes.seen++;
     pipes.live += n;
     if (pipes.seen != pipes.batch) return r;
@@ -460,6 +461,57 @@ static void clipped_batch_keeps_painter_order(void) {
     hling_destroy(st);
 }
 
+static void a_card_field_moves_with_its_space(void) {
+    LinuxGpuState *st = open_without_window(64, 48);
+    uint32_t rows[3][INSTANCE_WORDS];
+    uint8_t plain[48][64][4], shifted[48][64][4];
+    rect(rows[0], 5, 6, 0, 0, 0, 0, 0);
+    rows[0][17] = 15; // KIND_SPACE
+    rows[0][24] = bits(8);
+    rows[0][25] = bits(9);
+    rows[0][26] = bits(55);
+    rows[0][27] = bits(43);
+    rect(rows[1], 0, 0, 64, 48, 1, 1, 1);
+    rows[1][6] = bits(1);
+    rows[1][17] = 12; // KIND_CARD_FIELD
+    rows[1][22] = bits(0.625f);
+    rows[1][28] = 0xfffffff0u;
+    rows[1][29] = 0x7ffffff0u;
+    rect(rows[2], 0, 0, 0, 0, 1, 0, 0);
+    rows[2][4] = rows[2][5] = bits(16.5f);
+    rows[2][6] = bits(0.25f);
+    rows[2][7] = bits(3);
+    rows[2][12] = bits(1);
+    rows[2][13] = bits(0.75f);
+    rows[2][17] = 13; // KIND_FIELD_DATA
+
+    // Independent one-pixel-cell oracle at the wrapping seam, microCard(16, 16, ticks)
+    // in ui_host_web/scene-cases.mjs. A red wave reaches only that cell in the second frame.
+    const uint32_t ticks[] = {7, 0x80000007u, 0xfffffff1u};
+    const uint8_t seam[][3] = {{42, 54, 86}, {31, 36, 54}, {32, 37, 56}};
+    for (unsigned i = 0; i < 3; i++) {
+        rows[1][19] = rows[1][31] = 0;
+        rows[1][20] = bits((float)(ticks[i] >> 12));
+        rows[1][21] = bits((float)(ticks[i] & 4095));
+        CHECK(hling_submit_frame(st, rows[1], INSTANCE_WORDS, 64, 48, 1, 0xff) == HLING_SHOWN);
+        CHECK(hling_read_frame(st, plain[0][0], sizeof(plain)) == 0);
+        for (unsigned c = 0; c < 3; c++) CHECK(abs(plain[16][16][c] - seam[i][c]) <= 1);
+        rows[1][19] = rows[1][31] = 1;
+        CHECK(hling_submit_frame(st, rows[0], 3 * INSTANCE_WORDS, 64, 48, 1, 0xff) == HLING_SHOWN);
+        CHECK(hling_read_frame(st, shifted[0][0], sizeof(shifted)) == 0);
+        const uint8_t black[4] = {0, 0, 0, 255};
+        for (unsigned y = 0; y < 48; y++) for (unsigned x = 0; x < 64; x++) {
+            if (x == 21 && y == 22) {
+                CHECK(shifted[y][x][0] > plain[16][16][0] + 1);
+                continue;
+            }
+            const uint8_t *want = x >= 8 && x < 55 && y >= 9 && y < 43 ? plain[y - 6][x - 5] : black;
+            for (unsigned c = 0; c < 4; c++) CHECK(abs(shifted[y][x][c] - want[c]) <= 1);
+        }
+    }
+    hling_destroy(st);
+}
+
 static void cropped_blur_and_layer_keep_pixel_coordinates(void) {
     LinuxGpuState *st = open_without_window(W, H);
     uint32_t rows[6][INSTANCE_WORDS];
@@ -566,7 +618,8 @@ static void recorded_frames_keep_their_times(void) {
 
 static void partial_pipeline_batches_are_released(void) {
     for (pipes.batch = 1u; pipes.batch <= 2u; pipes.batch++) {
-        for (pipes.missing = 1u; pipes.missing < 8u; pipes.missing++) {
+        const uint32_t count = pipes.batch == 1u ? 4u : 3u;
+        for (pipes.missing = 1u; pipes.missing < (1u << count); pipes.missing++) {
             pipes.seen = pipes.live = 0;
             void *gpu = hling_create(0u, 0u, NULL, 0, NULL, 0);
             CHECK(!gpu);
@@ -594,6 +647,7 @@ int main(void) {
     losses_end_in_a_whole_frame();
     frames_without_a_window_can_be_read();
     clipped_batch_keeps_painter_order();
+    a_card_field_moves_with_its_space();
     cropped_blur_and_layer_keep_pixel_coordinates();
     effects_survive_resizing();
     recorded_frames_keep_their_times();

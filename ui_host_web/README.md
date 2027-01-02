@@ -5,13 +5,16 @@ or [post.hirsel](web/shaders/post.hirsel) for group opacity and backdrop blur.
 Both passes use [geometry.hirsel](web/shaders/geometry.hirsel) for clipping.
 The [scene plan](scene.gpu.json) also imports the glyph, paint and card helpers.
 Each plan links vertex and fragment stages into one `web` product.
-The [Linux entries](scene_vulkan.hirsel) use the same scene helpers for
-opaque, simple alpha and full alpha pipelines. Both alpha passes share
-a vertex module. The [Linux post pass](post_vulkan.hirsel) adapts the
-shared compositor to cropped textures. Run `shaders/build.sh` at the
-repository root to regenerate both browser assets and the four linked
-Vulkan pairs. See the [native build instructions](../README.md) to refresh
-the embedded copies.
+The [native entries](scene_native.hirsel) place and clip the same quads on
+Linux and macOS. Vulkan uses a shared vertex module for simple controls, general painting and
+animated card fields. The [Linux post pass](post_vulkan.hirsel) adapts the compositor to
+cropped textures. [Metal](scene_metal.hirsel) flips clip-space Y and
+shares its scene vertex program with [live video](video.hirsel). Its post
+pass uses `post.gpu.json --emit metal` directly.
+
+Run `shaders/build.sh` at the repository root to regenerate both browser
+assets, five Vulkan pairs and four Metal pairs. See the
+[native build instructions](../README.md) to refresh embedded copies.
 
 The renderer takes entry names, resource slots and parameter word offsets
 from the compiler. It verifies the interface digest and every named host

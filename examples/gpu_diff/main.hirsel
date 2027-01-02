@@ -20,6 +20,68 @@ pub fn main(
     if off > gpu_scene.scene.PIXELS / 20 || edges_off > 0 {
         return Error(FrameSubmitFailed(-99i32))
     }
+    check_card_fields(gpu_cap)
+}
+
+fn card_frame(
+    mut gpu: ui_host_linux.host.Offscreen,
+    rebase: u32,
+    strength: f32,
+    ticks: u32,
+) -> Result[ui_test.raster.FrameBuffer, ui_host_linux.host.HostError] {
+    let bg = ui_core.geom.hex(0)
+    let mut rr: ui_core.root.RenderRoot[
+        gpu_scene.scene.DiffMsg,
+    ] = ui_core.root.root_new(64.0, 48.0, 1.0)
+    let shift: f32 = float.from_int(rebase)
+    let viewport = ui_core.geom.rect(0.0, 0.0, 64.0, 48.0)
+    ui_core.scene.scene_reset(mut rr.scene, viewport)
+    ui_core.scene.scene_push_card_field(
+        mut rr.scene,
+        ui_core.scene.CardField(
+            rect: viewport,
+            origin_x: int.wrapping_add(0xfffffff0u32, rebase),
+            origin_y: int.wrapping_sub(0x7ffffff0u32, rebase),
+            off_x: 0.0 - shift,
+            off_y: shift,
+            pitch: 56.0,
+            ticks: ticks,
+            tick_frac: 0.625,
+            opacity: 1.0,
+            waves: [
+                ui_core.scene.FieldWave(
+                    x: 0.5 - shift,
+                    y: 0.5 + shift,
+                    age: 0.62,
+                    speed: 3.0,
+                    reach: 6.0,
+                    strength: strength,
+                    color: ui_core.geom.hex(0xff0000),
+                ),
+            ],
+            digits: [],
+            digit_advance: 0.93,
+        ),
+    )
+    ui_host_linux.host.submit(mut gpu, rr, bg)?
+    let mut fb = ui_test.raster.fb_new(64, 48, bg)
+    fb.pixels = ui_host_linux.host.read_back(mut gpu)?
+    Ok(take fb)
+}
+
+fn check_card_fields(
+    gpu_cap: Foreign[ui_host_linux.host.LinuxVulkan],
+) -> Result[(), ui_host_linux.host.HostError] {
+    let mut gpu = ui_host_linux.host.open_offscreen(gpu_cap, 64, 48, [], [])?
+    let still = card_frame(mut gpu, 0, 0.0, 7)?
+    let later = card_frame(mut gpu, 0, 0.0, 0x80000007)?
+    let wave = card_frame(mut gpu, 0, 0.76, 7)?
+    let rebased = card_frame(mut gpu, 17, 0.76, 7)?
+    if ui_test.raster.diff_framebuffers(still, later, 2).mismatched_pixels < 24
+        || ui_test.raster.diff_framebuffers(still, wave, 2).mismatched_pixels < 24
+        || ui_test.raster.diff_framebuffers(wave, rebased, 2).mismatched_pixels != 0 {
+        return Error(FrameSubmitFailed(-96i32))
+    }
     Ok(())
 }
 

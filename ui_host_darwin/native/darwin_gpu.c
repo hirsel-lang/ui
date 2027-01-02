@@ -2,10 +2,10 @@
 // Strictly FFI-3 compliant for aarch64-apple-darwin:
 // - Pure C + objc_msgSend + MTLCreateSystemDefaultDevice (zero selector stubs, zero __objc_classlist).
 // - Explicit objc_autoreleasePoolPush / Pop on every call.
-// - Draws the 128-byte uber-quad Instance stream + RGBA32Uint OutlineStore texels with shaders/uber.metal:
+// - Draws the 128-byte uber-quad Instance stream + RGBA32Uint OutlineStore texels with Hirsel shaders:
 //   an early-Z opaque pre-pass, then a premultiplied alpha pass over a Depth32Float buffer.
 // - KIND_BACKDROP_BLUR and KIND_LAYER / KIND_LAYER_END split the stream into batches, with the
-//   post passes (vs_post / fs_post) between them, the way ui_host_linux does it in Vulkan.
+//   Hirsel post passes between them, the way ui_host_linux does it in Vulkan.
 // - The shader is compiled at start-up from the copy build.sh embeds (uber_metal_src.h), unless the
 //   caller supplies a precompiled metallib.
 
@@ -29,6 +29,7 @@ typedef signed char BOOL;
 typedef double CGFloat;
 typedef struct { CGFloat width; CGFloat height; } CGSize;
 typedef struct { CGFloat x; CGFloat y; } CGPoint;
+typedef struct { uint64_t location, length; } NSRange;
 typedef struct { double red; double green; double blue; double alpha; } MTLClearColor;
 typedef struct { struct { uint64_t x, y, z; } origin; struct { uint64_t width, height, depth; } size; } MTLRegion;
 
@@ -70,6 +71,7 @@ enum {
     BLEND_ONE_MINUS_SRC_ALPHA = 5,
     PRIMITIVE_TRIANGLE_STRIP = 4,
     TEXTURE_USAGE_SHADER_READ = 1,
+    SAMPLER_FILTER_NEAREST = 0,
     SAMPLER_FILTER_LINEAR = 1,
     TEXTURE_USAGE_RENDER_TARGET = 4,
     STORAGE_PRIVATE = 2,
@@ -77,27 +79,31 @@ enum {
     GPU_FAMILY_APPLE2 = 1002,
 };
 
-// Matches `struct PostParams` in shaders/uber.metal.
 typedef struct {
+    uint32_t src, taps;
+    float src_w, src_h;
     float rect[4];
     float radii[4];
-    uint32_t origin_x, origin_y;
-    float scale_factor;
-    float sigma;
-    uint32_t mode;
-    uint32_t radius, clip_flags, pad;
     float clip[4];
+    float origin_x, origin_y;
+    float scale, opacity;
+    uint32_t mode, radius, clip_flags;
 } PostParams;
+
+_Static_assert(sizeof(PostParams) == 92, "post.metal.json push layout");
 typedef struct { uint64_t x, y, w, h; } Scissor;
 
-
-// Matches `struct Globals` in shaders/uber.metal.
+#define FRAME_SLOTS 8u
 typedef struct {
-    float viewport_w;
-    float viewport_h;
-    float scale_factor;
-    float depth_scale;
+    uint32_t instances, outlines, images;
+    float viewport_w, viewport_h, scale_factor;
+    uint32_t reverse_base;
+    uint32_t posters, sampler, planes[FRAME_SLOTS * 2];
 } Globals;
+
+_Static_assert(offsetof(Globals, reverse_base) == 24, "fs_scene push layout");
+_Static_assert(offsetof(Globals, posters) == 28, "vs_scene and vs_opaque push layout");
+_Static_assert(sizeof(Globals) == 100, "fs_frames push layout");
 
 // The results of hdarg_submit_frame. A frame that is not shown is presented again by the host.
 enum { SHOWN = 0, NOT_SHOWN = 1, FAILED = -1 };
@@ -131,7 +137,6 @@ typedef struct {
     uint64_t held;
 } WordStore;
 
-#define FRAME_SLOTS 8u // fs_frames in shaders/uber.metal
 typedef struct DirectFrame DirectFrame;
 
 typedef struct DarwinGpuState {
@@ -141,6 +146,7 @@ typedef struct DarwinGpuState {
     atomic_uint uses_frames;
     DirectFrame *frames[FRAME_SLOTS];
     id pipe_frames;
+    id frame_sampler;
     void *frame_cache;
     id device;
     id queue;
@@ -263,8 +269,15 @@ static id make_depth_state(DarwinGpuState *st, uint64_t compare, BOOL write) {
     return state;
 }
 
-// Builds the library, both pipelines and both depth states. Leaves `pipe_opaque` NULL on failure,
-// which makes hdarg_create fail.
+static id make_sampler(DarwinGpuState *st, uint64_t filter) {
+    id desc = MSG0(id, MSG0(id, (id)objc_getClass("MTLSamplerDescriptor"), SEL_("alloc")), SEL_("init"));
+    MSG1(void, desc, SEL_("setMinFilter:"), uint64_t, filter);
+    MSG1(void, desc, SEL_("setMagFilter:"), uint64_t, filter);
+    id sampler = MSG1(id, st->device, SEL_("newSamplerStateWithDescriptor:"), id, desc);
+    MSG0(void, desc, SEL_("release"));
+    return sampler;
+}
+
 static void build_pipelines(DarwinGpuState *st, const uint8_t *metallib_ptr, uint64_t metallib_len) {
     id err = NULL;
     if (metallib_ptr && metallib_len > 0u) {
@@ -277,20 +290,15 @@ static void build_pipelines(DarwinGpuState *st, const uint8_t *metallib_ptr, uin
     } else {
         st->library = MSG3(id, st->device, SEL_("newLibraryWithSource:options:error:"),
                            id, ns_string((const char *)UBER_METAL_SRC), id, NULL, id *, &err);
-        if (!st->library) report("shaders/uber.metal", err);
+        if (!st->library) report("embedded Metal shaders", err);
     }
     if (!st->library) return;
     st->pipe_opaque = make_pipeline(st, "vs_opaque", "fs_opaque", 0, 1);
-    st->pipe_alpha = make_pipeline(st, "vs_main", "fs_main", 1, 1);
+    st->pipe_alpha = make_pipeline(st, "vs_scene", "fs_scene", 1, 1);
     // The post passes are optional: without them blur and layer markers are skipped.
-    st->pipe_post_copy = make_pipeline(st, "vs_post", "fs_post", 0, 0);
-    st->pipe_post_blend = make_pipeline(st, "vs_post", "fs_post", 1, 0);
-    id samp = MSG0(id, MSG0(id, (id)objc_getClass("MTLSamplerDescriptor"), SEL_("alloc")), SEL_("init"));
-    MSG1(void, samp, SEL_("setMinFilter:"), uint64_t, (uint64_t)SAMPLER_FILTER_LINEAR);
-    MSG1(void, samp, SEL_("setMagFilter:"), uint64_t, (uint64_t)SAMPLER_FILTER_LINEAR);
-    st->post_sampler = MSG1(id, st->device, SEL_("newSamplerStateWithDescriptor:"), id, samp);
-    MSG0(void, samp, SEL_("release"));
-    // Depth comes from the instance index, so LessEqual lets a later opaque rect win a tie.
+    st->pipe_post_copy = make_pipeline(st, "vs_main", "fs_main", 0, 0);
+    st->pipe_post_blend = make_pipeline(st, "vs_main", "fs_main", 1, 0);
+    st->post_sampler = make_sampler(st, SAMPLER_FILTER_NEAREST);
     st->depth_opaque = make_depth_state(st, COMPARE_LESS_EQUAL, 1);
     st->depth_alpha = make_depth_state(st, COMPARE_LESS_EQUAL, 0);
     if (!st->pipe_alpha || !st->depth_opaque || !st->depth_alpha) release(&st->pipe_opaque);
@@ -412,7 +420,7 @@ typedef struct {
 static void encode_batch(
     DarwinGpuState *st, id cmd, id target, id depth_tex,
     BOOL clear_first, MTLClearColor clear,
-    const Globals *g, const FrameBuffers *bufs,
+    Globals *g, const FrameBuffers *bufs,
     uint64_t base, uint64_t count)
 {
     id pass = MSG0(id, (id)objc_getClass("MTLRenderPassDescriptor"), SEL_("renderPassDescriptor"));
@@ -430,8 +438,8 @@ static void encode_batch(
     id enc = MSG1(id, cmd, SEL_("renderCommandEncoderWithDescriptor:"), id, pass);
     if (!enc) return;
     if (count > 0u && bufs->instances && bufs->outlines && bufs->images) {
-        MSG3(void, enc, SEL_("setVertexBytes:length:atIndex:"), const void *, g, size_t, sizeof(*g), uint64_t, 0ull);
-        MSG3(void, enc, SEL_("setFragmentBytes:length:atIndex:"), const void *, g, size_t, sizeof(*g), uint64_t, 0ull);
+        g->reverse_base = (uint32_t)(base + base + count - 1u);
+        MSG3(void, enc, SEL_("setVertexBytes:length:atIndex:"), const void *, g, size_t, offsetof(Globals, posters), uint64_t, 0ull);
         MSG3(void, enc, SEL_("setVertexBuffer:offset:atIndex:"), id, bufs->instances, uint64_t, 0ull, uint64_t, 1ull);
         MSG3(void, enc, SEL_("setFragmentBuffer:offset:atIndex:"), id, bufs->instances, uint64_t, 0ull, uint64_t, 1ull);
         MSG3(void, enc, SEL_("setFragmentBuffer:offset:atIndex:"), id, bufs->outlines, uint64_t, 0ull, uint64_t, 2ull);
@@ -442,11 +450,14 @@ static void encode_batch(
         MSG5(void, enc, SEL_("drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:"),
              uint64_t, (uint64_t)PRIMITIVE_TRIANGLE_STRIP, uint64_t, 0ull, uint64_t, 4ull, uint64_t, count, uint64_t, base);
 
+        size_t bytes = bufs->has_frames ? sizeof(*g) : offsetof(Globals, reverse_base);
+        MSG3(void, enc, SEL_("setFragmentBytes:length:atIndex:"), const void *, g, size_t, bytes, uint64_t, 0ull);
         if (bufs->has_frames) {
             MSG3(void, enc, SEL_("setFragmentBytes:length:atIndex:"), const void *, bufs->frames.posters,
-                 size_t, sizeof(bufs->frames.posters), uint64_t, 4ull);
-            for (uint32_t i = 0; i < FRAME_SLOTS * 2; ++i)
-                MSG2(void, enc, SEL_("setFragmentTexture:atIndex:"), id, bufs->frames.textures[i], uint64_t, i);
+                 size_t, sizeof(bufs->frames.posters), uint64_t, 8ull);
+            MSG2(void, enc, SEL_("setFragmentSamplerState:atIndex:"), id, st->frame_sampler, uint64_t, 8ull);
+            NSRange planes = {9, FRAME_SLOTS * 2};
+            MSG2(void, enc, SEL_("setFragmentTextures:withRange:"), const id *, bufs->frames.textures, NSRange, planes);
         }
         MSG1(void, enc, SEL_("setRenderPipelineState:"), id, bufs->has_frames ? st->pipe_frames : st->pipe_alpha);
         MSG1(void, enc, SEL_("setDepthStencilState:"), id, st->depth_alpha);
@@ -456,7 +467,7 @@ static void encode_batch(
     MSG0(void, enc, SEL_("endEncoding"));
 }
 
-static void encode_post(DarwinGpuState *st, id cmd, id target, id src, Scissor sc, const PostParams *pp) {
+static void encode_post(DarwinGpuState *st, id cmd, id target, id src, Scissor sc, PostParams *pp) {
     BOOL blend = pp->mode != 0;
     id pass = MSG0(id, (id)objc_getClass("MTLRenderPassDescriptor"), SEL_("renderPassDescriptor"));
     id color = MSG1(id, MSG0(id, pass, SEL_("colorAttachments")), SEL_("objectAtIndexedSubscript:"), uint64_t, 0ull);
@@ -469,9 +480,11 @@ static void encode_post(DarwinGpuState *st, id cmd, id target, id src, Scissor s
     if (!enc) return;
     if (sc.w) MSG1(void, enc, SEL_("setScissorRect:"), Scissor, sc);
     MSG1(void, enc, SEL_("setRenderPipelineState:"), id, blend ? st->pipe_post_blend : st->pipe_post_copy);
+    pp->src_w = MSG0(uint64_t, src, SEL_("width"));
+    pp->src_h = MSG0(uint64_t, src, SEL_("height"));
     MSG3(void, enc, SEL_("setFragmentBytes:length:atIndex:"), const void *, pp, size_t, sizeof(*pp), uint64_t, 0ull);
     MSG2(void, enc, SEL_("setFragmentTexture:atIndex:"), id, src, uint64_t, 0ull);
-    MSG2(void, enc, SEL_("setFragmentSamplerState:atIndex:"), id, st->post_sampler, uint64_t, 0ull);
+    MSG2(void, enc, SEL_("setFragmentSamplerState:atIndex:"), id, st->post_sampler, uint64_t, 1ull);
     MSG3(void, enc, SEL_("drawPrimitives:vertexStart:vertexCount:"),
          uint64_t, 3ull /* MTLPrimitiveTypeTriangle */, uint64_t, 0ull, uint64_t, 3ull);
     MSG0(void, enc, SEL_("endEncoding"));
@@ -534,7 +547,7 @@ static uint64_t grown(uint64_t capacity, uint64_t count) {
     return count > twice ? count : twice;
 }
 
-// An empty store still has a buffer, because fs_main always binds both.
+// An empty store still has a buffer, because fs_scene always binds both.
 static BOOL set_words(DarwinGpuState *st, WordStore *store, const uint32_t *words, uint64_t count, BOOL replaced) {
     if (!words && count) return 0;
     uint64_t from = replaced || count < store->held ? 0u : store->held;
@@ -639,6 +652,7 @@ static void destroy_state(DarwinGpuState *st) {
     for (uint32_t i = 0; i < FRAME_SLOTS; ++i) release_frame(st->frames[i]);
     if (st->frame_cache) CFRelease(st->frame_cache);
     release(&st->pipe_frames);
+    release(&st->frame_sampler);
     release_copies(st->frames_out);
     release(&st->images.buf);
     release(&st->outlines.buf);
@@ -831,7 +845,7 @@ static void encode_frame(
     if (inst_count > 0u) {
         bufs.has_frames = capture_frames(st, cmd, &bufs.frames);
     }
-    Globals g = { viewport_w, viewport_h, scale_factor, 1.0f / 262144.0f };
+    Globals g = { .viewport_w = viewport_w, .viewport_h = viewport_h, .scale_factor = scale_factor };
 
     // Blur and layer markers cut the stream into batches. Without the post pipelines or their
     // targets the markers are skipped and everything draws straight into the drawable.
@@ -887,7 +901,7 @@ static void encode_frame(
                             scale_factor, viewport_w, viewport_h, bg_rgba, resources);
             id texture = st->crops[index];
             if (!panel->hit) {
-                PostParams pp = {.origin_x = box.x, .origin_y = box.sy, .scale_factor = scale_factor,
+                PostParams pp = {.origin_x = box.x, .origin_y = box.sy, .scale = scale_factor,
                                  .radius = box.radius, .clip_flags = w[30] & ~15u};
                 memcpy(pp.rect, w, 16);
                 memcpy(pp.radii, w + 4, 16);
@@ -910,22 +924,15 @@ static void encode_frame(
                 // An empty layer still has to be cleared before it is composited.
                 encode_batch(st, cmd, stack_tex[top], depth_tex, 1, transparent, &g, &bufs, 0u, 0u);
             }
-            PostParams pp;
-            memset(&pp, 0, sizeof(pp));
-            pp.scale_factor = scale_factor;
-            pp.sigma = stack_opacity[top];
-            pp.mode = 2u;
+            PostParams pp = {.opacity = stack_opacity[top], .mode = 2u};
             id layer = stack_tex[top];
             top -= 1u;
             encode_post(st, cmd, stack_tex[top], layer, (Scissor){0}, &pp);
         }
     }
-    // Layers the stream left open are composited at full strength, so nothing is lost.
+    // Composite any layers left open at the end of the stream.
     while (top > 0u) {
-        PostParams pp;
-        memset(&pp, 0, sizeof(pp));
-        pp.sigma = stack_opacity[top];
-        pp.mode = 2u;
+        PostParams pp = {.opacity = stack_opacity[top], .mode = 2u};
         id layer = stack_tex[top];
         top -= 1u;
         if (!stack_fresh[top + 1u]) encode_post(st, cmd, stack_tex[top], layer, (Scissor){0}, &pp);

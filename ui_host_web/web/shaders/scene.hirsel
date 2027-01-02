@@ -82,9 +82,8 @@ pub fn vs_main(
     let base = int.wrapping_mul(id, 32u32)
     let space = gpu.load(instances, int.wrapping_add(base, 19u32))
     let kind = gpu.load(instances, int.wrapping_add(base, 17u32))
-    let local_rect = gpu.load4(instances, base)
     let offset = placement(instances, space)
-    let rect = placed(local_rect, offset)
+    let rect = placed(gpu.load4(instances, base), offset)
     let flags = gpu.load(instances, int.wrapping_add(base, 30u32))
     // Two rectangular clips are exactly their intersection. Rounded masks still need
     // both original bounds and their separate coverage in the fragment stage.
@@ -111,12 +110,6 @@ pub fn vs_main(
     } else {
         local_uv
     }
-    // The card field's camera is relative to the original local rectangle.
-    let paint_rect = if kind == CARD_FIELD {
-        local_rect
-    } else {
-        rect
-    }
     let draw = (opaque_pass != 0u32) == solid(rect, scale, flags)
     let x = extent(rect.x, rect.z, vertex_id & 1u32 != 0u32, scale)
     let y = extent(rect.y, rect.w, vertex_id & 2u32 != 0u32, scale)
@@ -128,7 +121,7 @@ pub fn vs_main(
     gpu.flat4_out(4u32, clip)
     gpu.flat4_out(5u32, gpu.load4(instances, int.wrapping_add(base, 8u32)))
     gpu.flat_u_out(6u32, flags)
-    gpu.flat4_out(7u32, paint_rect)
+    gpu.flat4_out(7u32, rect)
     gpu.flat4_out(8u32, uv)
     if draw {
         let depth = 1.0f32 - gpu.to_float(int.wrapping_add(id, 1u32)) * depth_scale
@@ -142,7 +135,7 @@ fn outside(clip: gpu.F4, p: gpu.F2) -> bool {
     p.x < clip.x || p.y < clip.y || p.x > clip.z || p.y > clip.w
 }
 
-// The Vulkan host interpolates these coordinates from the clipped quad. The browser
+// The native hosts interpolate these coordinates from the clipped quad. The browser
 // evaluates them at the fragment, where it also tests the unclipped instance bounds.
 pub fn sample_at(kind: u32, p: gpu.F2, rect: gpu.F4, uv: gpu.F4) -> gpu.F2 {
     if kind == GLYPH {
@@ -232,6 +225,12 @@ pub fn foreground(
     return paint.scaled(fill, coverage)
 }
 
+pub fn image_uv(p: gpu.F2, rect: gpu.F4, uv: gpu.F4) -> gpu.F2 {
+    let tx = (p.x - rect.x) / gpu.max(rect.z, 0.00001f32)
+    let ty = (p.y - rect.y) / gpu.max(rect.w, 0.00001f32)
+    gpu.vec2(gpu.mix_f(uv.x, uv.z, tx), gpu.mix_f(uv.y, uv.w, ty))
+}
+
 pub fn shade(
     base: u32,
     kind: u32,
@@ -245,14 +244,51 @@ pub fn shade(
     instances: gpu.Read,
     outlines: gpu.Read,
     images: gpu.Read,
+    live: bool,
+    frame: gpu.F4,
+) -> gpu.F4 {
+    if kind == CARD_FIELD {
+        return card.evaluate(base, p, scale, instances, outlines, rect, uv, fill.w)
+    }
+    shade_primitive(
+        base,
+        kind,
+        p,
+        rect,
+        uv,
+        a,
+        b,
+        fill,
+        scale,
+        instances,
+        outlines,
+        images,
+        live,
+        frame,
+    )
+}
+
+pub fn shade_primitive(
+    base: u32,
+    kind: u32,
+    p: gpu.F2,
+    rect: gpu.F4,
+    uv: gpu.F4,
+    a: u32,
+    b: u32,
+    fill: gpu.F4,
+    scale: f32,
+    instances: gpu.Read,
+    outlines: gpu.Read,
+    images: gpu.Read,
+    live: bool,
+    frame: gpu.F4,
 ) -> gpu.F4 {
     if kind == GLYPH || kind == RECT || kind == SEGMENT {
         return foreground(base, kind, p, rect, uv, a, b, fill, scale, instances, outlines)
     }
     let border = gpu.load4(instances, int.wrapping_add(base, 12u32))
     let sigma = gpu.bits_float(gpu.load(instances, int.wrapping_add(base, 18u32)))
-    let tx = (p.x - rect.x) / gpu.max(rect.z, 0.00001f32)
-    let ty = (p.y - rect.y) / gpu.max(rect.w, 0.00001f32)
     let hw = rect.z * 0.5f32
     let hh = rect.w * 0.5f32
     let radii = gpu.load4(instances, int.wrapping_add(base, 4u32))
@@ -289,7 +325,12 @@ pub fn shade(
         return gpu.vec4(0.85f32 * frost, 0.90f32 * frost, frost, frost)
     }
     if kind == IMAGE {
-        let tex = paint.image(images, a, b, gpu.mix_f(uv.x, uv.z, tx), gpu.mix_f(uv.y, uv.w, ty))
+        let tex = if live {
+            frame
+        } else {
+            let coord = image_uv(p, rect, uv)
+            paint.image(images, a, b, coord.x, coord.y)
+        }
         return paint.scaled(
             gpu.vec4(tex.x * fill.x, tex.y * fill.y, tex.z * fill.z, tex.w * fill.w),
             coverage,
@@ -338,26 +379,24 @@ pub fn fs_main(
             gpu.discard()
         }
         let k = coverage * geometry.clip_coverage(clip, flags, p.x, p.y, scale)
-        if kind == CARD_FIELD {
-            paint.scaled(card.evaluate(base, p, scale, instances, outlines, rect, uv, fill.w), k)
-        } else {
-            paint.scaled(
-                shade(
-                    base,
-                    kind,
-                    sample_at(kind, p, rect, uv),
-                    shape(base, kind, rect, uv, scale, instances),
-                    detail(base, kind, uv, instances),
-                    gpu.load(instances, int.wrapping_add(base, 28u32)),
-                    gpu.load(instances, int.wrapping_add(base, 29u32)),
-                    fill,
-                    scale,
-                    instances,
-                    outlines,
-                    images,
-                ),
-                k,
-            )
-        }
+        paint.scaled(
+            shade(
+                base,
+                kind,
+                sample_at(kind, p, rect, uv),
+                shape(base, kind, rect, uv, scale, instances),
+                detail(base, kind, uv, instances),
+                gpu.load(instances, int.wrapping_add(base, 28u32)),
+                gpu.load(instances, int.wrapping_add(base, 29u32)),
+                fill,
+                scale,
+                instances,
+                outlines,
+                images,
+                false,
+                fill,
+            ),
+            k,
+        )
     }
 }

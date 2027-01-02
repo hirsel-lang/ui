@@ -205,6 +205,7 @@ typedef void   (*PFN_vkVoidFunction)(void);
 #define VK_ACCESS_2_SHADER_SAMPLED_READ_BIT               0x100000000ULL
 
 #define KIND_BACKDROP_BLUR 11u
+#define KIND_CARD_FIELD    12u
 #define KIND_LAYER         8u
 #define KIND_LAYER_END     9u
 #define FLAG_OPAQUE 1u // of a record's word 30
@@ -1094,6 +1095,7 @@ typedef struct {
     VkPipeline pipe_opaque;
     VkPipeline pipe_alpha;
     VkPipeline pipe_alpha_ui;
+    VkPipeline pipe_alpha_paint;
 
     // Multi-pass BackdropBlur + KIND_LAYER post-processing resources
     VkSampler post_sampler;
@@ -1577,6 +1579,7 @@ static int create_graphics_pipelines(LinuxGpuState *st, VkShaderModule vert, VkS
     VkShaderModule opaque_vs = load_shader(st, (Spirv){k_opaque_vert_spv, sizeof(k_opaque_vert_spv)});
     VkShaderModule opaque_fs = load_shader(st, (Spirv){k_opaque_frag_spv, sizeof(k_opaque_frag_spv)});
     VkShaderModule ui_fs = load_shader(st, (Spirv){k_ui_frag_spv, sizeof(k_ui_frag_spv)});
+    VkShaderModule paint_fs = load_shader(st, (Spirv){k_paint_frag_spv, sizeof(k_paint_frag_spv)});
     VkPipelineShaderStageCreateInfo solid[2] = { stages[0], stages[1] };
     solid[0].module = opaque_vs;
     solid[0].pName = "vs_op";
@@ -1589,17 +1592,24 @@ static int create_graphics_pipelines(LinuxGpuState *st, VkShaderModule vert, VkS
     ui[1].pName = "fs_ui";
     VkGraphicsPipelineCreateInfo gp_alpha_ui = gp_alpha;
     gp_alpha_ui.pStages = ui;
-    VkGraphicsPipelineCreateInfo infos[3] = { gp_opaque, gp_alpha, gp_alpha_ui };
-    VkPipeline out_pipes[3] = { 0, 0, 0 };
-    int ok = opaque_vs && opaque_fs && ui_fs &&
-        st->pfn_create_pipes(st->device, 0, 3, infos, NULL, out_pipes) == VK_SUCCESS;
+    VkPipelineShaderStageCreateInfo paint[2] = { stages[0], stages[1] };
+    paint[1].module = paint_fs;
+    paint[1].pName = "fs_paint";
+    VkGraphicsPipelineCreateInfo gp_alpha_paint = gp_alpha;
+    gp_alpha_paint.pStages = paint;
+    VkGraphicsPipelineCreateInfo infos[4] = { gp_opaque, gp_alpha, gp_alpha_ui, gp_alpha_paint };
+    VkPipeline out_pipes[4] = { 0 };
+    int ok = opaque_vs && opaque_fs && ui_fs && paint_fs &&
+        st->pfn_create_pipes(st->device, 0, 4, infos, NULL, out_pipes) == VK_SUCCESS;
     if (opaque_vs) st->pfn_destroy_shader(st->device, opaque_vs, NULL);
     if (opaque_fs) st->pfn_destroy_shader(st->device, opaque_fs, NULL);
     if (ui_fs) st->pfn_destroy_shader(st->device, ui_fs, NULL);
+    if (paint_fs) st->pfn_destroy_shader(st->device, paint_fs, NULL);
     // A failed batch still transfers every non-null pipeline to close_device.
     st->pipe_opaque = out_pipes[0];
     st->pipe_alpha = out_pipes[1];
     st->pipe_alpha_ui = out_pipes[2];
+    st->pipe_alpha_paint = out_pipes[3];
     return ok ? 0 : -1;
 }
 
@@ -1934,6 +1944,13 @@ static float bits_to_f32(uint32_t bits) {
 
 #define FAST_ALPHA_KIND_MASK ((1u << 0u) | (1u << 2u) | (1u << 5u) | (1u << 15u))
 
+static VkPipeline alpha_for(LinuxGpuState *st, VkPipeline alpha, uint32_t kind) {
+    if (kind == KIND_CARD_FIELD) return st->pipe_alpha;
+    if (alpha != st->pipe_alpha_ui || (kind < 16u && ((1u << kind) & FAST_ALPHA_KIND_MASK))) return alpha;
+    if (st->vert_spv.words != k_uber_vert_spv || st->frag_spv.words != k_uber_frag_spv) return st->pipe_alpha;
+    return st->pipe_alpha_paint;
+}
+
 // `flags` holds the flags of every record of the batch.
 static void flush_uber_batch(
     LinuxGpuState *st,
@@ -1942,7 +1959,7 @@ static void flush_uber_batch(
     uint32_t batch_start,
     uint32_t batch_count,
     uint32_t flags,
-    int complex_alpha,
+    VkPipeline alpha,
     float viewport_w,
     float viewport_h,
     float scale_factor)
@@ -1956,7 +1973,7 @@ static void flush_uber_batch(
         st->pfn_cmd_draw(cmd, 4u, batch_count, 0u, batch_start);
     }
 
-    st->pfn_cmd_bind_pipe(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, complex_alpha ? st->pipe_alpha : st->pipe_alpha_ui);
+    st->pfn_cmd_bind_pipe(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, alpha);
     st->pfn_cmd_push(cmd, st->pipe_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0u, (uint32_t)sizeof(pc), &pc);
     st->pfn_cmd_draw(cmd, 4u, batch_count, 0u, batch_start);
 }
@@ -2000,17 +2017,17 @@ static void record_scene_passes(
     uint32_t bg_rgba)
 {
     int has_special = 0;
-    int complex_alpha = 0;
+    VkPipeline alpha = st->pipe_alpha_ui;
     uint32_t flags = 0u;
     for (uint32_t i = 0; i < inst_count; i++) {
         const uint32_t *w = instances_ptr + (uint64_t)i * 32u;
         uint32_t kind = w[17];
         if (kind == KIND_BACKDROP_BLUR || kind == KIND_LAYER || kind == KIND_LAYER_END) {
             has_special = 1;
-            complex_alpha = 1;
+            alpha = st->pipe_alpha;
             break;
         }
-        if (kind >= 16u || ((1u << kind) & FAST_ALPHA_KIND_MASK) == 0u) complex_alpha = 1;
+        alpha = alpha_for(st, alpha, kind);
         flags |= w[30];
     }
     int can_multipass = has_special && (ensure_post_targets(st, extent.width, extent.height, color_fmt, instances_ptr, inst_count, scale_factor) == 0);
@@ -2065,7 +2082,7 @@ static void record_scene_passes(
     if (!can_multipass) {
         // The scan stopped at the first special, and what follows it can be opaque.
         if (has_special) flags |= FLAG_OPAQUE;
-        flush_uber_batch(st, cmd, desc_set, 0u, inst_count, flags, complex_alpha, viewport_w, viewport_h, scale_factor);
+        flush_uber_batch(st, cmd, desc_set, 0u, inst_count, flags, alpha, viewport_w, viewport_h, scale_factor);
         st->pfn_cmd_end_rendering(cmd);
         return;
     }
@@ -2085,19 +2102,19 @@ static void record_scene_passes(
 
     uint32_t batch_start = 0u;
     flags = 0u;
-    complex_alpha = 0;
+    alpha = st->pipe_alpha_ui;
     for (uint32_t i = 0; i < inst_count; i++) {
         const uint32_t *w = instances_ptr + (uint64_t)i * 32u;
         uint32_t kind = w[17];
         if (kind != KIND_BACKDROP_BLUR && kind != KIND_LAYER && kind != KIND_LAYER_END) {
-            if (kind >= 16u || ((1u << kind) & FAST_ALPHA_KIND_MASK) == 0u) complex_alpha = 1;
+            alpha = alpha_for(st, alpha, kind);
             flags |= w[30];
             continue;
         }
-        flush_uber_batch(st, cmd, desc_set, batch_start, i - batch_start, flags, complex_alpha, viewport_w, viewport_h, scale_factor);
+        flush_uber_batch(st, cmd, desc_set, batch_start, i - batch_start, flags, alpha, viewport_w, viewport_h, scale_factor);
         batch_start = i + 1u;
         flags = 0u;
-        complex_alpha = 0;
+        alpha = st->pipe_alpha_ui;
 
         if (kind == KIND_BACKDROP_BLUR) {
             uint64_t index = panel_index++;
@@ -2243,7 +2260,7 @@ static void record_scene_passes(
         }
     }
 
-    flush_uber_batch(st, cmd, desc_set, batch_start, inst_count - batch_start, flags, complex_alpha, viewport_w, viewport_h, scale_factor);
+    flush_uber_batch(st, cmd, desc_set, batch_start, inst_count - batch_start, flags, alpha, viewport_w, viewport_h, scale_factor);
     st->pfn_cmd_end_rendering(cmd);
 }
 
@@ -2559,6 +2576,7 @@ static void close_device(LinuxGpuState *st) {
     if (st->pipe_opaque) st->pfn_destroy_pipe(d, st->pipe_opaque, NULL);
     if (st->pipe_alpha) st->pfn_destroy_pipe(d, st->pipe_alpha, NULL);
     if (st->pipe_alpha_ui) st->pfn_destroy_pipe(d, st->pipe_alpha_ui, NULL);
+    if (st->pipe_alpha_paint) st->pfn_destroy_pipe(d, st->pipe_alpha_paint, NULL);
     destroy_mapped_buffer(st, &st->outlines.buf);
     destroy_mapped_buffer(st, &st->images.buf);
     for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++) {

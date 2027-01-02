@@ -190,7 +190,7 @@ fn batch(
     first: u64,
     end: u64,
     has_opaque: bool,
-    complex: bool,
+    alpha: u32,
 ) -> Result[(), Failure] {
     if first == end {
         return Ok(())
@@ -204,19 +204,7 @@ fn batch(
     if has_opaque {
         draw(os, c, f.cmd, OPAQUE, mut push, first, end - first)?
     }
-    draw(
-        os,
-        c,
-        f.cmd,
-        if complex {
-            ALPHA
-        } else {
-            ALPHA_UI
-        },
-        mut push,
-        first,
-        end - first,
-    )
+    draw(os, c, f.cmd, alpha, mut push, first, end - first)
 }
 
 fn copy_region(c: Context) -> Packet {
@@ -328,6 +316,7 @@ fn record_scene(
     scale: f32,
     bg: u32,
     first_query: u64,
+    standard: bool,
     mut stats: FrameStats,
 ) -> Result[(), Failure] {
     let cmd = f.cmd
@@ -338,7 +327,7 @@ fn record_scene(
     let mut first = 0u64
     let mut panel = 0u64
     let mut has_opaque = false
-    let mut complex = false
+    let mut alpha = ALPHA_UI
     let n = list.len(instances) / ui_core.scene.INSTANCE_WORDS
     for i in 0u64 .. n {
         let at = i * ui_core.scene.INSTANCE_WORDS
@@ -347,19 +336,25 @@ fn record_scene(
             && kind != ui_core.scene.KIND_LAYER
             && kind != ui_core.scene.KIND_LAYER_END {
             has_opaque = has_opaque || instances[at + 30] & ui_core.scene.FLAG_OPAQUE != 0
-            complex = complex
-                || (
-                    kind != ui_core.scene.KIND_RECT
-                        && kind != ui_core.scene.KIND_GLYPH
-                        && kind != ui_core.scene.KIND_SEGMENT
-                        && kind != ui_core.scene.KIND_SPACE
-                )
+            if kind == ui_core.scene.KIND_CARD_FIELD {
+                alpha = ALPHA
+            } else if alpha == ALPHA_UI
+                && kind != ui_core.scene.KIND_RECT
+                && kind != ui_core.scene.KIND_GLYPH
+                && kind != ui_core.scene.KIND_SEGMENT
+                && kind != ui_core.scene.KIND_SPACE {
+                alpha = if standard {
+                    ALPHA_PAINT
+                } else {
+                    ALPHA
+                }
+            }
             continue
         }
-        batch(os, c, f, scale, first, i, has_opaque, complex)?
+        batch(os, c, f, scale, first, i, has_opaque, alpha)?
         first = i + 1
         has_opaque = false
-        complex = false
+        alpha = ALPHA_UI
         if kind == ui_core.scene.KIND_BACKDROP_BLUR {
             let b = footprint(c, instances, at, scale)
             if b.w == 0 || b.h == 0 {
@@ -407,6 +402,6 @@ fn record_scene(
     if layer != 0 {
         return Error(Invalid)
     }
-    batch(os, c, f, scale, first, n, has_opaque, complex)?
+    batch(os, c, f, scale, first, n, has_opaque, alpha)?
     simple(os, VK_CMD_END_RENDERING, [cmd])
 }

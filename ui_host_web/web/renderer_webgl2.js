@@ -255,8 +255,7 @@ vec4 sample_image_bilinear(uint base, uint w, uint h, vec2 uv) {
   return mix(mix(c00, c10, t.x), mix(c01, c11, t.x), t.y);
 }
 
-// KIND_CARD_FIELD: an endless grid of control cards, evaluated per pixel. Mirrors
-// shaders/uber.metal, which documents the field instance and its KIND_FIELD_DATA records.
+// The field instance and its KIND_FIELD_DATA records match shaders/card.hirsel.
 const float FIELD_TICK_S = 0.25;
 const float FIELD_MARGIN = 0.07;
 const float FIELD_RADIUS = 0.11;

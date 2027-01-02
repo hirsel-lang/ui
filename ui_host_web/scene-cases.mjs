@@ -321,5 +321,12 @@ for (const ticks of [7, 0x80000007, 0xfffffff1]) {
   fixtures.push({ ...cards(1, ticks, 0, 0, false, false), tolerance: 1,
     expected: (x, y) => microCard(x, y, ticks) });
 }
+const shiftedField = cards(1, 0x80000007, 0, 0, false, false).records[0];
+shiftedField[19] = 1;
+fixtures.push({
+  name: 'clipped card field in a translated space', tolerance: 1,
+  records: [record(15, [5, 6, 0, 0], null, { clip: [8, 9, 55, 43] }), shiftedField],
+  expected: (x, y) => x >= 8 && x < 55 && y >= 9 && y < 43 ? microCard(x - 5, y - 6, 0x80000007) : black,
+});
 
 export { width, height, red, green, white, full, record, curve, cards, controls, fixtures, opaque };

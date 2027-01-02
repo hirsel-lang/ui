@@ -1,0 +1,183 @@
+// poster = (image store base, dimensions, pixel range, BT.709).
+// The host keeps both Core Video planes alive until the frame completes.
+fn poster_slot(posters: gpu.Read, base: u32, dims: u32) -> u32 {
+    let mut slot = 0u32
+    while slot < 8u32 {
+        let start = int.wrapping_mul(slot, 4u32)
+        let size = gpu.load(posters, int.wrapping_add(start, 1u32))
+        if size == 0u32 {
+            slot = 8u32
+            break
+        }
+        if size == dims && gpu.load(posters, start) == base {
+            break
+        }
+        slot = int.wrapping_add(slot, 1u32)
+    }
+    slot
+}
+
+// One static binding per plane. There is no texture lookup in ordinary scenes.
+fn sample_plane(
+    slot: u32,
+    uv: gpu.F2,
+    taps: gpu.Sampler,
+    plane0: gpu.Texture,
+    plane1: gpu.Texture,
+    plane2: gpu.Texture,
+    plane3: gpu.Texture,
+    plane4: gpu.Texture,
+    plane5: gpu.Texture,
+    plane6: gpu.Texture,
+    plane7: gpu.Texture,
+) -> gpu.F4 {
+    if slot == 0u32 {
+        return gpu.sample_lod(plane0, taps, uv, 0.0f32)
+    }
+    if slot == 1u32 {
+        return gpu.sample_lod(plane1, taps, uv, 0.0f32)
+    }
+    if slot == 2u32 {
+        return gpu.sample_lod(plane2, taps, uv, 0.0f32)
+    }
+    if slot == 3u32 {
+        return gpu.sample_lod(plane3, taps, uv, 0.0f32)
+    }
+    if slot == 4u32 {
+        return gpu.sample_lod(plane4, taps, uv, 0.0f32)
+    }
+    if slot == 5u32 {
+        return gpu.sample_lod(plane5, taps, uv, 0.0f32)
+    }
+    if slot == 6u32 {
+        return gpu.sample_lod(plane6, taps, uv, 0.0f32)
+    }
+    gpu.sample_lod(plane7, taps, uv, 0.0f32)
+}
+
+// NV12 neutral chroma is 128 in both ranges. Video range uses 16..235
+// for luma and 16..240 for chroma. Clamping happens after the matrix.
+fn nv12(y: f32, chroma: gpu.F4, limited: bool, bt709: bool) -> gpu.F4 {
+    let luma = if limited {
+        (y * 255.0f32 - 16.0f32) / 219.0f32
+    } else {
+        y
+    }
+    let factor = if limited {
+        255.0f32 / 224.0f32
+    } else {
+        1.0f32
+    }
+    let cb = (chroma.x - 128.0f32 / 255.0f32) * factor
+    let cr = (chroma.y - 128.0f32 / 255.0f32) * factor
+    if bt709 {
+        gpu.vec4(
+            gpu.saturate(luma + cr * 1.5748f32),
+            gpu.saturate(luma - cb * 0.187324f32 - cr * 0.468124f32),
+            gpu.saturate(luma + cb * 1.8556f32),
+            1.0f32,
+        )
+    } else {
+        gpu.vec4(
+            gpu.saturate(luma + cr * 1.402f32),
+            gpu.saturate(luma - cb * 0.344136f32 - cr * 0.714136f32),
+            gpu.saturate(luma + cb * 1.772f32),
+            1.0f32,
+        )
+    }
+}
+
+pub fn fs_frames(
+    p: gpu.F2,
+    instances: gpu.Read,
+    outlines: gpu.Read,
+    images: gpu.Read,
+    width: f32,
+    height: f32,
+    scale: f32,
+    reverse_base: u32,
+    posters: gpu.Read,
+    taps: gpu.Sampler,
+    color0: gpu.Texture,
+    color1: gpu.Texture,
+    color2: gpu.Texture,
+    color3: gpu.Texture,
+    color4: gpu.Texture,
+    color5: gpu.Texture,
+    color6: gpu.Texture,
+    color7: gpu.Texture,
+    chroma0: gpu.Texture,
+    chroma1: gpu.Texture,
+    chroma2: gpu.Texture,
+    chroma3: gpu.Texture,
+    chroma4: gpu.Texture,
+    chroma5: gpu.Texture,
+    chroma6: gpu.Texture,
+    chroma7: gpu.Texture,
+) -> gpu.F4 {
+    let fill = gpu.flat4_in(1u32)
+    let base = gpu.flat_u_in(2u32)
+    let kind = gpu.flat_u_in(3u32)
+    let rect = gpu.flat4_in(7u32)
+    let uv = gpu.flat4_in(8u32)
+    let a = gpu.flat_u_in(9u32)
+    let b = gpu.flat_u_in(10u32)
+    let mut live = false
+    let mut frame = fill
+    if kind == 7u32 {
+        let slot = poster_slot(posters, a, b)
+        if slot < 8u32 {
+            let at = int.wrapping_mul(slot, 4u32)
+            let range = gpu.load(posters, int.wrapping_add(at, 2u32))
+            let coord = draw.image_uv(p, rect, uv)
+            frame = sample_plane(
+                slot,
+                coord,
+                taps,
+                color0,
+                color1,
+                color2,
+                color3,
+                color4,
+                color5,
+                color6,
+                color7,
+            )
+            if range != 0u32 {
+                let chroma = sample_plane(
+                    slot,
+                    coord,
+                    taps,
+                    chroma0,
+                    chroma1,
+                    chroma2,
+                    chroma3,
+                    chroma4,
+                    chroma5,
+                    chroma6,
+                    chroma7,
+                )
+                let bt709 = gpu.load(posters, int.wrapping_add(at, 3u32)) != 0u32
+                frame = nv12(frame.x, chroma, range == 2u32, bt709)
+            }
+            live = true
+        }
+    }
+    let color = draw.shade(
+        base,
+        kind,
+        p,
+        rect,
+        uv,
+        a,
+        b,
+        fill,
+        scale,
+        instances,
+        outlines,
+        images,
+        live,
+        frame,
+    )
+    paint.scaled(color, mask(scale, instances))
+}

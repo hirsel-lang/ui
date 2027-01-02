@@ -104,8 +104,12 @@ static BOOL map_frame(DarwinGpuState *st, uint32_t channel, uint32_t base, uint3
     uint32_t slot = frame_slot(st, channel, base);
     if (slot == FRAME_SLOTS) return 0;
     if (!st->pipe_frames) {
-        st->pipe_frames = make_pipeline(st, "vs_main", "fs_frames", 1, 1);
+        st->pipe_frames = make_pipeline(st, "vs_scene", "fs_frames", 1, 1);
         if (!st->pipe_frames) return 0;
+    }
+    if (!st->frame_sampler) {
+        st->frame_sampler = make_sampler(st, SAMPLER_FILTER_LINEAR);
+        if (!st->frame_sampler) return 0;
     }
     if (!st->frame_cache && CVMetalTextureCacheCreate(NULL, NULL, st->device, NULL, &st->frame_cache))
         return 0;

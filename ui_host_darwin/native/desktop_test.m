@@ -105,6 +105,11 @@ static void postTargets(void *gpu) {
             scene[n].f[3] = H / 2;
             scene[n].u[17] = Blur;
             scene[n].f[18] = 2;
+            if (step == 3) {
+                scene[n].f[24] = W / 2;
+                scene[n].f[25] = H / 4;
+                scene[n].u[30] = 8u << 4; // Top-left clip radius 4.
+            }
             scene[n].f[26] = W;
             scene[n++].f[27] = H;
         }
@@ -123,6 +128,10 @@ static void postTargets(void *gpu) {
         // The first black column receives two red samples out of five.
         int edge = step < 4 ? red * 2 / 5 : 0;
         assert(abs(pixels[H/2][W/2][0] - edge) <= 1);
+        if (step == 3) {
+            assert(pixels[H/2][W/2-1][0] == 255);
+            assert(!pixels[H/4][W/2][0]);
+        }
     }
 }
 
