@@ -1,11 +1,6 @@
-// Tests for the menu, select and combobox: their state machines on their own, and their
-// views mounted in a RenderRoot and driven with pointer and key events.
+// Pointer and keyboard input in a mounted menu.
 
-type MenusMsg = TmItem(u64) | TmDismiss | TmToggle | TmPick(u64)
-
-fn tm_item(i: u64) -> MenusMsg noalloc {
-    TmItem(i)
-}
+type MenusMsg = TmToggle()
 
 type Rows {
     new_file: u64,
@@ -20,21 +15,21 @@ type Rows {
 }
 
 // New, Open (disabled), a separator, Export > (PDF, Image > (PNG, JPEG)), Wrap (ticked), Delete.
-fn sample_menu(mut m: menu.MenuModel) -> Rows {
-    let new_file = menu.add_action(mut m, None, 1, "New")
-    let open_file = menu.add_action(mut m, None, 2, "Open")
-    menu.set_disabled(mut m, open_file, true)
-    let _ = menu.add_separator(mut m, None)
-    let export = menu.add_submenu(mut m, None, "Export")
-    let pdf = menu.add_action(mut m, Some(export), 10, "PDF")
-    let image = menu.add_submenu(mut m, Some(export), "Image")
-    let png = menu.add_action(mut m, Some(image), 20, "PNG")
-    let jpeg = menu.add_action(mut m, Some(image), 21, "JPEG")
-    let wrap = menu.add_action(mut m, None, 4, "Wrap lines")
-    menu.set_checked(mut m, wrap, true)
-    let delete = menu.add_action(mut m, None, 3, "Delete")
-    menu.set_danger(mut m, delete, true)
-    menu.set_shortcut(mut m, delete, "Del")
+fn sample_menu(mut m: MenuModel) -> Rows {
+    let new_file = add_action(mut m, None, 1, "New")
+    let open_file = add_action(mut m, None, 2, "Open")
+    set_disabled(mut m, open_file, true)
+    let _ = add_separator(mut m, None)
+    let export = add_submenu(mut m, None, "Export")
+    let pdf = add_action(mut m, Some(export), 10, "PDF")
+    let image = add_submenu(mut m, Some(export), "Image")
+    let png = add_action(mut m, Some(image), 20, "PNG")
+    let jpeg = add_action(mut m, Some(image), 21, "JPEG")
+    let wrap = add_action(mut m, None, 4, "Wrap lines")
+    set_checked(mut m, wrap, true)
+    let delete = add_action(mut m, None, 3, "Delete")
+    set_danger(mut m, delete, true)
+    set_shortcut(mut m, delete, "Del")
     Rows(
         new_file: new_file,
         open_file: open_file,
@@ -48,12 +43,12 @@ fn sample_menu(mut m: menu.MenuModel) -> Rows {
     )
 }
 
-fn menu_key(m: menu.MenuModel, mut st: menu.MenuState, key_code: u32) -> u64 {
-    outcome_code(menu.key_pressed(m, mut st, 0, key_code, 0, 0.0))
+fn menu_key(m: MenuModel, mut st: MenuState, key_code: u32) -> u64 {
+    outcome_code(key_pressed(m, mut st, 0, key_code, 0, 0.0))
 }
 
 // 0 ignored, 1 changed, 2 closed, 100 + id activated.
-fn outcome_code(o: menu.MenuOutcome) -> u64 noalloc {
+fn outcome_code(o: MenuOutcome) -> u64 noalloc {
     match o {
         MenuIgnored => 0,
         MenuChanged => 1,
@@ -64,50 +59,50 @@ fn outcome_code(o: menu.MenuOutcome) -> u64 noalloc {
 
 @test
 fn menu_keys_skip_disabled_rows_open_submenus_and_close_one_level_at_a_time() -> Result[(), ()] {
-    let mut m = menu.model_new()
+    let mut m = model_new()
     let r = sample_menu(mut m)
-    let mut st = menu.menu_new()
+    let mut st = menu_new()
     assert(menu_key(m, mut st, ui_core.root.KEY_DOWN) == 0)
 
-    menu.open_menu_keyboard(m, mut st)
-    assert(menu.highlighted(st) == r.new_file)
+    open_menu_keyboard(m, mut st)
+    assert(highlighted(st) == r.new_file)
     // Down passes the disabled row and the separator.
     assert(menu_key(m, mut st, ui_core.root.KEY_DOWN) == 1)
-    assert(menu.highlighted(st) == r.export)
+    assert(highlighted(st) == r.export)
     // Right opens the submenu on its first row; Right on a plain row does nothing.
     assert(menu_key(m, mut st, ui_core.root.KEY_RIGHT) == 1)
-    assert(menu.submenu_open(st, r.export) && menu.highlighted(st) == r.pdf)
+    assert(submenu_open(st, r.export) && highlighted(st) == r.pdf)
     assert(menu_key(m, mut st, ui_core.root.KEY_RIGHT) == 0)
     assert(menu_key(m, mut st, ui_core.root.KEY_DOWN) == 1)
-    assert(menu.highlighted(st) == r.image)
+    assert(highlighted(st) == r.image)
     // Enter on a submenu row opens it too.
     assert(menu_key(m, mut st, ui_core.root.KEY_ENTER) == 1)
-    assert(list.len(st.path) == 2 && menu.highlighted(st) == r.png)
+    assert(list.len(st.path) == 2 && highlighted(st) == r.png)
 
     // Escape and Left each close one level and leave the highlight on the row it hung from.
     assert(menu_key(m, mut st, ui_core.root.KEY_ESCAPE) == 1)
-    assert(list.len(st.path) == 1 && menu.highlighted(st) == r.image)
+    assert(list.len(st.path) == 1 && highlighted(st) == r.image)
     assert(menu_key(m, mut st, ui_core.root.KEY_LEFT) == 1)
-    assert(list.len(st.path) == 0 && menu.highlighted(st) == r.export)
+    assert(list.len(st.path) == 0 && highlighted(st) == r.export)
     assert(menu_key(m, mut st, ui_core.root.KEY_LEFT) == 0)
 
     // End, then Down round the end; Home.
     assert(menu_key(m, mut st, ui_core.root.KEY_END) == 1)
-    assert(menu.highlighted(st) == r.delete)
+    assert(highlighted(st) == r.delete)
     assert(menu_key(m, mut st, ui_core.root.KEY_DOWN) == 1)
-    assert(menu.highlighted(st) == r.new_file)
+    assert(highlighted(st) == r.new_file)
     assert(menu_key(m, mut st, ui_core.root.KEY_UP) == 1)
-    assert(menu.highlighted(st) == r.delete)
+    assert(highlighted(st) == r.delete)
 
     // Typing jumps to a row; Enter chooses it and the menu closes.
-    assert(outcome_code(menu.key_pressed(m, mut st, 119, 87, 0, 5.0)) == 1)
-    assert(menu.highlighted(st) == r.wrap)
+    assert(outcome_code(key_pressed(m, mut st, 119, 87, 0, 5.0)) == 1)
+    assert(highlighted(st) == r.wrap)
     assert(menu_key(m, mut st, ui_core.root.KEY_ENTER) == 104)
     assert(!st.open)
 
     // Escape at the top level closes the menu.
-    menu.open_menu(mut st)
-    assert(menu.highlighted(st) == menu.NO_ITEM)
+    open_menu(mut st)
+    assert(highlighted(st) == NO_ITEM)
     assert(menu_key(m, mut st, ui_core.root.KEY_ESCAPE) == 2)
     assert(!st.open)
     Ok(())
@@ -118,47 +113,47 @@ fn menu_pointer_opens_a_submenu_after_a_rest_and_keeps_it_while_cutting_the_corn
     (),
     (),
 ] {
-    let mut m = menu.model_new()
+    let mut m = model_new()
     let r = sample_menu(mut m)
-    let mut st = menu.menu_new()
-    menu.open_menu(mut st)
+    let mut st = menu_new()
+    open_menu(mut st)
 
     // Resting on a submenu row opens it after OPEN_DELAY, with nothing highlighted inside.
-    assert(menu.pointer_over(m, mut st, r.export, 0.0))
-    assert(menu.highlighted(st) == r.export)
-    assert(!menu.tick(m, mut st, 0.10))
-    assert(!menu.submenu_open(st, r.export))
-    assert(menu.tick(m, mut st, 0.21))
-    assert(menu.submenu_open(st, r.export) && menu.highlighted(st) == menu.NO_ITEM)
+    assert(pointer_over(m, mut st, r.export, 0.0))
+    assert(highlighted(st) == r.export)
+    assert(!tick(m, mut st, 0.10))
+    assert(!submenu_open(st, r.export))
+    assert(tick(m, mut st, 0.21))
+    assert(submenu_open(st, r.export) && highlighted(st) == NO_ITEM)
 
     // A pointer at rest does nothing more, so the keyboard keeps its highlight.
-    assert(!menu.pointer_over(m, mut st, r.export, 0.5))
+    assert(!pointer_over(m, mut st, r.export, 0.5))
 
     // Crossing a sibling on the way into the submenu does not close it.
-    assert(menu.pointer_over(m, mut st, r.delete, 1.0))
-    assert(menu.submenu_open(st, r.export))
-    assert(menu.pointer_over(m, mut st, r.pdf, 1.1))
-    assert(!menu.tick(m, mut st, 2.0))
-    assert(menu.submenu_open(st, r.export) && menu.highlighted(st) == r.pdf)
+    assert(pointer_over(m, mut st, r.delete, 1.0))
+    assert(submenu_open(st, r.export))
+    assert(pointer_over(m, mut st, r.pdf, 1.1))
+    assert(!tick(m, mut st, 2.0))
+    assert(submenu_open(st, r.export) && highlighted(st) == r.pdf)
     assert(st.at[0] == r.export)
 
     // Staying on the sibling closes it after CLOSE_DELAY.
-    assert(menu.pointer_over(m, mut st, r.delete, 3.0))
-    assert(!menu.tick(m, mut st, 3.2))
-    assert(menu.tick(m, mut st, 3.31))
-    assert(!menu.submenu_open(st, r.export) && menu.highlighted(st) == r.delete)
+    assert(pointer_over(m, mut st, r.delete, 3.0))
+    assert(!tick(m, mut st, 3.2))
+    assert(tick(m, mut st, 3.31))
+    assert(!submenu_open(st, r.export) && highlighted(st) == r.delete)
 
     // A disabled row takes no highlight and no press.
-    let _ = menu.pointer_over(m, mut st, r.open_file, 4.0)
-    assert(menu.highlighted(st) == menu.NO_ITEM)
-    assert(outcome_code(menu.clicked(m, mut st, r.open_file)) == 0)
+    let _ = pointer_over(m, mut st, r.open_file, 4.0)
+    assert(highlighted(st) == NO_ITEM)
+    assert(outcome_code(clicked(m, mut st, r.open_file)) == 0)
 
     // A press on a submenu row opens it at once; a press on an action chooses it.
-    assert(outcome_code(menu.clicked(m, mut st, r.export)) == 1)
-    assert(menu.submenu_open(st, r.export))
-    assert(outcome_code(menu.clicked(m, mut st, r.image)) == 1)
+    assert(outcome_code(clicked(m, mut st, r.export)) == 1)
+    assert(submenu_open(st, r.export))
+    assert(outcome_code(clicked(m, mut st, r.image)) == 1)
     assert(list.len(st.path) == 2)
-    assert(outcome_code(menu.clicked(m, mut st, r.jpeg)) == 121)
+    assert(outcome_code(clicked(m, mut st, r.jpeg)) == 121)
     assert(!st.open)
     Ok(())
 }
@@ -189,12 +184,8 @@ fn key_down(mut rr: ui_core.root.RenderRoot[MenusMsg], codepoint: u32, key_code:
 }
 
 // A dropdown menu under a button at the left or the right end of a 400-pixel row.
-fn menu_probe(
-    m: menu.MenuModel,
-    st: menu.MenuState,
-    right: bool,
-) -> ui_core.vnode.Element[MenusMsg] {
-    let th = theme.theme_dark()
+fn menu_probe(m: MenuModel, st: MenuState, right: bool) -> ui_core.vnode.Element[MenusMsg] {
+    let th = ui_widgets.theme.theme_dark()
     let none: List[ui_core.vnode.Element[MenusMsg]] = list.new()
     let trigger: ui_core.vnode.Element[
         MenusMsg,
@@ -202,19 +193,10 @@ fn menu_probe(
         ui_core.vnode.key_str("trig"),
         [W(80.0), H(24.0)],
         [],
-        TmToggle,
+        TmToggle(),
         take none,
     )
-    let dropdown = menu.dropdown_view(
-        th,
-        ui_core.vnode.key_str("m"),
-        m,
-        st,
-        160.0f32,
-        take trigger,
-        tm_item,
-        TmDismiss,
-    )
+    let dropdown = dropdown_view(th, ui_core.vnode.key_str("m"), m, st, 160.0f32, take trigger)
     let mut kids: List[ui_core.vnode.Element[MenusMsg]] = list.new()
     if right {
         let gap: List[ui_core.vnode.Element[MenusMsg]] = list.new()
@@ -224,12 +206,7 @@ fn menu_probe(
     ui_core.vnode.row([W(600.0), H(300.0), AlignItems(AlignStart)], take kids)
 }
 
-fn mount_menu(
-    mut rr: ui_core.root.RenderRoot[MenusMsg],
-    m: menu.MenuModel,
-    st: menu.MenuState,
-    right: bool,
-) {
+fn mount_menu(mut rr: ui_core.root.RenderRoot[MenusMsg], m: MenuModel, st: MenuState, right: bool) {
     ui_core.root.set_view(mut rr, menu_probe(m, st, right))
     ui_core.root.redraw(mut rr)
 }
@@ -239,22 +216,22 @@ fn menu_view_hangs_submenus_beside_their_rows_and_flips_them_at_the_window_edge(
     (),
     (),
 ] {
-    let mut m = menu.model_new()
+    let mut m = model_new()
     let r = sample_menu(mut m)
-    let mut st = menu.menu_new()
+    let mut st = menu_new()
     let key = ui_core.vnode.key_str("m")
     let mut rr: ui_core.root.RenderRoot[
         MenusMsg,
     ] = ui_core.root.root_checked(600.0f32, 300.0f32, 1.0f32)
 
-    menu.open_menu(mut st)
-    let _ = menu.clicked(m, mut st, r.export)
-    let _ = menu.clicked(m, mut st, r.image)
+    open_menu(mut st)
+    let _ = clicked(m, mut st, r.export)
+    let _ = clicked(m, mut st, r.image)
     mount_menu(mut rr, m, st, false)
-    let top = rect_of(rr, key)
-    let sub = rect_of(rr, menu.panel_key(key, r.export))
-    let deep = rect_of(rr, menu.panel_key(key, r.image))
-    let export_row = rect_of(rr, menu.item_key(key, r.export))
+    let top = rect_of(rr, popup_key(key))
+    let sub = rect_of(rr, panel_key(key, r.export))
+    let deep = rect_of(rr, panel_key(key, r.image))
+    let export_row = rect_of(rr, item_key(key, r.export))
     // Each submenu starts at its parent panel's right edge, level with its row.
     assert(float.ge(sub.x, top.x + top.w))
     assert(float.ge(deep.x, sub.x + sub.w))
@@ -262,50 +239,32 @@ fn menu_view_hangs_submenus_beside_their_rows_and_flips_them_at_the_window_edge(
     assert(float.le(top.y + top.h, 300.0f32))
 
     // The pointer over a submenu row is over that row, not the row the submenu hangs from.
-    let pdf = rect_of(rr, menu.item_key(key, r.pdf))
+    let pdf = rect_of(rr, item_key(key, r.pdf))
     ui_core.root.handle_pointer_event(mut rr, PointerMove(x: pdf.x + 20.0, y: pdf.y + 10.0))
-    assert(menu.hovered_item(rr, key, m, st) == r.pdf)
-    let del = rect_of(rr, menu.item_key(key, r.delete))
+    assert(hovered_item(rr, key, m, st) == r.pdf)
+    let del = rect_of(rr, item_key(key, r.delete))
     ui_core.root.handle_pointer_event(mut rr, PointerMove(x: del.x + 20.0, y: del.y + 10.0))
-    assert(menu.hovered_item(rr, key, m, st) == r.delete)
+    assert(hovered_item(rr, key, m, st) == r.delete)
     let _ = ui_core.root.drain_signals(mut rr)
 
-    // A press on a row sends its number; Escape is passed on; a press outside dismisses.
+    // The topmost popup owns its row choices and Escape.
     press_at(mut rr, pdf)
-    let mut item: u64 = menu.NO_ITEM
-    for s in ui_core.root.drain_signals(mut rr) {
-        if let SigAction(TmItem(i)) = s {
-            item = i
+    let mut item: u64 = NO_ITEM
+    for a in replace(mut rr.controls, list.new()) {
+        if let Picked(i, _) = a.event {
+            item = int.widen(i)
         }
     }
     assert(item == r.pdf)
     key_down(mut rr, 0, ui_core.root.KEY_ESCAPE)
     let mut escaped = false
     let mut dismissed = false
-    for s in ui_core.root.drain_signals(mut rr) {
-        match s {
-            SigEscape => {
-                escaped = true
-            },
-            SigAction(TmDismiss) => {
-                dismissed = true
-            },
-            ui_core.root.SigAction(TmItem(..) | TmDismiss | TmToggle | TmPick(..))
-                | ui_core.root.SigKeyAction(..)
-                | ui_core.root.SigKey(..)
-                | ui_core.root.SigEscape
-                | ui_core.root.SigRightClick(..)
-                | ui_core.root.SigTextChanged(..)
-                | ui_core.root.SigPointerDrag(..)
-                | ui_core.root.SigPointerDragEnd(..)
-                | ui_core.root.SigWheel(..)
-                | ui_core.root.SigImeInput(..)
-                | ui_core.root.SigPaste(..)
-                | ui_core.root.SigDoubleClick(..)
-                | ui_core.root.SigMiddleClick(..)
-                | ui_core.root.SigNotifyClick(..)
-                | ui_core.root.SigNotifyPermissionIs(..)
-                | ui_core.root.SigDesktop(..) => {},
+    for a in replace(mut rr.controls, list.new()) {
+        if let OverlayKey(code, _, _) = a.event {
+            escaped = code == ui_core.root.KEY_ESCAPE
+        }
+        if let Closed = a.event {
+            dismissed = true
         }
     }
     assert(escaped && !dismissed)
@@ -314,8 +273,8 @@ fn menu_view_hangs_submenus_beside_their_rows_and_flips_them_at_the_window_edge(
         mut rr,
         PointerDown(x: 580.0f32, y: 280.0f32, button: 0u32, mods: 0u32, clicks: 1u32),
     )
-    for s in ui_core.root.drain_signals(mut rr) {
-        if let SigAction(TmDismiss) = s {
+    for a in rr.controls {
+        if let Closed = a.event {
             dismissed = true
         }
     }
@@ -327,8 +286,8 @@ fn menu_view_hangs_submenus_beside_their_rows_and_flips_them_at_the_window_edge(
         MenusMsg,
     ] = ui_core.root.root_checked(400.0f32, 300.0f32, 1.0f32)
     mount_menu(mut rr2, m, st, true)
-    let top2 = rect_of(rr2, key)
-    let sub2 = rect_of(rr2, menu.panel_key(key, r.export))
+    let top2 = rect_of(rr2, popup_key(key))
+    let sub2 = rect_of(rr2, panel_key(key, r.export))
     assert(float.le(top2.x + top2.w, 400.0f32))
     assert(float.le(sub2.x + sub2.w, top2.x + 1.0))
     assert(float.ge(sub2.x, 0.0f32))

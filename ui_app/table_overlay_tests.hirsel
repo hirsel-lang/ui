@@ -2,7 +2,6 @@ type WidgetMsg: codec + shareable =
     ToggleCheck
     | ToggleSwitch
     | ToggleSelect
-    | CloseCtx
     | DismissToast(u64)
     | PickOption(u32)
     | CloseModal
@@ -12,8 +11,15 @@ type WidgetMsg: codec + shareable =
     | MenuAction(u32)
     | Noop
 
-fn make_menu_msg(item: u64) -> WidgetMsg {
-    MenuAction(int.narrow(item))
+fn overlay_widgets() -> List[ui_app.Definition[WidgetMsg]] {
+    [
+        toast.bind(),
+        menu.bind(
+            fn(_, take chosen) {
+                MenuAction(chosen.id)
+            },
+        ),
+    ]
 }
 
 fn make_sort_msg(_: u64, col: u32) -> ui_core.vnode.Activation[WidgetMsg] {
@@ -50,13 +56,31 @@ fn context_menu_over_a_tree_a_table_and_toasts_takes_the_press_that_closes_it() 
         ),
     ]
 
-    let mut items = ui_widgets.menu.model_new()
-    let copy_row = ui_widgets.menu.add_action(mut items, None, 1, "Copy")
-    ui_widgets.menu.set_shortcut(mut items, copy_row, "Ctrl+C")
-    let del = ui_widgets.menu.add_action(mut items, None, 2, "Delete")
-    ui_widgets.menu.set_danger(mut items, del, true)
-    let mut open = ui_widgets.menu.menu_new()
-    ui_widgets.menu.open_menu(mut open)
+    let mut items = menu.model_new()
+    let copy_row = menu.add_action(mut items, None, 1, "Copy")
+    menu.set_shortcut(mut items, copy_row, "Ctrl+C")
+    let del = menu.add_action(mut items, None, 2, "Delete")
+    menu.set_danger(mut items, del, true)
+    let ops: List[
+        ui_core.style.StyleOp,
+    ] = [Col, W(640.0), H(420.0), Pad(12.0), Gap(6.0), Bg(dark.bg)]
+    let mut first = ui_app.begin(mut rr, dark)
+    let (
+        _,
+        take area,
+    ): (u64, ui_app.Element[WidgetMsg]) = menu.context(mut first, "ctx", items, 180.0, ops, [])
+    ui_app.finish(mut rr, mut first, overlay_widgets())
+    ui_core.root.set_view(mut rr, take area)
+    ui_core.root.redraw(mut rr)
+    ui_core.root.handle_pointer_event(
+        mut rr,
+        PointerDown(x: 120.0, y: 80.0, button: ui_core.root.BUTTON_SECONDARY, mods: 0, clicks: 1),
+    )
+    ui_core.root.handle_pointer_event(
+        mut rr,
+        PointerUp(x: 120.0, y: 80.0, button: ui_core.root.BUTTON_SECONDARY, mods: 0),
+    )
+    ui_app.dispatch(mut rr, overlay_widgets())
 
     let mut cx = ui_app.begin(mut rr, dark)
     let (
@@ -83,7 +107,6 @@ fn context_menu_over_a_tree_a_table_and_toasts_takes_the_press_that_closes_it() 
         ],
         280.0,
     )
-    ui_app.finish(mut rr, mut cx, [toast.bind()])
 
     let mut kids: List[ui_core.vnode.Element[WidgetMsg]] = list.new()
     list.push(
@@ -140,28 +163,13 @@ fn context_menu_over_a_tree_a_table_and_toasts_takes_the_press_that_closes_it() 
             take rows,
         ),
     )
-    list.push(
-        mut kids,
-        ui_widgets.menu.context_view(
-            dark,
-            ui_core.vnode.key_str("ctx"),
-            items,
-            open,
-            120.0f32,
-            80.0f32,
-            180.0f32,
-            make_menu_msg,
-            CloseCtx,
-        ),
-    )
     list.push(mut kids, take stack)
-
-    ui_core.root.set_view(
-        mut rr,
-        ui_core.vnode.col([W(640.0), H(420.0), Pad(12.0), Gap(6.0), Bg(dark.bg)], take kids),
-    )
+    let (id, take shown) = menu.context(mut cx, "ctx", items, 180.0, ops, take kids)
+    ui_app.finish(mut rr, mut cx, overlay_widgets())
+    ui_core.root.set_view(mut rr, take shown)
     ui_core.root.redraw(mut rr)
     assert(ui_core.scene.scene_instance_count(rr.scene) > 30)
+    assert(option.is_some(ui_core.root.rect_of_key(rr, menu.popup_key(id))))
 
     // With the context menu open, a press on the first table header only closes the menu.
     let head = match ui_core.root.rect_of_key(rr, grid_key) {
@@ -178,52 +186,14 @@ fn context_menu_over_a_tree_a_table_and_toasts_takes_the_press_that_closes_it() 
         mut rr,
         PointerUp(x: head.x + 20.0, y: head.y + 10.0, button: 0u32, mods: 0u32),
     )
-    let sigs = ui_core.root.drain_signals(mut rr)
-    let mut got_sort = false
-    let mut got_close = false
-    for s in sigs {
-        match s {
-            SigAction(SortColumn(0u32)) => {
-                got_sort = true
-            },
-            SigAction(CloseCtx) => {
-                got_close = true
-            },
-            ui_core.root.SigAction(
-                ToggleCheck
-                    | ToggleSwitch
-                    | ToggleSelect
-                    | CloseCtx
-                    | DismissToast(..)
-                    | PickOption(..)
-                    | CloseModal
-                    | SelectTab(..)
-                    | SortColumn(..)
-                    | SelectTree(..)
-                    | MenuAction(..)
-                    | Noop,
-            )
-                | ui_core.root.SigKeyAction(..)
-                | ui_core.root.SigKey(..)
-                | ui_core.root.SigEscape
-                | ui_core.root.SigRightClick(..)
-                | ui_core.root.SigTextChanged(..)
-                | ui_core.root.SigPointerDrag(..)
-                | ui_core.root.SigPointerDragEnd(..)
-                | ui_core.root.SigWheel(..)
-                | ui_core.root.SigImeInput(..)
-                | ui_core.root.SigPaste(..)
-                | ui_core.root.SigDoubleClick(..)
-                | ui_core.root.SigMiddleClick(..)
-                | ui_core.root.SigNotifyClick(..)
-                | ui_core.root.SigNotifyPermissionIs(..)
-                | ui_core.root.SigDesktop(..) => {},
+    ui_app.dispatch(mut rr, overlay_widgets())
+    for s in ui_core.root.drain_signals(mut rr) {
+        if let SigAction(_) = s {
+            fail("Press outside the menu reached a background control")
         }
     }
-    assert(got_close && !got_sort)
 
     // With the menu gone, the same press sorts.
-    let closed = ui_widgets.menu.menu_new()
     let mut cells2: List[
         ui_core.vnode.Element[WidgetMsg],
     ] = [text_cell(dark, "linux_gpu.c", true), text_cell(dark, "Active", false)]
@@ -255,23 +225,13 @@ fn context_menu_over_a_tree_a_table_and_toasts_takes_the_press_that_closes_it() 
             make_sort_msg,
             take rows2,
         ),
-        ui_widgets.menu.context_view(
-            dark,
-            ui_core.vnode.key_str("ctx"),
-            items,
-            closed,
-            120.0f32,
-            80.0f32,
-            180.0f32,
-            make_menu_msg,
-            CloseCtx,
-        ),
     ]
-    ui_core.root.set_view(
-        mut rr,
-        ui_core.vnode.col([W(640.0), H(420.0), Pad(12.0), Gap(6.0), Bg(dark.bg)], take kids2),
-    )
+    let mut last = ui_app.begin(mut rr, dark)
+    let (_, take closed) = menu.context(mut last, "ctx", items, 180.0, ops, take kids2)
+    ui_app.finish(mut rr, mut last, overlay_widgets())
+    ui_core.root.set_view(mut rr, take closed)
     ui_core.root.redraw(mut rr)
+    assert(option.is_none(ui_core.root.rect_of_key(rr, menu.popup_key(id))))
     let head2 = match ui_core.root.rect_of_key(rr, grid_key) {
         Some(r) => r,
         None => ui_core.geom.rect(0.0, 0.0, 0.0, 0.0),

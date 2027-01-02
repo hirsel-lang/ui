@@ -250,11 +250,6 @@ fn stage_metrics(mut st: workbench_app.app.WorkbenchState) {
 fn stage_page(mut st: workbench_app.app.WorkbenchState, slug: String) {
     if slug == "pass_metrics" {
         stage_metrics(mut st)
-    } else if slug == "dialogs_and_popups" {
-        workbench_app.app.apply_msg(
-            mut st,
-            PgFeedback(FbOpenPopup(workbench_app.demo_feedback.POPUP_BOTTOM)),
-        )
     }
 }
 
@@ -319,7 +314,10 @@ fn settle_page(
         ui_core.root.redraw(mut rr)
         workbench_app.app.snapshot(rr, st, mut live)
         let _ = workbench_app.app.sync_from_root(mut rr, mut st, live)
-        if step == 1 && slug == "keyboard_list" {
+        if step == 1 && slug == "dialogs_and_popups" {
+            stage_press(mut rr,"No room below",0,false,0.0)
+            drain_and_apply_headless(mut rr,mut st,mut live,fonts)
+        } else if step == 1 && slug == "keyboard_list" {
             for _ in 0u64 .. 6 {
                 ui_core.root.handle_key_event(
                     mut rr,
@@ -635,14 +633,6 @@ fn workbench_reconciles_with_memo_skip_and_overlay() -> Result[(), ()] {
 
     workbench_app.app.apply_msg(mut st, SelectPage(workbench_app.nav.PAGE_TREE))
     workbench_app.app.snapshot(rr, st, mut live)
-    assert(workbench_app.app.handle_right_click(
-        mut st,
-        live,
-        ui_core.vnode.key_indexed("tree_row", 0),
-        300.0,
-        180.0,
-    ))
-    assert(st.ctx.open)
     let shown = workbench_app.app.render(
         mut rr,
         st,
@@ -653,11 +643,37 @@ fn workbench_reconciles_with_memo_skip_and_overlay() -> Result[(), ()] {
     ui_core.root.set_view(mut rr, take shown)
     ui_core.root.redraw(mut rr)
 
-    // Down twice and Enter: the menu's second row, Notify Node Summary.
-    assert(workbench_app.app.handle_key(mut st, 0, ui_core.root.KEY_DOWN, 0))
-    assert(workbench_app.app.handle_key(mut st, 0, ui_core.root.KEY_DOWN, 0))
-    assert(workbench_app.app.handle_key(mut st, 0, ui_core.root.KEY_ENTER, 0))
-    assert(!st.ctx.open && list.len(st.notices) == 1)
+    let row = option.unwrap(ui_core.root.rect_of_key(rr, ui_core.vnode.key_indexed("tree_row", 1)))
+    let x = row.x + row.w / 2.0
+    let y = row.y + row.h / 2.0
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x, y))
+    ui_core.root.handle_pointer_event(
+        mut rr,
+        PointerDown(x, y, button: ui_core.root.BUTTON_SECONDARY, mods: 0, clicks: 1),
+    )
+    ui_core.root.handle_pointer_event(
+        mut rr,
+        PointerUp(x, y, button: ui_core.root.BUTTON_SECONDARY, mods: 0),
+    )
+    drain_and_apply_headless(mut rr, mut st, mut live, fonts)
+    let _ = ui_core.root.sync_a11y(mut rr)
+    let mut seen = false
+    for n in rr.a11y.nodes {
+        if n.role == RoleMenu {
+            seen = true
+        }
+    }
+    assert(seen)
+    // Down twice and Enter choose Notify Node Summary for the original row.
+    for code in [ui_core.root.KEY_DOWN, ui_core.root.KEY_DOWN, ui_core.root.KEY_ENTER] {
+        ui_core.root.handle_key_event(mut rr, KeyDown(codepoint: 0, key_code: code, mods: 0))
+    }
+    drain_and_apply_headless(mut rr, mut st, mut live, fonts)
+    let _ = ui_core.root.sync_a11y(mut rr)
+    for n in rr.a11y.nodes {
+        assert(n.role != RoleMenu)
+    }
+    assert(list.len(st.notices) == 1 && string.starts_with(st.notices[0].item.detail, "Row #1 · "))
     let shown = workbench_app.app.render(
         mut rr,
         st,

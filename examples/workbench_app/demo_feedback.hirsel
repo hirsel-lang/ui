@@ -43,10 +43,7 @@ pub const TOAST_STICKY: u32 = 4
 pub type DemoMsg: key + codec =
     FbToast(u32)
     | FbClearToasts
-    | FbOpenPopup(u32)
-    | FbClosePopup
-    // A press on a row of the open menu.
-    | FbMenuItem(u64)
+    | FbMenuItem(u32)
     | FbOpenModal
     | FbCloseModal
     | FbChoose(u32)
@@ -65,12 +62,7 @@ const TOAST_SECS: f64 = 5.0
 pub type Demo {
     asks: List[ToastAsk],
     sticky: u64,
-    // Which button's menu is open (0 for none); one menu state serves the three.
-    popup: u32,
-    menu_model: ui_widgets.menu.MenuModel,
-    menu_st: ui_widgets.menu.MenuState,
-    // The button the menu was last open under: where it is drawn while it fades out.
-    menu_shown: u32,
+    menu_model: ui.menu.MenuModel,
     // The row last chosen from a menu (0 for none yet).
     menu_last: u32,
     modal: bool,
@@ -91,17 +83,17 @@ pub type Demo {
 }
 
 // The rows of the three demo menus: two actions, a submenu and a dangerous one.
-fn menu_rows() -> ui_widgets.menu.MenuModel {
-    let mut m = ui_widgets.menu.model_new()
-    let _ = ui_widgets.menu.add_action(mut m, None, MENU_RENAME, "Rename")
-    let _ = ui_widgets.menu.add_action(mut m, None, MENU_DUPLICATE, "Duplicate")
-    let to = ui_widgets.menu.add_submenu(mut m, None, "Move To")
-    let _ = ui_widgets.menu.add_action(mut m, Some(to), MENU_MOVE_INBOX, "Inbox")
-    let _ = ui_widgets.menu.add_action(mut m, Some(to), MENU_MOVE_ARCHIVE, "Archive")
-    let _ = ui_widgets.menu.add_action(mut m, Some(to), MENU_MOVE_SHARED, "Shared")
-    let _ = ui_widgets.menu.add_separator(mut m, None)
-    let del = ui_widgets.menu.add_action(mut m, None, MENU_DELETE, "Delete")
-    ui_widgets.menu.set_danger(mut m, del, true)
+fn menu_rows() -> ui.menu.MenuModel {
+    let mut m = ui.menu.model_new()
+    let _ = ui.menu.add_action(mut m, None, MENU_RENAME, "Rename")
+    let _ = ui.menu.add_action(mut m, None, MENU_DUPLICATE, "Duplicate")
+    let to = ui.menu.add_submenu(mut m, None, "Move To")
+    let _ = ui.menu.add_action(mut m, Some(to), MENU_MOVE_INBOX, "Inbox")
+    let _ = ui.menu.add_action(mut m, Some(to), MENU_MOVE_ARCHIVE, "Archive")
+    let _ = ui.menu.add_action(mut m, Some(to), MENU_MOVE_SHARED, "Shared")
+    let _ = ui.menu.add_separator(mut m, None)
+    let del = ui.menu.add_action(mut m, None, MENU_DELETE, "Delete")
+    ui.menu.set_danger(mut m, del, true)
     m
 }
 
@@ -109,10 +101,7 @@ pub fn demo_new() -> Demo {
     Demo(
         asks: list.new(),
         sticky: 0u64,
-        popup: 0u32,
         menu_model: menu_rows(),
-        menu_st: ui_widgets.menu.menu_new(),
-        menu_shown: 0u32,
         menu_last: 0u32,
         modal: false,
         choice: 0u32,
@@ -132,14 +121,14 @@ pub fn take_asks(mut d: Demo) -> List[ToastAsk] {
     replace(mut d.asks, list.new())
 }
 
-// Key of the menu hung from button `id`, of that button, and of the other nodes a test or
-// the app finds.
-pub fn menu_key(id: u32) -> u64 noalloc {
-    ui_core.vnode.key_indexed("feedback_menu", int.widen(id))
-}
-
-pub fn popup_button_key(id: u32) -> u64 noalloc {
-    ui_core.vnode.key_indexed("feedback_pop", int.widen(id))
+pub fn menu_name(id: u32) -> String {
+    if id == POPUP_CARD {
+        "actions"
+    } else if id == POPUP_RIGHT {
+        "at_right"
+    } else {
+        "at_bottom"
+    }
 }
 
 pub fn toast_button_key(kind: u32) -> u64 noalloc {
@@ -223,28 +212,6 @@ fn ask(mut d: Demo, take title: String, take detail: String, level: ui.toast.Toa
     )
 }
 
-fn close_menu(mut d: Demo) {
-    ui_widgets.menu.close_menu(mut d.menu_st)
-    d.popup = 0
-}
-
-// What a key or a press did to the open menu. True when the view must be rebuilt.
-fn menu_outcome(mut d: Demo, o: ui_widgets.menu.MenuOutcome) -> bool {
-    match o {
-        MenuActivated(id) => {
-            d.popup = 0
-            d.menu_last = id
-            true
-        },
-        MenuChanged => true,
-        MenuClosed => {
-            d.popup = 0
-            true
-        },
-        MenuIgnored => false,
-    }
-}
-
 pub fn update(mut d: Demo, msg: DemoMsg, now: f64) {
     let _ = now
     match msg {
@@ -280,20 +247,8 @@ pub fn update(mut d: Demo, msg: DemoMsg, now: f64) {
         FbClearToasts => {
             list.push(mut d.asks, AskClear)
         },
-        FbOpenPopup(id) => {
-            if d.menu_st.open && d.popup == id {
-                close_menu(mut d)
-            } else {
-                d.popup = id
-                ui_widgets.menu.open_menu(mut d.menu_st)
-            }
-        },
-        FbClosePopup => {
-            close_menu(mut d)
-        },
-        FbMenuItem(item) => {
-            let o = ui_widgets.menu.clicked(d.menu_model, mut d.menu_st, item)
-            let _ = menu_outcome(mut d, o)
+        FbMenuItem(id) => {
+            d.menu_last = id
         },
         FbOpenModal => {
             d.modal = true
@@ -376,38 +331,7 @@ pub fn notify_permission_is(mut d: Demo, p: ui_core.notify.Permission) {
     d.note_permission = Some(p)
 }
 
-// An open menu takes the keys: arrows, Home, End, Right and Left for its submenu, Enter,
-// Space, typed letters, and Escape, which closes one level.
-pub fn on_key(mut d: Demo, _: u64, codepoint: u32, key_code: u32, mods: u32, now: f64) -> bool {
-    if d.menu_st.open {
-        let o = ui_widgets.menu.key_pressed(
-            d.menu_model,
-            mut d.menu_st,
-            codepoint,
-            key_code,
-            mods,
-            now,
-        )
-        return menu_outcome(mut d, o)
-    }
-    false
-}
-
-// Leaving the page shuts its menu; the dialog closes itself (it is a popup).
-pub fn left(mut d: Demo) {
-    close_menu(mut d)
-}
-
-pub fn sync[Msg](mut d: Demo, mut rr: ui_core.root.RenderRoot[Msg], now: f64) -> bool {
-    let mut changed = false
-    if d.menu_st.open {
-        d.menu_shown = d.popup
-    }
-    if d.menu_shown != 0 {
-        if ui_widgets.menu.sync(d.menu_model, mut d.menu_st, mut rr, menu_key(d.menu_shown), now) {
-            changed = true
-        }
-    }
+pub fn sync[Msg](mut d: Demo, mut rr: ui_core.root.RenderRoot[Msg], _: f64) -> bool {
     // What the notification buttons asked for goes to the host through the root.
     let posts = replace(mut d.note_out, list.new())
     for take n in take posts {
@@ -424,20 +348,7 @@ pub fn sync[Msg](mut d: Demo, mut rr: ui_core.root.RenderRoot[Msg], now: f64) ->
         d.note_ask = false
         ui_core.root.notify_permission(mut rr, true)
     }
-    changed
-}
-
-pub fn tick(mut d: Demo, now: f64) -> bool {
-    ui_widgets.menu.tick(d.menu_model, mut d.menu_st, now)
-}
-
-pub fn wants_frames(d: Demo, now: f64) -> bool {
-    let _ = now
-    let due = match ui_widgets.menu.next_due(d.menu_st) {
-        Some(_) => true,
-        None => false,
-    }
-    due || ui_widgets.menu.moving(d.menu_st)
+    false
 }
 
 // ============================================================================
@@ -517,75 +428,41 @@ fn card(
     )
 }
 
-fn menu_item_msg(item: u64) -> DemoMsg noalloc {
-    FbMenuItem(item)
-}
-
-// A button with a menu hung below its left edge. Where the window leaves no room there, the
-// menu opens upward or slides back inside.
 fn menu_button(
+    mut cx: ui.Cx,
     th: ui_widgets.theme.Theme,
     d: Demo,
     id: u32,
     take label: String,
     width: f32,
-) -> ui_core.vnode.Element[DemoMsg] {
-    let open = d.menu_st.open && d.popup == id
-    let trigger = ui_core.vnode.clickable(
-        popup_button_key(id),
-        [
-            Row,
-            Gap(8.0),
-            AlignItems(AlignCenter),
-            PadXY(x: 12.0, y: 7.0),
-            Radius(7.0),
-            Bg(th.surface_alt),
-            Border(
-                width: 1.0,
-                color: if open {
-                    th.border_focus
-                } else {
-                    th.border
-                },
-            ),
-            SemPopup,
-            SemExpanded(open),
-        ],
-        [Bg(th.surface_raised)],
-        FbOpenPopup(id),
-        [
-            ui_core.vnode.text_v(
-                take label,
-                [FontSize(12.5), FontId(th.font_ui), TextColor(th.text)],
-            ),
-            ui_core.vnode.icon(ui_text.outline.ICON_CHEVRON_DOWN, 12.0f32, th.text_muted),
-        ],
+) -> ui.Element[DemoMsg] {
+    ui.menu.show(
+        mut cx,
+        menu_name(id),
+        d.menu_model,
+        width,
+        ui.face(
+            [
+                Row,
+                Gap(8.0),
+                AlignItems(AlignCenter),
+                PadXY(x: 12.0, y: 7.0),
+                Radius(7.0),
+                Bg(th.surface_alt),
+                Border(width: 1.0, color: th.border),
+            ],
+            [Bg(th.surface_raised)],
+            [],
+            [
+                ui_core.vnode.text_v(
+                    take label,
+                    [FontSize(12.5), FontId(th.font_ui), TextColor(th.text)],
+                ),
+                ui_core.vnode.icon(ui_text.outline.ICON_CHEVRON_DOWN, 12.0f32, th.text_muted),
+            ],
+        ),
+        [Border(width: 1.0, color: th.border_focus)],
     )
-    // The two buttons the menu is not open under get a shut one; the one it has just closed
-    // under keeps it while it fades out.
-    if open || (!d.menu_st.open && d.menu_shown == id) {
-        ui_widgets.menu.dropdown_view(
-            th,
-            menu_key(id),
-            d.menu_model,
-            d.menu_st,
-            width,
-            take trigger,
-            menu_item_msg,
-            FbClosePopup,
-        )
-    } else {
-        ui_widgets.menu.dropdown_view(
-            th,
-            menu_key(id),
-            d.menu_model,
-            ui_widgets.menu.menu_new(),
-            width,
-            take trigger,
-            menu_item_msg,
-            FbClosePopup,
-        )
-    }
 }
 
 fn modal_view(
@@ -742,7 +619,7 @@ fn popups_page(
             ui_core.vnode.row(
                 [Gap(8.0), AlignItems(AlignCenter)],
                 [
-                    menu_button(th, d, POPUP_CARD, "Menu", 200.0),
+                    menu_button(mut cx, th, d, POPUP_CARD, "Menu", 200.0),
                     push_button(th, open_modal_key(), "Open dialog", FbOpenModal),
                 ],
             ),
@@ -765,12 +642,12 @@ fn popups_page(
                     ),
                 ],
             ),
-            menu_button(th, d, POPUP_RIGHT, "No room to the right", 260.0),
+            menu_button(mut cx, th, d, POPUP_RIGHT, "No room to the right", 260.0),
         ],
     )
     let foot = ui_core.vnode.row(
         [W(w), AlignItems(AlignCenter)],
-        [menu_button(th, d, POPUP_BOTTOM, "No room below", 200.0)],
+        [menu_button(mut cx, th, d, POPUP_BOTTOM, "No room below", 200.0)],
     )
     let mut kids: List[
         ui_core.vnode.Element[DemoMsg],

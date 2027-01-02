@@ -1,13 +1,9 @@
 // Tests for what the popups do at the window's edges, under the pointer and the keyboard, and
 // on their way in and out: each mounts the widget in a RenderRoot and drives it with events.
 
-type OvMsg = OvItem(u64) | OvDismiss | OvToggle | OvPick(u64) | OvOther
+type OvMsg = OvToggle()
 
-fn ov_item(i: u64) -> OvMsg noalloc {
-    OvItem(i)
-}
-
-fn rect_of(rr: ui_core.root.RenderRoot[OvMsg], key: u64) -> ui_core.geom.Rect {
+fn ov_rect_of(rr: ui_core.root.RenderRoot[OvMsg], key: u64) -> ui_core.geom.Rect {
     match ui_core.root.rect_of_key(rr, key) {
         Some(r) => r,
         None => ui_core.geom.Rect(x: -1.0f32, y: -1.0f32, w: 0.0f32, h: 0.0f32),
@@ -22,7 +18,7 @@ fn move_to(mut rr: ui_core.root.RenderRoot[OvMsg], x: f32, y: f32) {
     ui_core.root.handle_pointer_event(mut rr, PointerMove(x: x, y: y))
 }
 
-fn press_at(mut rr: ui_core.root.RenderRoot[OvMsg], x: f32, y: f32) {
+fn ov_press_at(mut rr: ui_core.root.RenderRoot[OvMsg], x: f32, y: f32) {
     move_to(mut rr, x, y)
     ui_core.root.handle_pointer_event(
         mut rr,
@@ -32,30 +28,16 @@ fn press_at(mut rr: ui_core.root.RenderRoot[OvMsg], x: f32, y: f32) {
 }
 
 fn press_mid(mut rr: ui_core.root.RenderRoot[OvMsg], r: ui_core.geom.Rect) {
-    press_at(mut rr, r.x + r.w / 2.0, r.y + r.h / 2.0)
+    ov_press_at(mut rr, r.x + r.w / 2.0, r.y + r.h / 2.0)
 }
 
-fn press_key(mut rr: ui_core.root.RenderRoot[OvMsg], key: u64) {
-    let r = rect_of(rr, key)
-    press_mid(mut rr, r)
-}
-
-fn key_down(mut rr: ui_core.root.RenderRoot[OvMsg], codepoint: u32, key_code: u32) {
-    ui_core.root.handle_key_event(
-        mut rr,
-        KeyDown(codepoint: codepoint, key_code: key_code, mods: 0u32),
-    )
-}
-
-// A dropdown menu `width` wide under an 80-pixel button, `left` pixels in from the window's
-// left edge.
-fn menu_probe(
-    m: menu.MenuModel,
-    st: menu.MenuState,
+fn ov_menu_probe(
+    m: MenuModel,
+    st: MenuState,
     left: f32,
     width: f32,
 ) -> ui_core.vnode.Element[OvMsg] {
-    let th = theme.theme_dark()
+    let th = ui_widgets.theme.theme_dark()
     let none: List[ui_core.vnode.Element[OvMsg]] = list.new()
     let trigger: ui_core.vnode.Element[
         OvMsg,
@@ -63,19 +45,10 @@ fn menu_probe(
         ui_core.vnode.key_str("trig"),
         [W(80.0), H(24.0)],
         [],
-        OvToggle,
+        OvToggle(),
         take none,
     )
-    let dropdown = menu.dropdown_view(
-        th,
-        ui_core.vnode.key_str("m"),
-        m,
-        st,
-        width,
-        take trigger,
-        ov_item,
-        OvDismiss,
-    )
+    let dropdown = dropdown_view(th, ui_core.vnode.key_str("m"), m, st, width, take trigger)
     let gap: List[ui_core.vnode.Element[OvMsg]] = list.new()
     ui_core.vnode.row(
         [Grow, AlignItems(AlignStart)],
@@ -85,44 +58,44 @@ fn menu_probe(
 
 fn settle_menu(
     mut rr: ui_core.root.RenderRoot[OvMsg],
-    m: menu.MenuModel,
-    mut st: menu.MenuState,
+    m: MenuModel,
+    mut st: MenuState,
     left: f32,
     width: f32,
     now: f64,
 ) {
     for _ in 0u64 .. 3 {
-        ui_core.root.set_view(mut rr, menu_probe(m, st, left, width))
+        ui_core.root.set_view(mut rr, ov_menu_probe(m, st, left, width))
         ui_core.root.redraw(mut rr)
-        let _ = menu.sync(m, mut st, mut rr, ui_core.vnode.key_str("m"), now)
+        let _ = sync(m, mut st, mut rr, ui_core.vnode.key_str("m"), now)
     }
 }
 
 @test
 fn menu_taller_than_the_window_is_bounded_and_scrolls_by_wheel_and_by_keys() -> Result[(), ()] {
-    let mut m = menu.model_new()
+    let mut m = model_new()
     let mut last: u64 = 0
     let mut first: u64 = 0
     for i in 0u32 .. 30 {
-        last = menu.add_action(mut m, None, i, "Row")
+        last = add_action(mut m, None, i, "Row")
         if i == 0 {
             first = last
         }
     }
     let key = ui_core.vnode.key_str("m")
-    let mut st = menu.menu_new()
+    let mut st = menu_new()
     let mut rr: ui_core.root.RenderRoot[
         OvMsg,
     ] = ui_core.root.root_checked(400.0f32, 240.0f32, 1.0f32)
     settle_menu(mut rr, m, mut st, 0.0, 160.0, 0.0)
-    menu.open_menu(mut st)
+    open_menu(mut st)
     settle_menu(mut rr, m, mut st, 0.0, 160.0, 1.0)
 
     // Thirty rows need 840 pixels; the panel takes what is left under its button.
-    let panel = rect_of(rr, key)
+    let panel = ov_rect_of(rr, popup_key(key))
     assert(float.gt(panel.h, 100.0f32))
     assert(float.ge(panel.y, 24.0f32) && float.le(panel.y + panel.h, 240.0f32))
-    let top_row = rect_of(rr, menu.item_key(key, first))
+    let top_row = ov_rect_of(rr, item_key(key, first))
     assert(float.ge(top_row.y, panel.y))
 
     // The wheel over it moves the rows.
@@ -132,22 +105,22 @@ fn menu_taller_than_the_window_is_bounded_and_scrolls_by_wheel_and_by_keys() -> 
         PointerWheel(x: panel.x + 40.0, y: panel.y + 60.0, dx: 0.0, dy: -70.0),
     )
     // As a host does: the root's offsets are read back before the view is built again.
-    assert(menu.sync(m, mut st, mut rr, key, 1.5f64))
+    assert(sync(m, mut st, mut rr, key, 1.5f64))
     settle_menu(mut rr, m, mut st, 0.0, 160.0, 1.5)
     assert(float.gt(st.scroll[0], 60.0f32))
-    assert(float.lt(rect_of(rr, menu.item_key(key, first)).y, panel.y))
-    let after = rect_of(rr, key)
+    assert(float.lt(ov_rect_of(rr, item_key(key, first)).y, panel.y))
+    let after = ov_rect_of(rr, popup_key(key))
     assert(float.lt(float.abs(after.h - panel.h), 0.5f32))
 
     // End highlights the last row and brings it into the panel; Home brings the first back.
-    let _ = menu.key_pressed(m, mut st, 0, ui_core.root.KEY_END, 0, 2.0)
-    assert(menu.highlighted(st) == last)
+    let _ = key_pressed(m, mut st, 0, ui_core.root.KEY_END, 0, 2.0)
+    assert(highlighted(st) == last)
     settle_menu(mut rr, m, mut st, 0.0, 160.0, 2.0)
-    let low = rect_of(rr, menu.item_key(key, last))
+    let low = ov_rect_of(rr, item_key(key, last))
     assert(float.ge(low.y, after.y) && float.le(low.y + low.h, after.y + after.h + 0.5))
-    let _ = menu.key_pressed(m, mut st, 0, ui_core.root.KEY_HOME, 0, 2.1)
+    let _ = key_pressed(m, mut st, 0, ui_core.root.KEY_HOME, 0, 2.1)
     settle_menu(mut rr, m, mut st, 0.0, 160.0, 2.1)
-    let high = rect_of(rr, menu.item_key(key, first))
+    let high = ov_rect_of(rr, item_key(key, first))
     assert(float.ge(high.y, after.y) && float.le(high.y + high.h, after.y + after.h))
     Ok(())
 }
@@ -161,40 +134,40 @@ type Ids {
 }
 
 // New, Export > (PDF, Image), Wrap lines, Delete.
-fn small_menu(mut m: menu.MenuModel) -> Ids {
-    let _ = menu.add_action(mut m, None, 1, "New")
-    let export = menu.add_submenu(mut m, None, "Export")
-    let pdf = menu.add_action(mut m, Some(export), 10, "PDF")
-    let image = menu.add_action(mut m, Some(export), 11, "Image")
-    let wrap = menu.add_action(mut m, None, 4, "Wrap lines")
-    let delete = menu.add_action(mut m, None, 3, "Delete")
+fn small_menu(mut m: MenuModel) -> Ids {
+    let _ = add_action(mut m, None, 1, "New")
+    let export = add_submenu(mut m, None, "Export")
+    let pdf = add_action(mut m, Some(export), 10, "PDF")
+    let image = add_action(mut m, Some(export), 11, "Image")
+    let wrap = add_action(mut m, None, 4, "Wrap lines")
+    let delete = add_action(mut m, None, 3, "Delete")
     Ids(export: export, pdf: pdf, image: image, wrap: wrap, delete: delete)
 }
 
 @test
 fn submenu_with_room_on_neither_side_lies_wholly_inside_the_window() -> Result[(), ()] {
-    let mut m = menu.model_new()
+    let mut m = model_new()
     let ids = small_menu(mut m)
     let key = ui_core.vnode.key_str("m")
-    let mut st = menu.menu_new()
+    let mut st = menu_new()
     // 160 for the menu and 160 for its submenu do not fit side by side in 250.
     let mut rr: ui_core.root.RenderRoot[
         OvMsg,
     ] = ui_core.root.root_checked(250.0f32, 300.0f32, 1.0f32)
-    menu.open_menu(mut st)
-    let _ = menu.clicked(m, mut st, ids.export)
+    open_menu(mut st)
+    let _ = clicked(m, mut st, ids.export)
     settle_menu(mut rr, m, mut st, 40.0, 160.0, 1.0)
-    let top = rect_of(rr, key)
-    let sub = rect_of(rr, menu.panel_key(key, ids.export))
+    let top = ov_rect_of(rr, popup_key(key))
+    let sub = ov_rect_of(rr, panel_key(key, ids.export))
     assert(float.gt(sub.w, 150.0f32))
     assert(float.ge(sub.x, 0.0f32) && float.le(sub.x + sub.w, 250.0f32))
     assert(float.ge(sub.y, 0.0f32) && float.le(sub.y + sub.h, 300.0f32))
     // It could only do so by lying over its parent.
     assert(float.lt(sub.x, top.x + top.w) && float.gt(sub.x + sub.w, top.x))
     // Its rows still take the pointer there.
-    let pdf = rect_of(rr, menu.item_key(key, ids.pdf))
+    let pdf = ov_rect_of(rr, item_key(key, ids.pdf))
     move_to(mut rr, pdf.x + pdf.w - 10.0, pdf.y + 10.0)
-    assert(menu.hovered_item(rr, key, m, st) == ids.pdf)
+    assert(hovered_item(rr, key, m, st) == ids.pdf)
     Ok(())
 }
 
@@ -203,20 +176,20 @@ fn pointer_crossing_a_sibling_towards_the_open_submenu_leaves_the_menu_as_it_is(
     (),
     (),
 ] {
-    let mut m = menu.model_new()
+    let mut m = model_new()
     let ids = small_menu(mut m)
     let key = ui_core.vnode.key_str("m")
-    let mut st = menu.menu_new()
+    let mut st = menu_new()
     let mut rr: ui_core.root.RenderRoot[
         OvMsg,
     ] = ui_core.root.root_checked(600.0f32, 300.0f32, 1.0f32)
-    menu.open_menu(mut st)
-    let _ = menu.clicked(m, mut st, ids.export)
+    open_menu(mut st)
+    let _ = clicked(m, mut st, ids.export)
     settle_menu(mut rr, m, mut st, 0.0, 160.0, 1.0)
-    let export = rect_of(rr, menu.item_key(key, ids.export))
-    let wrap = rect_of(rr, menu.item_key(key, ids.wrap))
-    let sub = rect_of(rr, menu.panel_key(key, ids.export))
-    let pdf = rect_of(rr, menu.item_key(key, ids.pdf))
+    let export = ov_rect_of(rr, item_key(key, ids.export))
+    let wrap = ov_rect_of(rr, item_key(key, ids.wrap))
+    let sub = ov_rect_of(rr, panel_key(key, ids.export))
+    let pdf = ov_rect_of(rr, item_key(key, ids.pdf))
     assert(float.ge(sub.x, export.x + export.w - 12.0))
 
     // From the Export row, down and to the right over "Wrap lines", towards the submenu.
@@ -224,14 +197,14 @@ fn pointer_crossing_a_sibling_towards_the_open_submenu_leaves_the_menu_as_it_is(
     settle_menu(mut rr, m, mut st, 0.0, 160.0, 1.1)
     assert(st.at[0] == ids.export)
     move_to(mut rr, export.x + 110.0, wrap.y + 8.0)
-    assert(menu.hovered_item(rr, key, m, st) == ids.wrap)
+    assert(hovered_item(rr, key, m, st) == ids.wrap)
     settle_menu(mut rr, m, mut st, 0.0, 160.0, 1.15)
-    assert(st.at[0] == ids.export && !st.closing && menu.submenu_open(st, ids.export))
+    assert(st.at[0] == ids.export && !st.closing && submenu_open(st, ids.export))
     // On into the submenu: it is still there, and no close was ever due.
     move_to(mut rr, pdf.x + 20.0, pdf.y + 14.0)
     settle_menu(mut rr, m, mut st, 0.0, 160.0, 1.2)
-    assert(!menu.tick(m, mut st, 5.0))
-    assert(menu.submenu_open(st, ids.export) && menu.highlighted(st) == ids.pdf)
+    assert(!tick(m, mut st, 5.0))
+    assert(submenu_open(st, ids.export) && highlighted(st) == ids.pdf)
 
     // The same crossing, but the pointer stops on the sibling: after AIM_GRACE the row has
     // it, and the usual close delay follows.
@@ -240,14 +213,14 @@ fn pointer_crossing_a_sibling_towards_the_open_submenu_leaves_the_menu_as_it_is(
     move_to(mut rr, export.x + 110.0, wrap.y + 8.0)
     settle_menu(mut rr, m, mut st, 0.0, 160.0, 6.05)
     assert(st.at[0] == ids.export && !st.closing)
-    assert(!menu.tick(m, mut st, 6.1))
-    let _ = menu.tick(m, mut st, 6.05 + menu.AIM_GRACE + 0.01)
-    assert(st.at[0] == ids.wrap && st.closing && menu.submenu_open(st, ids.export))
-    assert(menu.tick(m, mut st, 7.0))
-    assert(!menu.submenu_open(st, ids.export))
+    assert(!tick(m, mut st, 6.1))
+    let _ = tick(m, mut st, 6.05 + AIM_GRACE + 0.01)
+    assert(st.at[0] == ids.wrap && st.closing && submenu_open(st, ids.export))
+    assert(tick(m, mut st, 7.0))
+    assert(!submenu_open(st, ids.export))
 
     // Moving away from the submenu gives the sibling the highlight at once.
-    let _ = menu.clicked(m, mut st, ids.export)
+    let _ = clicked(m, mut st, ids.export)
     move_to(mut rr, export.x + 110.0, export.y + 14.0)
     settle_menu(mut rr, m, mut st, 0.0, 160.0, 8.0)
     move_to(mut rr, export.x + 20.0, wrap.y + 14.0)
@@ -262,60 +235,39 @@ fn heading_for_takes_points_between_the_pointer_and_the_near_edge_of_the_submenu
     (),
 ] {
     let sub = ui_core.geom.Rect(x: 160.0f32, y: 40.0f32, w: 160.0f32, h: 80.0f32)
-    assert(menu.heading_for(sub, 40.0, 60.0, 100.0, 70.0))
-    assert(menu.heading_for(sub, 40.0, 60.0, 150.0, 110.0))
+    assert(heading_for(sub, 40.0, 60.0, 100.0, 70.0))
+    assert(heading_for(sub, 40.0, 60.0, 150.0, 110.0))
     // Straight down, back to the left, or steeper than the submenu's corner: not towards it.
-    assert(!menu.heading_for(sub, 40.0, 60.0, 40.0, 90.0))
-    assert(!menu.heading_for(sub, 40.0, 60.0, 20.0, 62.0))
-    assert(!menu.heading_for(sub, 40.0, 60.0, 60.0, 140.0))
+    assert(!heading_for(sub, 40.0, 60.0, 40.0, 90.0))
+    assert(!heading_for(sub, 40.0, 60.0, 20.0, 62.0))
+    assert(!heading_for(sub, 40.0, 60.0, 60.0, 140.0))
     // A submenu that opened to the left is aimed at leftwards.
     let left = ui_core.geom.Rect(x: 0.0f32, y: 40.0f32, w: 100.0f32, h: 80.0f32)
-    assert(menu.heading_for(left, 200.0, 60.0, 150.0, 70.0))
-    assert(!menu.heading_for(left, 200.0, 60.0, 230.0, 70.0))
+    assert(heading_for(left, 200.0, 60.0, 150.0, 70.0))
+    assert(!heading_for(left, 200.0, 60.0, 230.0, 70.0))
     Ok(())
 }
 
 @test
 fn menu_typeahead_folds_accented_letters() -> Result[(), ()] {
-    let mut m = menu.model_new()
-    let _ = menu.add_action(mut m, None, 1, "Open")
-    let edit = menu.add_action(mut m, None, 2, "Édition")
-    let mut ms = menu.menu_new()
-    menu.open_menu(mut ms)
-    let _ = menu.key_pressed(m, mut ms, 0xE9, 0, 0, 1.0)
-    assert(menu.highlighted(ms) == edit)
+    let mut m = model_new()
+    let _ = add_action(mut m, None, 1, "Open")
+    let edit = add_action(mut m, None, 2, "Édition")
+    let mut ms = menu_new()
+    open_menu(mut ms)
+    let _ = key_pressed(m, mut ms, 0xE9, 0, 0, 1.0)
+    assert(highlighted(ms) == edit)
     Ok(())
 }
 
 fn drain_item(mut rr: ui_core.root.RenderRoot[OvMsg]) -> u64 {
-    let mut got: u64 = 0
-    for s in ui_core.root.drain_signals(mut rr) {
-        match s {
-            SigAction(OvItem(_)) => {
-                got += 1
-            },
-            SigAction(OvPick(_)) => {
-                got += 1
-            },
-            SigAction(OvDismiss) => {
-                got += 100
-            },
-            ui_core.root.SigAction(OvItem(..) | OvDismiss | OvToggle | OvPick(..) | OvOther)
-                | ui_core.root.SigKeyAction(..)
-                | ui_core.root.SigKey(..)
-                | ui_core.root.SigEscape
-                | ui_core.root.SigRightClick(..)
-                | ui_core.root.SigTextChanged(..)
-                | ui_core.root.SigPointerDrag(..)
-                | ui_core.root.SigPointerDragEnd(..)
-                | ui_core.root.SigWheel(..)
-                | ui_core.root.SigImeInput(..)
-                | ui_core.root.SigPaste(..)
-                | ui_core.root.SigDoubleClick(..)
-                | ui_core.root.SigMiddleClick(..)
-                | ui_core.root.SigNotifyClick(..)
-                | ui_core.root.SigNotifyPermissionIs(..)
-                | ui_core.root.SigDesktop(..) => {},
+    let mut got = 0u64
+    for a in replace(mut rr.controls, list.new()) {
+        if let Picked(..) = a.event {
+            got += 1
+        }
+        if let Closed = a.event {
+            got += 100
         }
     }
     got
@@ -323,40 +275,40 @@ fn drain_item(mut rr: ui_core.root.RenderRoot[OvMsg]) -> u64 {
 
 @test
 fn menu_fades_in_with_the_clock_and_takes_no_press_while_it_fades_out() -> Result[(), ()] {
-    let mut m = menu.model_new()
+    let mut m = model_new()
     let ids = small_menu(mut m)
     let key = ui_core.vnode.key_str("m")
-    let mut st = menu.menu_new()
+    let mut st = menu_new()
     let mut rr: ui_core.root.RenderRoot[
         OvMsg,
     ] = ui_core.root.root_checked(600.0f32, 300.0f32, 1.0f32)
     settle_menu(mut rr, m, mut st, 0.0, 160.0, 0.5)
-    assert(!menu.moving(st) && !has(rr, key))
+    assert(!moving(st) && !has(rr, popup_key(key)))
 
-    menu.open_menu(mut st)
-    assert(menu.moving(st))
+    open_menu(mut st)
+    assert(moving(st))
     settle_menu(mut rr, m, mut st, 0.0, 160.0, 1.0)
-    assert(has(rr, key) && float.lt(st.fade.alpha, 0.01f32))
-    settle_menu(mut rr, m, mut st, 0.0, 160.0, 1.0f64 + fade.FADE_SECS / 2.0)
-    assert(float.gt(st.fade.alpha, 0.3f32) && float.lt(st.fade.alpha, 0.99f32) && menu.moving(st))
+    assert(has(rr, popup_key(key)) && float.lt(st.fade.alpha, 0.01f32))
+    settle_menu(mut rr, m, mut st, 0.0, 160.0, 1.0f64 + ui_widgets.fade.FADE_SECS / 2.0)
+    assert(float.gt(st.fade.alpha, 0.3f32) && float.lt(st.fade.alpha, 0.99f32) && moving(st))
     settle_menu(mut rr, m, mut st, 0.0, 160.0, 1.5)
-    assert(float.gt(st.fade.alpha, 0.999f32) && !menu.moving(st))
-    let row = rect_of(rr, menu.item_key(key, ids.wrap))
+    assert(float.gt(st.fade.alpha, 0.999f32) && !moving(st))
+    let row = ov_rect_of(rr, item_key(key, ids.wrap))
     assert(float.gt(row.w, 100.0f32))
 
     // Closed: what is drawn is a copy on a layer of its own, and a press where a row was
     // reaches neither the row nor a dismissal.
-    menu.close_menu(mut st)
-    assert(menu.moving(st))
+    close_menu(mut st)
+    assert(moving(st))
     settle_menu(mut rr, m, mut st, 0.0, 160.0, 1.5)
-    assert(!has(rr, key) && has(rr, menu.leaving_key(key)))
+    assert(!has(rr, popup_key(key)) && has(rr, leaving_key(key)))
     let _ = ui_core.root.drain_signals(mut rr)
     press_mid(mut rr, row)
     assert(drain_item(mut rr) == 0)
-    settle_menu(mut rr, m, mut st, 0.0, 160.0, 1.5f64 + fade.FADE_SECS / 2.0)
+    settle_menu(mut rr, m, mut st, 0.0, 160.0, 1.5f64 + ui_widgets.fade.FADE_SECS / 2.0)
     assert(float.gt(st.fade.alpha, 0.01f32) && float.lt(st.fade.alpha, 0.7f32))
     settle_menu(mut rr, m, mut st, 0.0, 160.0, 2.0)
     settle_menu(mut rr, m, mut st, 0.0, 160.0, 2.0)
-    assert(!menu.moving(st) && !has(rr, menu.leaving_key(key)))
+    assert(!moving(st) && !has(rr, leaving_key(key)))
     Ok(())
 }

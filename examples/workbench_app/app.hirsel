@@ -65,9 +65,7 @@ pub type WorkbenchMsg: codec + shareable =
     | FocusEditor
     | ToggleEditorMode
     | SortMetrics(ui.table.Sort)
-    | CloseContextMenu
-    // A press on a row of the right-click menu.
-    | CtxItem(u64)
+    | CtxItem(ui.menu.Selection)
     // The pages built from the demo modules; each carries that page's own message.
     | PgMenus(demo_menus.DemoMsg)
     | PgControls(demo_controls.DemoMsg)
@@ -178,13 +176,7 @@ pub type WorkbenchState {
     // Native vnode.text_area mode, right-click context menu, sortable metrics table, and toast stack.
     native_textarea_mode: bool,
     notes_text: String,
-    // The right-click menu: its rows, what is open in it, where it hangs and the row of the
-    // Scene Tree it was opened on.
-    ctx_model: ui_widgets.menu.MenuModel,
-    ctx: ui_widgets.menu.MenuState,
-    ctx_x: f32,
-    ctx_y: f32,
-    ctx_row: u64,
+    ctx_model: ui.menu.MenuModel,
     // The Pass Metrics table: column widths and which column sorts.
     metrics_sort: ui.table.Sort,
     // How far the Metrics page is scrolled, when the window is too short for it.
@@ -1297,30 +1289,22 @@ fn pipeline_panel(
 }
 
 // The right-click menu: three actions, a submenu that goes to a tab, and a way out.
-fn ctx_menu_model() -> ui_widgets.menu.MenuModel {
-    let mut m = ui_widgets.menu.model_new()
-    let outline = ui_widgets.menu.add_action(mut m, None, CTX_OUTLINE, "Outline Node")
-    ui_widgets.menu.set_shortcut(mut m, outline, "Tree")
-    let notify = ui_widgets.menu.add_action(mut m, None, CTX_NOTIFY, "Notify Node Summary")
-    ui_widgets.menu.set_shortcut(mut m, notify, "Info")
-    let _ = ui_widgets.menu.add_action(mut m, None, CTX_THEME, "Toggle Theme")
-    let go = ui_widgets.menu.add_submenu(mut m, None, "Go To")
-    let _ = ui_widgets.menu.add_action(mut m, Some(go), CTX_GO + nav.PAGE_OVERVIEW, "Overview")
-    let _ = ui_widgets.menu.add_action(mut m, Some(go), CTX_GO + nav.PAGE_TREE, "Scene Tree")
-    let _ = ui_widgets.menu.add_action(mut m, Some(go), CTX_GO + nav.PAGE_METRICS, "Pass Metrics")
-    let _ = ui_widgets.menu.add_action(mut m, Some(go), CTX_GO + nav.PAGE_LAB, "Interaction Lab")
-    let _ = ui_widgets.menu.add_separator(mut m, None)
-    let shut = ui_widgets.menu.add_action(mut m, None, CTX_CLOSE, "Close Menu")
-    ui_widgets.menu.set_shortcut(mut m, shut, "Esc")
+fn ctx_menu_model() -> ui.menu.MenuModel {
+    let mut m = ui.menu.model_new()
+    let outline = ui.menu.add_action(mut m, None, CTX_OUTLINE, "Outline Node")
+    ui.menu.set_shortcut(mut m, outline, "Tree")
+    let notify = ui.menu.add_action(mut m, None, CTX_NOTIFY, "Notify Node Summary")
+    ui.menu.set_shortcut(mut m, notify, "Info")
+    let _ = ui.menu.add_action(mut m, None, CTX_THEME, "Toggle Theme")
+    let go = ui.menu.add_submenu(mut m, None, "Go To")
+    let _ = ui.menu.add_action(mut m, Some(go), CTX_GO + nav.PAGE_OVERVIEW, "Overview")
+    let _ = ui.menu.add_action(mut m, Some(go), CTX_GO + nav.PAGE_TREE, "Scene Tree")
+    let _ = ui.menu.add_action(mut m, Some(go), CTX_GO + nav.PAGE_METRICS, "Pass Metrics")
+    let _ = ui.menu.add_action(mut m, Some(go), CTX_GO + nav.PAGE_LAB, "Interaction Lab")
+    let _ = ui.menu.add_separator(mut m, None)
+    let shut = ui.menu.add_action(mut m, None, CTX_CLOSE, "Close Menu")
+    ui.menu.set_shortcut(mut m, shut, "Esc")
     m
-}
-
-fn ctx_key() -> u64 noalloc {
-    ui_core.vnode.key_str("wb_ctx_menu")
-}
-
-fn ctx_item_msg(item: u64) -> WorkbenchMsg noalloc {
-    CtxItem(item)
 }
 
 fn empty_view() -> ui_core.vnode.Element[WorkbenchMsg] {
@@ -2339,6 +2323,17 @@ fn run_modal(st: WorkbenchState, p: Pal, fonts: FontSet) -> ui_core.vnode.Elemen
 fn widgets() -> List[ui.Definition[WorkbenchMsg]] {
     [
         ui.rows.bind(),
+        ui.menu.bind(
+            fn(src, take choice) {
+                if src.name == "scene_menu" {
+                    CtxItem(take choice)
+                } else if src.name == "file" || src.name == "area" {
+                    PgMenus(demo_menus.chosen(src, take choice))
+                } else {
+                    PgFeedback(FbMenuItem(choice.id))
+                }
+            },
+        ),
         ui.select.bind(
             fn(source: ui.Source, take i: u64) -> WorkbenchMsg {
                 match source.name {
@@ -2528,7 +2523,6 @@ pub fn render(
         bool,
         ui.Element[WorkbenchMsg],
     ) = ui.toast.show(mut cx, "notices", st.publication, st.notices, 300.0)
-    ui.finish(mut rr, mut cx, widgets())
     let size = pane_size(st)
     let main_col = ui_core.vnode.named(
         ui_core.vnode.keyed_box(
@@ -2565,26 +2559,27 @@ pub fn render(
     if st.inspect_on && st.page == nav.PAGE_TREE {
         list.push(mut root, inspect_outline(st, p))
     }
-    // Empty unless the menu is open or fading out.
-    list.push(
-        mut root,
-        ui_widgets.menu.context_view(
-            p.th,
-            ctx_key(),
-            st.ctx_model,
-            st.ctx,
-            st.ctx_x,
-            st.ctx_y,
-            210.0f32,
-            ctx_item_msg,
-            CloseContextMenu,
-        ),
-    )
     if st.modal != MODAL_NONE {
         list.push(mut root, run_modal(st, p, fonts))
     }
 
-    let root_box = ui_core.vnode.col([W(st.view_w), H(st.view_h), Bg(p.th.bg)], take root)
+    let ops: List[ui_core.style.StyleOp] = [Col, W(st.view_w), H(st.view_h), Bg(p.th.bg)]
+    let root_box = if is_demo_page(st) || st.modal != MODAL_NONE {
+        ui_core.vnode.box_v(ops, take root)
+    } else {
+        let (
+            menu_id,
+            take area,
+        ) = ui.menu.context(mut cx, "scene_menu", st.ctx_model, 210.0, ops, take root)
+        if st.page == nav.PAGE_TREE {
+            let vr = ui_widgets.vlist.window(tree_list(st, live))
+            for i in vr.start .. vr.end {
+                ui.attach(mut cx, menu_id, ui_core.vnode.key_indexed("tree_row", i), int.narrow(i))
+            }
+        }
+        take area
+    }
+    ui.finish(mut rr, mut cx, widgets())
     ui_core.vnode.focusable(
         ui_core.vnode.key_str("workbench_scope"),
         0,
@@ -2810,19 +2805,12 @@ fn page_key(mut st: WorkbenchState, codepoint: u32, key_code: u32, mods: u32) ->
     let focus = st.focus_key
     match nav.module_of(st.page) {
         ModStudio => false,
-        ModMenus => demo_menus.on_key(mut st.pg_menus, focus, codepoint, key_code, mods, now),
+        ModMenus => false,
         ModControls => false,
         ModInputs => false,
         ModData => false,
         ModViews => false,
-        ModFeedback => demo_feedback.on_key(
-            mut st.pg_feedback,
-            focus,
-            codepoint,
-            key_code,
-            mods,
-            now,
-        ),
+        ModFeedback => false,
         ModLists => false,
         ModContainers => false,
         ModCharts => false,
@@ -2844,7 +2832,7 @@ fn page_drag(mut st: WorkbenchState, d: ui_core.root.PointerDrag) -> bool {
     let now = st.now_s
     match nav.module_of(st.page) {
         ModStudio => false,
-        ModMenus => demo_menus.on_drag(mut st.pg_menus, d, now),
+        ModMenus => false,
         ModControls => false,
         ModInputs => false,
         ModData => false,
@@ -2863,7 +2851,7 @@ fn page_drag(mut st: WorkbenchState, d: ui_core.root.PointerDrag) -> bool {
 fn page_drag_end(mut st: WorkbenchState, key: u64, cancelled: bool) -> bool {
     match nav.module_of(st.page) {
         ModStudio => false,
-        ModMenus => demo_menus.on_drag_end(mut st.pg_menus, key, cancelled),
+        ModMenus => false,
         ModControls => false,
         ModInputs => false,
         ModData => false,
@@ -2901,7 +2889,7 @@ fn page_text(mut st: WorkbenchState, key: u64, value: String) -> bool {
 fn page_right_click(mut st: WorkbenchState, key: u64, x: f32, y: f32) -> bool {
     match nav.module_of(st.page) {
         ModStudio => false,
-        ModMenus => demo_menus.on_right_click(mut st.pg_menus, key, x, y),
+        ModMenus => false,
         ModControls => false,
         ModInputs => false,
         ModData => false,
@@ -2962,7 +2950,7 @@ fn page_sync(mut rr: ui_core.root.RenderRoot[WorkbenchMsg], mut st: WorkbenchSta
     let now = st.now_s
     match nav.module_of(st.page) {
         ModStudio => false,
-        ModMenus => demo_menus.sync(mut st.pg_menus, mut rr, now),
+        ModMenus => false,
         ModControls => false,
         ModInputs => false,
         ModData => false,
@@ -2982,12 +2970,12 @@ fn page_tick(mut st: WorkbenchState) -> bool {
     let now = st.now_s
     match nav.module_of(st.page) {
         ModStudio => false,
-        ModMenus => demo_menus.tick(mut st.pg_menus, now),
+        ModMenus => false,
         ModControls => false,
         ModInputs => false,
         ModData => false,
         ModViews => false,
-        ModFeedback => demo_feedback.tick(mut st.pg_feedback, now),
+        ModFeedback => false,
         ModLists => false,
         ModContainers => false,
         ModCharts => false,
@@ -3001,12 +2989,12 @@ fn page_tick(mut st: WorkbenchState) -> bool {
 fn page_wants_frames(st: WorkbenchState) -> bool {
     match nav.module_of(st.page) {
         ModStudio => false,
-        ModMenus => demo_menus.wants_frames(st.pg_menus, st.now_s),
+        ModMenus => false,
         ModControls => false,
         ModInputs => false,
         ModData => false,
         ModViews => false,
-        ModFeedback => demo_feedback.wants_frames(st.pg_feedback, st.now_s),
+        ModFeedback => false,
         ModLists => false,
         ModContainers => false,
         ModCharts => false,
@@ -3158,7 +3146,6 @@ fn page_msg(mut st: WorkbenchState, msg: WorkbenchMsg) -> bool {
             | FocusEditor
             | ToggleEditorMode
             | SortMetrics(..)
-            | CloseContextMenu
             | CtxItem(..)
             | Noop => false,
     }
@@ -3215,7 +3202,7 @@ pub fn on_signal(
             key: k,
             x: rx,
             y: ry,
-        ) => RoutedApp(changed: handle_right_click(mut st, live, k, rx, ry)),
+        ) => RoutedApp(changed: is_demo_page(st) && page_right_click(mut st, k, rx, ry)),
         SigPointerDrag(d) => RoutedApp(changed: handle_drag(mut rr, mut st, live, d)),
         SigPointerDragEnd(
             key: k,
@@ -3271,7 +3258,6 @@ pub fn on_signal(
                 | FocusEditor
                 | ToggleEditorMode
                 | SortMetrics(..)
-                | CloseContextMenu
                 | CtxItem(..)
                 | PgMenus(..)
                 | PgControls(..)
@@ -3426,7 +3412,7 @@ pub fn sync_from_root(
     mut st: WorkbenchState,
     live: Live,
 ) -> bool {
-    let mut changed = ui.measure(mut rr, widgets())
+    let mut changed = ui.measure(mut rr, widgets()) || rr.view_due
 
     // Window size.
     if differs(st.view_w, rr.viewport.w) || differs(st.view_h, rr.viewport.h) {
@@ -3560,11 +3546,6 @@ pub fn sync_from_root(
             }
         }
     }
-    // Tooltips, the open menus' hover, the selects' lists and the table's layout.
-    let now_s = st.now_s
-    if ui_widgets.menu.sync(st.ctx_model, mut st.ctx, mut rr, ctx_key(), now_s) {
-        changed = true
-    }
     let metrics_node = ui_core.root.node_of_key(rr, metrics_scroll_key())
     if st.page == nav.PAGE_METRICS && metrics_node != ui_core.arena.NONE_NODE {
         let off = rr.tree.scrolls[int.widen(metrics_node)].offset_y
@@ -3647,20 +3628,7 @@ pub fn wants_frames(rr: ui.Root[WorkbenchMsg], st: WorkbenchState) -> bool {
     // And the sidebar's rows on their springs, a pane of the shell sliding, a peek waiting.
     let frame = ui_widgets.shell_sidebar.wants_frames(st.side)
         || ui_widgets.shell_page.wants_frames(st.shell, st.now_s)
-    // A submenu may be about to open or close.
-    let ctx_due = match ui_widgets.menu.next_due(st.ctx) {
-        Some(_) => true,
-        None => false,
-    }
-    // And any of those popups fading in or out.
-    let fading = ui_widgets.menu.moving(st.ctx)
-    st.modal == MODAL_RUNNING
-        || bars
-        || frame
-        || st.paste_pending
-        || page_wants_frames(st)
-        || ctx_due
-        || fading
+    st.modal == MODAL_RUNNING || bars || frame || st.paste_pending || page_wants_frames(st)
 }
 
 // Tells the app the time on the host's monotonic clock, in seconds. Call it, then `tick`,
@@ -3703,9 +3671,8 @@ pub fn tick(mut st: WorkbenchState) -> bool {
     let side_moved = ui_widgets.shell_sidebar.tick(mut st.side, now_s)
     let shell_moved = ui_widgets.shell_page.tick(mut st.shell, now_s)
     let paged = page_tick(mut st)
-    let ctx_moved = ui_widgets.menu.tick(st.ctx_model, mut st.ctx, now_s)
     if st.modal != MODAL_RUNNING {
-        return side_moved || shell_moved || paged || ctx_moved
+        return side_moved || shell_moved || paged
     }
     st.run_progress = float.narrow((now_s - st.run_at) / 2.5)
     if float.ge(st.run_progress, 1.0f32) {
@@ -3714,32 +3681,6 @@ pub fn tick(mut st: WorkbenchState) -> bool {
         st.runs_completed += 1
         push_toast(mut st, "Suite Passed", "10,000 pipeline rows verified", ToastSuccess)
     }
-    true
-}
-
-// Handles secondary/right clicks (`SigRightClick`) to open a context menu on Scene Tree rows or the canvas.
-pub fn handle_right_click(mut st: WorkbenchState, live: Live, key: u64, x: f32, y: f32) -> bool {
-    if is_demo_page(st) {
-        return page_right_click(mut st, key, x, y)
-    }
-    let mut matched_row = st.inspect_row
-    if st.page == nav.PAGE_TREE {
-        let vr = ui_widgets.vlist.window(tree_list(st, live))
-        for i in vr.start .. vr.end {
-            if ui_core.vnode.key_indexed("tree_row", i) == key {
-                matched_row = i
-                st.inspect_on = true
-                st.inspect_row = i
-                st.inspect_rect = live.tree_rows[i].node.bounds
-                break
-            }
-        }
-    }
-    // The menu hangs at the pointer and flips at the window's edges by itself.
-    ui_widgets.menu.open_menu(mut st.ctx)
-    st.ctx_x = x
-    st.ctx_y = y
-    st.ctx_row = matched_row
     true
 }
 
@@ -3810,7 +3751,6 @@ fn open_page(mut st: WorkbenchState, i: u32) {
     }
     st.page = i
     st.inspect_on = false
-    demo_feedback.left(mut st.pg_feedback)
 }
 
 // Opens page `i`: shows it and puts the sidebar's selection on its row.
@@ -3820,14 +3760,19 @@ pub fn select_page(mut st: WorkbenchState, i: u32) {
 }
 
 // Carries out row `id` of the right-click menu.
-fn ctx_chosen(mut st: WorkbenchState, id: u32) {
+fn ctx_chosen(mut st: WorkbenchState, chosen: ui.menu.Selection) {
+    let id = chosen.id
+    let row = match chosen.subject {
+        Some(i) => int.widen(i),
+        None => st.inspect_row,
+    }
     if id == CTX_OUTLINE {
         select_page(mut st, nav.PAGE_TREE)
         st.inspect_on = true
-        st.inspect_row = st.ctx_row
+        st.inspect_row = row
     } else if id == CTX_NOTIFY {
         let mut detail = "Row #"
-        string.push(mut detail, "\(st.ctx_row)")
+        string.push(mut detail, "\(row)")
         string.push(mut detail, " · ")
         string.push(mut detail, pkg_name(st.selected_pkg))
         push_toast(mut st, "Node Inspected", take detail, ToastInfo)
@@ -3838,34 +3783,8 @@ fn ctx_chosen(mut st: WorkbenchState, id: u32) {
     }
 }
 
-// What a key or a press did to the right-click menu. True when the view must be rebuilt.
-fn ctx_outcome(mut st: WorkbenchState, o: ui_widgets.menu.MenuOutcome) -> bool {
-    match o {
-        MenuActivated(id) => {
-            ctx_chosen(mut st, id)
-            true
-        },
-        MenuChanged => true,
-        MenuClosed => true,
-        MenuIgnored => false,
-    }
-}
-
 pub fn handle_key(mut st: WorkbenchState, codepoint: u32, key_code: u32, mods: u32) -> bool {
     let now = st.now_s
-    // An open menu takes the keys: arrows, Home, End, Right and Left for its submenus, Enter,
-    // Space, typed letters, and Escape, which closes one level.
-    if st.ctx.open {
-        let o = ui_widgets.menu.key_pressed(
-            st.ctx_model,
-            mut st.ctx,
-            codepoint,
-            key_code,
-            mods,
-            now,
-        )
-        return ctx_outcome(mut st, o)
-    }
     // The sidebar, while it holds the keyboard: the arrows, Home, End, Enter and typed letters
     // are its own, whatever page is open.
     if st.side.focused && st.modal == MODAL_NONE {
@@ -3950,7 +3869,6 @@ pub fn apply_msg(mut st: WorkbenchState, msg: WorkbenchMsg) {
             | SelectDensity(..)
             | ToggleEditorMode
             | SortMetrics(..)
-            | CloseContextMenu
             | CtxItem(..)
             | PgMenus(..)
             | PgControls(..)
@@ -3968,47 +3886,6 @@ pub fn apply_msg(mut st: WorkbenchState, msg: WorkbenchMsg) {
     }
     if !keep_editor {
         st.editor_focused = false
-    }
-    // Any click but one on its own rows closes the right-click menu.
-    let keep_ctx = match msg {
-        Noop => true,
-        CtxItem(_) => true,
-        SelectPackage(..)
-            | SelectPage(..)
-            | Side(..)
-            | SideSubmit
-            | Shell(..)
-            | SelectFilter(..)
-            | ToggleEarlyZ(..)
-            | ToggleSquircle(..)
-            | ToggleReuse(..)
-            | RunSuite
-            | CopyTrace
-            | ConfirmRun
-            | CloseModal
-            | ToggleTheme
-            | Corner(..)
-            | SelectDensity(..)
-            | FocusEditor
-            | ToggleEditorMode
-            | SortMetrics(..)
-            | CloseContextMenu
-            | PgMenus(..)
-            | PgControls(..)
-            | PgInputs(..)
-            | PgData(..)
-            | PgViews(..)
-            | PgFeedback(..)
-            | PgLists(..)
-            | PgContainers(..)
-            | PgCharts(..)
-            | PgEditor(..)
-            | PgCodeEditor(..)
-            | PgMarkdown(..)
-            | PgShell(..) => false,
-    }
-    if !keep_ctx {
-        ui_widgets.menu.close_menu(mut st.ctx)
     }
     match msg {
         SelectPackage(i) => {
@@ -4089,12 +3966,8 @@ pub fn apply_msg(mut st: WorkbenchState, msg: WorkbenchMsg) {
         SortMetrics(sort) => {
             st.metrics_sort = sort
         },
-        CloseContextMenu => {
-            ui_widgets.menu.close_menu(mut st.ctx)
-        },
-        CtxItem(item) => {
-            let o = ui_widgets.menu.clicked(st.ctx_model, mut st.ctx, item)
-            let _ = ctx_outcome(mut st, o)
+        CtxItem(chosen) => {
+            ctx_chosen(mut st, chosen)
         },
         Noop => {},
         // The pages' messages were taken by `page_msg` above.
@@ -4182,10 +4055,6 @@ pub fn initial_state() -> WorkbenchState {
         native_textarea_mode: false,
         notes_text: string.from(code),
         ctx_model: ctx_menu_model(),
-        ctx: ui_widgets.menu.menu_new(),
-        ctx_x: 0.0f32,
-        ctx_y: 0.0f32,
-        ctx_row: 0u64,
         metrics_sort: ui.table.Sort(col: Some(0u64), descending: false),
         metrics_scroll: 0.0f32,
         publication: 0,
@@ -4385,28 +4254,59 @@ fn toolbar_moves_the_window_and_the_shell_draws_buttons_when_the_system_draws_no
 }
 
 fn ctx_row_of(st: WorkbenchState, id: u32) -> u64 {
-    match ui_widgets.menu.item_of_id(st.ctx_model, id) {
+    match ui.menu.item_of_id(st.ctx_model, id) {
         Some(i) => i,
-        None => ui_widgets.menu.NO_ITEM,
+        None => ui.menu.NO_ITEM,
     }
+}
+
+fn ctx_key(rr: ui.Root[WorkbenchMsg]) -> u64 {
+    option.unwrap(ui.lookup(rr, ["scene_menu"]))
+}
+
+fn ctx_highlight(mut rr: ui.Root[WorkbenchMsg], row: u64) -> bool {
+    let _ = ui_core.root.sync_a11y(mut rr)
+    let id = ui_core.root.node_of_key(rr, ui.menu.item_key(ctx_key(rr), row))
+    id != ui_core.arena.NONE_NODE && rr.a11y.focused_id == id
+}
+
+fn right_press(mut rr: ui.Root[WorkbenchMsg], x: f32, y: f32) {
+    move_to(mut rr, x, y)
+    ui_core.root.handle_pointer_event(
+        mut rr,
+        PointerDown(x, y, button: ui_core.root.BUTTON_SECONDARY, mods: 0, clicks: 1),
+    )
+    ui_core.root.handle_pointer_event(
+        mut rr,
+        PointerUp(x, y, button: ui_core.root.BUTTON_SECONDARY, mods: 0),
+    )
 }
 
 @test
 fn context_menu_follows_arrows_typed_letters_and_enter() -> Result[(), ()] {
+    let mut rr: ui.Root[WorkbenchMsg] = ui_core.root.root_checked(1040.0, 640.0, 1.0)
+    let fonts = FontSet(regular: 0, bold: 0, mono: 0, logo_img: 0, italic: 0)
     let mut st = initial_state()
-    assert(handle_right_click(mut st, live_new(), 0, 300.0, 200.0))
-    assert(st.ctx.open)
+    let live = live_new()
+    let mut clip = string.new()
     set_clock(mut st, 1.0)
-    assert(handle_key(mut st, 0, ui_core.root.KEY_DOWN, 0))
-    assert(ui_widgets.menu.highlighted(st.ctx) == ctx_row_of(st, CTX_OUTLINE))
-    // "t" jumps to Toggle Theme; Enter chooses it and the menu closes.
+    settle(mut rr, mut st, fonts, live)
+    right_press(mut rr, 300.0, 200.0)
+    route(mut rr, mut st, fonts, live, mut clip, string.new())
+    let panel = ui.menu.popup_key(ctx_key(rr))
+    assert(mounted(rr, panel))
+    key_down(mut rr, 0, ui_core.root.KEY_DOWN, 0)
+    route(mut rr, mut st, fonts, live, mut clip, string.new())
+    assert(ctx_highlight(mut rr, ctx_row_of(st, CTX_OUTLINE)))
     set_clock(mut st, 1.5)
-    assert(handle_key(mut st, 116, 84, 0))
-    assert(ui_widgets.menu.highlighted(st.ctx) == ctx_row_of(st, CTX_THEME))
+    key_down(mut rr, 116, 84, 0)
+    route(mut rr, mut st, fonts, live, mut clip, string.new())
+    assert(ctx_highlight(mut rr, ctx_row_of(st, CTX_THEME)))
     assert(!st.light)
     set_clock(mut st, 2.0)
-    assert(handle_key(mut st, 0, ui_core.root.KEY_ENTER, 0))
-    assert(st.light && !st.ctx.open)
+    key_down(mut rr, 0, ui_core.root.KEY_ENTER, 0)
+    route(mut rr, mut st, fonts, live, mut clip, string.new())
+    assert(st.light && !mounted(rr, panel))
     Ok(())
 }
 
@@ -4456,43 +4356,50 @@ fn popups_page_menus_flip_and_shift_at_the_window_edges() -> Result[(), ()] {
     let live = live_new()
     apply_msg(mut st, SelectPage(nav.page_of("dialogs_and_popups")))
 
-    // With room below, the menu hangs under its button.
-    apply_msg(mut st, PgFeedback(FbOpenPopup(1u32)))
+    let mut clip = string.new()
     settle(mut rr, mut st, fonts, live)
-    let trig1 = rect_of(rr, demo_feedback.popup_button_key(1))
-    let menu1 = rect_of(rr, demo_feedback.menu_key(1))
+    // With room below, the menu hangs under its button.
+    let id1 = option.unwrap(ui.lookup(rr, [demo_feedback.menu_name(1)]))
+    let trig1 = rect_of(rr, id1)
+    press(mut rr, mid_x(trig1), mid_y(trig1), 0)
+    release(mut rr, mid_x(trig1), mid_y(trig1))
+    route(mut rr, mut st, fonts, live, mut clip, string.new())
+    let menu1 = rect_of(rr, ui.menu.popup_key(id1))
     assert(float.gt(menu1.h, 60.0f32))
     assert(float.ge(menu1.y, trig1.y + trig1.h))
     assert(float.lt(float.abs(menu1.x - trig1.x), 1.0f32))
 
     // Against the bottom edge it opens upward.
-    apply_msg(mut st, PgFeedback(FbOpenPopup(2u32)))
-    settle(mut rr, mut st, fonts, live)
-    let trig2 = rect_of(rr, demo_feedback.popup_button_key(2))
-    let menu2 = rect_of(rr, demo_feedback.menu_key(2))
+    key_down(mut rr, 0, ui_core.root.KEY_ESCAPE, 0)
+    route(mut rr, mut st, fonts, live, mut clip, string.new())
+    let id2 = option.unwrap(ui.lookup(rr, [demo_feedback.menu_name(2)]))
+    let trig2 = rect_of(rr, id2)
+    press(mut rr, mid_x(trig2), mid_y(trig2), 0)
+    release(mut rr, mid_x(trig2), mid_y(trig2))
+    route(mut rr, mut st, fonts, live, mut clip, string.new())
+    let menu2 = rect_of(rr, ui.menu.popup_key(id2))
     assert(float.gt(trig2.y, 500.0f32))
     assert(float.le(menu2.y + menu2.h, trig2.y))
     assert(float.ge(menu2.y, 0.0f32))
 
     // Against the right edge it stays below and slides left to fit.
-    apply_msg(mut st, PgFeedback(FbOpenPopup(3u32)))
-    settle(mut rr, mut st, fonts, live)
-    let trig3 = rect_of(rr, demo_feedback.popup_button_key(3))
-    let menu3 = rect_of(rr, demo_feedback.menu_key(3))
+    key_down(mut rr, 0, ui_core.root.KEY_ESCAPE, 0)
+    route(mut rr, mut st, fonts, live, mut clip, string.new())
+    let id3 = option.unwrap(ui.lookup(rr, [demo_feedback.menu_name(3)]))
+    let trig3 = rect_of(rr, id3)
+    press(mut rr, mid_x(trig3), mid_y(trig3), 0)
+    release(mut rr, mid_x(trig3), mid_y(trig3))
+    route(mut rr, mut st, fonts, live, mut clip, string.new())
+    let menu3 = rect_of(rr, ui.menu.popup_key(id3))
     assert(float.ge(menu3.y, trig3.y + trig3.h))
     assert(float.lt(menu3.x, trig3.x))
     assert(float.le(menu3.x + menu3.w, 1040.0f32))
 
     // Escape closes it and nothing else.
-    assert(st.pg_feedback.menu_st.open)
-    let mut clip = string.new()
+    assert(mounted(rr, ui.menu.popup_key(id3)))
     key_down(mut rr, 0, ui_core.root.KEY_ESCAPE, 0)
     route(mut rr, mut st, fonts, live, mut clip, string.new())
-    assert(
-        st.pg_feedback.popup == 0
-            && !st.pg_feedback.menu_st.open
-            && st.page == nav.page_of("dialogs_and_popups"),
-    )
+    assert(!mounted(rr, ui.menu.popup_key(id3)) && st.page == nav.page_of("dialogs_and_popups"))
     Ok(())
 }
 
@@ -5419,8 +5326,8 @@ fn right_click_menu_opens_its_submenu_under_the_pointer_and_by_the_arrow_keys() 
         PointerUp(x: 420.0f32, y: 260.0f32, button: ui_core.root.BUTTON_SECONDARY, mods: 0u32),
     )
     route(mut rr, mut st, fonts, live, mut clip, string.new())
-    assert(st.ctx.open)
-    let panel = rect_of(rr, ctx_key())
+    assert(mounted(rr, ui.menu.popup_key(ctx_key(rr))))
+    let panel = rect_of(rr, ui.menu.popup_key(ctx_key(rr)))
     assert(
         float.lt(float.abs(panel.x - 420.0), 1.0f32)
             && float.lt(float.abs(panel.y - 260.0), 1.0f32),
@@ -5429,55 +5336,60 @@ fn right_click_menu_opens_its_submenu_under_the_pointer_and_by_the_arrow_keys() 
     // Resting on Go To opens its submenu after the delay, beside the row.
     let overview_row = ctx_row_of(st, CTX_GO + nav.PAGE_OVERVIEW)
     let go = st.ctx_model.items[overview_row].parent
-    let go_rect = rect_of(rr, ui_widgets.menu.item_key(ctx_key(), go))
+    let go_rect = rect_of(rr, ui.menu.item_key(ctx_key(rr), go))
     move_to(mut rr, mid_x(go_rect), mid_y(go_rect))
     route(mut rr, mut st, fonts, live, mut clip, string.new())
-    assert(ui_widgets.menu.highlighted(st.ctx) == go)
-    assert(!ui_widgets.menu.submenu_open(st.ctx, go))
+    assert(ctx_highlight(mut rr, go))
+    assert(!mounted(rr, ui.menu.panel_key(ctx_key(rr), go)))
     assert(wants_frames(rr, st))
-    set_clock(mut st, 1.0 + ui_widgets.menu.OPEN_DELAY + 0.05)
+    set_clock(mut st, 1.0 + ui.menu.OPEN_DELAY + 0.05)
     route(mut rr, mut st, fonts, live, mut clip, string.new())
-    assert(ui_widgets.menu.submenu_open(st.ctx, go))
-    let sub = rect_of(rr, ui_widgets.menu.panel_key(ctx_key(), go))
+    assert(mounted(rr, ui.menu.panel_key(ctx_key(rr), go)))
+    let sub = rect_of(rr, ui.menu.panel_key(ctx_key(rr), go))
     assert(float.ge(sub.x, go_rect.x + go_rect.w))
 
     // A press on one of its rows goes to that tab and closes the whole menu.
     let metrics_rect = rect_of(
         rr,
-        ui_widgets.menu.item_key(ctx_key(), ctx_row_of(st, CTX_GO + nav.PAGE_METRICS)),
+        ui.menu.item_key(ctx_key(rr), ctx_row_of(st, CTX_GO + nav.PAGE_METRICS)),
     )
     assert(float.gt(metrics_rect.w, 0.0f32))
     press(mut rr, mid_x(metrics_rect), mid_y(metrics_rect), 0)
     release(mut rr, mid_x(metrics_rect), mid_y(metrics_rect))
     route(mut rr, mut st, fonts, live, mut clip, string.new())
-    assert(st.page == nav.PAGE_METRICS && !st.ctx.open)
+    assert(st.page == nav.PAGE_METRICS && !mounted(rr, ui.menu.popup_key(ctx_key(rr))))
     // It fades out, asking for frames meanwhile, and is then gone.
-    let leaving = ui_widgets.menu.leaving_key(ctx_key())
-    assert(!mounted(rr, ctx_key()) && mounted(rr, leaving) && wants_frames(rr, st))
+    let leaving = ui.menu.leaving_key(ctx_key(rr))
+    assert(
+        !mounted(rr, ui.menu.popup_key(ctx_key(rr)))
+            && mounted(rr, leaving)
+            && wants_frames(rr, st),
+    )
     set_clock(mut st, 2.0)
     route(mut rr, mut st, fonts, live, mut clip, string.new())
     assert(!mounted(rr, leaving) && !wants_frames(rr, st))
 
     // By keyboard: Down to Go To, Right opens it on its first row, Left closes that level,
     // Escape the menu.
-    assert(handle_right_click(mut st, live, 0, 300.0, 200.0))
+    right_press(mut rr, 300.0, 200.0)
+    route(mut rr, mut st, fonts, live, mut clip, string.new())
     for _ in 0u64 .. 4 {
         key_down(mut rr, 0, ui_core.root.KEY_DOWN, 0)
     }
     route(mut rr, mut st, fonts, live, mut clip, string.new())
-    assert(ui_widgets.menu.highlighted(st.ctx) == go)
+    assert(ctx_highlight(mut rr, go))
     key_down(mut rr, 0, ui_core.root.KEY_RIGHT, 0)
     route(mut rr, mut st, fonts, live, mut clip, string.new())
+    assert(mounted(rr, ui.menu.panel_key(ctx_key(rr), go)) && ctx_highlight(mut rr, overview_row))
+    key_down(mut rr, 0, ui_core.root.KEY_ESCAPE, 0)
+    route(mut rr, mut st, fonts, live, mut clip, string.new())
     assert(
-        ui_widgets.menu.submenu_open(st.ctx, go)
-            && ui_widgets.menu.highlighted(st.ctx) == overview_row,
+        mounted(rr, ui.menu.popup_key(ctx_key(rr)))
+            && !mounted(rr, ui.menu.panel_key(ctx_key(rr), go)),
     )
     key_down(mut rr, 0, ui_core.root.KEY_ESCAPE, 0)
     route(mut rr, mut st, fonts, live, mut clip, string.new())
-    assert(st.ctx.open && !ui_widgets.menu.submenu_open(st.ctx, go))
-    key_down(mut rr, 0, ui_core.root.KEY_ESCAPE, 0)
-    route(mut rr, mut st, fonts, live, mut clip, string.new())
-    assert(!st.ctx.open)
+    assert(!mounted(rr, ui.menu.popup_key(ctx_key(rr))))
     Ok(())
 }
 
@@ -5765,7 +5677,8 @@ fn demo_pages_take_clicks_keys_and_the_wheel_through_the_app() -> Result[(), ()]
             "number_field" => option.unwrap(ui.lookup(rr, ["inputs_scroll"])),
             "log" => option.unwrap(ui.lookup(rr, ["log", "list"])),
             "diff" => option.unwrap(ui.lookup(rr, ["review", "changes"])),
-            "dialogs_and_popups" => demo_feedback.popup_button_key(demo_feedback.POPUP_CARD),
+            "dialogs_and_popups" => option
+                .unwrap(ui.lookup(rr, [demo_feedback.menu_name(demo_feedback.POPUP_CARD)])),
             "keyboard_list" => option.unwrap(ui.lookup(rr, ["fruit", "scroll"])),
             "cards" => option.unwrap(ui.lookup(rr, ["containers"])),
             "line_chart" => ui_widgets.chart.band_key(option.unwrap(ui.lookup(rr, ["line"])), 3),
@@ -5783,14 +5696,16 @@ fn demo_pages_take_clicks_keys_and_the_wheel_through_the_app() -> Result[(), ()]
     let menus = nav.page_of("dropdown_menu")
     apply_msg(mut st, SelectPage(menus))
     settle(mut rr, mut st, fonts, live)
-    let file = rect_of(rr, ui_core.vnode.key_str("menus_file_trigger"))
+    let file = rect_of(rr, option.unwrap(ui.lookup(rr, ["file"])))
     press(mut rr, mid_x(file), mid_y(file), 0)
     release(mut rr, mid_x(file), mid_y(file))
     route(mut rr, mut st, fonts, live, mut clip, string.new())
-    assert(st.pg_menus.file_state.open)
+    assert(mounted(rr, ui.menu.popup_key(option.unwrap(ui.lookup(rr, ["file"])))))
     key_down(mut rr, 0, ui_core.root.KEY_ESCAPE, 0)
     route(mut rr, mut st, fonts, live, mut clip, string.new())
-    assert(!st.pg_menus.file_state.open && st.page == menus)
+    assert(
+        !mounted(rr, ui.menu.popup_key(option.unwrap(ui.lookup(rr, ["file"])))) && st.page == menus,
+    )
 
     // Data: Ctrl+K opens the command palette, and typing reaches its field.
     apply_msg(mut st, SelectPage(nav.page_of("command_palette")))

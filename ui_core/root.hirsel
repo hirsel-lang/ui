@@ -121,6 +121,8 @@ pub type ControlEvent =
     | Value(f32)
     | Held
     | Magnify(f32)
+    | OverlayKey(u32, u32, u32)
+    | ContextPress(Option[u32], f32, f32)
     | Finished(bool)
 
 pub type ControlInput {
@@ -3999,14 +4001,37 @@ fn pointer[Msg: shareable](mut rr: RenderRoot[Msg], ev: PointerEvent) {
             if button == BUTTON_SECONDARY || button == BUTTON_MIDDLE {
                 // A secondary or middle press goes to the nearest keyed ancestor.
                 let mut target_key: u64 = 0
+                let mut handled = false
                 let mut cur = rr.hovered_node
                 while cur != arena.NONE_NODE {
                     let idx: u64 = int.widen(cur)
-                    if rr.tree.links[idx].key != 0 {
-                        target_key = rr.tree.links[idx].key
-                        break
+                    let k = rr.tree.links[idx].key
+                    if k != 0 {
+                        if target_key == 0 {
+                            target_key = k
+                        }
+                        if button == BUTTON_MIDDLE {
+                            break
+                        }
+                        if let Some(e) = map.get(rr.widgets.nodes, k) {
+                            if e.secondary {
+                                let rect = rr.tree.window_rects[idx]
+                                let part = if widget.owner(rr.widgets, target_key) == k {
+                                    widget.part(rr.widgets, target_key)
+                                } else {
+                                    None
+                                }
+                                control(mut rr, k, ContextPress(part, x - rect.x, y - rect.y))
+                                handled = true
+                                break
+                            }
+                        }
                     }
                     cur = rr.tree.links[idx].parent
+                }
+                if handled {
+                    run_rewrite_passes(mut rr)
+                    return
                 }
                 if button == BUTTON_SECONDARY {
                     list.push(mut rr.signals, SigRightClick(key: target_key, x: x, y: y))
@@ -4600,6 +4625,16 @@ pub fn handle_key_event[Msg: shareable](mut rr: RenderRoot[Msg], ev: KeyEvent) {
     run_hit_test(mut rr)
     match ev {
         KeyDown(codepoint, key_code, mods) => {
+            if let Some(layer) = top_dismiss_layer(rr) {
+                if let DismissMenu = layer.dismiss {
+                    if let Some(Dismiss(id)) = rr.tree.dismisses[int.widen(layer.node_id)] {
+                        rr.held_mods = mods
+                        control(mut rr, id, OverlayKey(key_code, mods, codepoint))
+                        run_rewrite_passes(mut rr)
+                        return
+                    }
+                }
+            }
             if key_code == KEY_ESCAPE {
                 rr.widgets.escape = true
             }
