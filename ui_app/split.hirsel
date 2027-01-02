@@ -1,0 +1,334 @@
+// A divider remembers its accepted share independently of the pointer's preview.
+// Crossing a minimum does not rebase the drag. It can always travel back out.
+type Input: codec {
+    initial: ui_widgets.split.Split,
+    available: f32,
+    horizontal: bool,
+}
+
+type Preview: codec {
+    travel: f32,
+    proposed: ui_widgets.split.Split,
+}
+
+type State: codec {
+    accepted: ui_widgets.split.Split,
+    preview: Option[Preview],
+}
+
+fn initial(ratio: f32, low: f32, high: f32, collapsible: bool) -> State {
+    State(accepted: ui_widgets.split.split_new(ratio, low, high, collapsible), preview: None)
+}
+
+fn shown(s: State) -> ui_widgets.split.Split {
+    match s.preview {
+        Some(p) => p.proposed,
+        None => s.accepted,
+    }
+}
+
+fn dragging(s: State) -> bool {
+    option.is_some(s.preview)
+}
+
+fn changed(a: ui_widgets.split.Split, b: ui_widgets.split.Split) -> bool {
+    a.collapsed != b.collapsed || float.gt(float.abs(a.ratio - b.ratio), 0.00001f32)
+}
+
+fn proposed(sp: ui_widgets.split.Split, available: f32, raw: f32) -> ui_widgets.split.Split {
+    let mut next = sp
+    next.collapsed = sp.collapsible && float.lt(raw * available, sp.min_first * 0.5)
+    if !next.collapsed {
+        next.ratio = ui_widgets.split.clamp_ratio(raw, available, sp.min_first, sp.min_second)
+    }
+    next
+}
+
+fn drag(mut s: State, available: f32, delta: f32) -> bool {
+    if !float.gt(available, 0.0f32) {
+        return false
+    }
+    let travel = delta
+        + match s.preview {
+            Some(p) => p.travel,
+            None => 0.0f32
+        }
+    let start = if s.accepted.collapsed {
+        0.0f32
+    } else {
+        s.accepted.ratio
+    }
+    let next = proposed(s.accepted, available, start + travel / available)
+    let moved = changed(shown(s), next)
+    s.preview = Some(Preview(travel, proposed: next))
+    moved
+}
+
+fn end_drag(mut s: State, cancelled: bool) -> bool {
+    let Some(p) = replace(mut s.preview, None) else {
+        return false
+    }
+    if cancelled {
+        return changed(s.accepted, p.proposed)
+    }
+    s.accepted = p.proposed
+    false
+}
+
+fn reset(mut s: State) {
+    s.accepted.ratio = s.accepted.default_ratio
+    s.accepted.collapsed = false
+    if dragging(s) {
+        s.preview = Some(Preview(travel: 0.0, proposed: s.accepted))
+    }
+}
+
+// A key press with the divider focused. `horizontal`: the panes sit side by side, so Left and
+// Right move the divider; otherwise Up and Down do. Returns true when the key was the
+// divider's.
+fn by_key(
+    mut sp: ui_widgets.split.Split,
+    available: f32,
+    horizontal: bool,
+    key_code: u32,
+    mods: u32,
+) -> bool noalloc {
+    if (mods & (ui_core.root.MOD_CTRL | ui_core.root.MOD_META | ui_core.root.MOD_ALT)) != 0 {
+        return false
+    }
+    let step = if (mods & ui_core.root.MOD_SHIFT) != 0 {
+        ui_widgets.split.COARSE_STEP
+    } else {
+        ui_widgets.split.FINE_STEP
+    }
+    let back = if horizontal {
+        ui_core.root.KEY_LEFT
+    } else {
+        ui_core.root.KEY_UP
+    }
+    let fwd = if horizontal {
+        ui_core.root.KEY_RIGHT
+    } else {
+        ui_core.root.KEY_DOWN
+    }
+    let b = ui_widgets.split.ratio_bounds(available, sp.min_first, sp.min_second)
+    if key_code == back {
+        if sp.collapsed {
+            return true
+        }
+        let next = sp.ratio - step
+        // Stepping in past the minimum shuts a collapsible pane.
+        if sp.collapsible && float.lt(next, b.lo - 0.0001) && float.le(sp.ratio, b.lo + 0.0001) {
+            sp.collapsed = true
+        } else {
+            sp.ratio = std.float.clamp(next, b.lo, b.hi)
+        }
+        return true
+    }
+    if key_code == fwd {
+        if sp.collapsed {
+            sp.collapsed = false
+            sp.ratio = b.lo
+        } else {
+            sp.ratio = std.float.clamp(sp.ratio + step, b.lo, b.hi)
+        }
+        return true
+    }
+    if key_code == ui_core.root.KEY_HOME {
+        if sp.collapsible {
+            sp.collapsed = true
+        } else {
+            sp.ratio = b.lo
+        }
+        return true
+    }
+    if key_code == ui_core.root.KEY_END {
+        sp.collapsed = false
+        sp.ratio = b.hi
+        return true
+    }
+    if key_code == ui_core.root.KEY_ENTER || key_code == ui_core.root.KEY_SPACE {
+        sp.ratio = sp.default_ratio
+        sp.collapsed = false
+        return true
+    }
+    false
+}
+
+fn update(mut s: State, i: Input, take e: ui_app.Event) -> Option[()] {
+    match e {
+        Drag(d) => {
+            let _ = drag(
+                mut s,
+                i.available,
+                if i.horizontal {
+                    d.dx
+                } else {
+                    d.dy
+                },
+            )
+        },
+        DoubleTap => reset(mut s),
+        Cancel => {
+            let _ = end_drag(mut s, true)
+        },
+        Release => {
+            let _ = end_drag(mut s, false)
+        },
+        Key(code, mods, ..) => {
+            let _ = by_key(mut s.accepted, i.available, i.horizontal, code, mods)
+        },
+        Step(up) => {
+            let key = if up {
+                ui_core.root.KEY_RIGHT
+            } else {
+                ui_core.root.KEY_LEFT
+            }
+            let _ = by_key(mut s.accepted, i.available, true, key, 0)
+        },
+        Set(at) => {
+            s.accepted = proposed(s.accepted, i.available, at / 100.0)
+        },
+        Activate | Choice(..) | Pinch(..) | LongPress | Edit(..) => {},
+    }
+    None
+}
+
+fn kind() -> ui_app.Kind[State, Input, ()] {
+    ui_app.Kind(
+        name: "split",
+        initial: fn(i: Input) -> State {
+            State(accepted: i.initial, preview: None)
+        },
+        update,
+    )
+}
+
+pub fn bind[M: codec + shareable]() -> ui_app.Definition[M] {
+    ui_app.local(kind())
+}
+
+// The layout of this frame. Callers need only the sizes to lay out the contents.
+pub type Panes {
+    first: f32,
+    second: f32,
+    width: f32,
+    horizontal: bool,
+    key: u64,
+    lit: bool,
+    position: ui_widgets.split.Split,
+}
+
+pub fn layout(
+    mut cx: ui_app.Cx,
+    name: String,
+    width: f32,
+    horizontal: bool,
+    initial: ui_widgets.split.Split,
+) -> Panes {
+    let available = std.float.max_f32(width - ui_widgets.split.HANDLE, 0.0f32)
+    let (key, s) = ui_app.mount(mut cx, name, "", kind(), Input(initial, available, horizontal))
+    let position = shown(s)
+    let first = ui_widgets.split.first_size(position, available)
+    Panes(
+        first,
+        second: available - first,
+        width,
+        horizontal,
+        key,
+        lit: cx.focus == key || dragging(s),
+        position,
+    )
+}
+
+pub fn show[M](
+    th: ui_widgets.theme.Theme,
+    panes: Panes,
+    take label: String,
+    take first: ui_app.Element[M],
+    take second: ui_app.Element[M],
+) -> ui_app.Element[M] {
+    ui_widgets.split.split_view(
+        th,
+        panes.key,
+        take label,
+        panes.position,
+        panes.horizontal,
+        panes.width,
+        panes.lit,
+        take first,
+        take second,
+    )
+}
+
+fn close(a: f32, b: f32) -> bool {
+    float.lt(float.abs(a - b), 0.01f32)
+}
+
+@test
+fn split_keeps_both_minimums_follows_the_drag_from_its_start_and_cancels() -> Result[(), ()] {
+    // 1000 shared, at least 200 on the left and 300 on the right.
+    let b = ui_widgets.split.ratio_bounds(1000.0, 200.0, 300.0)
+    assert(close(b.lo, 0.2) && close(b.hi, 0.7))
+    // Minimums that cannot both be met share the space in proportion.
+    let tight = ui_widgets.split.ratio_bounds(400.0, 200.0, 600.0)
+    assert(close(tight.lo, 0.25) && close(tight.hi, 0.25))
+
+    let mut sp = initial(0.5, 200.0, 300.0, false)
+    assert(!drag(mut sp, 1000.0, 0.0))
+    assert(drag(mut sp, 1000.0, 100.0))
+    assert(close(shown(sp).ratio, 0.6))
+    // It stops at the limit; the pointer goes on 300 further and has to come all the way back
+    // before the divider moves again.
+    let _ = drag(mut sp, 1000.0, 400.0)
+    assert(close(shown(sp).ratio, 0.7))
+    assert(!drag(mut sp, 1000.0, -200.0))
+    assert(drag(mut sp, 1000.0, -150.0))
+    assert(close(shown(sp).ratio, 0.65))
+    // Escape puts it back where the drag began.
+    assert(end_drag(mut sp, true))
+    assert(close(shown(sp).ratio, 0.5) && !dragging(sp))
+
+    // A collapsible pane shuts below half its minimum and opens when the same drag comes back.
+    let mut side = initial(0.3, 200.0, 300.0, true)
+    let _ = drag(mut side, 1000.0, 0.0)
+    let _ = drag(mut side, 1000.0, -150.0)
+    assert(!shown(side).collapsed && close(shown(side).ratio, 0.2))
+    assert(drag(mut side, 1000.0, -60.0))
+    assert(shown(side).collapsed && close(ui_widgets.split.first_size(shown(side), 1000.0), 0.0))
+    assert(drag(mut side, 1000.0, 110.0))
+    assert(!shown(side).collapsed && close(shown(side).ratio, 0.2))
+    assert(!end_drag(mut side, false))
+
+    // Keys: arrows step, Shift steps further, End and Home go to the limits, Enter resets.
+    let mut k = initial(0.5, 200.0, 300.0, false)
+    assert(by_key(mut k.accepted, 1000.0, true, ui_core.root.KEY_RIGHT, 0))
+    assert(close(shown(k).ratio, 0.52))
+    assert(by_key(mut k.accepted, 1000.0, true, ui_core.root.KEY_LEFT, ui_core.root.MOD_SHIFT))
+    assert(close(shown(k).ratio, 0.42))
+    assert(!by_key(mut k.accepted, 1000.0, true, ui_core.root.KEY_DOWN, 0))
+    assert(by_key(mut k.accepted, 1000.0, true, ui_core.root.KEY_END, 0))
+    assert(close(shown(k).ratio, 0.7))
+    assert(by_key(mut k.accepted, 1000.0, true, ui_core.root.KEY_HOME, 0))
+    assert(close(shown(k).ratio, 0.2))
+    assert(by_key(mut k.accepted, 1000.0, true, ui_core.root.KEY_ENTER, 0))
+    assert(close(shown(k).ratio, 0.5))
+    Ok(())
+}
+
+@test
+fn split_reset_in_mid_drag_carries_the_drag_on_from_the_default_place() -> Result[(), ()] {
+    let mut sp = initial(0.5, 100.0, 100.0, true)
+    let _ = drag(mut sp, 1000.0, 0.0)
+    let _ = drag(mut sp, 1000.0, 200.0)
+    assert(close(shown(sp).ratio, 0.7))
+    // A double click lands as a second press, so the reset comes with a drag under way.
+    reset(mut sp)
+    assert(close(shown(sp).ratio, 0.5) && dragging(sp))
+    assert(drag(mut sp, 1000.0, 10.0))
+    assert(close(shown(sp).ratio, 0.51))
+    // Cancelling that drag goes back to the reset place, not to where the old drag began.
+    assert(end_drag(mut sp, true))
+    assert(close(shown(sp).ratio, 0.5))
+    Ok(())
+}

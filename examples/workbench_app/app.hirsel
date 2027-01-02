@@ -160,8 +160,6 @@ pub type WorkbenchState {
     modal: u32,
     run_progress: f32,
     run_at: f64,
-    // The editor panel beside the pipeline panel; the divider between them drags and takes keys.
-    split: ui_widgets.split.Split,
     editor: ui_widgets.textarea.TextAreaState,
     editor_focused: bool,
     // A press on the editor is being dragged into a selection.
@@ -436,11 +434,6 @@ fn main_inner_h(st: WorkbenchState) -> f32 {
 // What the editor panel and the pipeline panel share: the main column less the divider.
 fn split_shared(st: WorkbenchState) -> f32 {
     std.float.max_f32(main_inner_w(st) - ui_widgets.split.HANDLE, 0.0f32)
-}
-
-// Width of the editor panel's pane; 0 while it is collapsed.
-fn split_first_px(st: WorkbenchState) -> f32 {
-    ui_widgets.split.first_size(st.split, split_shared(st))
 }
 
 // ============================================================================
@@ -1057,11 +1050,12 @@ fn filter_chip(
 
 fn radius_slider(
     mut cx: ui.Cx,
+    first: f32,
     st: WorkbenchState,
     p: Pal,
     fonts: FontSet,
 ) -> ui_core.vnode.Element[WorkbenchMsg] {
-    let width = std.float.max_f32(48.0f32, split_shared(st) - split_first_px(st) - 176.0)
+    let width = std.float.max_f32(48.0f32, split_shared(st) - first - 176.0)
     let track: ui_core.vnode.Element[
         WorkbenchMsg,
     ] = ui.slider.show(
@@ -1230,6 +1224,7 @@ fn pipeline_rows(mut _: ui.Cx, st: Timeline) -> ui_core.vnode.Element[WorkbenchM
 
 fn pipeline_panel(
     mut cx: ui.Cx,
+    first: f32,
     st: WorkbenchState,
     p: Pal,
     fonts: FontSet,
@@ -1254,7 +1249,7 @@ fn pipeline_panel(
         label("Pipeline", 13.5, fonts.bold, p.th.text),
     ]
     // The count only fits beside the filters when the panel is wide enough.
-    if float.gt(main_inner_w(st) - split_first_px(st), 400.0f32) {
+    if float.gt(main_inner_w(st) - first, 400.0f32) {
         list.push(mut hdr_left, chip(take count, p.th.text_muted, p.th.surface_alt, fonts.mono))
     }
     let mut hdr: List[
@@ -1273,7 +1268,7 @@ fn pipeline_panel(
         ui.toggle.show(mut cx, "tog_ez", "Early-Z opaque split", st.early_z),
         ui.toggle.show(mut cx, "tog_sq", "Continuous squircle SDF", st.squircle_cards),
         ui.toggle.show(mut cx, "tog_mm", "Keep unchanged regions", st.reuse_enabled),
-        radius_slider(mut cx, st, p, fonts),
+        radius_slider(mut cx, first, st, p, fonts),
     ]
 
     let vr = ui_widgets.vlist.window(st.list)
@@ -1460,6 +1455,8 @@ fn overview_tab(
     live: Live,
     anim: Anim,
 ) -> List[ui_core.vnode.Element[WorkbenchMsg]] {
+    let panes = ui.split.layout(mut cx, "divider", main_inner_w(st), true,
+        ui_widgets.split.split_new(0.54, 260.0, 300.0, true))
     let code_v = ui.scope(
         mut cx,
         "code_panel",
@@ -1467,7 +1464,7 @@ fn overview_tab(
             shape: shape(st),
             p,
             fonts,
-            width: split_first_px(st),
+            width: panes.first,
             selected_pkg: st.selected_pkg,
             native_textarea_mode: st.native_textarea_mode,
             notes_text: string.from(st.notes_text),
@@ -1480,7 +1477,7 @@ fn overview_tab(
     // under half its minimum width.
     let first = ui_core.vnode.row(
         [
-            W(split_first_px(st)),
+            W(panes.first),
             HGrow(1.0),
             AlignItems(AlignStretch),
             PadEdges(ui_core.geom.Edges(top: 0.0, right: 6.0, bottom: 0.0, left: 0.0)),
@@ -1489,25 +1486,14 @@ fn overview_tab(
     )
     let second = ui_core.vnode.row(
         [
-            W(std.float.max_f32(split_shared(st) - split_first_px(st), 0.0f32)),
+            W(panes.second),
             HGrow(1.0),
             AlignItems(AlignStretch),
             PadEdges(ui_core.geom.Edges(top: 0.0, right: 0.0, bottom: 0.0, left: 6.0)),
         ],
-        one_kid(pipeline_panel(mut cx, st, p, fonts, anim)),
+        one_kid(pipeline_panel(mut cx, panes.first, st, p, fonts, anim)),
     )
-    let divider_key = ui_core.vnode.key_str("split_divider")
-    let lower = ui_widgets.split.split_view(
-        p.th,
-        divider_key,
-        "Editor and pipeline widths",
-        st.split,
-        true,
-        main_inner_w(st),
-        st.focus_key == ui_widgets.split.focus_key(divider_key),
-        take first,
-        take second,
-    )
+    let lower = ui.split.show(p.th, panes, "Editor and pipeline widths", take first, take second)
     let indicators = Indicators(
         fps: live.fps,
         frame_us: live.frame_us,
@@ -2439,6 +2425,7 @@ fn widgets() -> List[ui.Definition[WorkbenchMsg]] {
             },
         ),
         ui.disclose.bind(),
+        ui.split.bind(),
         ui.range.bind(
             fn(_, take result) {
                 PgCharts(Prices(take result))
@@ -2761,7 +2748,7 @@ fn page_view(mut cx: ui.Cx, st: WorkbenchState, p: Pal) -> ui_core.vnode.Element
             wrap_markdown,
         ),
         ModShell => ui_core.vnode.map_msg(
-            demo_shell.demo_view(p.th, st.pg_shell, w, h),
+            demo_shell.demo_view(mut cx, p.th, st.pg_shell, w, h),
             wrap_shell,
         ),
     }
@@ -3226,7 +3213,7 @@ pub fn on_signal(
             ..,
         ) => RoutedApp(changed: handle_text_changed(mut st, k, replace(mut v, ""))),
         SigPaste(t) => RoutedApp(changed: handle_paste(mut st, t)),
-        SigDoubleClick(key: k) => RoutedApp(changed: handle_double_click(mut st, k)),
+        SigDoubleClick(..) => RoutedApp(changed: false),
         SigMiddleClick(
             key: k,
             x: mx,
@@ -3329,8 +3316,7 @@ fn bar_drag(
     }
 }
 
-// A pointer drag on a `Draggable` node (`SigPointerDrag`): the divider, the slider track, a
-// scrollbar, the editor, a row of the sidebar, a grip of the shell, or whatever the open demo
+// A pointer drag on a `Draggable` node (`SigPointerDrag`): a scrollbar, the editor, a row of the sidebar, a grip of the shell, or whatever the open demo
 // page drags. Returns true when the state changed and the view must be rebuilt.
 pub fn handle_drag(
     mut rr: ui_core.root.RenderRoot[WorkbenchMsg],
@@ -3355,10 +3341,6 @@ pub fn handle_drag(
     if st.page == nav.PAGE_METRICS
         && ui_widgets.table.on_drag(mut st.metrics_tbl, metrics_tbl_key(), d) {
         return true
-    }
-    if key == ui_core.vnode.key_str("split_divider") {
-        let shared = split_shared(st)
-        return ui_widgets.split.dragged(mut st.split, shared, d.dx)
     }
     if key == ui_core.vnode.key_str("list_track") {
         let at = pos_of(st.list)
@@ -3414,11 +3396,6 @@ pub fn handle_drag_end(mut st: WorkbenchState, key: u64, cancelled: bool) -> boo
     if ui_widgets.table.on_drag_end(mut st.metrics_tbl, metrics_tbl_key(), key, cancelled) {
         return true
     }
-    if key == ui_core.vnode.key_str("split_divider") {
-        // Rebuilt either way: the divider drops its dragging colour.
-        let _ = ui_widgets.split.drag_ended(mut st.split, cancelled)
-        return true
-    }
     if key == ui_core.vnode.key_str("editor") {
         st.editor_dragging = false
         return false
@@ -3427,15 +3404,6 @@ pub fn handle_drag_end(mut st: WorkbenchState, key: u64, cancelled: bool) -> boo
 }
 
 // Clipboard text for the editor (`SigPaste`): the answer to its paste request.
-// A double click on the Overview divider puts it back at its default place.
-pub fn handle_double_click(mut st: WorkbenchState, key: u64) -> bool {
-    if key != ui_core.vnode.key_str("split_divider") {
-        return false
-    }
-    ui_widgets.split.reset(mut st.split)
-    true
-}
-
 pub fn handle_paste(mut st: WorkbenchState, text: String) -> bool {
     st.paste_pending = false
     if is_demo_page(st) {
@@ -3999,15 +3967,6 @@ pub fn handle_key(mut st: WorkbenchState, codepoint: u32, key_code: u32, mods: u
             return true
         }
     }
-    // The focused divider takes the arrows, Home, End and Enter.
-    if st.page == nav.PAGE_OVERVIEW
-        && key_code != ui_core.root.KEY_ESCAPE
-        && st.focus_key == ui_widgets.split.focus_key(ui_core.vnode.key_str("split_divider")) {
-        let shared = split_shared(st)
-        if ui_widgets.split.key_pressed(mut st.split, shared, true, key_code, mods) {
-            return true
-        }
-    }
     // The shell: Ctrl+Shift+B (Shift+Cmd+B on a Mac) toggles the sidebar, Escape ends a
     // peek, and a focused grip takes the arrows, Home and End.
     if st.modal == MODAL_NONE {
@@ -4329,7 +4288,6 @@ pub fn initial_state() -> WorkbenchState {
         modal: MODAL_NONE,
         run_progress: 0.0f32,
         run_at: 0.0f64,
-        split: ui_widgets.split.split_new(0.54, 260.0, 300.0, true),
         editor: take editor,
         editor_focused: false,
         editor_dragging: false,
@@ -5343,6 +5301,18 @@ fn editor_types_pastes_selects_and_deletes_characters_outside_ascii() -> Result[
     Ok(())
 }
 
+fn divider(rr: ui_core.root.RenderRoot[WorkbenchMsg]) -> u64 {
+    option.unwrap(ui.lookup(rr, ["divider"]))
+}
+
+fn divider_share(rr: ui_core.root.RenderRoot[WorkbenchMsg]) -> f32 {
+    rr.tree.sems[int.widen(ui_core.root.node_of_key(rr, divider(rr)))].val_now
+}
+
+fn editor_width(rr: ui_core.root.RenderRoot[WorkbenchMsg], st: WorkbenchState) -> f32 {
+    divider_share(rr) / 100.0 * split_shared(st)
+}
+
 @test
 fn overview_divider_drags_collapses_restores_on_escape_and_takes_keys() -> Result[(), ()] {
     let mut rr: ui_core.root.RenderRoot[
@@ -5353,11 +5323,11 @@ fn overview_divider_drags_collapses_restores_on_escape_and_takes_keys() -> Resul
     let live = live_new()
     let mut clip = string.new()
     settle(mut rr, mut st, fonts, live)
-    let start = split_first_px(st)
+    let start = editor_width(rr, st)
     assert(float.gt(start, 260.0f32))
 
     // Dragged left it narrows to the minimum, and far enough left the editor shuts.
-    let bar = rect_of(rr, ui_core.vnode.key_str("split_divider"))
+    let bar = rect_of(rr, divider(rr))
     // The panes end at the window's bottom edge, the divider with them.
     assert(float.gt(bar.h, 100.0f32) && float.lt(bar.y + bar.h, 640.0f32))
     let x = mid_x(bar)
@@ -5366,26 +5336,34 @@ fn overview_divider_drags_collapses_restores_on_escape_and_takes_keys() -> Resul
     route(mut rr, mut st, fonts, live, mut clip, "")
     ui_core.root.handle_pointer_event(mut rr, PointerMove(x: x - 200.0, y: y))
     route(mut rr, mut st, fonts, live, mut clip, "")
-    assert(ui_widgets.split.is_dragging(st.split) && !st.split.collapsed)
-    assert(float.lt(float.abs(split_first_px(st) - 260.0), 1.0f32))
+    assert(rr.drag_key == divider(rr) && float.gt(divider_share(rr), 0.0f32))
+    assert(float.lt(float.abs(editor_width(rr, st) - 260.0), 1.0f32))
     ui_core.root.handle_pointer_event(mut rr, PointerMove(x: x - 340.0, y: y))
     route(mut rr, mut st, fonts, live, mut clip, "")
-    assert(st.split.collapsed && float.eq(split_first_px(st), 0.0f32))
+    assert(float.eq(divider_share(rr), 0.0f32) && float.eq(editor_width(rr, st), 0.0f32))
     // Escape puts the divider back where the drag found it.
     key_down(mut rr, 0, ui_core.root.KEY_ESCAPE, 0)
     route(mut rr, mut st, fonts, live, mut clip, "")
-    assert(!st.split.collapsed && float.lt(float.abs(split_first_px(st) - start), 0.5f32))
+    assert(float.gt(divider_share(rr), 0.0f32) && float.lt(float.abs(editor_width(rr, st) - start), 0.5f32))
     release(mut rr, x - 340.0, y)
     route(mut rr, mut st, fonts, live, mut clip, "")
 
     // With the divider focused the arrows step it, Home shuts the editor, Enter resets.
-    st.focus_key = ui_widgets.split.focus_key(ui_core.vnode.key_str("split_divider"))
-    assert(handle_key(mut st, 0, ui_core.root.KEY_RIGHT, 0))
-    assert(float.gt(split_first_px(st), start + 5.0))
-    assert(handle_key(mut st, 0, ui_core.root.KEY_HOME, 0))
-    assert(st.split.collapsed)
-    assert(handle_key(mut st, 0, ui_core.root.KEY_ENTER, 0))
-    assert(!st.split.collapsed && float.lt(float.abs(split_first_px(st) - start), 0.5f32))
+    let key = divider(rr)
+    assert(ui_core.root.focus_key(mut rr, key))
+    key_down(mut rr, 0, ui_core.root.KEY_RIGHT, 0)
+    route(mut rr, mut st, fonts, live, mut clip, "")
+    assert(float.gt(editor_width(rr, st), start + 5.0))
+    key_down(mut rr, 0, ui_core.root.KEY_HOME, 0)
+    route(mut rr, mut st, fonts, live, mut clip, "")
+    assert(float.eq(editor_width(rr, st), 0.0f32))
+    key_down(mut rr, 0, ui_core.root.KEY_ENTER, 0)
+    route(mut rr, mut st, fonts, live, mut clip, "")
+    assert(float.lt(float.abs(editor_width(rr, st) - start), 0.5f32))
+    let target = ui_core.root.target_of(rr, ui_core.root.node_of_key(rr, key))
+    assert(ui_core.root.set_accessible_value(mut rr, target, 45.0) == ActionSent)
+    route(mut rr, mut st, fonts, live, mut clip, "")
+    assert(float.lt(float.abs(divider_share(rr) - 45.0), 0.01f32))
     Ok(())
 }
 
@@ -5399,11 +5377,11 @@ fn overview_divider_goes_back_to_its_default_place_on_a_double_click() -> Result
     let live = live_new()
     let mut clip = string.new()
     settle(mut rr, mut st, fonts, live)
-    let start = split_first_px(st)
-    let default_ratio = st.split.ratio
+    let start = editor_width(rr, st)
+    let default_ratio = divider_share(rr)
 
     // Drag it 80 to the left and let go: it stays there.
-    let bar = rect_of(rr, ui_core.vnode.key_str("split_divider"))
+    let bar = rect_of(rr, divider(rr))
     let y = mid_y(bar)
     press(mut rr, mid_x(bar), y, 0)
     route(mut rr, mut st, fonts, live, mut clip, "")
@@ -5411,33 +5389,33 @@ fn overview_divider_goes_back_to_its_default_place_on_a_double_click() -> Result
     route(mut rr, mut st, fonts, live, mut clip, "")
     release(mut rr, mid_x(bar) - 80.0, y)
     route(mut rr, mut st, fonts, live, mut clip, "")
-    assert(float.lt(split_first_px(st), start - 70.0) && !ui_widgets.split.is_dragging(st.split))
+    assert(float.lt(editor_width(rr, st), start - 70.0) && rr.drag_key != divider(rr))
 
     // Two presses in quick succession on it: the second puts it back, and a slip of the
     // pointer before the release carries on from there.
-    let moved = rect_of(rr, ui_core.vnode.key_str("split_divider"))
+    let moved = rect_of(rr, divider(rr))
     let x = mid_x(moved)
     press(mut rr, x, y, 0)
     route(mut rr, mut st, fonts, live, mut clip, "")
     release(mut rr, x, y)
     route(mut rr, mut st, fonts, live, mut clip, "")
-    assert(float.lt(split_first_px(st), start - 70.0))
+    assert(float.lt(editor_width(rr, st), start - 70.0))
     ui_core.root.handle_pointer_event(
         mut rr,
         PointerDown(x: x, y: y, button: 0u32, mods: 0u32, clicks: 2u32),
     )
     route(mut rr, mut st, fonts, live, mut clip, "")
     assert(
-        float.eq(st.split.ratio, default_ratio)
-            && float.lt(float.abs(split_first_px(st) - start), 0.5f32),
+        float.eq(divider_share(rr), default_ratio)
+            && float.lt(float.abs(editor_width(rr, st) - start), 0.5f32),
     )
     ui_core.root.handle_pointer_event(mut rr, PointerMove(x: x + 2.0, y: y))
     route(mut rr, mut st, fonts, live, mut clip, "")
     release(mut rr, x + 2.0, y)
     route(mut rr, mut st, fonts, live, mut clip, "")
     assert(
-        float.lt(float.abs(split_first_px(st) - start - 2.0), 0.6f32)
-            && !ui_widgets.split.is_dragging(st.split),
+        float.lt(float.abs(editor_width(rr, st) - start - 2.0), 0.6f32)
+            && rr.drag_key != divider(rr),
     )
     Ok(())
 }

@@ -22,10 +22,6 @@ pub type Demo {
     shell: ui_widgets.shell_page.Shell,
     side: ui_widgets.shell_sidebar.Sidebar,
     strip: ui_widgets.tab_strip.TabStrip,
-    // The editor and the outline inside the main pane.
-    split: ui_widgets.split.Split,
-    // The divider has the keyboard or the pointer: its line is lit.
-    split_lit: bool,
     // The id the next new note gets, and how many have been made.
     next_id: u64,
     made: u64,
@@ -59,10 +55,6 @@ pub fn side_key() -> u64 noalloc {
 
 pub fn strip_key() -> u64 noalloc {
     ui_core.vnode.key_str("shell_demo_strip")
-}
-
-pub fn split_key() -> u64 noalloc {
-    ui_core.vnode.key_str("shell_demo_split")
 }
 
 pub fn new_key() -> u64 noalloc {
@@ -132,8 +124,6 @@ pub fn demo_new() -> Demo {
         shell: shell,
         side: take side,
         strip: take strip,
-        split: ui_widgets.split.split_new(0.62, 140.0, 110.0, true),
-        split_lit: false,
         next_id: 1000u64,
         made: 0u64,
         maximized: false,
@@ -422,14 +412,21 @@ fn lines(th: ui_widgets.theme.Theme, count: u64, width: f32) -> ui_core.vnode.El
 }
 
 fn main_view(
+    mut cx: ui.Cx,
     th: ui_widgets.theme.Theme,
     d: Demo,
     w: f32,
     h: f32,
 ) -> ui_core.vnode.Element[DemoMsg] {
     let split_h = std.float.max_f32(h - TABS_BAND - STATUS_BAND - 2.0, 0.0f32)
-    let shared = std.float.max_f32(w - ui_widgets.split.HANDLE, 0.0f32)
-    let first_w = ui_widgets.split.first_size(d.split, shared)
+    let split = ui.split.layout(
+        mut cx,
+        "outline",
+        w,
+        true,
+        ui_widgets.split.split_new(0.62, 140.0, 110.0, true),
+    )
+    let first_w = split.first
     let tabs = ui_core.vnode.row(
         [W(w), H(TABS_BAND), Shrink(0.0), PadXY(x: 8.0, y: 6.0), AlignItems(AlignCenter)],
         [ui_widgets.tab_strip.strip_view(th, d.strip, "Open notes", wrap_strip)],
@@ -445,20 +442,10 @@ fn main_view(
         [Pad(14.0), Gap(12.0)],
         [
             heading(th, "Outline", 11.5, th.text_muted, 3),
-            lines(th, 5, std.float.max_f32(shared - first_w - 28.0, 0.0f32)),
+            lines(th, 5, std.float.max_f32(split.second - 28.0, 0.0f32)),
         ],
     )
-    let panes = ui_widgets.split.split_view(
-        th,
-        split_key(),
-        "Editor and outline widths",
-        d.split,
-        true,
-        w,
-        d.split_lit,
-        take editor,
-        take outline,
-    )
+    let panes = ui.split.show(th, split, "Editor and outline widths", take editor, take outline)
     let said: ui_core.vnode.Element[
         DemoMsg,
     ] = ui_core.vnode.text_v(
@@ -532,6 +519,7 @@ fn inspector_view(th: ui_widgets.theme.Theme, d: Demo) -> ui_core.vnode.Element[
 }
 
 pub fn demo_view(
+    mut cx: ui.Cx,
     th: ui_widgets.theme.Theme,
     d: Demo,
     w: f32,
@@ -598,7 +586,7 @@ pub fn demo_view(
                 ShInspector,
             ),
         ],
-        main_view(th, d, size.w, size.h),
+        main_view(mut cx, th, d, size.w, size.h),
         inspector_view(th, d),
         wrap_shell,
     )
@@ -637,11 +625,6 @@ pub fn update(mut d: Demo, msg: DemoMsg, now: f64) {
 }
 
 // What the editor and the outline share, as the panes stand.
-fn split_shared(d: Demo) -> f32 {
-    let size = ui_widgets.shell_page.content_size(d.shell, d.w, d.h)
-    std.float.max_f32(size.w - ui_widgets.split.HANDLE, 0.0f32)
-}
-
 pub fn on_key(
     mut d: Demo,
     focus_key: u64,
@@ -662,12 +645,6 @@ pub fn on_key(
             return true
         }
     }
-    if focus_key == ui_widgets.split.focus_key(split_key()) && key_code != ui_core.root.KEY_ESCAPE {
-        let shared = split_shared(d)
-        if ui_widgets.split.key_pressed(mut d.split, shared, true, key_code, mods) {
-            return true
-        }
-    }
     let r = ui_widgets.shell_page.key_pressed(mut d.shell, focus_key, key_code, mods, false, now)
     shell_done(mut d, r)
 }
@@ -684,11 +661,6 @@ pub fn on_drag(mut d: Demo, drag: ui_core.root.PointerDrag, now: f64) -> bool {
     if ui_widgets.shell_page.dragged(mut d.shell, drag, now) {
         return true
     }
-    if drag.key == split_key() {
-        let shared = split_shared(d)
-        let _ = ui_widgets.split.dragged(mut d.split, shared, drag.dx)
-        return true
-    }
     false
 }
 
@@ -702,10 +674,6 @@ pub fn on_drag_end(mut d: Demo, key: u64, cancelled: bool) -> bool {
         return true
     }
     if ui_widgets.shell_page.drag_ended(mut d.shell, key, cancelled) {
-        return true
-    }
-    if key == split_key() {
-        let _ = ui_widgets.split.drag_ended(mut d.split, cancelled)
         return true
     }
     false
@@ -774,11 +742,6 @@ pub fn sync[Msg](mut d: Demo, mut rr: ui_core.root.RenderRoot[Msg], now: f64) ->
     if ui_widgets.shell_page.sync(mut d.shell, mut rr, now) {
         changed = true
     }
-    let lit = ui_widgets.split.is_lit(rr, split_key())
-    if lit != d.split_lit {
-        d.split_lit = lit
-        changed = true
-    }
     changed
 }
 
@@ -806,10 +769,10 @@ const TEST_H: f32 = 620.0
 fn mount(mut rr: ui_core.root.RenderRoot[DemoMsg], mut d: Demo, now: f64) {
     let th = ui_widgets.theme.theme_dark()
     for _ in 0u64 .. 3 {
-        ui_core.root.set_view(
-            mut rr,
-            ui_core.vnode.col([W(TEST_W), H(TEST_H)], [demo_view(th, d, TEST_W, TEST_H)]),
-        )
+        let mut cx = ui.begin(mut rr, th)
+        let content = demo_view(mut cx, th, d, TEST_W, TEST_H)
+        ui.finish(mut rr, mut cx, [ui.split.bind()])
+        ui_core.root.set_view(mut rr, ui_core.vnode.col([W(TEST_W), H(TEST_H)], [take content]))
         ui_core.root.redraw(mut rr)
         let _ = sync(mut d, mut rr, now)
     }
@@ -817,6 +780,7 @@ fn mount(mut rr: ui_core.root.RenderRoot[DemoMsg], mut d: Demo, now: f64) {
 
 // Hands the root's signals to the demo as the app does, then lays the view out again.
 fn route(mut rr: ui_core.root.RenderRoot[DemoMsg], mut d: Demo, now: f64) {
+    ui.dispatch(mut rr, [ui.split.bind()])
     let focus = ui_core.root.focused_key(rr)
     for take s in ui_core.root.drain_signals(mut rr) {
         match take s {
@@ -879,6 +843,14 @@ fn settle(mut rr: ui_core.root.RenderRoot[DemoMsg], mut d: Demo, now: f64) {
     }
     mount(mut rr, mut d, now + 1.0)
     assert(!wants_frames(d, now + 1.0))
+}
+
+fn split_key(rr: ui_core.root.RenderRoot[DemoMsg]) -> u64 {
+    option.unwrap(ui.lookup(rr, ["outline"]))
+}
+
+fn share(rr: ui_core.root.RenderRoot[DemoMsg]) -> f32 {
+    rr.tree.sems[int.widen(ui_core.root.node_of_key(rr, split_key(rr)))].val_now / 100.0
 }
 
 fn rect_of(rr: ui_core.root.RenderRoot[DemoMsg], key: u64) -> ui_core.geom.Rect {
@@ -1015,7 +987,7 @@ fn shell_demo_lays_out_a_window_of_sidebar_toolbar_tabs_split_and_status() -> Re
     }
     let status = rect_of(rr, status_key())
     assert(float.le(status.y + status.h, card.y + card.h + 0.01) && float.gt(status.h, 10.0f32))
-    let divider = rect_of(rr, split_key())
+    let divider = rect_of(rr, split_key(rr))
     assert(
         float.gt(divider.x, card.x + 140.0)
             && float.lt(divider.x, card.x + card.w - 110.0)
@@ -1269,19 +1241,17 @@ fn shell_demo_panes_close_resize_peek_and_the_split_divider_drags() -> Result[()
     assert(float.lt(card1.w, card0.w))
 
     // The split's divider drags inside the card, and Escape puts it back.
-    let dv = mid(rr, split_key())
-    let ratio = d.split.ratio
+    let dv = mid(rr, split_key(rr))
+    let ratio = share(rr)
     press(mut rr, dv.x, dv.y)
     route(mut rr, mut d, 4.0)
     move_to(mut rr, dv.x - 60.0, dv.y)
     route(mut rr, mut d, 4.1)
-    assert(
-        float.lt(d.split.ratio, ratio - 0.05) && float.lt(rect_of(rr, split_key()).x, dv.x - 50.0),
-    )
+    assert(float.lt(share(rr), ratio - 0.05) && float.lt(rect_of(rr, split_key(rr)).x, dv.x - 50.0))
     release(mut rr, dv.x - 60.0, dv.y)
     route(mut rr, mut d, 4.2)
-    let kept = d.split.ratio
-    let dv2 = mid(rr, split_key())
+    let kept = share(rr)
+    let dv2 = mid(rr, split_key(rr))
     press(mut rr, dv2.x, dv2.y)
     route(mut rr, mut d, 5.0)
     move_to(mut rr, dv2.x + 40.0, dv2.y)
@@ -1289,7 +1259,7 @@ fn shell_demo_panes_close_resize_peek_and_the_split_divider_drags() -> Result[()
     key_tap(mut rr, mut d, 0, ui_core.root.KEY_ESCAPE, 0, 5.2)
     release(mut rr, dv2.x + 40.0, dv2.y)
     route(mut rr, mut d, 5.3)
-    assert(float.lt(float.abs(d.split.ratio - kept), 0.001f32))
+    assert(float.lt(float.abs(share(rr) - kept), 0.001f32))
 
     // The sidebar's grip widens it; the toggle hides it; resting at the edge peeks.
     let g = mid(rr, ui_widgets.shell_page.sidebar_grip_key(shell_key()))
