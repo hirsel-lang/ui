@@ -1,0 +1,498 @@
+type CMsg: codec + shareable = Nop | Tab(Out)
+
+fn rect_of(rr: ui_core.root.RenderRoot[CMsg], key: u64) -> ui_core.geom.Rect {
+    match ui_core.root.rect_of_key(rr, key) {
+        Some(r) => r,
+        None => ui_core.geom.Rect(x: -1.0f32, y: -1.0f32, w: 0.0f32, h: 0.0f32),
+    }
+}
+
+fn has(rr: ui_core.root.RenderRoot[CMsg], key: u64) -> bool {
+    ui_core.root.node_of_key(rr, key) != ui_core.arena.NONE_NODE
+}
+
+fn mid_x(r: ui_core.geom.Rect) -> f32 {
+    r.x + r.w / 2.0
+}
+
+fn mid_y(r: ui_core.geom.Rect) -> f32 {
+    r.y + r.h / 2.0
+}
+
+fn near(a: f32, b: f32) -> bool {
+    float.lt(float.abs(a - b), 0.6f32)
+}
+
+fn press(mut rr: ui_core.root.RenderRoot[CMsg], x: f32, y: f32) {
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: x, y: y))
+    ui_core.root.handle_pointer_event(
+        mut rr,
+        PointerDown(x: x, y: y, button: 0u32, mods: 0u32, clicks: 1u32),
+    )
+    ui_core.root.handle_pointer_event(mut rr, PointerUp(x: x, y: y, button: 0u32, mods: 0u32))
+}
+
+fn key_down(mut rr: ui_core.root.RenderRoot[CMsg], key_code: u32) {
+    ui_core.root.handle_key_event(mut rr, KeyDown(codepoint: 0u32, key_code: key_code, mods: 0u32))
+}
+
+fn tab_key_event(
+    mut t: ui_widgets.tabs.Tabs,
+    key: u64,
+    focus: u64,
+    code: u32,
+    mods: u32,
+    items: List[ui_widgets.tabs.TabItem],
+) -> TabsOutcome {
+    let Some(at) = ui_widgets.tabs.focused_tab(key, focus, list.len(items)) else {
+        return TabsIgnored
+    }
+    navigate(mut t, at, code, mods, items)
+}
+
+// ---------------------------------------------------------------------------------------
+// Tab list
+// ---------------------------------------------------------------------------------------
+
+fn tab_items() -> List[ui_widgets.tabs.TabItem] {
+    [
+        ui_widgets.tabs.tab_item("Editor", false, false),
+        ui_widgets.tabs.tab_item("Preview", true, false),
+        ui_widgets.tabs.tab_item("Console", false, true),
+        ui_widgets.tabs.tab_item("Problems", false, true),
+    ]
+}
+
+fn selected_of(o: TabsOutcome) -> u64 {
+    match o {
+        TabsSelected(i) => i,
+        TabsFocused(i) => 100 + i,
+        TabsClose(i) => 200 + i,
+        TabsIgnored => 999,
+    }
+}
+
+@test
+fn tabs_arrows_go_round_skip_disabled_tabs_and_select_as_they_move() -> Result[(), ()] {
+    let key = ui_core.vnode.key_str("tl")
+    let items = tab_items()
+    let mut t = ui_widgets.tabs.tabs_new(0, false, false)
+    // No tab has focus: not the list's key.
+    assert(selected_of(tab_key_event(mut t, key, 0, ui_core.root.KEY_RIGHT, 0, items)) == 999)
+    // Right from the first tab skips the disabled second.
+    assert(
+        selected_of(tab_key_event(
+            mut t,
+            key,
+            ui_widgets.tabs.tab_key(key, 0),
+            ui_core.root.KEY_RIGHT,
+            0,
+            items,
+        ))
+            == 2,
+    )
+    assert(t.selected == 2)
+    assert(
+        match t.focus_want {
+            Some(i) => i == 2,
+            None => false
+        },
+    )
+    assert(
+        selected_of(tab_key_event(
+            mut t,
+            key,
+            ui_widgets.tabs.tab_key(key, 3),
+            ui_core.root.KEY_RIGHT,
+            0,
+            items,
+        ))
+            == 0,
+    )
+    assert(
+        selected_of(tab_key_event(
+            mut t,
+            key,
+            ui_widgets.tabs.tab_key(key, 0),
+            ui_core.root.KEY_LEFT,
+            0,
+            items,
+        ))
+            == 3,
+    )
+    assert(
+        selected_of(tab_key_event(
+            mut t,
+            key,
+            ui_widgets.tabs.tab_key(key, 3),
+            ui_core.root.KEY_HOME,
+            0,
+            items,
+        ))
+            == 0,
+    )
+    assert(
+        selected_of(tab_key_event(
+            mut t,
+            key,
+            ui_widgets.tabs.tab_key(key, 0),
+            ui_core.root.KEY_END,
+            0,
+            items,
+        ))
+            == 3,
+    )
+    // Up and Down belong to a vertical list, and a held Ctrl to nobody here.
+    assert(
+        selected_of(tab_key_event(
+            mut t,
+            key,
+            ui_widgets.tabs.tab_key(key, 0),
+            ui_core.root.KEY_DOWN,
+            0,
+            items,
+        ))
+            == 999,
+    )
+    assert(
+        selected_of(tab_key_event(
+            mut t,
+            key,
+            ui_widgets.tabs.tab_key(key, 0),
+            ui_core.root.KEY_RIGHT,
+            ui_core.root.MOD_CTRL,
+            items,
+        ))
+            == 999,
+    )
+
+    let mut v = ui_widgets.tabs.tabs_new(0, true, false)
+    assert(
+        selected_of(tab_key_event(
+            mut v,
+            key,
+            ui_widgets.tabs.tab_key(key, 0),
+            ui_core.root.KEY_DOWN,
+            0,
+            items,
+        ))
+            == 2,
+    )
+    assert(
+        selected_of(tab_key_event(
+            mut v,
+            key,
+            ui_widgets.tabs.tab_key(key, 2),
+            ui_core.root.KEY_RIGHT,
+            0,
+            items,
+        ))
+            == 999,
+    )
+    Ok(())
+}
+
+@test
+fn tabs_manual_list_moves_focus_only_until_enter_and_delete_closes() -> Result[(), ()] {
+    let key = ui_core.vnode.key_str("tl")
+    let mut items = tab_items()
+    let mut t = ui_widgets.tabs.tabs_new(0, false, true)
+    assert(
+        selected_of(tab_key_event(
+            mut t,
+            key,
+            ui_widgets.tabs.tab_key(key, 0),
+            ui_core.root.KEY_RIGHT,
+            0,
+            items,
+        ))
+            == 102,
+    )
+    assert(t.selected == 0)
+    assert(
+        selected_of(tab_key_event(
+            mut t,
+            key,
+            ui_widgets.tabs.tab_key(key, 2),
+            ui_core.root.KEY_ENTER,
+            0,
+            items,
+        ))
+            == 2,
+    )
+    assert(t.selected == 2)
+    assert(
+        selected_of(tab_key_event(
+            mut t,
+            key,
+            ui_widgets.tabs.tab_key(key, 3),
+            ui_core.root.KEY_SPACE,
+            0,
+            items,
+        ))
+            == 3,
+    )
+
+    // Delete on a closable tab asks for the close; on a fixed one it is not the list's key.
+    assert(
+        selected_of(tab_key_event(
+            mut t,
+            key,
+            ui_widgets.tabs.tab_key(key, 0),
+            ui_core.root.KEY_DELETE,
+            0,
+            items,
+        ))
+            == 999,
+    )
+    assert(
+        selected_of(tab_key_event(
+            mut t,
+            key,
+            ui_widgets.tabs.tab_key(key, 3),
+            ui_core.root.KEY_DELETE,
+            0,
+            items,
+        ))
+            == 203,
+    )
+
+    // Closing the selected last tab moves the selection to the one before it.
+    let _ = list.pop(mut items)
+    removed(mut t, 3, items, true)
+    assert(t.selected == 2)
+    assert(
+        match t.focus_want {
+            Some(i) => i == 2,
+            None => false
+        },
+    )
+    // Closing a tab before the selection keeps the same tab selected.
+    let mut two: List[ui_widgets.tabs.TabItem] = [clone(items[0]), clone(items[2])]
+    removed(mut t, 1, two, false)
+    assert(t.selected == 1)
+    // Closing the selected first tab hands over to the one that took its place.
+    let mut m = ui_widgets.tabs.tabs_new(0, false, false)
+    let rest: List[
+        ui_widgets.tabs.TabItem,
+    ] = [
+        ui_widgets.tabs.tab_item("Preview", true, false),
+        ui_widgets.tabs.tab_item("Console", false, true),
+    ]
+    removed(mut m, 0, rest, false)
+    assert(m.selected == 1)
+    Ok(())
+}
+
+type Model: codec {
+    selected: u64,
+    items: List[ui_widgets.tabs.TabItem],
+    vertical: bool,
+    length: f32
+}
+
+fn program() -> ui_app.Program[Model, CMsg] {
+    ui_app.Program(
+        init: fn() -> Model {
+            Model(selected: 0, items: list.new(), vertical: false, length: 0.0)
+        },
+        update: fn(mut m: Model, take msg: CMsg) {
+            match msg {
+                Tab(Pick(i)) => {
+                    m.selected = i
+                },
+                Tab(Close(index, selected)) => {
+                    let _ = list.remove(mut m.items, index)
+                    m.selected = selected
+                },
+                Nop => {},
+            }
+        },
+        view: fn(mut cx: ui_app.Cx, m: Model) -> ui_app.Element[CMsg] {
+            let after = ui_core.vnode.button(
+                ui_core.vnode.key_str("tl_after"),
+                "After",
+                [W(60.0), H(24.0)],
+                [],
+                Nop,
+            )
+            let strip: ui_app.Element[
+                CMsg,
+            ] = show(
+                mut cx,
+                "tl",
+                "Files",
+                m.selected,
+                clone(m.items),
+                m.vertical,
+                false,
+                m.length,
+                if m.vertical {
+                    110.0f32
+                } else {
+                    32.0f32
+                },
+            )
+            ui_core.vnode.col(
+                [Pad(10.0), Gap(10.0), AlignItems(AlignStart)],
+                [take strip, take after],
+            )
+        },
+        widgets: [
+            bind(
+                fn(_, take result) {
+                    Tab(take result)
+                },
+            ),
+        ],
+    )
+}
+
+// Exercise the same dispatch, layout, animation and focus passes as a host.
+fn tab_frame(
+    mut rr: ui_core.root.RenderRoot[CMsg],
+    mut t: ui_widgets.tabs.Tabs,
+    mut items: List[ui_widgets.tabs.TabItem],
+    th: ui_widgets.theme.Theme,
+    length: f32,
+    now: f64,
+) {
+    let p = program()
+    let mut s = ui_app.open(p, rr.viewport.w, rr.viewport.h, 1.0)
+    s.cx.theme = th
+    s.state = Model(selected: t.selected, items: clone(items), vertical: t.vertical, length)
+    s.root = replace(mut rr, ui_core.root.root_checked(1.0, 1.0, 1.0))
+    let out = ui_app.turn(mut s, p, [], now)
+    let k = option.unwrap(ui_app.lookup(s.root, ["tl"]))
+    let entry = option.unwrap(map.get(s.root.widgets.nodes, k))
+    let slot = option.unwrap(clone(entry.slot))
+    t = ui_app.unpack(slot.state)
+    assert(option.is_some(out.deadline) == moving(t, now))
+    items = clone(s.state.items)
+    rr = replace(mut s.root, ui_core.root.root_checked(1.0, 1.0, 1.0))
+    ui_core.root.redraw(mut rr)
+}
+
+@test
+fn tabs_bar_slides_to_the_clicked_tab_and_the_list_is_one_tab_stop() -> Result[(), ()] {
+    let th = ui_widgets.theme.theme_dark()
+    let mut items = tab_items()
+    let mut t = ui_widgets.tabs.tabs_new(0, false, false)
+    let mut rr: ui_core.root.RenderRoot[
+        CMsg,
+    ] = ui_core.root.root_checked(500.0f32, 200.0f32, 1.0f32)
+    tab_frame(mut rr, mut t, mut items, th, 460.0, 1.0)
+    let key = option.unwrap(ui_app.lookup(rr, ["tl"]))
+    let bar_key = ui_core.vnode.key_indexed("tabs_bar", key)
+    let first = rect_of(rr, ui_widgets.tabs.tab_key(key, 0))
+    let bar0 = rect_of(rr, bar_key)
+    assert(near(bar0.x, first.x) && near(bar0.w, first.w))
+    assert(near(bar0.y + bar0.h, rect_of(rr, ui_widgets.tabs.strip_key(key)).y + 32.0))
+
+    // A click on the third tab selects it; the bar is on its way there, then arrives.
+    let third = rect_of(rr, ui_widgets.tabs.tab_key(key, 2))
+    press(mut rr, third.x + 12.0, mid_y(third))
+    tab_frame(mut rr, mut t, mut items, th, 460.0, 2.0)
+    assert(t.selected == 2)
+    assert(moving(t, 2.0f64 + 0.05))
+    tab_frame(mut rr, mut t, mut items, th, 460.0, 2.0f64 + ui_widgets.slide.SLIDE_SECS / 2.0)
+    let mid = rect_of(rr, bar_key)
+    assert(float.gt(mid.x, first.x + 1.0) && float.lt(mid.x, third.x - 1.0))
+    tab_frame(mut rr, mut t, mut items, th, 460.0, 3.0)
+    let done = rect_of(rr, bar_key)
+    assert(near(done.x, third.x) && near(done.w, third.w))
+    assert(!moving(t, 3.0))
+
+    // A click on the disabled tab does nothing.
+    let second = rect_of(rr, ui_widgets.tabs.tab_key(key, 1))
+    press(mut rr, mid_x(second), mid_y(second))
+    tab_frame(mut rr, mut t, mut items, th, 460.0, 3.1)
+    assert(t.selected == 2)
+
+    // Tab enters the list on the selected tab and leaves it with the next press.
+    ui_core.root.set_focus(mut rr, ui_core.arena.NONE_NODE)
+    key_down(mut rr, ui_core.root.KEY_TAB)
+    assert(ui_core.root.focused_key(rr) == ui_widgets.tabs.tab_key(key, 2))
+    // Right moves focus and the selection together.
+    key_down(mut rr, ui_core.root.KEY_RIGHT)
+    tab_frame(mut rr, mut t, mut items, th, 460.0, 4.0)
+    assert(t.selected == 3)
+    assert(ui_core.root.focused_key(rr) == ui_widgets.tabs.tab_key(key, 3))
+    key_down(mut rr, ui_core.root.KEY_TAB)
+    assert(ui_core.root.focused_key(rr) == ui_core.vnode.key_str("tl_after"))
+
+    // The close button of the last tab removes it; the selection moves to its neighbour.
+    let close = rect_of(rr, ui_widgets.tabs.close_key(key, 3))
+    press(mut rr, mid_x(close), mid_y(close))
+    tab_frame(mut rr, mut t, mut items, th, 460.0, 5.0)
+    assert(list.len(items) == 3)
+    assert(t.selected == 2)
+    assert(!has(rr, ui_widgets.tabs.tab_key(key, 3)))
+    Ok(())
+}
+
+@test
+fn tabs_too_long_for_the_strip_scroll_the_selected_tab_into_view() -> Result[(), ()] {
+    let th = ui_widgets.theme.theme_dark()
+    let mut items = tab_items()
+    let mut t = ui_widgets.tabs.tabs_new(0, false, false)
+    let mut rr: ui_core.root.RenderRoot[
+        CMsg,
+    ] = ui_core.root.root_checked(500.0f32, 200.0f32, 1.0f32)
+    tab_frame(mut rr, mut t, mut items, th, 150.0, 1.0)
+    let key = option.unwrap(ui_app.lookup(rr, ["tl"]))
+    let strip = rect_of(rr, ui_widgets.tabs.strip_key(key))
+    assert(near(strip.w, 150.0))
+    let last0 = rect_of(rr, ui_widgets.tabs.tab_key(key, 3))
+    assert(float.gt(last0.x + last0.w, strip.x + strip.w))
+    assert(near(t.scroll, 0.0))
+    // Only the end with tabs past it fades out.
+    tab_frame(mut rr, mut t, mut items, th, 150.0, 1.5)
+    assert(t.more_after && !t.more_before)
+    assert(
+        has(rr, ui_core.vnode.key_indexed("tabs_fade_end", key))
+            && !has(rr, ui_core.vnode.key_indexed("tabs_fade_start", key)),
+    )
+
+    // End, with focus on the first tab: the last tab is selected and scrolled in whole.
+    assert(ui_core.root.focus_key(mut rr, ui_widgets.tabs.tab_key(key, 0)))
+    key_down(mut rr, ui_core.root.KEY_END)
+    tab_frame(mut rr, mut t, mut items, th, 150.0, 2.0)
+    assert(t.selected == 3)
+    assert(float.gt(t.scroll, 10.0f32))
+    let last = rect_of(rr, ui_widgets.tabs.tab_key(key, 3))
+    assert(float.ge(last.x, strip.x - 0.6) && float.le(last.x + last.w, strip.x + strip.w + 0.6))
+    assert(t.more_before && !t.more_after)
+    // The bar went with it.
+    tab_frame(mut rr, mut t, mut items, th, 150.0, 3.0)
+    let bar = rect_of(rr, ui_core.vnode.key_indexed("tabs_bar", key))
+    assert(near(bar.x, last.x))
+
+    // Home brings the first one back.
+    key_down(mut rr, ui_core.root.KEY_HOME)
+    tab_frame(mut rr, mut t, mut items, th, 150.0, 4.0)
+    assert(t.selected == 0 && near(t.scroll, 0.0))
+
+    // A vertical list: Down selects, and the bar runs down the left edge.
+    let mut v = ui_widgets.tabs.tabs_new(0, true, false)
+    let mut vitems = tab_items()
+    let mut vr: ui_core.root.RenderRoot[
+        CMsg,
+    ] = ui_core.root.root_checked(500.0f32, 300.0f32, 1.0f32)
+    tab_frame(mut vr, mut v, mut vitems, th, 60.0, 1.0)
+    let key = option.unwrap(ui_app.lookup(vr, ["tl"]))
+    let a = rect_of(vr, ui_widgets.tabs.tab_key(key, 0))
+    let c = rect_of(vr, ui_widgets.tabs.tab_key(key, 2))
+    assert(float.gt(c.y, a.y + a.h))
+    assert(ui_core.root.focus_key(mut vr, ui_widgets.tabs.tab_key(key, 0)))
+    key_down(mut vr, ui_core.root.KEY_DOWN)
+    tab_frame(mut vr, mut v, mut vitems, th, 60.0, 2.0)
+    tab_frame(mut vr, mut v, mut vitems, th, 60.0, 3.0)
+    assert(v.selected == 2)
+    let vstrip = rect_of(vr, ui_widgets.tabs.strip_key(key))
+    let c2 = rect_of(vr, ui_widgets.tabs.tab_key(key, 2))
+    assert(float.ge(c2.y, vstrip.y - 0.6) && float.le(c2.y + c2.h, vstrip.y + vstrip.h + 0.6))
+    let vbar = rect_of(vr, ui_core.vnode.key_indexed("tabs_bar", key))
+    assert(near(vbar.y, c2.y) && near(vbar.h, c2.h) && near(vbar.w, 2.0))
+    Ok(())
+}

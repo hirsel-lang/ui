@@ -22,7 +22,11 @@ pub type Kind[S, I, O] {
     update: fn(mut S, I, take Event) -> Option[O] nowait,
 }
 
+// A measured widget may ask for the next display frame or a single wake-up.
+pub type Schedule = Still | Animate | Wake(f64)
+
 pub type Definition[M] {
+    measure: own fn(mut Root[M], u64, mut Bytes, Bytes) -> Schedule nowait,
     name: String,
     deliver: own fn(mut Bytes, Bytes, String, take Event) -> Option[M] nowait,
 }
@@ -64,6 +68,9 @@ fn definition[S: codec, I: codec, O: codec, M: codec + shareable](
 ) -> Definition[M] {
     let update = kind.update
     Definition(
+        measure: fn(mut _: Root[M], _: u64, mut _: Bytes, _: Bytes) -> Schedule {
+            Still
+        },
         name: string.from(kind.name),
         deliver: fn(mut raw: Bytes, args: Bytes, id: String, take event: Event) -> Option[M] {
             let mut s: S = unpack(raw)
@@ -149,11 +156,25 @@ fn retire(mut cx: Cx, id: u64) {
         name: take name,
         parent,
         children: take kids,
+        measured,
         slot: take slot,
         ..,
     ) = option.unwrap(map.remove(mut cx.tree.nodes, id))
     let _ = map.remove(mut cx.tree.names, (parent, take name))
     if let Some(take s) = take slot {
+        if let Some(at) = measured {
+            let last = option.unwrap(list.pop(mut cx.tree.measured))
+            if at < list.len(cx.tree.measured) {
+                cx.tree.measured[at] = last
+                let _ = map.update(
+                    mut cx.tree.nodes,
+                    last,
+                    scoped fn(mut e: Entry) {
+                        e.measured = Some(at)
+                    },
+                )
+            }
+        }
         for j in 0u64 .. list.len(cx.springs) {
             if cx.springs[j].key == id {
                 let _ = list.remove(mut cx.springs, j);
@@ -216,6 +237,7 @@ fn identify(mut cx: Cx, name: String, kind: String) -> u64 {
             seen: pass,
             children: list.new(),
             dirty: true,
+            measured: None,
             slot: None,
         ),
     )

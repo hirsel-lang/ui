@@ -250,6 +250,90 @@ pub fn dispatch[M](mut rr: ui_core.root.RenderRoot[M], defs: List[Definition[M]]
     }
 }
 
+// Only widgets that depend on layout enter this list. A retained parent can
+// skip its builder without suspending a child's measurements or animation.
+pub fn watch(mut cx: Cx, key: u64) {
+    let at = list.len(cx.tree.measured)
+    let added = option.unwrap(map.update(
+        mut cx.tree.nodes,
+        key,
+        scoped fn(mut e: Entry) -> bool {
+            if option.is_some(e.measured) {
+                return false
+            }
+            e.measured = Some(at)
+            true
+        },
+    ))
+    if added {
+        list.push(mut cx.tree.measured, key)
+    }
+}
+
+pub fn measured[S: codec, I: codec, O: codec, M: codec + shareable](
+    kind: Kind[S, I, O],
+    send: fn(String, take O) -> M nowait,
+    sample: fn(mut S, I, mut Root[M], u64) -> Schedule nowait,
+) -> Definition[M] {
+    let mut def = bind(kind, send)
+    def.measure = fn(mut rr: Root[M], id: u64, mut raw: Bytes, args: Bytes) -> Schedule {
+        let mut state: S = unpack(raw)
+        let input: I = unpack(args)
+        let next = sample(mut state, input, mut rr, id)
+        raw = pack(state)
+        next
+    }
+    take def
+}
+
+fn earlier(a: Option[f64], b: f64) -> Option[f64] {
+    if let Some(old) = a {
+        if float.le(old, b) {
+            return a
+        }
+    }
+    Some(b)
+}
+
+pub fn measure[M](mut rr: Root[M], defs: List[Definition[M]]) -> bool {
+    let was = replace(mut rr.widgets.moving, false)
+    rr.widgets.wake = None
+    if list.is_empty(rr.widgets.measured) {
+        return false
+    }
+    let ids = replace(mut rr.widgets.measured, list.new())
+    let mut changed = false
+    for id in ids {
+        let mut e = option.unwrap(map.remove(mut rr.widgets.nodes, id))
+        let mut slot = option.unwrap(replace(mut e.slot, None))
+        let before = clone(slot.state)
+        for d in defs {
+            if d.name == slot.kind {
+                let next = d.measure(mut rr, id, mut slot.state, slot.input)
+                match next {
+                    Animate => {
+                        rr.widgets.moving = true
+                        mark(mut rr.widgets, e.parent)
+                    },
+                    Wake(at) => {
+                        rr.widgets.wake = earlier(rr.widgets.wake, at)
+                    },
+                    Still => {},
+                }
+                break
+            }
+        }
+        if before != slot.state {
+            mark(mut rr.widgets, e.parent)
+            changed = true
+        }
+        e.slot = Some(take slot)
+        map.insert(mut rr.widgets.nodes, id, take e)
+    }
+    rr.widgets.measured = take ids
+    changed || (was && !rr.widgets.moving)
+}
+
 fn drain[S: codec, M: codec + shareable](mut s: Session[S, M], p: Program[S, M]) {
     dispatch(mut s.root, p.widgets)
     for take sig in ui_core.root.drain_signals(mut s.root) {
@@ -262,6 +346,7 @@ fn drain[S: codec, M: codec + shareable](mut s: Session[S, M], p: Program[S, M])
 }
 
 fn settle[S: codec, M: codec + shareable](mut s: Session[S, M], p: Program[S, M]) {
+    let mut layouts = 0u32
     loop {
         if !list.is_empty(s.root.signals) || !list.is_empty(s.root.controls) {
             drain(mut s, p)
@@ -270,9 +355,19 @@ fn settle[S: codec, M: codec + shareable](mut s: Session[S, M], p: Program[S, M]
             continue
         }
         if !s.changed && !s.root.view_due {
-            break
+            if !measure(mut s.root, p.widgets) {
+                if !list.is_empty(s.root.signals) {
+                    continue
+                }
+                break
+            }
+            if layouts >= ui_core.root.REWRITE_PASSES_MAX {
+                s.root.view_due = true
+                break
+            }
         }
         draw(mut s, p)
+        layouts += 1
     }
 }
 
@@ -324,10 +419,11 @@ pub fn turn[S: codec, M: codec + shareable](
     if ui_core.root.wants_frame(s.root) {
         list.push(mut out.windows, string.from(s.window))
     }
-    if s.root.meter.visible || ui_core.root.in_motion(s.root) {
+    out.deadline = s.root.widgets.wake
+    if s.root.view_due || s.root.meter.visible || ui_core.root.in_motion(s.root) {
         out.deadline = Some(now)
     } else if let Some(h) = s.root.hold {
-        out.deadline = Some(h.deadline)
+        out.deadline = earlier(out.deadline, h.deadline)
     }
     out.commands = ui_core.root.drain_commands(mut s.root)
     take out

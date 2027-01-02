@@ -24,11 +24,9 @@ pub type DemoMsg: codec + shareable =
     | PopToggle
     | PopClose
     | PopApply
-    | TabPick(u64)
-    | TabClose(u64)
+    | Top(ui.tabs.Out)
     | TabsReopen
-    | SidePick(u64)
-    | SideClose(u64)
+    | Side(ui.tabs.Out)
     | DensityPick(u64)
     | LayoutPick(u64)
 
@@ -44,8 +42,8 @@ pub type Demo {
     card: ui_widgets.popover.HoverCard,
     // The top tab list: the tabs still open, by number, and the list's state.
     open_tabs: List[u32],
-    top: ui_widgets.tabs.Tabs,
-    side: ui_widgets.tabs.Tabs,
+    top: u64,
+    side: u64,
     density: Option[u64],
     layout: Option[u64],
 }
@@ -77,8 +75,8 @@ pub fn demo_new() -> Demo {
         branch_draft: "main",
         card: ui_widgets.popover.hover_card_new(),
         open_tabs: take open_tabs,
-        top: ui_widgets.tabs.tabs_new(0, false, false),
-        side: ui_widgets.tabs.tabs_new(0, true, true),
+        top: 0,
+        side: 0,
         density: Some(0u64),
         layout: Some(0u64),
     )
@@ -122,14 +120,6 @@ pub fn card_key() -> u64 {
 
 pub fn card_name_key() -> u64 {
     ui_core.vnode.key_str("controls_card_name")
-}
-
-pub fn top_key() -> u64 {
-    ui_core.vnode.key_str("controls_top_tabs")
-}
-
-pub fn side_key() -> u64 {
-    ui_core.vnode.key_str("controls_side_tabs")
 }
 
 pub fn reopen_key() -> u64 {
@@ -254,37 +244,12 @@ fn chosen_label(c: Option[u64], options: List[ui_widgets.choice.ChoiceOption]) -
 // Messages and input
 // ---------------------------------------------------------------------------------------
 
-fn tab_pick(i: u64) -> DemoMsg noalloc {
-    TabPick(i)
-}
-
-fn tab_close(i: u64) -> DemoMsg noalloc {
-    TabClose(i)
-}
-
-fn side_pick(i: u64) -> DemoMsg noalloc {
-    SidePick(i)
-}
-
-fn side_close(i: u64) -> DemoMsg noalloc {
-    SideClose(i)
-}
-
-// Removes tab `i` of the top list. `refocus`: the keyboard asked, so focus follows.
-fn close_top_tab(mut d: Demo, i: u64, refocus: bool) {
-    let n = list.len(d.open_tabs)
-    if i >= n {
-        return
+pub fn tab(name: String, take result: ui.tabs.Out) -> DemoMsg {
+    if name == "files" {
+        Top(take result)
+    } else {
+        Side(take result)
     }
-    let mut left: List[u32] = list.with_capacity(n)
-    for j in 0 .. n {
-        if j != i {
-            list.push(mut left, d.open_tabs[j])
-        }
-    }
-    d.open_tabs = take left
-    let items = top_items(d)
-    ui_widgets.tabs.tabs_closed(mut d.top, i, items, refocus)
 }
 
 pub fn update(mut d: Demo, msg: DemoMsg, now: f64) {
@@ -308,24 +273,33 @@ pub fn update(mut d: Demo, msg: DemoMsg, now: f64) {
             }
             ui_widgets.popover.popover_close(mut d.pop)
         },
-        TabPick(i) => ui_widgets.tabs.tabs_select(mut d.top, i),
-        TabClose(i) => close_top_tab(mut d, i, false),
+        Top(Pick(i)) => {
+            d.top = i
+        },
+        Top(Close(index: i, selected)) => {
+            if i < list.len(d.open_tabs) {
+                let _ = list.remove(mut d.open_tabs, i)
+                d.top = selected
+            }
+        },
         TabsReopen => {
             let mut all: List[u32] = list.new()
             for i in 0 .. TOP_TAB_COUNT {
                 list.push(mut all, i)
             }
             // The selected tab keeps its place in the full list.
-            let keep = if d.top.selected < list.len(d.open_tabs) {
-                d.open_tabs[d.top.selected]
+            let keep = if d.top < list.len(d.open_tabs) {
+                d.open_tabs[d.top]
             } else {
                 0u32
             }
             d.open_tabs = take all
-            ui_widgets.tabs.tabs_select(mut d.top, int.widen(keep))
+            d.top = int.widen(keep)
         },
-        SidePick(i) => ui_widgets.tabs.tabs_select(mut d.side, i),
-        SideClose(_) => {},
+        Side(Pick(i)) => {
+            d.side = i
+        },
+        Side(Close(..)) => {},
         DensityPick(i) => {
             d.density = Some(i)
         },
@@ -349,27 +323,6 @@ pub fn on_key(
         let a = ui_widgets.tooltip.tips_dismiss(mut d.tips)
         let b = ui_widgets.popover.hover_card_close(mut d.card)
         return a || b
-    }
-    let items = top_items(d)
-    match ui_widgets.tabs.tabs_key_pressed(mut d.top, top_key(), focus_key, key_code, mods, items) {
-        TabsIgnored => {},
-        TabsClose(i) => {
-            close_top_tab(mut d, i, true)
-            return true
-        },
-        ui_widgets.tabs.TabsSelected(..) | ui_widgets.tabs.TabsFocused(..) => {
-            return true
-        },
-    }
-    if let TabsIgnored = ui_widgets.tabs.tabs_key_pressed(
-        mut d.side,
-        side_key(),
-        focus_key,
-        key_code,
-        mods,
-        side_items(),
-    ) {} else {
-        return true
     }
     false
 }
@@ -420,12 +373,6 @@ pub fn sync[Msg](mut d: Demo, mut rr: ui_core.root.RenderRoot[Msg], now: f64) ->
     if ui_widgets.popover.popover_sync(mut d.pop, mut rr, pop_key(), pop_field_key(), now) {
         changed = true
     }
-    if ui_widgets.tabs.tabs_sync(mut d.top, mut rr, top_key(), now) {
-        changed = true
-    }
-    if ui_widgets.tabs.tabs_sync(mut d.side, mut rr, side_key(), now) {
-        changed = true
-    }
     changed
 }
 
@@ -433,7 +380,7 @@ pub fn tick(mut d: Demo, now: f64) -> bool {
     d.now = now
     let a = ui_widgets.tooltip.tips_poll(mut d.tips, now)
     let b = ui_widgets.popover.hover_card_poll(mut d.card, now)
-    a || b || ui_widgets.tabs.tabs_moving(d.top, now) || ui_widgets.tabs.tabs_moving(d.side, now)
+    a || b
 }
 
 fn pending(wake: Option[f64]) -> bool noalloc {
@@ -450,8 +397,6 @@ pub fn wants_frames(d: Demo, now: f64) -> bool {
         || ui_widgets.tooltip.tips_moving(d.tips)
         || ui_widgets.popover.popover_moving(d.pop)
         || ui_widgets.popover.hover_card_moving(d.card)
-        || ui_widgets.tabs.tabs_moving(d.top, now)
-        || ui_widgets.tabs.tabs_moving(d.side, now)
 }
 
 // ---------------------------------------------------------------------------------------
@@ -728,32 +673,24 @@ fn hover_card_card(
 }
 
 fn top_tabs_card(
+    mut cx: ui.Cx,
     th: ui_widgets.theme.Theme,
     d: Demo,
     width: f32,
 ) -> ui_core.vnode.Element[DemoMsg] {
     let items = top_items(d)
     let inner = width - 2.0 * CARD_PAD
-    let strip = ui_widgets.tabs.tabs_view(
-        th,
-        top_key(),
-        d.top,
-        "Open files",
-        items,
-        inner,
-        32.0f32,
-        d.now,
-        tab_pick,
-        tab_close,
-    )
-    let blurb = if d.top.selected < list.len(d.open_tabs) {
-        top_tab_blurb(d.open_tabs[d.top.selected])
+    let strip: ui.Element[
+        DemoMsg,
+    ] = ui.tabs.show(mut cx, "files", "Open files", d.top, take items, false, false, inner, 32.0)
+    let blurb = if d.top < list.len(d.open_tabs) {
+        top_tab_blurb(d.open_tabs[d.top])
     } else {
         "Every tab is closed."
     }
     let mut body: List[ui_core.vnode.Element[DemoMsg]] = [take strip]
-    let panel_name = if d.top.selected < list.len(d.open_tabs) {
-        top_tab_name(d.open_tabs[d.top.selected])
+    let panel_name = if d.top < list.len(d.open_tabs) {
+        top_tab_name(d.open_tabs[d.top])
     } else {
         "No tab"
     }
@@ -786,22 +723,24 @@ fn top_tabs_card(
 }
 
 fn side_tabs_card(
+    mut cx: ui.Cx,
     th: ui_widgets.theme.Theme,
     d: Demo,
     width: f32,
 ) -> ui_core.vnode.Element[DemoMsg] {
     let inner = width - 2.0 * CARD_PAD
-    let strip = ui_widgets.tabs.tabs_view(
-        th,
-        side_key(),
-        d.side,
+    let strip: ui.Element[
+        DemoMsg,
+    ] = ui.tabs.show(
+        mut cx,
+        "sections",
         "Settings sections",
+        d.side,
         side_items(),
+        true,
+        true,
         SIDE_TABS_H,
-        124.0f32,
-        d.now,
-        side_pick,
-        side_close,
+        124.0,
     )
     let panel = ui_core.vnode.named(
         ui_core.vnode.col(
@@ -816,7 +755,7 @@ fn side_tabs_card(
                 SemRole(RoleTabPanel),
             ],
             [
-                txt(th, side_tab_name(d.side.selected), 12.5, true),
+                txt(th, side_tab_name(d.side), 12.5, true),
                 txt(
                     th,
                     "Up and Down move focus; Enter or Space opens the focused tab.",
@@ -825,7 +764,7 @@ fn side_tabs_card(
                 ),
             ],
         ),
-        side_tab_name(d.side.selected),
+        side_tab_name(d.side),
     )
     demo_card(
         th,
@@ -924,8 +863,8 @@ pub fn demo_view(
         list.push(mut cards, hover_card_card(th, d, card_w))
     }
     if part == PART_ALL || part == PART_TABS {
-        list.push(mut cards, top_tabs_card(th, d, card_w))
-        list.push(mut cards, side_tabs_card(th, d, card_w))
+        list.push(mut cards, top_tabs_card(mut cx, th, d, card_w))
+        list.push(mut cards, side_tabs_card(mut cx, th, d, card_w))
     }
     if part == PART_ALL || part == PART_CHOICE {
         list.push(mut cards, density_card(mut cx, th, d, card_w))
@@ -952,7 +891,7 @@ pub fn pick(name: String, take n: u64) -> DemoMsg {
 fn frame(mut rr: ui_core.root.RenderRoot[DemoMsg], mut d: Demo, w: f32, h: f32, now: f64) {
     for _ in 0u64 .. 3 {
         ui_core.root.tick(mut rr, now)
-        let defs: List[ui.Definition[DemoMsg]] = [ui.choice.bind(pick)]
+        let defs: List[ui.Definition[DemoMsg]] = [ui.choice.bind(pick), ui.tabs.bind(tab)]
         ui.dispatch(mut rr, defs)
         let sigs = ui_core.root.drain_signals(mut rr)
         for take s in take sigs {
@@ -1002,6 +941,7 @@ fn frame(mut rr: ui_core.root.RenderRoot[DemoMsg], mut d: Demo, w: f32, h: f32, 
         ui.finish(mut rr, mut cx, defs)
         ui_core.root.set_view(mut rr, take shown)
         ui_core.root.redraw(mut rr)
+        let _ = ui.measure(mut rr, defs)
         let _ = sync(mut d, mut rr, now)
         let _ = tick(mut d, now)
     }
@@ -1079,7 +1019,7 @@ fn controls_page_lays_out_every_card_inside_a_wide_and_a_narrow_pane() -> Result
     assert(float.gt(b.x, a.x + 200.0) && float.gt(c.x, b.x + 200.0))
     let seg = rect_of(rr, option.unwrap(ui.lookup(rr, ["layout"])))
     assert(float.gt(seg.w, 200.0f32) && float.le(seg.x + seg.w, 1000.0f32))
-    let strip = rect_of(rr, ui_widgets.tabs.strip_key(top_key()))
+    let strip = rect_of(rr, ui_widgets.tabs.strip_key(option.unwrap(ui.lookup(rr, ["files"]))))
     assert(float.le(strip.x + strip.w, 1000.0f32))
 
     // Two across in a narrow pane: nothing runs past its right edge.
@@ -1088,7 +1028,7 @@ fn controls_page_lays_out_every_card_inside_a_wide_and_a_narrow_pane() -> Result
     frame(mut nr, mut n, 700.0, 420.0, 1.0)
     let seg2 = rect_of(nr, option.unwrap(ui.lookup(nr, ["layout"])))
     assert(float.le(seg2.x + seg2.w, 700.0f32))
-    let strip2 = rect_of(nr, ui_widgets.tabs.strip_key(top_key()))
+    let strip2 = rect_of(nr, ui_widgets.tabs.strip_key(option.unwrap(ui.lookup(nr, ["files"]))))
     assert(float.le(strip2.x + strip2.w, 700.0f32))
     let pop2 = rect_of(nr, pop_trigger_key())
     assert(float.gt(pop2.x, 300.0f32) && float.le(pop2.x + pop2.w, 700.0f32))
@@ -1253,16 +1193,17 @@ fn controls_page_tabs_follow_clicks_arrows_and_closes() -> Result[(), ()] {
     let mut d = demo_new()
     let mut rr = mounted(1000.0, 600.0)
     frame(mut rr, mut d, 1000.0, 600.0, 1.0)
-    let key = top_key()
+    let key = option.unwrap(ui.lookup(rr, ["files"]))
     click_key(mut rr, ui_widgets.tabs.tab_key(key, 1))
     frame(mut rr, mut d, 1000.0, 600.0, 2.0)
-    assert(d.top.selected == 1)
+    assert(d.top == 1)
     // Right skips Billing and lands on Logs.
     key_down(mut rr, 0, ui_core.root.KEY_RIGHT)
     frame(mut rr, mut d, 1000.0, 600.0, 3.0)
-    assert(d.top.selected == 3)
+    assert(d.top == 3)
     assert(ui_core.root.focused_key(rr) == ui_widgets.tabs.tab_key(key, 3))
-    assert(wants_frames(d, 3.05))
+    ui_core.root.tick(mut rr, 3.05)
+    assert(ui_core.root.in_motion(rr) && rr.view_due)
     frame(mut rr, mut d, 1000.0, 600.0, 3.5)
     let bar = rect_of(rr, ui_core.vnode.key_indexed("tabs_bar", key))
     let logs = rect_of(rr, ui_widgets.tabs.tab_key(key, 3))
@@ -1272,7 +1213,7 @@ fn controls_page_tabs_follow_clicks_arrows_and_closes() -> Result[(), ()] {
     key_down(mut rr, 0, ui_core.root.KEY_DELETE)
     frame(mut rr, mut d, 1000.0, 600.0, 4.0)
     assert(list.len(d.open_tabs) == 5)
-    assert(d.top.selected == 3 && d.open_tabs[3] == 4)
+    assert(d.top == 3 && d.open_tabs[3] == 4)
     assert(ui_core.root.focused_key(rr) == ui_widgets.tabs.tab_key(key, 3))
 
     // Its close button closes Notes; the button that brings them back appears and works.
@@ -1284,18 +1225,19 @@ fn controls_page_tabs_follow_clicks_arrows_and_closes() -> Result[(), ()] {
     frame(mut rr, mut d, 1000.0, 600.0, 6.0)
     assert(list.len(d.open_tabs) == 6)
     assert(!shown(rr, reopen_key()))
-    assert(d.open_tabs[d.top.selected] == 5)
+    assert(d.open_tabs[d.top] == 5)
 
     // In the narrow pane the strip is shorter than its tabs: End scrolls the last one in.
     let mut n = demo_new()
     let mut nr = mounted(700.0, 420.0)
     frame(mut nr, mut n, 700.0, 420.0, 1.0)
+    let key = option.unwrap(ui.lookup(nr, ["files"]))
     let strip = rect_of(nr, ui_widgets.tabs.strip_key(key))
     click_key(mut nr, ui_widgets.tabs.tab_key(key, 0))
     frame(mut nr, mut n, 700.0, 420.0, 2.0)
     key_down(mut nr, 0, ui_core.root.KEY_END)
     frame(mut nr, mut n, 700.0, 420.0, 3.0)
-    assert(n.top.selected == 5)
+    assert(n.top == 5)
     let last = rect_of(nr, ui_widgets.tabs.tab_key(key, 5))
     assert(float.le(last.x + last.w, strip.x + strip.w + 0.6) && float.ge(last.x, strip.x - 0.6))
     Ok(())
@@ -1306,20 +1248,20 @@ fn controls_page_vertical_tabs_move_focus_and_select_on_enter() -> Result[(), ()
     let mut d = demo_new()
     let mut rr = mounted(1000.0, 600.0)
     frame(mut rr, mut d, 1000.0, 600.0, 1.0)
-    let key = side_key()
+    let key = option.unwrap(ui.lookup(rr, ["sections"]))
     click_key(mut rr, ui_widgets.tabs.tab_key(key, 1))
     frame(mut rr, mut d, 1000.0, 600.0, 2.0)
-    assert(d.side.selected == 1)
+    assert(d.side == 1)
     // Down twice: focus goes to Shortcuts, then past the disabled Advanced to About.
     key_down(mut rr, 0, ui_core.root.KEY_DOWN)
     frame(mut rr, mut d, 1000.0, 600.0, 2.1)
     key_down(mut rr, 0, ui_core.root.KEY_DOWN)
     frame(mut rr, mut d, 1000.0, 600.0, 2.2)
     assert(ui_core.root.focused_key(rr) == ui_widgets.tabs.tab_key(key, 4))
-    assert(d.side.selected == 1)
+    assert(d.side == 1)
     key_down(mut rr, 0, ui_core.root.KEY_ENTER)
     frame(mut rr, mut d, 1000.0, 600.0, 3.0)
-    assert(d.side.selected == 4)
+    assert(d.side == 4)
     frame(mut rr, mut d, 1000.0, 600.0, 3.5)
     let bar = rect_of(rr, ui_core.vnode.key_indexed("tabs_bar", key))
     let about = rect_of(rr, ui_widgets.tabs.tab_key(key, 4))
