@@ -198,7 +198,7 @@ function page() {
         assert.equal(pending.size, 0);
         for (const [target, names] of [
           [win, 'keydown keyup paste beforeunload'], [media, 'change'],
-          [imeInput, 'compositionstart compositionupdate compositionend input'],
+          [imeInput, 'compositionstart compositionupdate compositionend beforeinput input'],
           [canvas, 'pointerdown pointermove pointerup pointercancel pointerleave lostpointercapture wheel contextmenu webglcontextlost webglcontextrestored'],
         ]) {
           for (const name of names.split(' ')) assert.deepEqual(getEventListeners(target, name), [], name);
@@ -545,6 +545,95 @@ test('queue coalescing preserves named fields for pointer move, wheel, and resiz
     { tag: 'EvResize', value: { width: 1024, height: 768, scale: 2 } },
     { tag: 'EvKeyUp', value: { key_code: 88, mods: 0 } },
     { tag: 'EvResize', value: { width: 1280, height: 720, scale: 2.5 } },
+  ]);
+  app.dispose();
+});
+
+test('navigation keys prevent browser scrolling while printable ASCII 35..40 stay single-inserted', async () => {
+  const { win, imeInput, flush, mount } = page();
+  const app = await mount();
+  flush();
+
+  for (const key of ['PageUp', 'PageDown', 'End', 'Home', 'ArrowLeft', 'ArrowUp', 'ArrowRight', 'ArrowDown']) {
+    assert.equal(win.emit('keydown', { key }), true, `${key} must call preventDefault`);
+  }
+  for (const key of ['#', '$', '%', '&', "'", '(']) {
+    assert.equal(win.emit('keydown', { key }), false, `${key} must not call preventDefault`);
+    imeInput.emit('beforeinput', { inputType: 'insertText', data: key });
+    imeInput.emit('input', { inputType: 'insertText', data: key });
+    win.emit('keyup', { key });
+  }
+  flush();
+
+  const batch = app.batches[1];
+  const commits = batch.filter((ev) => ev.tag === 'EvImeCommit');
+  assert.deepEqual(commits, []);
+  const downs = batch.filter((ev) => ev.tag === 'EvKeyDown').map((ev) => [ev.value.codepoint, ev.value.key_code]);
+  assert.deepEqual(downs, [
+    [0, 0x121], [0, 0x122], [0, 0x123], [0, 0x124], [0, 0x125], [0, 0x126], [0, 0x127], [0, 0x128],
+    [35, 35], [36, 36], [37, 37], [38, 38], [39, 39], [40, 40],
+  ]);
+  app.dispose();
+});
+
+test('cancelled IME composition emits an empty commit and soft keyboard edits map without duplicating hardware keys', async () => {
+  const { win, imeInput, flush, mount } = page();
+  const app = await mount();
+  flush();
+
+  // Cancelled composition clears preedit.
+  imeInput.emit('compositionstart');
+  imeInput.emit('compositionupdate', { data: 'にほん' });
+  imeInput.emit('compositionend', { data: '' });
+
+  // Soft keyboard after keyCode 229: delete, word delete, newline, and autocorrect (data & dataTransfer).
+  win.emit('keydown', { key: 'Unidentified', keyCode: 229 });
+  assert.equal(imeInput.emit('beforeinput', { inputType: 'deleteContentBackward' }), true);
+  imeInput.emit('input', { inputType: 'deleteContentBackward' });
+  assert.equal(imeInput.emit('beforeinput', { inputType: 'deleteContentForward' }), true);
+  assert.equal(imeInput.emit('beforeinput', { inputType: 'deleteWordBackward' }), true);
+  assert.equal(imeInput.emit('beforeinput', { inputType: 'deleteWordForward' }), true);
+  assert.equal(imeInput.emit('beforeinput', { inputType: 'insertLineBreak' }), true);
+  imeInput.emit('input', { inputType: 'insertLineBreak' });
+  imeInput.emit('input', { inputType: 'insertParagraph' });
+  assert.equal(imeInput.emit('beforeinput', { inputType: 'insertReplacementText', data: 'herbs' }), true);
+  imeInput.emit('input', { inputType: 'insertReplacementText', data: 'herbs' });
+  assert.equal(imeInput.emit('beforeinput', {
+    inputType: 'insertReplacementText',
+    data: null,
+    dataTransfer: { getData: (t) => (t === 'text/plain' ? 'flowers' : '') },
+  }), true);
+
+  // Hardware Enter and printable key do not double-insert through input.
+  assert.equal(win.emit('keydown', { key: 'Enter' }), true);
+  win.emit('keyup', { key: 'Enter' });
+  assert.equal(win.emit('keydown', { key: 'k' }), false);
+  assert.equal(imeInput.emit('beforeinput', { inputType: 'insertText', data: 'k' }), false);
+  imeInput.emit('input', { inputType: 'insertText', data: 'k' });
+  win.emit('keyup', { key: 'k' });
+
+  flush();
+  assert.deepEqual(app.batches[1], [
+    { tag: 'EvImePreedit', value: { text: 'にほん', cursor_start: 9, cursor_end: 9 } },
+    { tag: 'EvImeCommit', value: { text: '' } },
+    { tag: 'EvKeyDown', value: { codepoint: 0, key_code: 8, mods: 0 } },
+    { tag: 'EvKeyUp', value: { key_code: 8, mods: 0 } },
+    { tag: 'EvKeyDown', value: { codepoint: 0, key_code: 127, mods: 0 } },
+    { tag: 'EvKeyUp', value: { key_code: 127, mods: 0 } },
+    { tag: 'EvKeyDown', value: { codepoint: 0, key_code: 8, mods: 4 } },
+    { tag: 'EvKeyUp', value: { key_code: 8, mods: 4 } },
+    { tag: 'EvKeyDown', value: { codepoint: 0, key_code: 127, mods: 4 } },
+    { tag: 'EvKeyUp', value: { key_code: 127, mods: 4 } },
+    { tag: 'EvKeyDown', value: { codepoint: 13, key_code: 13, mods: 0 } },
+    { tag: 'EvKeyUp', value: { key_code: 13, mods: 0 } },
+    { tag: 'EvKeyDown', value: { codepoint: 13, key_code: 13, mods: 0 } },
+    { tag: 'EvKeyUp', value: { key_code: 13, mods: 0 } },
+    { tag: 'EvImeCommit', value: { text: 'herbs' } },
+    { tag: 'EvImeCommit', value: { text: 'flowers' } },
+    { tag: 'EvKeyDown', value: { codepoint: 13, key_code: 13, mods: 0 } },
+    { tag: 'EvKeyUp', value: { key_code: 13, mods: 0 } },
+    { tag: 'EvKeyDown', value: { codepoint: 107, key_code: 75, mods: 0 } },
+    { tag: 'EvKeyUp', value: { key_code: 75, mods: 0 } },
   ]);
   app.dispose();
 });

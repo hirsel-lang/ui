@@ -420,9 +420,45 @@ async function start({
   let composing = false;
   // The key held down types its character itself; the text field hears of it too.
   let keyTypes = false;
+  let beforeInputHandled = false;
   if (imeInput) {
     const utf8 = new TextEncoder();
-    imeInput.addEventListener('compositionstart', () => { composing = true; }, { signal });
+    const pushSoftKey = (cp, kc, mods, when) => {
+      pushEvent({ tag: 'EvKeyDown', value: { codepoint: cp, key_code: kc, mods } }, when);
+      pushEvent({ tag: 'EvKeyUp', value: { key_code: kc, mods } }, when);
+    };
+    const applyInputEdit = (e) => {
+      const text = e.data ?? e.dataTransfer?.getData?.('text/plain') ?? '';
+      switch (e.inputType) {
+        case 'insertText':
+        case 'insertReplacementText':
+          if (!text) return false;
+          pushEvent({ tag: 'EvImeCommit', value: { text } }, e.timeStamp);
+          return true;
+        case 'insertLineBreak':
+        case 'insertParagraph':
+          pushSoftKey(13, 13, 0, e.timeStamp);
+          return true;
+        case 'deleteContentBackward':
+          pushSoftKey(0, 8, 0, e.timeStamp);
+          return true;
+        case 'deleteContentForward':
+          pushSoftKey(0, 127, 0, e.timeStamp);
+          return true;
+        case 'deleteWordBackward':
+          pushSoftKey(0, 8, 4, e.timeStamp);
+          return true;
+        case 'deleteWordForward':
+          pushSoftKey(0, 127, 4, e.timeStamp);
+          return true;
+        default:
+          return false;
+      }
+    };
+    imeInput.addEventListener('compositionstart', () => {
+      composing = true;
+      beforeInputHandled = false;
+    }, { signal });
     imeInput.addEventListener('compositionupdate', (e) => {
       const txt = e.data || '';
       const end = utf8.encode(txt).length;
@@ -430,17 +466,26 @@ async function start({
     }, { signal });
     imeInput.addEventListener('compositionend', (e) => {
       composing = false;
+      beforeInputHandled = false;
       const txt = e.data || '';
       imeInput.value = '';
-      if (txt.length > 0) {
-        pushEvent({ tag: 'EvImeCommit', value: { text: txt } }, e.timeStamp);
+      pushEvent({ tag: 'EvImeCommit', value: { text: txt } }, e.timeStamp);
+    }, { signal });
+    // Text or edits no hardware key typed: soft keyboards, emoji picker, dictation, autocorrect.
+    imeInput.addEventListener('beforeinput', (e) => {
+      beforeInputHandled = false;
+      if (composing || e.isComposing || keyTypes) return;
+      if (applyInputEdit(e)) {
+        beforeInputHandled = true;
+        e.preventDefault();
       }
     }, { signal });
-    // Text no key typed: from the emoji picker, dictation or a handwriting panel.
     imeInput.addEventListener('input', (e) => {
+      const handled = beforeInputHandled;
+      beforeInputHandled = false;
       if (composing || e.isComposing) return;
-      if (e.inputType === 'insertText' && e.data && !keyTypes) {
-        pushEvent({ tag: 'EvImeCommit', value: { text: e.data } }, e.timeStamp);
+      if (!handled && !keyTypes) {
+        applyInputEdit(e);
       }
       keyTypes = false;
       imeInput.value = '';
@@ -451,7 +496,10 @@ async function start({
   window.addEventListener('keydown', (e) => {
     // Key code 229 is a key the input method took: Safari sends the one that ends a
     // composition after compositionend, with isComposing already false.
-    if (composing || e.isComposing || e.keyCode === 229) return;
+    if (composing || e.isComposing || e.keyCode === 229) {
+      if (e.keyCode === 229) keyTypes = false;
+      return;
+    }
     if (devShaders && e.ctrlKey && e.altKey && e.shiftKey && !e.metaKey && e.code === 'KeyP') {
       e.preventDefault();
       if (!e.repeat) reloadShaders().catch(error => {
@@ -474,8 +522,8 @@ async function start({
     if (!mapped) return;
     // What a page would scroll, move the focus or edit with is the app's.
     if (
-      mapped.kc === 8 || mapped.kc === 9 || mapped.kc === 27 || mapped.kc === 32 ||
-      (mapped.kc >= 35 && mapped.kc <= 40) || mapped.kc === 127 ||
+      mapped.kc === 8 || mapped.kc === 9 || mapped.kc === 13 || mapped.kc === 27 || mapped.kc === 32 ||
+      (mapped.kc >= 0x121 && mapped.kc <= 0x128) || mapped.kc === 127 ||
       (cmd && taken.has(e.key.toLowerCase()))
     ) {
       e.preventDefault();
@@ -489,6 +537,7 @@ async function start({
 
   window.addEventListener('keyup', (e) => {
     keyTypes = false;
+    beforeInputHandled = false;
     const mapped = mapKey(e);
     if (!mapped) return;
     pushEvent({
