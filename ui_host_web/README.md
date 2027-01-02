@@ -272,9 +272,21 @@ The default adapter is SwiftShader. Set `STUDIO_WEBGPU=hardware` to require
 a physical adapter. Both checks inspect the device that owns the canvas.
 The scene check reads color and depth, including overlapping glyphs,
 clipping and animated cards. An optional path to an archived `web` directory
-adds a comparison with that renderer. Set `SCENE_BENCH=100` to measure
-completed frames and `SCENE_TIMESTAMPS=1` for render-pass time on supported
-devices.
+adds a comparison with that renderer.
+
+`SCENE_BENCH=100` measures completed frames for the grid, text, cards,
+a full-size four-stop gradient, a moving stroke with glow and a moving
+ClipCurve over overlapping translucent children. `SCENE_BENCH_SCALE` scales
+the 64 × 48 canvas (default 4). The curves move by updating four heights.
+The check samples the actual warm and final brush frames against CPU pixels
+outside the measurement and rejects stale motion. Each JSON row includes
+frame times, pass order, bytes uploaded per frame and total traffic.
+`SCENE_BENCH_ROUNDS` repeats batches, alternating renderer order.
+
+On devices with timestamp queries, set `SCENE_TIMESTAMPS=1` with 1 to 2048
+frames. `passMs` sums render-pass durations per frame. `perPass` separates
+the ClipCurve backdrop, children, composite and foreground draws. Query
+resolution and readback happen after the batch.
 
 The post check starts all three development sessions in a temporary directory.
 It compares initial products byte for byte with the packaged JSON, saves

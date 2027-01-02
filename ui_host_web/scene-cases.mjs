@@ -254,11 +254,11 @@ const ink = [20 / 255, 40 / 255, 80 / 255, 1];
 const clear = [0, 0, 0, 0];
 const cyan = [0, 1, 1, 1];
 const amber = [0.75, 0.375, 0, 0.75];
-function gradient(name, scale, direction, stops) {
-  const ramp = linear([7, 4, 50, 40], direction, stops, scale);
+function gradient(name, scale, direction, stops, canvas) {
+  const ramp = linear(canvas ?? [7, 4, 50, 40], direction, stops, scale);
   return {
     name, scale, tolerance: 1,
-    records: [record(0, points(full, scale), ink, { aux: [0, 0, 1] }), ramp.row],
+    records: [record(0, points(canvas ?? full, scale), ink, { aux: [0, 0, 1] }), ramp.row],
     expected(x, y) { return pixel(over(ramp.sample(x + 0.5, y + 0.5), ink), opaque(0)); },
   };
 }
@@ -301,10 +301,14 @@ function boundary(kind, rect, scale, side, controls, opts = {}) {
 }
 
 const bend = [0.125, 0.6875, 0.75, -0.625, 1.25, 0.1875];
-function edgePaint(name, scale, side, fill, stroke, glow, line = false) {
-  const rect = [6, 6, 52, 36], clip = line ? [6, 6, 58, 42] : [7, 6, 58, 39];
-  const radii = line ? [0, 0, 0, 0] : [11, -9, 6, -12];
-  const controls = line ? [1 / 3, 2 / 3, 0.125, 0.375, 0.625, 0.875] : bend;
+function edgePaint(name, scale, side, fill, stroke, glow, { line = false, path = bend, zoom = 1 } = {}) {
+  const pixels = values => values.map(v => v * zoom);
+  const rect = pixels([6, 6, 52, 36]), bounds = pixels([6, 6, 58, 42]);
+  const clip = line ? bounds : pixels([7, 6, 58, 39]);
+  const radii = line ? [0, 0, 0, 0] : pixels([11, -9, 6, -12]);
+  const controls = line ? [1 / 3, 2 / 3, 0.125, 0.375, 0.625, 0.875] : path;
+  stroke *= zoom;
+  glow *= zoom;
   const { row, distance } = boundary(16, rect, scale, side, controls, {
     radii: points(radii, scale), clip: points(clip, scale), stroke: stroke / scale, sigma: glow / scale,
   });
@@ -312,7 +316,7 @@ function edgePaint(name, scale, side, fill, stroke, glow, line = false) {
   row.splice(8, 6, ...packed(fill), ...packed(amber), ...packed(halo));
   return {
     name, scale, tolerance: 1,
-    records: [record(0, points(full, scale), ink, { aux: [0, 0, 1] }), row],
+    records: [record(0, points(pixels(full), scale), ink, { aux: [0, 0, 1] }), row],
     expected(x, y) {
       x += 0.5;
       y += 0.5;
@@ -321,7 +325,7 @@ function edgePaint(name, scale, side, fill, stroke, glow, line = false) {
       const body = over(fill, clear, unit(0.5 + d));
       const lit = over(halo, body, glow ? unit(1 - outside / glow) ** 2 : 0);
       const paint = over(amber, lit, stroke ? unit(0.5 - outside) : 0);
-      const mask = unit(0.5 + rounded(x, y, [6, 6, 58, 42], radii));
+      const mask = unit(0.5 + rounded(x, y, bounds, radii));
       return pixel(over(paint, ink, mask), opaque(0));
     },
   };
@@ -346,8 +350,8 @@ const brushes = [
   edgePaint('rounded right fill without stroke', 2, 2, cyan, 0, 0),
   edgePaint('rounded above with stroke', 2, 3, green, 3, 0),
   edgePaint('rounded below with glow', 1, 4, red, 0, 4.5),
-  edgePaint('open line with round endpoints', 1, 3, clear, 4.5, 0, true),
-  edgePaint('glow only at double scale', 2, 4, clear, 0, 5, true),
+  edgePaint('open line with round endpoints', 1, 3, clear, 4.5, 0, { line: true }),
+  edgePaint('glow only at double scale', 2, 4, clear, 0, 5, { line: true }),
 ];
 fixtures.push(...brushes);
 
@@ -455,5 +459,5 @@ fixtures.push({
   expected: (x, y) => x >= 8 && x < 55 && y >= 9 && y < 43 ? microCard(x - 5, y - 6, 0x80000007) : black,
 });
 
-export { bend, boundary, brushes, ink, linear, over, pixel, points };
+export { bend, boundary, brushes, edgePaint, gradient, ink, linear, over, pixel, points };
 export { width, height, red, green, white, full, record, curve, cards, controls, fixtures, opaque };

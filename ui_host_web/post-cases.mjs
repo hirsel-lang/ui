@@ -3,12 +3,13 @@ import { bend, boundary, ink, linear, opaque, over, pixel, points, record, width
 const inside = (x, y, [l, t, w, h]) => x >= l && y >= t && x < l + w && y < t + h;
 const stored = rgba => rgba.map(v => Math.round(255 * v) / 255);
 
-function chart(name, scale, side, path, nested = false) {
-  const full = [0, 0, W, H], box = points(full, scale);
-  const band = [4, 10, 46, 22], bar = [16, 6, 24, 34], marker = [43, 13, 16, 6];
+function chart(name, scale, side, path, nested = false, zoom = 1) {
+  const pixels = values => values.map(v => v * zoom);
+  const full = pixels([0, 0, W, H]), box = points(full, scale);
+  const band = pixels([4, 10, 46, 22]), bar = pixels([16, 6, 24, 34]), marker = pixels([43, 13, 16, 6]);
   const teal = [0, 96 / 255, 77 / 255, 128 / 255], orange = [0.625, 0.125, 0, 0.625];
   const fill = linear(full, [0, 1], [[0, [0, 0.25, 0.75, 0.75]], [0.5, [0.5, 1, 0, 1]], [1, [0, 0, 0, 0]]], scale);
-  const clip = boundary(9, [7.25, 4.125, 49.5, 39.75], scale, side, path);
+  const clip = boundary(9, pixels([7.25, 4.125, 49.5, 39.75]), scale, side, path);
   const records = [
     record(0, box, ink, { aux: [0, 0, 1] }),
     ...nested ? [record(8, box, null, { sigma: 0.5 })] : [],
@@ -136,4 +137,4 @@ function reference(x, y, fixture) {
   return rgb.map((v, i) => Math.round(original[i] * (1 - alpha) + v * alpha));
 }
 
-export { W, H, cases, charts, scene, reference };
+export { W, H, cases, chart, charts, scene, reference };
