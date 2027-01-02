@@ -654,10 +654,6 @@ type Marks {
     link: u32,
 }
 
-fn is_word_byte(c: u8) -> bool noalloc {
-    (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') || (c >= b'0' && c <= b'9') || c >= 0x80
-}
-
 fn is_space_byte(c: u8) -> bool noalloc {
     c == b' ' || c == 0x09 || c == 0x0A
 }
@@ -682,7 +678,8 @@ fn flush(mut runs: List[Run], mut buf: String, m: Marks) {
 
 // Whether `len` marks `c` that can close what opened before `from` come before `end`: the
 // mark has a character that is not a space before it and, for `_`, no word after it.
-fn has_closer(raw: Bytes, from: u64, end: u64, c: u8, len: u64) -> bool noalloc {
+fn has_closer(text: String, from: u64, end: u64, c: u8, len: u64) -> bool noalloc {
+    let raw = string.as_bytes(text)
     let mut i = from + 1
     while i + len <= end {
         if raw[i] == b'\\' {
@@ -691,7 +688,9 @@ fn has_closer(raw: Bytes, from: u64, end: u64, c: u8, len: u64) -> bool noalloc 
         }
         if raw[i] == c && (len == 1 || raw[i + 1] == c) {
             let lone = len == 2 || ((i + 1 >= end || raw[i + 1] != c) && raw[i - 1] != c)
-            let after_ok = c != b'_' || i + len >= end || !is_word_byte(raw[i + len])
+            let after_ok = c != b'_'
+                || i + len >= end
+                || ui_edit.edit.word_class_at(text, i + len) == ui_text.ucd.WD_OTHER
             if lone && !is_space_byte(raw[i - 1]) && after_ok {
                 return true
             }
@@ -1364,14 +1363,18 @@ fn inline_into(text: String, a: u64, end: u64, base: Marks, mut runs: List[Run],
             } else {
                 m.em
             }
-            let before_word = i > a && is_word_byte(raw[i - 1])
-            let after_word = i + len < end && is_word_byte(raw[i + len])
+            let before_word = c == b'_'
+                && i > a
+                && ui_edit.edit.word_class_at(text, i - 1) != ui_text.ucd.WD_OTHER
+            let after_word = c == b'_'
+                && i + len < end
+                && ui_edit.edit.word_class_at(text, i + len) != ui_text.ucd.WD_OTHER
             let closes = on && i > a && !is_space_byte(raw[i - 1]) && (c != b'_' || !after_word)
             let opens = !on
                 && i + len < end
                 && !is_space_byte(raw[i + len])
                 && (c != b'_' || !before_word)
-                && has_closer(raw, i + len, end, c, len)
+                && has_closer(text, i + len, end, c, len)
             if closes || opens {
                 string.push(mut buf, string.slice(text, seg, i))
                 flush(mut runs, mut buf, m)

@@ -1212,8 +1212,12 @@ pub fn select_all(mut ed: TextEdit) noalloc {
     put(mut ed, 0, string.byte_len(ed.text), Downstream)
 }
 
-fn word_class_at(s: String, pos: u64) -> u32 noalloc {
+// Unicode word class of the character containing this byte.
+pub fn word_class_at(s: String, pos: u64) -> u32 noalloc {
     let raw = string.as_bytes(s)
+    if pos >= list.len(raw) {
+        return ui_text.ucd.WD_OTHER
+    }
     let b = raw[pos]
     if b < 128 {
         return if model.is_ascii_word_byte(b) {
@@ -1222,7 +1226,7 @@ fn word_class_at(s: String, pos: u64) -> u32 noalloc {
             ui_text.ucd.WD_OTHER
         }
     }
-    match string.next_scalar(s, pos) {
+    match string.next_scalar(s, model.floor_char(s, pos)) {
         Some((ch, _)) => ui_text.ucd.word(char.to_u32(ch)),
         None => ui_text.ucd.WD_OTHER,
     }
@@ -1277,31 +1281,34 @@ pub fn word_range_at(ed: TextEdit, pos: u64) -> (u64, u64) noalloc {
     let line = line_of(ed, at)
     let line_lo = line_start(ed, line)
     let line_hi = line_end(ed, line)
-    let mut lo = cluster_floor(ed, line_lo, line_hi, at)
-    let mut hi = if lo < line_hi {
-        cluster_next(ed, line_lo, line_hi, lo)
-    } else {
-        lo
+    if at >= line_hi {
+        return (line_hi, line_hi)
     }
-    if lo >= line_hi {
-        return (lo, hi)
+    let (a, b) = word_in_line(string.slice(ed.text, line_lo, line_hi), at - line_lo)
+    (line_lo + a, line_lo + b)
+}
+
+// Double-click boundaries on an unmarked line, shared with read-only code views.
+pub fn word_in_line(text: String, pos: u64) -> (u64, u64) noalloc {
+    let n = string.byte_len(text)
+    if n == 0 {
+        return (0u64, 0u64)
     }
-    let kind = word_class_at(ed.text, lo)
+    let mut lo = ui_text.grapheme.floor_boundary(text, std.order.min(pos, n - 1))
+    let mut hi = ui_text.grapheme.next_boundary(text, lo)
+    let kind = word_class_at(text, lo)
     if kind == ui_text.ucd.WD_SINGLE {
         return (lo, hi)
     }
-    while lo > line_lo {
-        let prev = cluster_prev(ed, line_lo, line_hi, lo)
-        if word_class_at(ed.text, prev) != kind {
+    while lo > 0 {
+        let prev = ui_text.grapheme.prev_boundary(text, lo)
+        if word_class_at(text, prev) != kind {
             break
         }
         lo = prev
     }
-    while hi < line_hi {
-        if word_class_at(ed.text, hi) != kind {
-            break
-        }
-        hi = cluster_next(ed, line_lo, line_hi, hi)
+    while hi < n && word_class_at(text, hi) == kind {
+        hi = ui_text.grapheme.next_boundary(text, hi)
     }
     (lo, hi)
 }
