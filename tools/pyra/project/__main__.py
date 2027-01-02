@@ -35,7 +35,6 @@ def parser():
             group.add_argument("--smoke", action="store_true", help="pass --smoke to a cooperating app and wait for exit")
             if command == "preview":
                 group.add_argument("--once", action="store_true", help="run one preview without watching")
-            sub.add_argument("--release", action="store_true")
         if command == "distribute":
             sub.add_argument("--dry-run", action="store_true", help="check the plan without signing or uploading")
             mode = sub.add_mutually_exclusive_group()

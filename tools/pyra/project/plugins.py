@@ -299,7 +299,7 @@ are an offline snapshot. Commit them and `hirsel.lock` with your source.
 - Use `pyra preview` to restart on changes or `pyra run` to launch once.
 - Edit `[macos].plugins` in `pyra.toml`, then run `pyra sync`.
   Pyra owns `app/main.hirsel`, `app/plugins.hirsel` and `app/hirsel.hdata`.
-- Run `pyra build --release` for a local bundle.
+- Run `pyra build` for a local bundle.
 
 Review the bundle identifier, usage descriptions, sandbox entitlements and
 `PrivacyInfo.xcprivacy` before distributing your app. Describe what you

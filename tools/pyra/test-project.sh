@@ -27,6 +27,8 @@ reject() {
 }
 
 "$pyra" doctor
+reject 'unrecognized arguments: --release' "$pyra" preview --once --release
+reject 'unrecognized arguments: --release' "$pyra" run --smoke --release
 reject "NAME" "$pyra" create ../escape
 reject "Unknown or duplicate plugin" "$pyra" create bogus --features maps,maps
 reject "Unknown or duplicate plugin" "$pyra" create bogus --features unknown

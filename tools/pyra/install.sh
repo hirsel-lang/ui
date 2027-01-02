@@ -111,7 +111,7 @@ POLICY_EOF
 }
 {
     echo "exec_v1.Policy(profiles: ["
-    profile hirsel "$HIRSEL_BIN" hirsel '[[Lit("build"), Rest]]'
+    profile hirsel "$HIRSEL_BIN" hirsel '[[Lit("build"), Any, Lit("-o"), Any]]'
     if "$WITH_SWIFT"; then
         profile copy-swift "$CP" cp '[[Lit("libHirselAppleServices.dylib"), Any]]' "$SWIFT_DIR"
     fi
@@ -139,7 +139,7 @@ echo "== Building pyra =="
 # `--dir .` is the directory pyra is started in: it reads the package and writes target/ there.
 # It starts only when its launcher repeats this exact grant.
 GRANT="$POLICY $NAMES"
-(cd "$ROOT" && "$HIRSEL_BIN" build tools/pyra --release -o "$SHARE/pyra-bin" \
+(cd "$ROOT" && "$HIRSEL_BIN" build tools/pyra -o "$SHARE/pyra-bin" \
     --dir . --grant Stdout --grant Stderr --grant Tasks --grant Env=PWD \
     --grant "InstalledExec=$GRANT")
 

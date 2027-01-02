@@ -71,7 +71,7 @@ def preview(inst, root, args):
                 if watching:
                     before = watch_inputs(root, app)
                 check_project(inst, root, app)
-                source = build_stage(inst, root, app, "preview", release=args.release)
+                source = build_stage(inst, root, app, "preview")
                 # The existing process may still be reading bundle resources.
                 # Run from an isolated copy so a bad edit cannot invalidate it.
                 candidate = tempfile.TemporaryDirectory(prefix=".running-", dir=stage_directory("preview"))

@@ -97,7 +97,6 @@ fn full_manifest() -> String {
     #|identifier = "dev.example.demo"
     #|version = "2.0.0"
     #|binary = "demo"
-    #|release = true
     #|
     #|[macos]
     #|minimum_system_version = "13.0"
@@ -116,15 +115,17 @@ const HDATA: String = "pkg_v1.Package(\n    name: \"local/demo\",\n    version: 
 
 @test
 fn args_build_with_dir_and_flags() -> Result[(), String] {
-    let req = parsed(words("build", "./examples/demo/", "--release"))?
+    let req = parsed(words("build", "./examples/demo/", ""))?
     assert(req.command == Build)
     assert(req.dir == "examples/demo")
-    assert(req.release)
+    assert(req.stage == Normal)
     assert(req.sign)
     assert(req.register)
     let local = parsed(words("build", "--no-register", "examples/demo"))?
     assert(!local.register)
     assert(local.sign)
+    let unsigned = parsed(words("--no-sign", "build", "examples/demo"))?
+    assert(!unsigned.sign && unsigned.register)
     Ok(())
 }
 
@@ -134,6 +135,8 @@ fn args_default_to_help_and_refuse_the_unknown() -> Result[(), String] {
     assert(req.command == Help)
     assert(refused(words("bundle", "", ""), "bundle"))
     assert(refused(words("run", "--fast", ""), "--fast"))
+    assert(refused(words("--release", "run", ""), "--release"))
+    assert(refused(words("build", "--release", ""), "--release"))
     assert(refused(words("build", "a", "b"), "b"))
     let unsigned = parsed(words("run", ".", "--no-sign"))?
     assert(unsigned.command == Run)
@@ -155,7 +158,6 @@ fn manifest_defaults_come_from_the_package() -> Result[(), String] {
     assert(app.identity == "-")
     assert(app.provisioning_profile == "")
     assert(app.min_system == "11.0")
-    assert(!app.release)
     assert(!app.native_services)
     assert(list.len(app.resources) == 0)
     Ok(())
@@ -192,7 +194,6 @@ fn manifest_reads_the_macos_table() -> Result[(), String] {
     let app = manifest.parse(full_manifest(), "ignored", HDATA)?
     assert(app.version == "2.0.0")
     assert(app.binary == "demo")
-    assert(app.release)
     assert(app.min_system == "13.0")
     assert(app.identity == "Developer ID Application: Example")
     assert(list.len(app.resources) == 2)
@@ -209,6 +210,13 @@ fn manifest_reads_the_macos_table() -> Result[(), String] {
 
 @test
 fn manifest_refuses_what_it_cannot_bundle() -> Result[(), String] {
+    let base = "[app]\nname = \"Demo\"\nidentifier = \"a.b\"\n"
+    for mode in ["true", "false", "1"] {
+        assert(std.string.contains(
+            manifest_error("\(base)release = \(mode)\n", HDATA),
+            "[app].release",
+        ))
+    }
     assert(manifest_error("name = \"x\"\n", HDATA) == "pyra.toml: no [app] table")
     assert(
         manifest_error("[app]\nname = \"Demo\"\n", HDATA) == "pyra.toml: [app] needs `identifier`",
@@ -347,9 +355,9 @@ fn resource_destinations_have_names_inside_resources() -> Result[(), String] {
 @test
 fn preview_and_archive_use_private_signed_stages() -> Result[(), String] {
     let preview = parsed(words("build", "--preview", "demo"))?
-    assert(preview.stage == Preview && !preview.register && preview.sign && !preview.release)
+    assert(preview.stage == Preview && !preview.register && preview.sign)
     let archive = parsed(words("build", "demo", "--archive"))?
-    assert(archive.stage == Distribution && !archive.register && archive.release && archive.sign)
+    assert(archive.stage == Distribution && !archive.register && archive.sign)
     assert(refused(words("run", "--archive", ""), "--archive"))
     assert(args_error(words("build", "--preview", "--no-sign")) == "staged builds require signing")
     assert(
@@ -376,6 +384,7 @@ fn plugin_requirements_choose_a_host_without_granting_location() -> Result[(), S
     let app = manifest.parse("\(base)plugins = [\"maps\", \"viewer\"]\n", "demo", HDATA)?
     assert(app.native_services && !app.swift_services && !app.google_sign_in)
     let xml = manifest.describe(app, "app")?
+    assert(!std.string.contains(xml, "<key>release</key>"))
     assert(strings_at(decoded(xml)?, "plugins") == ["maps", "viewer"])
     assert(!std.string.contains(xml, "location") && !std.string.contains(xml, "NSLocation"))
     let local = manifest.parse(

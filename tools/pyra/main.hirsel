@@ -1,7 +1,7 @@
 // pyra: builds an app of this UI framework and packages it for the system it runs on.
 //
-//     pyra build [DIR] [--release] [--no-sign] [--no-register]    compile DIR and bundle it
-//     pyra run   [DIR] [--release] [--no-sign]    build, then open the bundle
+//     pyra build [DIR] [--no-sign] [--no-register]    compile DIR and bundle it
+//     pyra run   [DIR] [--no-sign]    build, then open the bundle
 //
 // DIR is a package with a hirsel.hdata and a pyra.toml (see manifest.hirsel), relative to the
 // directory pyra runs in; the output goes to `target/` there. On macOS the bundle is
@@ -17,8 +17,8 @@ fn usage() -> String {
     #|  pyra preview [DIR] [--once | --smoke]       Rebuild and restart on changes
     #|  pyra distribute [DIR] [--dry-run]          Package a signed release, optionally notarize
     #|  pyra describe [DIR]                        Print the parsed app configuration as a plist
-    #|  pyra build [DIR] [--release] [--no-sign]   Compile the package in DIR and bundle it
-    #|  pyra run   [DIR] [--release] [--no-sign]   Build, then open the bundle
+    #|  pyra build [DIR] [--no-sign]               Compile the package in DIR and bundle it
+    #|  pyra run   [DIR] [--no-sign]               Build, then open the bundle
     #|  pyra run   [DIR] --watch | --smoke          Watch or smoke-test a private preview
     #|  pyra help                                  Show this text
     #|  pyra version                               Show pyra's version
@@ -39,7 +39,6 @@ pub type Request {
     command: Command,
     stage: Stage,
     dir: String,
-    release: bool,
     sign: bool,
     register: bool,
 }
@@ -56,7 +55,6 @@ type Line {
     build_dir: cli.Arg,
     run_dir: cli.Arg,
     describe_dir: cli.Arg,
-    release: cli.Switch,
     no_sign: cli.Switch,
     no_register: cli.Switch,
     preview: cli.Switch,
@@ -66,8 +64,6 @@ type Line {
 fn line() -> Line {
     let mut s = cli.spec("pyra", "build and package apps of the Hirsel UI framework")
     let top = cli.root(s)
-    let release = cli.switch(mut s, top, "release", None, "Build with optimizations")
-    cli.global(mut s)
     let no_sign = cli.switch(mut s, top, "no-sign", None, "Leave the bundle unsigned")
     cli.global(mut s)
     let no_register = cli.switch(
@@ -116,7 +112,6 @@ fn line() -> Line {
         build_dir: build_dir,
         run_dir: run_dir,
         describe_dir: describe_dir,
-        release: release,
         no_sign: no_sign,
         no_register: no_register,
         preview: preview,
@@ -159,7 +154,6 @@ pub fn parse_args(words: List[String]) -> Result[Request, ArgError] {
         Some(c) if c == l.version => request(Version),
         None | Some(..) => request(Help),
     }
-    req.release = cli.is_on(m, l.release)
     req.sign = !cli.is_on(m, l.no_sign)
     req.register = !cli.is_on(m, l.no_register)
     if req.command == Build {
@@ -178,21 +172,13 @@ pub fn parse_args(words: List[String]) -> Result[Request, ArgError] {
                 Distribution
             }
             req.register = false
-            req.release = req.release || archive
         }
     }
     Ok(take req)
 }
 
 fn request(command: Command) -> Request {
-    Request(
-        command: command,
-        stage: Normal,
-        dir: string.new(),
-        release: false,
-        sign: true,
-        register: true,
-    )
+    Request(command: command, stage: Normal, dir: string.new(), sign: true, register: true)
 }
 
 // `dir` without `./` in front or `/` behind; the current directory is empty.
@@ -249,7 +235,6 @@ fn build(t: tool.Tools, work: Dir, cwd: String, req: Request) -> Result[String, 
     if target.os == Macos && app.swift_services && !req.sign {
         return Error("swift_services requires signing the embedded library and the app")
     }
-    let release = req.release || app.release
 
     let output = match req.stage {
         Normal => "target",
@@ -258,13 +243,10 @@ fn build(t: tool.Tools, work: Dir, cwd: String, req: Request) -> Result[String, 
     }
     let binary = "\(output)/\(app.binary)"
     macos.make_dirs(work, output)?
-    say(t, "Compiling \(macos.join(cwd, package))\(if release { " (release)" } else { "" })\n")
+    say(t, "Compiling \(macos.join(cwd, package))\n")
     let mut args: List[Bytes] = list.new()
     tool.arg(mut args, "build")
     tool.arg(mut args, macos.join(cwd, package))
-    if release {
-        tool.arg(mut args, "--release")
-    }
     tool.arg(mut args, "-o")
     tool.arg(mut args, macos.join(cwd, binary))
     tool.run(t, "hirsel", take args, true)?
