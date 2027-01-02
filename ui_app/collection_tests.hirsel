@@ -1,0 +1,203 @@
+type AMsg = Sort(u32) | RowClick(u64) | Expand(u64)
+
+fn find(
+    rr: ui_core.root.RenderRoot[AMsg],
+    role: ui_core.a11y.A11yRole,
+    label: String,
+) -> Option[u64] {
+    for i in 0u64 .. list.len(rr.a11y.nodes) {
+        if rr.a11y.nodes[i].role == role && rr.a11y.nodes[i].label == label {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn has(rr: ui_core.root.RenderRoot[AMsg], role: ui_core.a11y.A11yRole, label: String) -> bool {
+    match find(rr, role, label) {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+fn count_of(rr: ui_core.root.RenderRoot[AMsg], role: ui_core.a11y.A11yRole) -> u64 {
+    let mut n: u64 = 0
+    for node in rr.a11y.nodes {
+        if node.role == role {
+            n += 1
+        }
+    }
+    n
+}
+
+// The root node is the window, so what is under test sits one level in.
+fn framed(take v: ui_core.vnode.Element[AMsg]) -> ui_core.vnode.Element[AMsg] {
+    let mut kids: List[ui_core.vnode.Element[AMsg]] = [take v]
+    ui_core.vnode.col([], take kids)
+}
+
+fn tiles(c: Collection) -> ui_core.vnode.Element[AMsg] {
+    let vr = visible(c)
+    let mut views: List[ui_core.vnode.Element[AMsg]] = list.new()
+    for i in vr.start .. vr.end {
+        list.push(
+            mut views,
+            ui_widgets.collection.tile(
+                ui_widgets.theme.theme_light(),
+                c.tile_width,
+                c.tile_height,
+                c.selected == Some(i),
+                c.focused,
+                c.count,
+                i,
+                ui_core.vnode.key_indexed("file", i), "File \(i)",
+                ui_core.vnode.text_v("\(i)", [FontSize(14.0)]),
+                Send(RowClick(i)),
+            ),
+        )
+    }
+    collection_view(c, "Files", take views)
+}
+
+@test
+fn collection_virtualizes_and_announces_the_visible_selection() -> Result[(), ()] {
+    let mut c = collection_new(37, 1000000, 432.0, 310.0, 100.0, 70.0, 10.0)
+    assert(c.columns == 4 && float.eq(c.tile_width, 100.5))
+    let mut rr: ui_core.root.RenderRoot[AMsg] = ui_core.root.root_checked(432.0, 310.0, 1.0)
+    ui_core.root.set_view(mut rr, framed(tiles(c)))
+    assert(ui_core.root.focus_key(mut rr, focus_key(37)))
+    ui_core.root.redraw(mut rr)
+    let _ = sync(mut c, rr)
+    assert(c.focused && visible(c).end < 30)
+    assert(on_key(mut c, focus_key(37), ui_core.root.KEY_END, 0))
+    ui_core.root.set_view(mut rr, framed(tiles(c)))
+    ui_core.root.redraw(mut rr)
+    let _ = ui_core.root.sync_a11y(mut rr)
+    assert(count_of(rr, RoleOption) < 30 && has(rr, RoleListBox, "Files"))
+    let Some(last) = find(rr, RoleOption, "File 999999") else {
+        return Error(())
+    }
+    let sem = rr.a11y.nodes[last].sem
+    assert(sem.pos == 1000000 && sem.count == 1000000 && sem.selected == SemOn)
+    let _ = sync(mut c, rr)
+    let Some(rect) = ui_core.root.rect_of_key(rr, ui_core.vnode.key_indexed("file", 999999)) else {
+        return Error(())
+    }
+    assert(float.ge(rect.y, 0.0) && float.le(rect.y + rect.h, 311.0))
+    let scroll = ui_core.root.node_of_key(rr, 37)
+    let at = scroll_y(c)
+    let shown = rr.tree.scrolls[int.widen(scroll)].offset_y
+    ui_core.root.set_scroll(mut rr, scroll, 0.0, shown - 800.0)
+    assert(sync(mut c, rr) && float.eq(scroll_y(c), at - 800.0))
+    scroll_to(mut c, 800.0)
+    assert(visible(c).start == 36 && float.eq(scroll_y(c), 800.0))
+    resize(mut c, 220.0, 310.0)
+    assert(c.columns == 2 && float.eq(scroll_y(c), 1600.0))
+    set_count(mut c, 0)
+    assert(c.selected == None && float.eq(scroll_y(c), 0.0) && visible(c).end == 0)
+    // Tiles reflow around the first one in view, however many widths come and go.
+    let mut c = collection_new(5, 1000000, 432.0, 310.0, 100.0, 70.0, 10.0)
+    scroll_to(mut c, 200000.0 * 80.0 + 7.0)
+    for w in [330.0f32, 220.0f32, 700.0f32, 330.0f32, 1000.0f32] {
+        resize(mut c, w, 310.0)
+        let shown = visible(c)
+        assert(shown.start <= 800000 && shown.end > 800000)
+    }
+    resize(mut c, 432.0, 310.0)
+    assert(float.eq(scroll_y(c), 200000.0 * 80.0 + 7.0))
+    assert(select(mut c, 900001))
+    resize(mut c, 220.0, 310.0)
+    // Row 450,000 of two, at the foot of the view.
+    assert(float.eq(scroll_y(c), 450000.0 * 80.0 + 70.0 - 310.0))
+    Ok(())
+}
+
+@test
+fn collection_click_and_key_share_focus_when_the_clicked_tile_unmounts() -> Result[(), ()] {
+    let p: ui_app.Program[u64, u64] = ui_app.Program(
+        init: fn() -> u64 {
+            0
+        },
+        update: fn(mut chosen: u64, take index: u64) {
+            chosen = index
+        },
+        widgets: [
+            bind(
+                fn(_, take n) {
+                    n
+                },
+            ),
+        ],
+        view: fn(mut cx: ui_app.Cx, _: u64) -> ui_app.Element[u64] {
+            let (
+                _,
+                take body,
+            ) = show(
+                mut cx,
+                "docs",
+                "Files",
+                spec(100, 432.0, 310.0, 100.0, 70.0, 10.0),
+                (),
+                fn(_: (), i: u64) -> Tile[u64] {
+                    Tile(
+                        name: "\(i)",
+                        label: "File \(i)",
+                        content: ui_core.vnode.text_v("\(i)", [FontSize(14.0)]),
+                    )
+                },
+            )
+            ui_core.vnode.col([], [take body])
+        },
+    )
+    let mut session = ui_app.open(p, 432.0, 310.0, 1.0)
+    let _ = ui_app.turn(mut session, p, [], 0.0)
+    let grid = option.unwrap(ui_app.lookup(session.root, ["docs", "grid"]))
+    let _ = ui_app.turn(
+        mut session,
+        p,
+        [
+            Pointer(PointerMove(x: 130.0, y: 15.0)),
+            Pointer(PointerDown(x: 130.0, y: 15.0, button: 0, mods: 0, clicks: 1)),
+            Pointer(PointerUp(x: 130.0, y: 15.0, button: 0, mods: 0)),
+        ],
+        0.1,
+    )
+    assert(session.state == 1 && ui_core.root.focused_key(session.root) == focus_key(grid))
+    let mut local = initial(spec(100, 432.0, 310.0, 100.0, 70.0, 10.0))
+    assert(update(mut local, spec(100, 432.0, 310.0, 100.0, 70.0, 10.0), Choice(100, 0)) == None)
+    let _ = ui_app.turn(
+        mut session,
+        p,
+        [Keyboard(KeyDown(codepoint: 0, key_code: ui_core.root.KEY_END, mods: 0))],
+        0.2,
+    )
+    assert(
+        session.state == 99 && option.is_none(ui_app.lookup(session.root, ["docs", "tiles", "1"])),
+    )
+    assert(ui_core.root.focused_key(session.root) == focus_key(grid))
+    let _ = ui_app.turn(
+        mut session,
+        p,
+        [Keyboard(KeyDown(codepoint: 0, key_code: ui_core.root.KEY_LEFT, mods: 0))],
+        0.3,
+    )
+    assert(session.state == 98)
+    Ok(())
+}
+
+@test
+fn collection_keys_respect_rows_and_last_partial_page() -> Result[(), ()] {
+    let mut c = collection_new(38, 18, 432.0, 320.0, 100.0, 70.0, 10.0)
+    let focus = focus_key(38)
+    assert(!on_key(mut c, 1, ui_core.root.KEY_RIGHT, 0))
+    assert(!on_key(mut c, focus, ui_core.root.KEY_RIGHT, ui_core.root.MOD_META))
+    assert(on_key(mut c, focus, ui_core.root.KEY_RIGHT, 0) && c.selected == Some(0))
+    assert(select(mut c, 3))
+    assert(on_key(mut c, focus, ui_core.root.KEY_RIGHT, 0) && c.selected == Some(3))
+    assert(on_key(mut c, focus, ui_core.root.KEY_PAGE_DOWN, 0) && c.selected == Some(15))
+    assert(on_key(mut c, focus, ui_core.root.KEY_DOWN, 0) && c.selected == Some(17))
+    assert(on_key(mut c, focus, ui_core.root.KEY_UP, 0) && c.selected == Some(13))
+    assert(on_key(mut c, focus, ui_core.root.KEY_HOME, 0) && c.selected == Some(0))
+    assert(!select(mut c, 18))
+    Ok(())
+}
