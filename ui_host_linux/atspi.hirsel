@@ -123,6 +123,8 @@ type Told {
     value: String,
     now: f32,
     caret: u32,
+    sel_start: u32,
+    sel_end: u32,
     children: List[u64],
 }
 
@@ -502,6 +504,10 @@ fn role_of(role: ui_core.a11y.A11yRole) -> (u32, String) {
     }
 }
 
+fn is_editable(n: ui_core.a11y.A11yNode) -> bool noalloc {
+    n.role == RoleTextInput && !n.sem.read_only && !n.disabled
+}
+
 fn states_of(n: ui_core.a11y.A11yNode) -> u64 noalloc {
     let flags = ui_core.a11y.node_flags(n)
     let text = n.role == RoleTextInput
@@ -530,7 +536,7 @@ fn states_of(n: ui_core.a11y.A11yNode) -> u64 noalloc {
         (STATE_HAS_POPUP, flags & ui_core.a11y.A11Y_FLAG_POPUP != 0),
         (STATE_MODAL, flags & ui_core.a11y.A11Y_FLAG_MODAL != 0),
         (STATE_READ_ONLY, read_only),
-        (STATE_EDITABLE, text && !read_only && !n.disabled),
+        (STATE_EDITABLE, is_editable(n)),
         (STATE_MULTI_LINE, text && n.multiline),
         (STATE_SINGLE_LINE, text && !n.multiline),
         (STATE_VERTICAL, ranged && n.sem.vertical),
@@ -584,7 +590,7 @@ fn interfaces_of(tree: ui_core.a11y.A11yTree, at: Object) -> List[String] {
             }
             if n.role == RoleTextInput {
                 list.push(mut out, IFACE_TEXT)
-                if !n.sem.read_only {
+                if is_editable(n) {
                     list.push(mut out, IFACE_EDITABLE)
                 }
             }
@@ -618,6 +624,24 @@ fn byte_of(text: String, n: u32) -> u64 noalloc {
         left -= 1
     }
     at
+}
+
+fn checked_byte_of(text: String, n: i32) -> Option[u64] noalloc {
+    if n < 0 {
+        return None
+    }
+    let mut at: u64 = 0
+    let mut left: u32 = int.narrow(int.unsigned_abs(n))
+    while left > 0 {
+        match string.next_scalar(text, at) {
+            Some((_, next)) => {
+                at = next
+            },
+            None => return None,
+        }
+        left -= 1
+    }
+    Some(at)
 }
 
 const BY_CHAR: u32 = 0
@@ -1159,21 +1183,33 @@ fn answer_text[Msg: shareable](
         return gives_str(string.slice(text, from, to))
     }
     if what == "GetStringAtOffset" {
-        let at = byte_of(text, dbus.get_u32(m.body, mut r))
+        let off = dbus.get_i32(m.body, mut r)
         let by = dbus.get_u32(m.body, mut r)
+        if !r.ok {
+            return Refuses(ERROR_ARGS)
+        }
+        if off < 0 {
+            put_piece(mut out, text, 0, 0)
+            return Gives("sii", take out)
+        }
+        let at = byte_of(text, int.narrow(int.unsigned_abs(off)))
         let (from, to) = unit_around(text, at, by)
         put_piece(mut out, text, from, to)
         return Gives("sii", take out)
     }
     if what == "GetCharacterAtOffset" {
-        let at = byte_of(text, dbus.get_u32(m.body, mut r))
-        return gives_u32(
-            "i",
-            match string.next_scalar(text, at) {
+        let off = dbus.get_i32(m.body, mut r)
+        if !r.ok {
+            return Refuses(ERROR_ARGS)
+        }
+        let cp = match checked_byte_of(text, off) {
+            Some(at) => match string.next_scalar(text, at) {
                 Some((c, _)) => char.to_u32(c),
                 None => 0,
             },
-        )
+            None => 0,
+        }
+        return gives_u32("i", cp)
     }
     if what == "GetNSelections" {
         return gives_u32(
@@ -1186,31 +1222,87 @@ fn answer_text[Msg: shareable](
         )
     }
     if what == "GetSelection" {
-        dbus.put_u32(mut out, chars_before(text, lo))
-        dbus.put_u32(mut out, chars_before(text, hi))
+        let which = dbus.get_i32(m.body, mut r)
+        if !r.ok {
+            return Refuses(ERROR_ARGS)
+        }
+        if which == 0 && lo < hi {
+            dbus.put_u32(mut out, chars_before(text, lo))
+            dbus.put_u32(mut out, chars_before(text, hi))
+        } else {
+            dbus.put_u32(mut out, 0)
+            dbus.put_u32(mut out, 0)
+        }
         return Gives("ii", take out)
     }
     if what == "SetCaretOffset" {
-        let at = byte_of(text, dbus.get_u32(m.body, mut r))
-        return gives_bool(
-            r.ok && ui_core.root.edit_accessible(mut rr, node, SelectBytes(start: at, end: at)),
-        )
-    }
-    if what == "SetSelection" || what == "AddSelection" {
-        if what == "SetSelection" {
-            let _ = dbus.get_u32(m.body, mut r)
+        let off = dbus.get_i32(m.body, mut r)
+        if !r.ok {
+            return Refuses(ERROR_ARGS)
         }
-        let from = byte_of(text, dbus.get_u32(m.body, mut r))
-        let to = byte_of(text, dbus.get_u32(m.body, mut r))
-        return gives_bool(
-            r.ok && ui_core.root.edit_accessible(mut rr, node, SelectBytes(start: from, end: to)),
-        )
-    }
-    if what == "RemoveSelection" {
+        let Some(at) = checked_byte_of(text, off) else {
+            return gives_bool(false)
+        }
         return gives_bool(ui_core.root.edit_accessible(
             mut rr,
             node,
-            SelectBytes(start: hi, end: hi),
+            SelectBytes(start: at, end: at),
+        ))
+    }
+    if what == "SetSelection" {
+        let which = dbus.get_i32(m.body, mut r)
+        let start = dbus.get_i32(m.body, mut r)
+        let end = dbus.get_i32(m.body, mut r)
+        if !r.ok {
+            return Refuses(ERROR_ARGS)
+        }
+        if which != 0 {
+            return gives_bool(false)
+        }
+        let (
+            Some(from),
+            Some(to),
+        ) = (checked_byte_of(text, start), checked_byte_of(text, end)) else {
+            return gives_bool(false)
+        }
+        return gives_bool(
+            from <= to
+                && ui_core.root.edit_accessible(mut rr, node, SelectBytes(start: from, end: to)),
+        )
+    }
+    if what == "AddSelection" {
+        let start = dbus.get_i32(m.body, mut r)
+        let end = dbus.get_i32(m.body, mut r)
+        if !r.ok {
+            return Refuses(ERROR_ARGS)
+        }
+        if lo < hi {
+            return gives_bool(false)
+        }
+        let (
+            Some(from),
+            Some(to),
+        ) = (checked_byte_of(text, start), checked_byte_of(text, end)) else {
+            return gives_bool(false)
+        }
+        return gives_bool(
+            from < to
+                && ui_core.root.edit_accessible(mut rr, node, SelectBytes(start: from, end: to)),
+        )
+    }
+    if what == "RemoveSelection" {
+        let which = dbus.get_i32(m.body, mut r)
+        if !r.ok {
+            return Refuses(ERROR_ARGS)
+        }
+        if which != 0 || lo == hi {
+            return gives_bool(false)
+        }
+        let caret = rr.a11y.nodes[i].sel_focus
+        return gives_bool(ui_core.root.edit_accessible(
+            mut rr,
+            node,
+            SelectBytes(start: caret, end: caret),
         ))
     }
     Refuses(ERROR_METHOD)
@@ -1226,25 +1318,65 @@ fn answer_editable[Msg: shareable](
     let node = rr.a11y.nodes[i].node_id
     if m.member == "SetTextContents" {
         let next = dbus.get_str(m.body, mut r)
+        if !r.ok {
+            return Refuses(ERROR_ARGS)
+        }
+        return gives_bool(ui_core.root.edit_accessible(mut rr, node, ReplaceValue(take next)))
+    }
+    if m.member == "InsertText" {
+        let pos = dbus.get_i32(m.body, mut r)
+        let raw = dbus.get_str(m.body, mut r)
+        let length = dbus.get_i32(m.body, mut r)
+        if !r.ok {
+            return Refuses(ERROR_ARGS)
+        }
+        let Some(at) = checked_byte_of(text, pos) else {
+            return gives_bool(false)
+        }
+        if length < -1 {
+            return gives_bool(false)
+        }
+        let put = if length == -1 {
+            take raw
+        } else {
+            let limit: u64 = int.widen(int.unsigned_abs(length))
+            let raw_len = string.byte_len(raw)
+            if limit >= raw_len {
+                take raw
+            } else if !std.string.is_boundary(raw, limit) {
+                return gives_bool(false)
+            } else {
+                string.from(string.slice(raw, 0, limit))
+            }
+        }
         return gives_bool(
-            r.ok && ui_core.root.edit_accessible(mut rr, node, ReplaceValue(take next)),
+            ui_core.root.edit_accessible(mut rr, node, SelectBytes(start: at, end: at))
+                && ui_core.root.sync_a11y(mut rr)
+                && ui_core.root.edit_accessible(mut rr, node, ReplaceSelection(take put)),
         )
     }
-    let (from, to, put) = if m.member == "InsertText" {
-        let at = byte_of(text, dbus.get_u32(m.body, mut r))
-        (at, at, dbus.get_str(m.body, mut r))
-    } else if m.member == "DeleteText" {
-        let from = byte_of(text, dbus.get_u32(m.body, mut r))
-        (from, byte_of(text, dbus.get_u32(m.body, mut r)), string.new())
-    } else {
-        return Refuses(ERROR_METHOD)
+    if m.member == "DeleteText" {
+        let start = dbus.get_i32(m.body, mut r)
+        let end = dbus.get_i32(m.body, mut r)
+        if !r.ok {
+            return Refuses(ERROR_ARGS)
+        }
+        let (
+            Some(from),
+            Some(to),
+        ) = (checked_byte_of(text, start), checked_byte_of(text, end)) else {
+            return gives_bool(false)
+        }
+        if from >= to {
+            return gives_bool(false)
+        }
+        return gives_bool(
+            ui_core.root.edit_accessible(mut rr, node, SelectBytes(start: from, end: to))
+                && ui_core.root.sync_a11y(mut rr)
+                && ui_core.root.edit_accessible(mut rr, node, ReplaceSelection(string.new())),
+        )
     }
-    gives_bool(
-        r.ok
-            && ui_core.root.edit_accessible(mut rr, node, SelectBytes(start: from, end: to))
-            && ui_core.root.sync_a11y(mut rr)
-            && ui_core.root.edit_accessible(mut rr, node, ReplaceSelection(take put)),
-    )
+    Refuses(ERROR_METHOD)
 }
 
 // Answers one question about the tree of the last sync, doing what it asks.
@@ -1269,7 +1401,7 @@ pub fn serve[Msg: shareable](
             answer_action(mut rr, i, m)
         } else if m.iface == IFACE_TEXT && rr.a11y.nodes[i].role == RoleTextInput {
             answer_text(mut rr, i, m)
-        } else if m.iface == IFACE_EDITABLE && rr.a11y.nodes[i].role == RoleTextInput {
+        } else if m.iface == IFACE_EDITABLE && is_editable(rr.a11y.nodes[i]) {
             answer_editable(mut rr, i, m)
         } else {
             Refuses(ERROR_METHOD)
@@ -1375,6 +1507,7 @@ fn tell_child(mut s: Session, path: String, detail: String, at: u64, child: Stri
 fn told_states() -> List[(u32, String)] {
     [
         (STATE_CHECKED, "checked"),
+        (STATE_EDITABLE, "editable"),
         (STATE_ENABLED, "enabled"),
         (STATE_SENSITIVE, "sensitive"),
         (STATE_EXPANDED, "expanded"),
@@ -1437,6 +1570,16 @@ fn tell_value(mut s: Session, path: String, old: String, new: String) {
     }
 }
 
+fn selection_of(n: ui_core.a11y.A11yNode) -> (u32, u32) {
+    let lo = std.order.min(n.sel_anchor, n.sel_focus)
+    let hi = std.order.max(n.sel_anchor, n.sel_focus)
+    if lo < hi {
+        (chars_before(n.value, lo), chars_before(n.value, hi))
+    } else {
+        (0, 0)
+    }
+}
+
 fn told_of(tree: ui_core.a11y.A11yTree, n: ui_core.a11y.A11yNode) -> Told {
     let mut children: List[u64] = list.new()
     for c in n.children {
@@ -1444,12 +1587,19 @@ fn told_of(tree: ui_core.a11y.A11yTree, n: ui_core.a11y.A11yNode) -> Told {
             list.push(mut children, id_of(tree.nodes[at]))
         }
     }
+    let (sel_start, sel_end) = if n.role == RoleTextInput {
+        selection_of(n)
+    } else {
+        (0, 0)
+    }
     Told(
         states: states_of(n),
         label: string.from(n.label),
         value: string.from(n.value),
         now: n.sem.val_now,
         caret: chars_before(n.value, n.sel_focus),
+        sel_start: sel_start,
+        sel_end: sel_end,
         children: take children,
     )
 }
@@ -1465,6 +1615,9 @@ fn tell_changes(mut s: Session, n: ui_core.a11y.A11yNode, was: Told, is: Told) {
         }
         if was.caret != is.caret {
             tell_number(mut s, path, EVENT_OBJECT, "TextCaretMoved", "", is.caret, 0)
+        }
+        if was.sel_start != is.sel_start || was.sel_end != is.sel_end {
+            tell_text(mut s, path, "TextSelectionChanged", "", 0, 0, "")
         }
     }
     if n.sem.has_range && !float.eq(was.now, is.now) {

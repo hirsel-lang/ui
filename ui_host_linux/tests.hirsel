@@ -650,6 +650,478 @@ fn accessible_text_is_counted_in_characters() -> Result[(), ()] {
     Ok(())
 }
 
+fn i32_body(a: i32) -> Bytes {
+    let mut b: Bytes = list.new()
+    dbus.put_i32(mut b, a)
+    b
+}
+
+fn i32_pair_body(a: i32, b2: i32) -> Bytes {
+    let mut b: Bytes = list.new()
+    dbus.put_i32(mut b, a)
+    dbus.put_i32(mut b, b2)
+    b
+}
+
+fn i32_triple_body(a: i32, b2: i32, c: i32) -> Bytes {
+    let mut b: Bytes = list.new()
+    dbus.put_i32(mut b, a)
+    dbus.put_i32(mut b, b2)
+    dbus.put_i32(mut b, c)
+    b
+}
+
+fn reply_bool(m: dbus.Message) -> bool {
+    let mut r = dbus.reader()
+    assert(m.sig == "b")
+    dbus.get_u32(m.body, mut r) != 0
+}
+
+fn reply_i32(m: dbus.Message) -> i32 {
+    let mut r = dbus.reader()
+    assert(m.sig == "i")
+    dbus.get_i32(m.body, mut r)
+}
+
+fn reply_pair(m: dbus.Message) -> (i32, i32) {
+    let mut r = dbus.reader()
+    assert(m.sig == "ii")
+    let a = dbus.get_i32(m.body, mut r)
+    let b = dbus.get_i32(m.body, mut r)
+    (a, b)
+}
+
+fn access_prop_i32(
+    mut s: atspi.Session,
+    mut rr: ui_core.root.RenderRoot[AccessMsg],
+    path: String,
+    iface: String,
+    prop: String,
+) -> i32 {
+    let _ = access_written(mut s)
+    let mut body: Bytes = list.new()
+    dbus.put_str(mut body, "org.a11y.atspi.\(iface)")
+    dbus.put_str(mut body, prop)
+    let wire = message(
+        dbus.KIND_CALL,
+        78,
+        0,
+        path,
+        "org.freedesktop.DBus.Properties",
+        "Get",
+        ":1.9",
+        "ss",
+        body,
+    )
+    for m in atspi.feed(mut s, wire, list.len(wire)) {
+        atspi.serve(mut s, mut rr, m)
+    }
+    let mut answers = access_written(mut s)
+    let ans = list.swap_remove(mut answers, 0)
+    let mut r = dbus.reader()
+    assert(ans.sig == "v")
+    assert(dbus.get_sig(ans.body, mut r) == "i")
+    dbus.get_i32(ans.body, mut r)
+}
+
+fn has_signal(msgs: List[dbus.Message], path: String, member: String, detail: String) -> bool {
+    for m in msgs {
+        if m.kind == dbus.KIND_SIGNAL && m.path == path && m.member == member {
+            let mut r = dbus.reader()
+            if dbus.get_str(m.body, mut r) == detail {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn has_state_change(msgs: List[dbus.Message], path: String, name: String, on: u32) -> bool {
+    for m in msgs {
+        if m.kind == dbus.KIND_SIGNAL && m.path == path && m.member == "StateChanged" {
+            let mut r = dbus.reader()
+            let detail = dbus.get_str(m.body, mut r)
+            let value = dbus.get_u32(m.body, mut r)
+            if detail == name && value == on {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn has_interface(
+    mut s: atspi.Session,
+    mut rr: ui_core.root.RenderRoot[AccessMsg],
+    path: String,
+    want: String,
+) -> bool {
+    let ans = access_ask(mut s, mut rr, path, "Accessible", "GetInterfaces", "", list.new())
+    let mut r = dbus.reader()
+    assert(ans.sig == "as")
+    for iface in dbus.get_strings(ans.body, mut r) {
+        if iface == want {
+            return true
+        }
+    }
+    false
+}
+
+fn has_state(
+    mut s: atspi.Session,
+    mut rr: ui_core.root.RenderRoot[AccessMsg],
+    path: String,
+    bit: u32,
+) -> bool {
+    let ans = access_ask(mut s, mut rr, path, "Accessible", "GetState", "", list.new())
+    let mut r = dbus.reader()
+    assert(ans.sig == "au")
+    let _ = dbus.get_u32(ans.body, mut r)
+    let lo = dbus.get_u32(ans.body, mut r)
+    let hi = dbus.get_u32(ans.body, mut r)
+    if bit < 32 {
+        (lo & (1u32 << bit)) != 0
+    } else {
+        (hi & (1u32 << (bit - 32))) != 0
+    }
+}
+
+fn sync_publish(
+    mut s: atspi.Session,
+    mut rr: ui_core.root.RenderRoot[AccessMsg],
+) -> List[dbus.Message] {
+    let _ = ui_core.root.sync_a11y(mut rr)
+    atspi.publish(mut s, rr.a11y)
+    access_written(mut s)
+}
+
+@test
+fn accessible_text_selection_announces_changes_and_rejects_wrong_indices() -> Result[(), ()] {
+    let mut s = access_joined()
+    let mut rr = access_root("a😀éx")
+    let field = access_path(rr, RoleTextInput)
+    let _ = access_ask(mut s, mut rr, field, "Component", "GrabFocus", "", list.new())
+    let _ = sync_publish(mut s, mut rr)
+
+    assert(
+        reply_i32(access_ask(mut s, mut rr, field, "Text", "GetNSelections", "", list.new())) == 0,
+    )
+    assert(
+        reply_pair(access_ask(mut s, mut rr, field, "Text", "GetSelection", "i", i32_body(0)))
+            == (0, 0),
+    )
+
+    assert(reply_bool(access_ask(
+        mut s,
+        mut rr,
+        field,
+        "Text",
+        "AddSelection",
+        "ii",
+        i32_pair_body(1, 3),
+    )))
+    let ev1 = sync_publish(mut s, mut rr)
+    assert(has_signal(ev1, field, "TextSelectionChanged", ""))
+    assert(
+        reply_i32(access_ask(mut s, mut rr, field, "Text", "GetNSelections", "", list.new())) == 1,
+    )
+    assert(
+        reply_pair(access_ask(mut s, mut rr, field, "Text", "GetSelection", "i", i32_body(0)))
+            == (1, 3),
+    )
+    assert(
+        reply_pair(access_ask(mut s, mut rr, field, "Text", "GetSelection", "i", i32_body(1)))
+            == (0, 0),
+    )
+
+    assert(
+        !reply_bool(access_ask(
+            mut s,
+            mut rr,
+            field,
+            "Text",
+            "AddSelection",
+            "ii",
+            i32_pair_body(0, 2),
+        )),
+    )
+    assert(
+        !reply_bool(access_ask(
+            mut s,
+            mut rr,
+            field,
+            "Text",
+            "SetSelection",
+            "iii",
+            i32_triple_body(1, 0, 2),
+        )),
+    )
+    assert(
+        !reply_bool(access_ask(mut s, mut rr, field, "Text", "RemoveSelection", "i", i32_body(1))),
+    )
+    let ev2 = sync_publish(mut s, mut rr)
+    assert(!has_signal(ev2, field, "TextSelectionChanged", ""))
+    assert(
+        reply_pair(access_ask(mut s, mut rr, field, "Text", "GetSelection", "i", i32_body(0)))
+            == (1, 3),
+    )
+
+    assert(reply_bool(access_ask(
+        mut s,
+        mut rr,
+        field,
+        "Text",
+        "SetSelection",
+        "iii",
+        i32_triple_body(0, 0, 3),
+    )))
+    let ev3 = sync_publish(mut s, mut rr)
+    assert(has_signal(ev3, field, "TextSelectionChanged", ""))
+    assert(!has_signal(ev3, field, "TextCaretMoved", ""))
+    assert(
+        reply_pair(access_ask(mut s, mut rr, field, "Text", "GetSelection", "i", i32_body(0)))
+            == (0, 3),
+    )
+
+    assert(reply_bool(access_ask(
+        mut s,
+        mut rr,
+        field,
+        "Text",
+        "RemoveSelection",
+        "i",
+        i32_body(0),
+    )))
+    let ev4 = sync_publish(mut s, mut rr)
+    assert(has_signal(ev4, field, "TextSelectionChanged", ""))
+    assert(
+        reply_i32(access_ask(mut s, mut rr, field, "Text", "GetNSelections", "", list.new())) == 0,
+    )
+    assert(
+        !reply_bool(access_ask(mut s, mut rr, field, "Text", "RemoveSelection", "i", i32_body(0))),
+    )
+    assert(
+        !reply_bool(access_ask(
+            mut s,
+            mut rr,
+            field,
+            "Text",
+            "AddSelection",
+            "ii",
+            i32_pair_body(2, 2),
+        )),
+    )
+
+    assert(reply_bool(access_ask(mut s, mut rr, field, "Text", "SetCaretOffset", "i", i32_body(2))))
+    let ev5 = sync_publish(mut s, mut rr)
+    assert(has_signal(ev5, field, "TextCaretMoved", ""))
+    assert(!has_signal(ev5, field, "TextSelectionChanged", ""))
+
+    ui_core.root.handle_key_event(
+        mut rr,
+        KeyDown(codepoint: 0, key_code: ui_core.root.KEY_LEFT, mods: ui_core.root.MOD_SHIFT),
+    )
+    let ev6 = sync_publish(mut s, mut rr)
+    assert(has_signal(ev6, field, "TextSelectionChanged", ""))
+    assert(
+        reply_pair(access_ask(mut s, mut rr, field, "Text", "GetSelection", "i", i32_body(0)))
+            == (1, 2),
+    )
+    assert(access_prop_i32(mut s, mut rr, field, "Text", "CaretOffset") == 1)
+    assert(reply_bool(access_ask(
+        mut s,
+        mut rr,
+        field,
+        "Text",
+        "RemoveSelection",
+        "i",
+        i32_body(0),
+    )))
+    let _ = sync_publish(mut s, mut rr)
+    assert(access_prop_i32(mut s, mut rr, field, "Text", "CaretOffset") == 1)
+    Ok(())
+}
+
+fn field_view(disabled: bool, read_only: bool) -> ui_core.vnode.Element[AccessMsg] {
+    let mut style: List[ui_core.style.StyleOp] = list.new()
+    if disabled {
+        list.push(mut style, SemDisabled)
+    }
+    if read_only {
+        list.push(mut style, SemReadOnly)
+    }
+    ui_core.vnode.col(
+        [W(200.0), H(100.0)],
+        [ui_core.vnode.text_input(ui_core.vnode.key_str("f"), "abcd", "", style, [], None)],
+    )
+}
+
+@test
+fn disabled_and_readonly_text_fields_do_not_expose_editable_text() -> Result[(), ()] {
+    let mut s = access_joined()
+    let mut rr: ui_core.root.RenderRoot[AccessMsg] = ui_core.root.root_checked(200.0, 100.0, 1.0)
+    ui_core.root.set_view(mut rr, field_view(true, false))
+    ui_core.root.redraw(mut rr)
+    let _ = sync_publish(mut s, mut rr)
+    let field = access_path(rr, RoleTextInput)
+
+    assert(!has_state(mut s, mut rr, field, 7))
+    assert(has_interface(mut s, mut rr, field, "org.a11y.atspi.Text"))
+    assert(!has_interface(mut s, mut rr, field, "org.a11y.atspi.EditableText"))
+    let mut set_body: Bytes = list.new()
+    dbus.put_str(mut set_body, "nope")
+    let refused = access_ask(mut s, mut rr, field, "EditableText", "SetTextContents", "s", set_body)
+    assert(refused.error == "org.freedesktop.DBus.Error.UnknownMethod")
+
+    ui_core.root.set_view(mut rr, field_view(false, false))
+    ui_core.root.redraw(mut rr)
+    let enabled_ev = sync_publish(mut s, mut rr)
+    assert(has_state_change(enabled_ev, field, "editable", 1))
+    assert(has_state(mut s, mut rr, field, 7))
+    assert(has_interface(mut s, mut rr, field, "org.a11y.atspi.EditableText"))
+
+    let _ = access_ask(mut s, mut rr, field, "Component", "GrabFocus", "", list.new())
+    let _ = sync_publish(mut s, mut rr)
+    assert(reply_bool(access_ask(
+        mut s,
+        mut rr,
+        field,
+        "Text",
+        "AddSelection",
+        "ii",
+        i32_pair_body(1, 3),
+    )))
+    let _ = sync_publish(mut s, mut rr)
+
+    ui_core.root.set_view(mut rr, field_view(false, true))
+    ui_core.root.redraw(mut rr)
+    let ro_ev = sync_publish(mut s, mut rr)
+    assert(has_state_change(ro_ev, field, "editable", 0))
+    assert(!has_state(mut s, mut rr, field, 7))
+    assert(!has_interface(mut s, mut rr, field, "org.a11y.atspi.EditableText"))
+    let ro_del = access_ask(
+        mut s,
+        mut rr,
+        field,
+        "EditableText",
+        "DeleteText",
+        "ii",
+        i32_pair_body(0, 1),
+    )
+    assert(ro_del.error == "org.freedesktop.DBus.Error.UnknownMethod")
+    let _ = sync_publish(mut s, mut rr)
+    assert(
+        reply_pair(access_ask(mut s, mut rr, field, "Text", "GetSelection", "i", i32_body(0)))
+            == (1, 3),
+    )
+    Ok(())
+}
+
+@test
+fn accessible_text_rejects_out_of_range_offsets_and_honors_insert_length() -> Result[(), ()] {
+    let mut s = access_joined()
+    let mut rr = access_root("a😀bc")
+    let field = access_path(rr, RoleTextInput)
+    let _ = access_ask(mut s, mut rr, field, "Component", "GrabFocus", "", list.new())
+    let _ = sync_publish(mut s, mut rr)
+
+    assert(reply_bool(access_ask(mut s, mut rr, field, "Text", "SetCaretOffset", "i", i32_body(2))))
+    let _ = sync_publish(mut s, mut rr)
+    assert(
+        !reply_bool(access_ask(mut s, mut rr, field, "Text", "SetCaretOffset", "i", i32_body(-1))),
+    )
+    assert(
+        !reply_bool(access_ask(mut s, mut rr, field, "Text", "SetCaretOffset", "i", i32_body(99))),
+    )
+    let _ = sync_publish(mut s, mut rr)
+    assert(access_prop_i32(mut s, mut rr, field, "Text", "CaretOffset") == 2)
+
+    let mut neg_unit: Bytes = list.new()
+    dbus.put_i32(mut neg_unit, -1)
+    dbus.put_u32(mut neg_unit, 0)
+    let unit = access_ask(mut s, mut rr, field, "Text", "GetStringAtOffset", "iu", neg_unit)
+    let mut ur = dbus.reader()
+    assert(unit.sig == "sii")
+    assert(dbus.get_str(unit.body, mut ur) == "")
+    assert(dbus.get_i32(unit.body, mut ur) == 0 && dbus.get_i32(unit.body, mut ur) == 0)
+
+    let mut ins: Bytes = list.new()
+    dbus.put_i32(mut ins, 2)
+    dbus.put_str(mut ins, "hello world")
+    dbus.put_i32(mut ins, 5)
+    assert(reply_bool(access_ask(mut s, mut rr, field, "EditableText", "InsertText", "isi", ins)))
+    let mut value = string.new()
+    for sig in ui_core.root.drain_signals(mut rr) {
+        if let SigTextChanged(value: v, ..) = sig {
+            value = string.from(v)
+        }
+    }
+    assert(value == "a😀hellobc")
+    let _ = sync_publish(mut s, mut rr)
+
+    let mut bad_utf8: Bytes = list.new()
+    dbus.put_i32(mut bad_utf8, 0)
+    dbus.put_str(mut bad_utf8, "é")
+    dbus.put_i32(mut bad_utf8, 1)
+    assert(
+        !reply_bool(access_ask(
+            mut s,
+            mut rr,
+            field,
+            "EditableText",
+            "InsertText",
+            "isi",
+            bad_utf8,
+        )),
+    )
+
+    let mut bad_pos: Bytes = list.new()
+    dbus.put_i32(mut bad_pos, -1)
+    dbus.put_str(mut bad_pos, "x")
+    dbus.put_i32(mut bad_pos, -1)
+    assert(
+        !reply_bool(access_ask(mut s, mut rr, field, "EditableText", "InsertText", "isi", bad_pos)),
+    )
+
+    let caret_before = access_prop_i32(mut s, mut rr, field, "Text", "CaretOffset")
+    assert(
+        !reply_bool(access_ask(
+            mut s,
+            mut rr,
+            field,
+            "EditableText",
+            "DeleteText",
+            "ii",
+            i32_pair_body(99, 100),
+        )),
+    )
+    assert(
+        !reply_bool(access_ask(
+            mut s,
+            mut rr,
+            field,
+            "EditableText",
+            "DeleteText",
+            "ii",
+            i32_pair_body(2, 2),
+        )),
+    )
+    assert(
+        !reply_bool(access_ask(
+            mut s,
+            mut rr,
+            field,
+            "EditableText",
+            "DeleteText",
+            "ii",
+            i32_pair_body(3, 1),
+        )),
+    )
+    let _ = sync_publish(mut s, mut rr)
+    assert(access_prop_i32(mut s, mut rr, field, "Text", "CaretOffset") == caret_before)
+    Ok(())
+}
+
 // ---- what clients keep --------------------------------------------------------------------
 
 // What a client that asked once and has listened since holds of one object.
