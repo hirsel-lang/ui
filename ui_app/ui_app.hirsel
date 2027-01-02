@@ -6,6 +6,8 @@ pub type Event =
     Activate
     | Choice(u32, u32)
     | Edit(String)
+    | Paste(String)
+    | Compose(revision: u64, start: u64, end: u64, event: ui_text.text.ImeEvent)
     | Drag(ui_core.root.PointerDrag, f64)
     | Release
     | Cancel
@@ -26,10 +28,12 @@ pub type Kind[S, I, O] {
 pub type Schedule = Still | Animate | Wake(f64)
 
 pub type Definition[M] {
-    wheel: Option[own fn(mut Bytes, Bytes, ui_core.root.WheelTurn) -> bool nowait],
+    wheel: Option[
+        own fn(mut Root[M], u64, mut Bytes, Bytes, ui_core.root.WheelTurn) -> bool nowait,
+    ],
     measure: own fn(mut Root[M], u64, String, mut Bytes, Bytes) -> (Schedule, bool) nowait,
     name: String,
-    deliver: own fn(mut Bytes, Bytes, String, take Event, f64) -> Option[M] nowait,
+    deliver: own fn(mut Root[M], u64, mut Bytes, Bytes, String, take Event) -> Option[M] nowait,
 }
 
 pub fn pack[T: codec](x: T) -> Bytes {
@@ -76,16 +80,17 @@ fn definition[S: codec, I: codec, O: codec, M: codec + shareable](
         },
         name: string.from(kind.name),
         deliver: fn(
+            mut rr: Root[M],
+            _: u64,
             mut raw: Bytes,
             args: Bytes,
             id: String,
             take event: Event,
-            now: f64,
         ) -> Option[M] {
             let mut s: S = unpack(raw)
             let i: I = unpack(args)
             if let Some(step) = advance {
-                step(mut s, now)
+                step(mut s, rr.now)
             }
             let out = update(mut s, i, take event)
             raw = pack(s)
@@ -104,8 +109,15 @@ pub fn scrollable[S: codec, I: codec, O: codec, M: codec + shareable](
     handle: fn(mut S, I, ui_core.root.WheelTurn) -> bool nowait,
 ) -> Definition[M] {
     let mut def = take base
-    def.wheel = Some(
-        fn(mut raw: Bytes, args: Bytes, turn: ui_core.root.WheelTurn) -> bool {
+    def
+        .wheel = Some(
+        fn(
+            mut _: Root[M],
+            _: u64,
+            mut raw: Bytes,
+            args: Bytes,
+            turn: ui_core.root.WheelTurn,
+        ) -> bool {
             let mut s: S = unpack(raw)
             let i: I = unpack(args)
             if !handle(mut s, i, turn) {
@@ -697,4 +709,80 @@ fn mark(mut tree: Tree, parent: u64) {
             },
         ))
     }
+}
+
+// A widget that keeps a large typed resource in the window can borrow it
+// for a single delivery, wheel turn or measurement. Callbacks stay in the
+// program. The ordinary kind still handles input and returns typed output.
+pub fn resident[S: codec, I: codec, O: codec, M: codec + shareable](
+    kind: Kind[S, I, O],
+    send: fn(String, take O) -> M nowait,
+    load: fn(mut S, I, mut Root[M], u64) -> bool nowait,
+    store: fn(mut S, mut Root[M], u64) nowait,
+    wheel: fn(mut S, I, ui_core.root.WheelTurn) -> bool nowait,
+    sample: fn(mut S, I, mut Root[M], u64) -> (Schedule, bool) nowait,
+) -> Definition[M] {
+    let update = kind.update
+    let mut def = bind(kind, send)
+    def
+        .measure = fn(
+        mut rr: Root[M],
+        key: u64,
+        _: String,
+        mut raw: Bytes,
+        args: Bytes,
+    ) -> (Schedule, bool) {
+        let mut s: S = unpack(raw)
+        let i: I = unpack(args)
+        if !load(mut s, i, mut rr, key) {
+            return (Still, false)
+        }
+        let result = sample(mut s, i, mut rr, key)
+        store(mut s, mut rr, key)
+        raw = pack(s)
+        result
+    }
+    def
+        .deliver = fn(
+        mut rr: Root[M],
+        key: u64,
+        mut raw: Bytes,
+        args: Bytes,
+        id: String,
+        take ev: Event,
+    ) -> Option[M] {
+        let mut s: S = unpack(raw)
+        let i: I = unpack(args)
+        if !load(mut s, i, mut rr, key) {
+            return None
+        }
+        let result = update(mut s, i, take ev)
+        store(mut s, mut rr, key)
+        raw = pack(s)
+        if let Some(take out) = take result {
+            return Some(send(id, take out))
+        }
+        None
+    }
+    def
+        .wheel = Some(
+        fn(
+            mut rr: Root[M],
+            key: u64,
+            mut raw: Bytes,
+            args: Bytes,
+            turn: ui_core.root.WheelTurn,
+        ) -> bool {
+            let mut s: S = unpack(raw)
+            let i: I = unpack(args)
+            if !load(mut s, i, mut rr, key) {
+                return false
+            }
+            let changed = wheel(mut s, i, turn)
+            store(mut s, mut rr, key)
+            raw = pack(s)
+            changed
+        },
+    )
+    take def
 }

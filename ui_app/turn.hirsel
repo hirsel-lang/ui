@@ -55,10 +55,16 @@ pub fn open[S: codec, M: codec + shareable](
     )
 }
 
-fn run[M](defs: List[Definition[M]], mut slot: Slot, take event: Event, now: f64) -> Option[M] {
+fn run[M](
+    mut rr: Root[M],
+    key: u64,
+    defs: List[Definition[M]],
+    mut slot: Slot,
+    take event: Event,
+) -> Option[M] {
     for d in defs {
         if d.name == slot.kind {
-            return d.deliver(mut slot.state, slot.input, slot.owner, take event, now)
+            return d.deliver(mut rr, key, mut slot.state, slot.input, slot.owner, take event)
         }
     }
     fail("Widget not registered: \(slot.kind)")
@@ -94,7 +100,7 @@ fn deliver[M](
         false
     }
     let old = clone(slot.state)
-    let out = run(defs, mut slot, take ev, rr.now)
+    let out = run(mut rr, target, defs, mut slot, take ev)
     if edited || old != slot.state {
         mark(mut rr.widgets, entry.parent)
         rr.view_due = true
@@ -158,13 +164,13 @@ pub fn finish[M: shareable](
                 cancelled = true
             }
         }
-        if !cancelled {
-            continue
+        if cancelled {
+            let mut slot = take saved
+            if let Some(take msg) = run(mut rr, key, defs, mut slot, Cancel) {
+                list.push(mut rr.signals, SigAction(take msg))
+            }
         }
-        let mut slot = take saved
-        if let Some(take msg) = run(defs, mut slot, Cancel, rr.now) {
-            list.push(mut rr.signals, SigAction(take msg))
-        }
+        let _ = map.remove(mut rr.widgets.documents, key)
     }
 }
 
@@ -223,7 +229,7 @@ fn wheel[M](mut rr: Root[M], defs: List[Definition[M]], turn: ui_core.root.Wheel
             if d.name == slot.kind {
                 if let Some(handle) = d.wheel {
                     handled = true
-                    if handle(mut slot.state, slot.input, turn) {
+                    if handle(mut rr, target, mut slot.state, slot.input, turn) {
                         mark(mut rr.widgets, entry.parent)
                         rr.view_due = true
                     } else {
@@ -257,6 +263,20 @@ pub fn dispatch[M](mut rr: ui_core.root.RenderRoot[M], defs: List[Definition[M]]
             used = wheel(mut rr, defs, turn)
         } else if let SigTextChanged(key, value, ..) = sig {
             used = deliver(mut rr, defs, key, Edit(string.from(value)))
+        } else if let SigPaste(text) = sig {
+            let key = focused_owner(rr)
+            if key != 0 && rr.widgets.typing == key {
+                used = deliver(mut rr, defs, key, Paste(string.from(text)))
+            }
+        } else if let SigImeInput(owner, revision, start, end, event) = sig {
+            if owner != 0 && owner == rr.widgets.typing && owner == focused_owner(rr) {
+                used = deliver(
+                    mut rr,
+                    defs,
+                    owner,
+                    Compose(revision: revision, start: start, end: end, event: clone(event)),
+                )
+            }
         } else if let SigDoubleClick(key) = sig {
             used = deliver(mut rr, defs, key, DoubleTap)
         } else if let SigPointerDrag(d) = sig {
@@ -439,6 +459,7 @@ fn earlier(a: Option[f64], b: f64) -> Option[f64] {
 }
 
 pub fn measure[M](mut rr: Root[M], defs: List[Definition[M]]) -> bool {
+    let typing = replace(mut rr.widgets.typing, 0)
     let was = replace(mut rr.widgets.moving, false)
     rr.widgets.wake = None
     let ids = replace(mut rr.widgets.measured, list.new())
@@ -468,6 +489,10 @@ pub fn measure[M](mut rr: Root[M], defs: List[Definition[M]]) -> bool {
         }
         e.slot = Some(take slot)
         map.insert(mut rr.widgets.nodes, id, take e)
+    }
+    if typing != 0 && rr.widgets.typing == 0 {
+        ui_core.root.set_tab_entry(mut rr, false)
+        ui_core.root.set_text_entry(mut rr, false)
     }
     rr.widgets.pressed = false
     rr.widgets.escape = false

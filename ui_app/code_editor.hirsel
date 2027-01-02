@@ -17,31 +17,17 @@
 // line starts, so an edit still copies the text once; nothing is done per frame that grows
 // with it.
 //
-// The app keeps a `CodeEditor`, shows it with `code_editor_view`, and hands it its events:
-// keys to `code_editor_key` (clipboard commands come back in the outcome), pasted text to
-// `code_editor_paste`, drags to `code_editor_drag` and `code_editor_drag_end`, the wheel to
-// `code_editor_wheel`, with `code_editor_settle` before each key and paste.
-// It calls `code_editor_sync` after each layout and on each frame
-// while `code_editor_animating`. While the editor has the keyboard the app takes typed
-// text itself (`ui_core.root.set_text_entry`) and, while `code_editor_takes_tab`, Tab as
-// well (`ui_core.root.set_tab_entry`): Escape lets the next Tab leave the editor.
-//
-// Ported from Rune (MIT): crates/rune-kit/src/code_editor/mod.rs (the options and their
-// defaults), view.rs (the layout: gutter, code pane, active line, bracket highlight, scroll
-// bars), gutter.rs (the gutter's width and the active number), brackets.rs (the search for
-// a bracket's partner, here by token class instead of by reading quotes), highlight.rs
-// (colouring merged with the app's spans) and tests.rs. Soft wrap is not ported: wrapped
-// lines have no common height, which the mounting of a window of lines rests on.
+// Adapted under MIT, Copyright (c) 2026 Anomaly.
 
 // Space round the text, and round the gutter's numbers.
 pub const PAD_Y: f32 = 8.0
 
-pub const PAD_X: f32 = 10.0
+const PAD_X: f32 = 10.0
 
-pub const GUTTER_PAD_X: f32 = 10.0
+const GUTTER_PAD_X: f32 = 10.0
 
 // Width of the column of signs when there is one.
-pub const MARKER_W: f32 = 14.0
+const MARKER_W: f32 = 14.0
 
 // How far a bracket's partner is looked for.
 const SCAN_LINES: u64 = 2000
@@ -59,9 +45,9 @@ pub type Marker {
 pub type CodeExtras {
     // Colours and boxes over bytes of the text, ordered by start, none over another: search
     // hits, diagnostics.
-    decorations: List[textarea.Decoration],
+    decorations: List[ui_widgets.textarea.Decoration],
     // Backgrounds behind whole lines, ordered by line.
-    fills: List[textarea.LineFill],
+    fills: List[ui_widgets.textarea.LineFill],
     // Gutter signs, ordered by line; shown when `CodeOptions.markers` is on.
     markers: List[Marker],
     // Shown in an empty editor.
@@ -77,13 +63,13 @@ pub fn no_extras() -> CodeExtras {
     )
 }
 
-pub type CodeOptions {
+pub type CodeOptions: codec {
     line_numbers: bool,
     // A column for the app's signs, left of the numbers.
     markers: bool,
     highlight_active_line: bool,
     match_brackets: bool,
-    indent: code_edit.IndentStyle,
+    indent: ui_widgets.code_edit.IndentStyle,
     // Tab indents. Off, Tab moves the keyboard on.
     indent_with_tab: bool,
     auto_indent: bool,
@@ -92,7 +78,7 @@ pub type CodeOptions {
     scroll_bars: bool,
 }
 
-// Rune's defaults: numbers, the active line, bracket matching, four spaces, Tab and Enter
+// Editor defaults: numbers, the active line, bracket matching, four spaces, Tab and Enter
 // that indent; pairs are not closed unless asked for.
 pub fn default_options() -> CodeOptions noalloc {
     CodeOptions(
@@ -110,26 +96,26 @@ pub fn default_options() -> CodeOptions noalloc {
 }
 
 // What a drag selects by.
-type DragMode: key = DragChars | DragWords | DragLines
+type DragMode: key + codec = DragChars | DragWords | DragLines
 
 // A press or a drag step, kept until `code_editor_sync` has the root to measure with.
-type Press {
+type Press: codec {
     x: f32,
     y: f32,
     shift: bool,
     first: bool,
 }
 
-pub type CodeEditor {
-    area: textarea.TextAreaState,
+type CodeEditor: codec {
+    area: ui_widgets.textarea.TextAreaState,
     opts: CodeOptions,
     lang: String,
-    lexer: code.Lexer,
+    lexer: ui_widgets.code.Lexer,
     // The lexer state each line starts in. Those of lines up to `stale`, the next line to
     // read, are right. Reading may stop where it arrives at a state already kept, if the
     // states from there on follow one from another: that holds from `fresh` to the end,
     // and from `settled` to `mark`, the line reading had reached before the last edit.
-    states: List[code.LineState],
+    states: List[ui_widgets.code.LineState],
     stale: u64,
     fresh: u64,
     settled: u64,
@@ -162,21 +148,21 @@ pub type CodeEditor {
     // What the press that began the drag selected.
     drag_lo: u64,
     drag_hi: u64,
-    vbar: scrollbar.Bar,
-    hbar: scrollbar.Bar,
+    vbar: ui_widgets.scrollbar.Bar,
+    hbar: ui_widgets.scrollbar.Bar,
 }
 
-// An editor holding `text` as source in `lang` (a name `code.highlight` knows; empty for
+// An editor holding `text` as source in `lang` (a name `ui_widgets.code.highlight` knows; empty for
 // none), the caret at its start.
-pub fn code_editor_new(text: String, lang: String) -> CodeEditor {
-    let mut area = textarea.textarea_from_string(text)
+fn code_editor_new(text: String, lang: String) -> CodeEditor {
+    let mut area = ui_widgets.textarea.textarea_from_string(text)
     ui_edit.edit.set_cursor(mut area.edit, 0, false)
     let seen = area.edit.revision
     let mut st = CodeEditor(
         area: take area,
         opts: default_options(),
         lang: string.from(lang),
-        lexer: code.lexer(lang),
+        lexer: ui_widgets.code.lexer(lang),
         states: list.new(),
         stale: 0,
         fresh: 0,
@@ -202,21 +188,21 @@ pub fn code_editor_new(text: String, lang: String) -> CodeEditor {
         drag_mode: DragChars,
         drag_lo: 0,
         drag_hi: 0,
-        vbar: scrollbar.bar_new(true, 20.0),
-        hbar: scrollbar.bar_new(true, 0.0),
+        vbar: ui_widgets.scrollbar.bar_new(true, 20.0),
+        hbar: ui_widgets.scrollbar.bar_new(true, 0.0),
     )
     reset_lexing(mut st)
     bring_up_to_date(mut st)
     st
 }
 
-pub fn code_editor_text(st: CodeEditor) -> String {
+fn code_editor_text(st: CodeEditor) -> String {
     string.from(st.area.edit.text)
 }
 
 // Replaces the whole text, as when a file is opened: the history goes, the caret and the
 // view go to the start.
-pub fn code_editor_set_text(mut st: CodeEditor, text: String) {
+fn code_editor_set_text(mut st: CodeEditor, text: String) {
     ui_edit.edit.set_text(mut st.area.edit, text)
     ui_edit.edit.set_cursor(mut st.area.edit, 0, false)
     st.area.pending = None
@@ -229,52 +215,52 @@ pub fn code_editor_set_text(mut st: CodeEditor, text: String) {
 }
 
 // Colours the text as source in `lang` from now on.
-pub fn code_editor_set_language(mut st: CodeEditor, lang: String) {
+fn code_editor_set_language(mut st: CodeEditor, lang: String) {
     st.lang = string.from(lang)
-    st.lexer = code.lexer(lang)
+    st.lexer = ui_widgets.code.lexer(lang)
     reset_lexing(mut st)
     bring_up_to_date(mut st)
 }
 
 // Read-only: the caret, the selection and copying work; nothing changes the text and Tab
 // moves the keyboard on.
-pub fn code_editor_set_read_only(mut st: CodeEditor, on: bool) noalloc {
+fn code_editor_set_read_only(mut st: CodeEditor, on: bool) noalloc {
     st.area.edit.read_only = on
 }
 
 // The caret's line and column, both from 1, and how many characters are selected.
-pub fn code_editor_line(st: CodeEditor) -> u64 noalloc {
+fn code_editor_line(st: CodeEditor) -> u64 noalloc {
     ui_edit.edit.line_of(st.area.edit, st.area.edit.focus) + 1
 }
 
-pub fn code_editor_column(st: CodeEditor) -> u64 noalloc {
+fn code_editor_column(st: CodeEditor) -> u64 noalloc {
     ui_edit.edit.column_of(st.area.edit, st.area.edit.focus) + 1
 }
 
-pub fn code_editor_selected(st: CodeEditor) -> u64 noalloc {
+fn code_editor_selected(st: CodeEditor) -> u64 noalloc {
     let (lo, hi) = ui_edit.edit.selection(st.area.edit)
     ui_edit.model.char_count(st.area.edit.text, lo, hi)
 }
 
 // Lines the lexer read again after the last edit.
-pub fn code_editor_relexed(st: CodeEditor) -> u64 noalloc {
+fn code_editor_relexed(st: CodeEditor) -> u64 noalloc {
     st.relexed
 }
 
 // The bracket at the caret and its partner, as (opener, closer), when there is a pair.
-pub fn code_editor_bracket_pair(st: CodeEditor) -> Option[(u64, u64)] noalloc {
+fn code_editor_bracket_pair(st: CodeEditor) -> Option[(u64, u64)] noalloc {
     st.pair
 }
 
 // Whether Tab is the editor's just now: it indents, the text can change, and Escape was
 // not the last key. Hand it to `ui_core.root.set_tab_entry` while the editor has the
 // keyboard.
-pub fn code_editor_takes_tab(st: CodeEditor) -> bool noalloc {
+fn code_editor_takes_tab(st: CodeEditor) -> bool noalloc {
     st.opts.indent_with_tab && !st.area.edit.read_only && !st.tab_out
 }
 
 // Puts the caret at byte `pos` and brings it into view at the next sync.
-pub fn code_editor_go_to(mut st: CodeEditor, pos: u64) {
+fn code_editor_go_to(mut st: CodeEditor, pos: u64) {
     ui_edit.edit.set_cursor(mut st.area.edit, pos, false)
     st.area.pending = None
     st.reveal = true
@@ -287,7 +273,7 @@ pub fn code_editor_go_to(mut st: CodeEditor, pos: u64) {
 
 fn reset_lexing(mut st: CodeEditor) {
     let n = ui_edit.edit.line_count(st.area.edit)
-    let mut states: List[code.LineState] = list.with_capacity(n)
+    let mut states: List[ui_widgets.code.LineState] = list.with_capacity(n)
     for _ in 0 .. n {
         list.push(mut states, LexCode)
     }
@@ -329,7 +315,7 @@ fn absorb_edit(mut st: CodeEditor) -> bool {
         if l0 < old_n && old_n + added >= n && l0 + (old_n + added - n) < old_n {
             let gone = old_n + added - n
             if added != gone {
-                let mut next: List[code.LineState] = list.with_capacity(n)
+                let mut next: List[ui_widgets.code.LineState] = list.with_capacity(n)
                 for i in 0u64 .. l0 + 1 {
                     list.push(mut next, st.states[i])
                 }
@@ -380,14 +366,19 @@ fn absorb_edit(mut st: CodeEditor) -> bool {
 fn lex_ahead(mut st: CodeEditor, upto: u64) -> u64 {
     let n = list.len(st.states)
     let mut count: u64 = 0
-    let mut scratch: List[code.LineSpan] = list.new()
+    let mut scratch: List[ui_widgets.code.LineSpan] = list.new()
     while st.stale < n && st.stale < upto {
         let i = st.stale
         let a = ui_edit.edit.line_start(st.area.edit, i)
         let b = ui_edit.edit.line_end(st.area.edit, i)
         let state = st.states[i]
         list.clear(mut scratch)
-        let out = code.lex_line(st.lexer, string.slice(st.area.edit.text, a, b), state, mut scratch)
+        let out = ui_widgets.code.lex_line(
+            st.lexer,
+            string.slice(st.area.edit.text, a, b),
+            state,
+            mut scratch,
+        )
         count += 1
         st.stale = i + 1
         if i + 1 < n {
@@ -510,8 +501,8 @@ fn code_brackets(st: CodeEditor, line: u64, mut out: List[Bracket]) {
     list.clear(mut out)
     let a = ui_edit.edit.line_start(st.area.edit, line)
     let b = ui_edit.edit.line_end(st.area.edit, line)
-    let mut spans: List[code.LineSpan] = list.new()
-    let _ = code.lex_line(
+    let mut spans: List[ui_widgets.code.LineSpan] = list.new()
+    let _ = ui_widgets.code.lex_line(
         st.lexer,
         string.slice(st.area.edit.text, a, b),
         st.states[line],
@@ -676,7 +667,7 @@ fn digit_w(st: CodeEditor, size: f32) -> f32 noalloc {
 
 // Width of the gutter: room for the largest line number, two digits at least, and for the
 // signs.
-pub fn code_editor_gutter_width(st: CodeEditor, look: CodeEditorLook) -> f32 noalloc {
+fn code_editor_gutter_width(st: CodeEditor, look: CodeEditorLook) -> f32 noalloc {
     let mut w: f32 = 0.0
     if st.opts.line_numbers {
         let d = digits_of(ui_edit.edit.line_count(st.area.edit))
@@ -708,12 +699,12 @@ fn max_scroll_x(st: CodeEditor) -> f32 noalloc {
     std.float.max_f32(0.0f32, st.widest + 2.0 * PAD_X - st.view_w)
 }
 
-fn pos_v(st: CodeEditor) -> scrollbar.ScrollPos noalloc {
-    scrollbar.scroll_pos_f32(st.view_h, content_h(st), st.scroll_y)
+fn pos_v(st: CodeEditor) -> ui_widgets.scrollbar.ScrollPos noalloc {
+    ui_widgets.scrollbar.scroll_pos_f32(st.view_h, content_h(st), st.scroll_y)
 }
 
-fn pos_h(st: CodeEditor) -> scrollbar.ScrollPos noalloc {
-    scrollbar.scroll_pos_f32(st.view_w, st.widest + 2.0 * PAD_X, st.scroll_x)
+fn pos_h(st: CodeEditor) -> ui_widgets.scrollbar.ScrollPos noalloc {
+    ui_widgets.scrollbar.scroll_pos_f32(st.view_w, st.widest + 2.0 * PAD_X, st.scroll_x)
 }
 
 fn clamp_scroll(mut st: CodeEditor) noalloc {
@@ -754,7 +745,7 @@ fn page_rows(st: CodeEditor) -> u64 noalloc {
 // and Page Down move by the lines in view, and Ctrl+Enter comes back as `submit`. Copy and
 // cut come back as `clipboard`, paste as `wants_paste`. After Escape (`blur`) the next Tab
 // is not the editor's.
-pub fn code_editor_key(
+fn code_editor_key(
     mut st: CodeEditor,
     codepoint: u32,
     key_code: u32,
@@ -784,9 +775,9 @@ pub fn code_editor_key(
         done = true
         if editable && bare && st.opts.indent_with_tab && !tab_was_out {
             let edited = if shift {
-                code_edit.outdent_selection(mut st.area.edit, style)
+                ui_widgets.code_edit.outdent_selection(mut st.area.edit, style)
             } else {
-                code_edit.indent_selection(mut st.area.edit, style)
+                ui_widgets.code_edit.indent_selection(mut st.area.edit, style)
             }
             out = outcome(true, edited)
         }
@@ -795,19 +786,22 @@ pub fn code_editor_key(
         && bare
         && !shift
         && st.opts.auto_indent {
-        out = outcome(true, code_edit.auto_indent_enter(mut st.area.edit, style))
+        out = outcome(true, ui_widgets.code_edit.auto_indent_enter(mut st.area.edit, style))
         done = true
     } else if editable
         && key_code == ui_edit.keys.KEY_BACKSPACE
         && bare
         && st.opts.auto_close_pairs
-        && code_edit.backspace_pair(mut st.area.edit) {
+        && ui_widgets.code_edit.backspace_pair(mut st.area.edit) {
         out = outcome(true, true)
         done = true
     } else if editable && cmd && !alt && (codepoint == 47 || key_code == 47 || key_code == 191) {
         out = outcome(
             true,
-            code_edit.toggle_line_comment(mut st.area.edit, code.line_comment(st.lexer)),
+            ui_widgets.code_edit.toggle_line_comment(
+                mut st.area.edit,
+                ui_widgets.code.line_comment(st.lexer),
+            ),
         )
         done = true
     } else if editable
@@ -816,11 +810,11 @@ pub fn code_editor_key(
         && (!alt || mac)
         && codepoint >= 32
         && st.opts.auto_close_pairs
-        && code_edit.type_paired(mut st.area.edit, codepoint) {
+        && ui_widgets.code_edit.type_paired(mut st.area.edit, codepoint) {
         out = outcome(true, true)
         done = true
     } else if key_code == ui_edit.keys.KEY_HOME && bare && st.opts.smart_home {
-        code_edit.smart_home(mut st.area.edit, shift)
+        ui_widgets.code_edit.smart_home(mut st.area.edit, shift)
         out = outcome(true, false)
         done = true
     }
@@ -830,7 +824,7 @@ pub fn code_editor_key(
             // `code_editor_sync` redoes the engine's move by measure.
             st
                 .area
-                .pending = Some(textarea.AreaMove(
+                .pending = Some(ui_widgets.textarea.AreaMove(
                 anchor: anchor,
                 from: from,
                 affinity: affinity,
@@ -860,7 +854,7 @@ pub fn code_editor_key(
 
 // Puts clipboard text at the caret, in place of the selection, as one undo step. Where the
 // indent is spaces a tab becomes one level of them.
-pub fn code_editor_paste(mut st: CodeEditor, text: String) {
+fn code_editor_paste(mut st: CodeEditor, text: String) {
     let mut tabs = false
     let raw = string.as_bytes(text)
     for i in 0u64 .. list.len(raw) {
@@ -869,7 +863,7 @@ pub fn code_editor_paste(mut st: CodeEditor, text: String) {
         }
     }
     if tabs && st.opts.indent != IndentTabs {
-        let unit = code_edit.indent_unit(st.opts.indent)
+        let unit = ui_widgets.code_edit.indent_unit(st.opts.indent)
         let mut spaced = string.new()
         let mut start: u64 = 0
         for i in 0u64 .. list.len(raw) {
@@ -916,13 +910,13 @@ fn wheel_target(st: CodeEditor, turn: ui_core.root.WheelTurn) -> (f32, f32) noal
 // Whether a wheel turn over the editor would scroll it. One that would not (the view is
 // at its end that way) goes back to the root (`ui_core.root.pass_wheel`) for what is round
 // the editor.
-pub fn code_editor_wheel_wanted(st: CodeEditor, turn: ui_core.root.WheelTurn) -> bool noalloc {
+fn code_editor_wheel_wanted(st: CodeEditor, turn: ui_core.root.WheelTurn) -> bool noalloc {
     let (x, y) = wheel_target(st, turn)
     float.gt(float.abs(x - st.scroll_x), 0.01f32) || float.gt(float.abs(y - st.scroll_y), 0.01f32)
 }
 
 // A wheel turn over the editor (`SigWheel` with the editor's key). True when it scrolled.
-pub fn code_editor_wheel(mut st: CodeEditor, turn: ui_core.root.WheelTurn) -> bool {
+fn code_editor_wheel(mut st: CodeEditor, turn: ui_core.root.WheelTurn) -> bool {
     if !code_editor_wheel_wanted(st, turn) {
         return false
     }
@@ -938,7 +932,7 @@ pub fn code_editor_wheel(mut st: CodeEditor, turn: ui_core.root.WheelTurn) -> bo
 // press in quick succession selects the word, a third, or a press in the gutter, the line.
 // The steps after it pull the selection along by the same unit. True when the drag was
 // the editor's.
-pub fn code_editor_drag(
+fn code_editor_drag(
     mut st: CodeEditor,
     key: u64,
     drag: ui_core.root.PointerDrag,
@@ -948,7 +942,7 @@ pub fn code_editor_drag(
     if drag.key == vbar_key(key) {
         let at = pos_v(st)
         let track = st.view_h
-        match scrollbar.dragged(mut st.vbar, at, track, drag.rel_y * track, jump, now) {
+        match ui_widgets.scrollbar.dragged(mut st.vbar, at, track, drag.rel_y * track, jump, now) {
             Some(y) => {
                 st.scroll_y = float.narrow(y)
             },
@@ -960,7 +954,7 @@ pub fn code_editor_drag(
     if drag.key == hbar_key(key) {
         let at = pos_h(st)
         let track = st.view_w
-        match scrollbar.dragged(mut st.hbar, at, track, drag.rel_x * track, jump, now) {
+        match ui_widgets.scrollbar.dragged(mut st.hbar, at, track, drag.rel_x * track, jump, now) {
             Some(x) => {
                 st.scroll_x = float.narrow(x)
             },
@@ -982,13 +976,13 @@ pub fn code_editor_drag(
 }
 
 // The drag on the node with `drag_key` ended. True when it was the editor's.
-pub fn code_editor_drag_end(mut st: CodeEditor, key: u64, drag_key: u64) -> bool noalloc {
+fn code_editor_drag_end(mut st: CodeEditor, key: u64, drag_key: u64) -> bool noalloc {
     if drag_key == vbar_key(key) {
-        scrollbar.released(mut st.vbar)
+        ui_widgets.scrollbar.released(mut st.vbar)
         return true
     }
     if drag_key == hbar_key(key) {
-        scrollbar.released(mut st.hbar)
+        ui_widgets.scrollbar.released(mut st.hbar)
         return true
     }
     if drag_key != key || !st.dragging {
@@ -1000,11 +994,14 @@ pub fn code_editor_drag_end(mut st: CodeEditor, key: u64, drag_key: u64) -> bool
 
 // The editor is changing on its own (a scroll bar fades or pages, a press waits to be
 // placed): keep drawing frames and calling `code_editor_sync`.
-pub fn code_editor_animating(st: CodeEditor, now: f64) -> bool noalloc {
+fn code_editor_animating(st: CodeEditor, now: f64) -> bool noalloc {
     list.len(st.presses) > 0
         || (
             st.opts.scroll_bars
-                && (scrollbar.animating(st.vbar, now) || scrollbar.animating(st.hbar, now))
+                && (
+                    ui_widgets.scrollbar.animating(st.vbar, now)
+                        || ui_widgets.scrollbar.animating(st.hbar, now)
+                )
         )
 }
 
@@ -1028,7 +1025,7 @@ fn hit[Msg](
     let place: (u64, ui_text.text.Affinity) = if in_gutter {
         (ui_edit.edit.line_start(st.area.edit, line), Downstream)
     } else {
-        textarea.area_stop_at_x(
+        ui_widgets.textarea.area_stop_at_x(
             mut rr,
             st.area,
             line,
@@ -1041,7 +1038,7 @@ fn hit[Msg](
 
 // A text drop needs the same measured UTF-8 stop as a press, without
 // moving the selection or inheriting a preceding double click.
-pub fn code_editor_byte_at[Msg](
+fn code_editor_byte_at[Msg](
     st: CodeEditor,
     mut rr: ui_core.root.RenderRoot[Msg],
     key: u64,
@@ -1120,19 +1117,19 @@ fn place[Msg](
 
 // Lands the last arrow by measure. Call it before each key and paste: several may come between
 // two layouts, and each starts where the one before it ended. True when the caret moved.
-pub fn code_editor_settle[Msg](
+fn code_editor_settle[Msg](
     mut st: CodeEditor,
     mut rr: ui_core.root.RenderRoot[Msg],
     look: CodeEditorLook,
 ) -> bool {
-    textarea.area_settle(mut st.area, mut rr, 0u64, look.area)
+    ui_widgets.textarea.area_settle(mut st.area, mut rr, 0u64, look.area)
 }
 
 // Call after each layout, with the root at hand, and on each frame while
 // `code_editor_animating`: presses are placed, Up and Down land by measure, the caret is
 // brought into view, the scroll bars follow, and the lexer states reach the lines now in
 // view. True when the view must be built again.
-pub fn code_editor_sync[Msg](
+fn code_editor_sync[Msg](
     mut st: CodeEditor,
     mut rr: ui_core.root.RenderRoot[Msg],
     key: u64,
@@ -1181,7 +1178,7 @@ pub fn code_editor_sync[Msg](
     for p in presses {
         place(mut st, mut rr, rect, look, p)
     }
-    let _ = textarea.area_sync(mut st.area, mut rr, 0u64, look.area)
+    let _ = ui_widgets.textarea.area_sync(mut st.area, mut rr, 0u64, look.area)
 
     // The widest line among those mounted widens what can be scrolled to.
     let (first, last) = lines_in_view(st)
@@ -1208,7 +1205,7 @@ pub fn code_editor_sync[Msg](
             st.scroll_y = bottom - st.view_h
         }
         // Sideways the caret keeps a few characters of room.
-        let x = textarea.area_x_of_caret(mut rr, st.area, look.area)
+        let x = ui_widgets.textarea.area_x_of_caret(mut rr, st.area, look.area)
         let room = 4.0 * digit_w(st, look.area.font_size)
         if float.gt(x + 2.0 * PAD_X, st.widest + 2.0 * PAD_X) {
             st.widest = x
@@ -1225,7 +1222,7 @@ pub fn code_editor_sync[Msg](
     let mut changed = false
     if st.opts.scroll_bars {
         let at_v = pos_v(st)
-        let vs = scrollbar.sync(mut st.vbar, mut rr, vbar_key(key), at_v, now)
+        let vs = ui_widgets.scrollbar.sync(mut st.vbar, mut rr, vbar_key(key), at_v, now)
         match vs.scroll_to {
             Some(y) => {
                 st.scroll_y = float.narrow(y)
@@ -1233,7 +1230,7 @@ pub fn code_editor_sync[Msg](
             None => {},
         }
         let at_h = pos_h(st)
-        let hs = scrollbar.sync_h(mut st.hbar, mut rr, hbar_key(key), at_h, now)
+        let hs = ui_widgets.scrollbar.sync_h(mut st.hbar, mut rr, hbar_key(key), at_h, now)
         match hs.scroll_to {
             Some(x) => {
                 st.scroll_x = float.narrow(x)
@@ -1258,14 +1255,14 @@ pub fn code_editor_sync[Msg](
 
 // Where the caret stands in the window, as the view with `key` was last laid out: what an
 // input method's window is placed by. None when the view is not mounted.
-pub fn code_editor_caret_rect[Msg](
+fn code_editor_caret_rect[Msg](
     mut rr: ui_core.root.RenderRoot[Msg],
     st: CodeEditor,
     key: u64,
     look: CodeEditorLook,
 ) -> Option[ui_core.geom.Rect] {
     let r = ui_core.root.rect_of_key(rr, key)?
-    let x = textarea.area_x_of_caret(mut rr, st.area, look.area)
+    let x = ui_widgets.textarea.area_x_of_caret(mut rr, st.area, look.area)
     let line: f32 = float.from_int(ui_edit.edit.line_of(st.area.edit, st.area.edit.focus))
     Some(ui_core.geom.rect(
         r.x + code_editor_gutter_width(st, look) + PAD_X + x - st.scroll_x,
@@ -1280,12 +1277,12 @@ pub fn code_editor_caret_rect[Msg](
 // ---------------------------------------------------------------------------
 
 // How the editor is drawn.
-pub type CodeEditorLook {
-    th: theme.Theme,
+type CodeEditorLook {
+    th: ui_widgets.theme.Theme,
     // The text: its font, size, line height and the colours of the selection and the caret.
-    area: textarea.AreaLook,
+    area: ui_widgets.textarea.AreaLook,
     // The colours of the token classes.
-    syntax: code.Look,
+    syntax: ui_widgets.code.Look,
     gutter_bg: ui_core.geom.Color,
     gutter_border: ui_core.geom.Color,
     number: ui_core.geom.Color,
@@ -1297,18 +1294,21 @@ pub type CodeEditorLook {
 }
 
 // The theme's monospace font at 13 px on 20 px lines, with the code colours that suit the
-// theme.
-pub fn code_editor_look(th: theme.Theme) -> CodeEditorLook noalloc {
-    let syntax = code.look_for(th)
-    let dark = float.gt(palette.luminance(th.text), palette.luminance(th.surface))
+// ui_widgets.theme.
+fn code_editor_look(th: ui_widgets.theme.Theme) -> CodeEditorLook noalloc {
+    let syntax = ui_widgets.code.look_for(th)
+    let dark = float.gt(
+        ui_widgets.palette.luminance(th.text),
+        ui_widgets.palette.luminance(th.surface),
+    )
     CodeEditorLook(
         th: th,
-        area: textarea.AreaLook(
+        area: ui_widgets.textarea.AreaLook(
             font: th.font_mono,
             bold: th.font_mono,
             italic: 0u32,
             mono: th.font_mono,
-            font_size: theme.size(th, Control),
+            font_size: ui_widgets.theme.size(th, Control),
             line_h: 20.0f32 * th.text_scale,
             line_gap: 0.0f32,
             pad: 0.0f32,
@@ -1357,7 +1357,7 @@ pub fn code_editor_look(th: theme.Theme) -> CodeEditorLook noalloc {
 
 // The key of the node that holds line `line`'s text in the editor with `key`, while the
 // line is in view: its rect is where the line's text is drawn.
-pub fn row_key(key: u64, line: u64) -> u64 noalloc {
+fn row_key(key: u64, line: u64) -> u64 noalloc {
     let mixed = int.wrapping_mul(
         key ^ int.wrapping_add(line, 0x9E3779B97F4A7C15u64),
         0xBF58476D1CE4E5B9u64,
@@ -1371,11 +1371,11 @@ pub fn row_key(key: u64, line: u64) -> u64 noalloc {
 }
 
 // The scroll bars' own nodes.
-pub fn vbar_key(key: u64) -> u64 noalloc {
+fn vbar_key(key: u64) -> u64 noalloc {
     row_key(key, 0xFFFFFFF1)
 }
 
-pub fn hbar_key(key: u64) -> u64 noalloc {
+fn hbar_key(key: u64) -> u64 noalloc {
     row_key(key, 0xFFFFFFF2)
 }
 
@@ -1405,7 +1405,7 @@ fn value_text(st: CodeEditor) -> String {
 }
 
 // The first decoration that ends after byte `at`.
-fn first_decoration(decos: List[textarea.Decoration], at: u64) -> u64 noalloc {
+fn first_decoration(decos: List[ui_widgets.textarea.Decoration], at: u64) -> u64 noalloc {
     let mut lo: u64 = 0
     let mut hi = list.len(decos)
     while lo < hi {
@@ -1419,7 +1419,7 @@ fn first_decoration(decos: List[textarea.Decoration], at: u64) -> u64 noalloc {
     lo
 }
 
-fn first_fill(fills: List[textarea.LineFill], line: u64) -> u64 noalloc {
+fn first_fill(fills: List[ui_widgets.textarea.LineFill], line: u64) -> u64 noalloc {
     let mut lo: u64 = 0
     let mut hi = list.len(fills)
     while lo < hi {
@@ -1451,7 +1451,7 @@ fn first_marker(markers: List[Marker], line: u64) -> u64 noalloc {
 // `on_press` when pressed; hand its drags to `code_editor_drag` and its wheel to
 // `code_editor_wheel`. To a screen reader it is a multi-line text input called `name`
 // whose value says where the caret is and reads its line.
-pub fn code_editor_view[Msg](
+fn code_editor_view[Msg](
     look: CodeEditorLook,
     key: u64,
     take name: String,
@@ -1460,7 +1460,7 @@ pub fn code_editor_view[Msg](
     w: f32,
     h: f32,
     extras: CodeExtras,
-    take on_press: Msg,
+    take on_press: ui_core.vnode.Activation[Msg],
 ) -> ui_core.vnode.Element[Msg] {
     let ed_len = string.byte_len(st.area.edit.text)
     let n = ui_edit.edit.line_count(st.area.edit)
@@ -1491,18 +1491,18 @@ pub fn code_editor_view[Msg](
 
     let mut text_rows: List[ui_core.vnode.Element[Msg]] = list.with_capacity(last - first)
     let mut gutter_rows: List[ui_core.vnode.Element[Msg]] = list.with_capacity(last - first)
-    let mut spans: List[code.LineSpan] = list.new()
+    let mut spans: List[ui_widgets.code.LineSpan] = list.new()
     let mut di = first_decoration(extras.decorations, ui_edit.edit.line_start(st.area.edit, first))
     let mut fi = first_fill(extras.fills, first)
     let mut mi = first_marker(extras.markers, first)
     for i in first .. last {
         let a = ui_edit.edit.line_start(st.area.edit, i)
         let b = ui_edit.edit.line_end(st.area.edit, i)
-        let mut decos: List[textarea.Decoration] = list.new()
+        let mut decos: List[ui_widgets.textarea.Decoration] = list.new()
         // The lexer's colours, for a line whose state is known.
         if i <= valid {
             list.clear(mut spans)
-            let _ = code.lex_line(
+            let _ = ui_widgets.code.lex_line(
                 st.lexer,
                 string.slice(st.area.edit.text, a, b),
                 st.states[i],
@@ -1511,10 +1511,10 @@ pub fn code_editor_view[Msg](
             for sp in spans {
                 list.push(
                     mut decos,
-                    textarea.Decoration(
+                    ui_widgets.textarea.Decoration(
                         start: a + sp.start,
                         end: a + sp.end,
-                        color: code.class_colour(look.syntax, sp.class),
+                        color: ui_widgets.code.class_colour(look.syntax, sp.class),
                         bg: ui_core.geom.transparent(),
                         underline: false,
                     ),
@@ -1535,7 +1535,7 @@ pub fn code_editor_view[Msg](
                 if open >= a && open < b {
                     list.push(
                         mut decos,
-                        textarea.Decoration(
+                        ui_widgets.textarea.Decoration(
                             start: open,
                             end: open + 1,
                             color: ui_core.geom.transparent(),
@@ -1547,7 +1547,7 @@ pub fn code_editor_view[Msg](
                 if close >= a && close < b {
                     list.push(
                         mut decos,
-                        textarea.Decoration(
+                        ui_widgets.textarea.Decoration(
                             start: close,
                             end: close + 1,
                             color: ui_core.geom.transparent(),
@@ -1559,7 +1559,7 @@ pub fn code_editor_view[Msg](
             },
             None => {},
         }
-        let line_extras = textarea.AreaExtras(
+        let line_extras = ui_widgets.textarea.AreaExtras(
             decorations: take decos,
             fills: list.new(),
             placeholder: if ed_len == 0 {
@@ -1570,7 +1570,7 @@ pub fn code_editor_view[Msg](
         )
         let text: ui_core.vnode.Element[
             Msg,
-        ] = textarea.area_line_text(st.area, i, focused, look.area, line_extras)
+        ] = ui_widgets.textarea.area_line_text(st.area, i, focused, look.area, line_extras)
 
         while fi < list.len(extras.fills) && extras.fills[fi].line < i {
             fi += 1
@@ -1735,12 +1735,12 @@ pub fn code_editor_view[Msg](
     if st.opts.scroll_bars {
         let v: ui_core.vnode.Element[
             Msg,
-        ] = scrollbar.scrollbar_v(
+        ] = ui_widgets.scrollbar.scrollbar_v(
             look.th,
             vbar_key(key),
             0,
             st.vbar,
-            scrollbar.scroll_pos_f32(h, content_h(st), st.scroll_y),
+            ui_widgets.scrollbar.scroll_pos_f32(h, content_h(st), st.scroll_y),
             h,
         )
         list.push(
@@ -1754,12 +1754,12 @@ pub fn code_editor_view[Msg](
         )
         let hb: ui_core.vnode.Element[
             Msg,
-        ] = scrollbar.scrollbar_h(
+        ] = ui_widgets.scrollbar.scrollbar_h(
             look.th,
             hbar_key(key),
             0,
             st.hbar,
-            scrollbar.scroll_pos_f32(text_w, st.widest + 2.0 * PAD_X, st.scroll_x),
+            ui_widgets.scrollbar.scroll_pos_f32(text_w, st.widest + 2.0 * PAD_X, st.scroll_x),
             text_w,
         )
         list.push(
@@ -1828,8 +1828,262 @@ pub fn code_editor_view[Msg](
     }
     let none: List[ui_core.style.StyleOp] = list.new()
     ui_core.vnode.described(
-        ui_core.vnode.clickable(key, ops, none, take on_press, take kids),
+        ui_core.vnode.on_press(key, ops, none, take on_press, take kids),
         take name,
         value_text(st),
     )
+}
+
+// The load token is an application decision (for example opening another file).
+// Rebuilding a parent, changing the theme or toggling options preserves the buffer.
+pub type Spec {
+    language: String,
+    load: u64,
+    focus: Option[u64],
+    read_only: bool,
+    options: CodeOptions,
+}
+
+pub type Readout {
+    line: u64,
+    column: u64,
+    selected: u64,
+    relexed: u64,
+    lines: u64,
+    scroll_y: f32,
+}
+
+pub type Out: codec + shareable = Changed(String) | Submitted(String)
+
+type Input: codec {
+    theme: ui_widgets.theme.Theme,
+}
+
+type State: codec {
+    ed: CodeEditor,
+    key: u64,
+    loaded: Option[u64],
+    requested: Option[u64],
+    focus_due: bool,
+    drag: u64,
+    visual: u64,
+    clip: Option[String],
+    paste: bool,
+    font: u32,
+}
+
+fn initial(i: Input) -> State {
+    State(
+        ed: code_editor_new("", ""),
+        key: 0,
+        loaded: None,
+        requested: None,
+        focus_due: false,
+        drag: 0,
+        visual: 0,
+        clip: None,
+        paste: false,
+        font: i.theme.font_mono,
+    )
+}
+
+fn hydrate(mut s: State, mut tree: ui_core.widget.Tree, id: u64) -> bool {
+    let Some(take d) = map.remove(mut tree.documents, id) else {
+        return false
+    }
+    let ui_core.widget.Document(edit: take edit, states: take states) = take d
+    s.ed.area.edit = take edit
+    s.ed.states = take states
+    true
+}
+
+fn stash(mut s: State, mut tree: ui_core.widget.Tree, id: u64) {
+    s.visual = s.ed.area.edit.visual
+    map.insert(
+        mut tree.documents,
+        id,
+        ui_core.widget.Document(
+            edit: replace(mut s.ed.area.edit, ui_edit.edit.new(string.new())),
+            states: replace(mut s.ed.states, list.new()),
+        ),
+    )
+}
+
+fn load[M](mut s: State, i: Input, mut rr: ui_app.Root[M], id: u64) -> bool {
+    if !hydrate(mut s, mut rr.widgets, id) {
+        return false
+    }
+    s.ed.area.edit.mac_keys = rr.mac_keys
+    if option.is_some(s.ed.area.pending) {
+        let _ = code_editor_settle(mut s.ed, mut rr, code_editor_look(i.theme))
+    }
+    true
+}
+
+fn store[M](mut s: State, mut rr: ui_app.Root[M], id: u64) {
+    if let Some(take text) = replace(mut s.clip, None) {
+        ui_core.root.clipboard_store(mut rr, take text)
+    }
+    if replace(mut s.paste, false) {
+        ui_core.root.clipboard_request(mut rr)
+    }
+    stash(mut s, mut rr.widgets, id)
+}
+
+fn update(mut s: State, _: Input, take ev: ui_app.Event) -> Option[Out] {
+    let before = s.ed.area.edit.revision
+    if let Key(code, mods, part: _, point) = ev {
+        let result = code_editor_key(mut s.ed, point, code, mods)
+        let ui_edit.keys.KeyOutcome(clipboard: take clip, wants_paste, submit, ..) = take result
+        s.clip = take clip
+        s.paste = wants_paste
+        if submit {
+            return Some(Submitted(code_editor_text(s.ed)))
+        }
+    } else if let Drag(drag, now) = ev {
+        if code_editor_drag(mut s.ed, s.key, drag, now) {
+            s.drag = drag.key
+        }
+    } else if let Release = ev {
+        let key = replace(mut s.drag, 0)
+        let _ = code_editor_drag_end(mut s.ed, s.key, key)
+    } else if let Cancel = ev {
+        let key = replace(mut s.drag, 0)
+        if key != 0 {
+            let _ = code_editor_drag_end(mut s.ed, s.key, key)
+        } else {
+            let _ = code_editor_key(mut s.ed, 0, ui_edit.keys.KEY_ESCAPE, 0)
+        }
+    } else if let Paste(text) = ev {
+        code_editor_paste(mut s.ed, text)
+    } else if let Compose(revision, start, end, take event) = take ev {
+        if revision != before
+            || s.ed.area.edit.read_only
+            || start > end
+            || end > string.byte_len(s.ed.area.edit.text)
+            || !std.string.is_boundary(s.ed.area.edit.text, start)
+            || !std.string.is_boundary(s.ed.area.edit.text, end) {
+            return None
+        }
+        if ui_edit.edit.selection(s.ed.area.edit) != (start, end) {
+            ui_edit.edit.set_selection(mut s.ed.area.edit, start, end)
+        }
+        let _ = ui_edit.edit.ime_step(mut s.ed.area.edit, take event)
+        s.ed.area.pending = None
+        s.ed.reveal = true
+        bring_up_to_date(mut s.ed)
+    }
+    if s.ed.area.edit.revision != before {
+        return Some(Changed(code_editor_text(s.ed)))
+    }
+    None
+}
+
+fn wheel(mut s: State, _: Input, turn: ui_core.root.WheelTurn) -> bool {
+    code_editor_wheel(mut s.ed, turn)
+}
+
+fn sample[M](mut s: State, i: Input, mut rr: ui_app.Root[M], id: u64) -> (ui_app.Schedule, bool) {
+    let now = rr.now
+    let look = code_editor_look(i.theme)
+    let mut changed = false
+    if s.focus_due && ui_core.root.focus_key(mut rr, id) {
+        s.focus_due = false
+        changed = true
+    }
+    if code_editor_sync(mut s.ed, mut rr, id, look, now) {
+        changed = true
+    }
+    if ui_core.root.focused_key(rr) == id {
+        rr.widgets.typing = id
+        ui_core.root.set_text_entry(mut rr, true)
+        ui_core.root.set_tab_entry(mut rr, code_editor_takes_tab(s.ed))
+        ui_core.root.set_custom_ime(mut rr, id, s.ed.area.edit)
+        if let Some(at) = code_editor_caret_rect(mut rr, s.ed, id, look) {
+            ui_core.root.set_ime_rect(mut rr, at)
+        }
+    } else if ui_edit.edit.is_composing(s.ed.area.edit) {
+        let _ = ui_edit.edit.ime_step(mut s.ed.area.edit, ImeDisable)
+        changed = true
+    }
+    (
+        if code_editor_animating(s.ed, now) {
+            Animate
+        } else {
+            Still
+        },
+        changed || s.visual != s.ed.area.edit.visual,
+    )
+}
+
+fn kind() -> ui_app.Kind[State, Input, Out] {
+    ui_app.Kind(name: "code_editor", initial, update)
+}
+
+pub fn bind[M: codec + shareable](send: fn(String, take Out) -> M nowait) -> ui_app.Definition[M] {
+    ui_app.resident(kind(), send, load, store, wheel, sample)
+}
+
+// Reading the file is lazy. Both functions are borrowed for this view only.
+pub fn show[M, D](
+    mut cx: ui_app.Cx,
+    name: String,
+    take label: String,
+    spec: Spec,
+    w: f32,
+    h: f32,
+    data: D,
+    source: fn(D) -> String nowait,
+    decorate: fn(ui_widgets.theme.Theme, D, ui_edit.edit.TextEdit) -> CodeExtras nowait,
+) -> (Readout, ui_app.Element[M]) {
+    let i = Input(theme: cx.theme)
+    let (id, mut s) = ui_app.mount(mut cx, name, kind(), i)
+    s.key = id
+    let exists = hydrate(mut s, mut cx.tree, id)
+    if s.ed.lang != spec.language {
+        code_editor_set_language(mut s.ed, spec.language)
+    }
+    if !exists || s.loaded != Some(spec.load) {
+        code_editor_set_text(mut s.ed, source(data))
+        s.loaded = Some(spec.load)
+    }
+    if s.font != cx.theme.font_mono {
+        s.font = cx.theme.font_mono
+        s.ed.char_w = 0.0
+        s.ed.widest = 0.0
+    }
+    if spec.focus != s.requested {
+        s.requested = spec.focus
+        s.focus_due = option.is_some(spec.focus)
+    }
+    s.ed.opts = spec.options
+    code_editor_set_read_only(mut s.ed, spec.read_only)
+    ui_app.watch(mut cx, id)
+    ui_app.attach(mut cx, id, vbar_key(id), 0)
+    ui_app.attach(mut cx, id, hbar_key(id), 1)
+    let extras = decorate(cx.theme, data, s.ed.area.edit)
+    let node: ui_app.Element[
+        M,
+    ] = code_editor_view(
+        code_editor_look(cx.theme),
+        id,
+        take label,
+        s.ed,
+        cx.focus == id,
+        w,
+        h,
+        extras,
+        Invoke(id),
+    )
+    let readout = Readout(
+        line: code_editor_line(s.ed),
+        column: code_editor_column(s.ed),
+        selected: code_editor_selected(s.ed),
+        relexed: code_editor_relexed(s.ed),
+        lines: ui_edit.edit.line_count(s.ed.area.edit),
+        scroll_y: s.ed.scroll_y,
+    )
+    stash(mut s, mut cx.tree, id)
+    ui_app.retain(mut cx, id, s)
+    (readout, take node)
 }

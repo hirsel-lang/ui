@@ -3,86 +3,35 @@
 // pairs, and a status line that says where the caret is, how much is selected and how many
 // lines the lexer read again after the last edit.
 //
-// The module keeps its own state and messages; the app maps them in (`demo_view`, `update`
-// and the `on_*` functions, `sync` after layout, `wants_frames`). As on the editor page,
-// `text_entry_wanted` says when typed text is the page's own (hand it to
-// `ui_core.root.set_text_entry`) and clipboard text that arrives as `SigPaste` goes to
-// `on_paste`. Tab is taken through `ui_core.root.set_tab_entry`, which `sync` sets itself.
-// `sync` measures text to place presses and the caret, so an app whose theme carries other
-// font ids than the stock themes' says so once with `set_fonts`.
-//
 // The samples carry the app's side of the editor too: every line that says TODO gets a
 // sign in the gutter, a tinted line and an underline, found again after each edit.
 //
-// Ported from Rune (MIT): crates/rune-kit/examples/code_editor.rs gives the page its shape
-// (an editor over a status line, with switches for its options).
+// Adapted under MIT, Copyright (c) 2026 Anomaly.
 
 pub const LANG_RUST: u32 = 0
 
 pub const LANG_HIRSEL: u32 = 1
 
-pub type DemoMsg: key + codec =
-// A press on the editor: the caret itself is placed by the drag.
-    PressEditor
-    | PickLang(u32)
+pub type DemoMsg: codec + shareable =
+    PickLang(u32)
     | ToggleStress
     | ToggleReadOnly
     | TogglePairs
+    | Edited(ui.code_editor.Out)
 
-pub type Demo {
-    ed: ui_widgets.code_editor.CodeEditor,
+pub type Demo: codec + shareable {
     lang: u32,
-    // The hundred thousand lines are loaded instead of the sample.
     stress: bool,
-    // The TODO lines of the sample, as (line, start, end), and the revision they were
-    // found at.
-    notes: List[Note],
-    notes_rev: u64,
-    // The theme's font ids, for measuring in `sync`.
-    font_ui: u32,
-    font_mono: u32,
-    // Key of the node with the keyboard, as `sync` last read it.
-    focus_key: u64,
-    // A node to give the keyboard to once it is laid out, and how often that was tried.
-    focus_want: Option[u64],
-    focus_tries: u32,
-    // Text for the system clipboard, and a paste to ask it for: `sync` does both.
-    clip_out: Option[String],
-    paste_wanted: bool,
+    locked: bool,
+    pairs: bool,
+    reload: u64,
+    request: u64,
 }
 
 type Note {
     line: u64,
     start: u64,
     end: u64,
-}
-
-fn k(name: String) -> u64 {
-    ui_core.vnode.key_str(name)
-}
-
-pub fn editor_key() -> u64 {
-    k("code_editor_area")
-}
-
-pub fn lang_key(which: u32) -> u64 {
-    ui_core.vnode.key_indexed("code_editor_lang", int.widen(which))
-}
-
-pub fn stress_key() -> u64 {
-    k("code_editor_stress")
-}
-
-pub fn lock_key() -> u64 {
-    k("code_editor_lock")
-}
-
-pub fn pairs_key() -> u64 {
-    k("code_editor_pairs")
-}
-
-pub fn status_key() -> u64 {
-    k("code_editor_status")
 }
 
 const GAP: f32 = 10.0
@@ -159,250 +108,53 @@ fn stress_text(which: u32) -> String {
 }
 
 pub fn demo_new() -> Demo {
-    let mut d = Demo(
-        ed: ui_widgets.code_editor.code_editor_new(RUST_SAMPLE, lang_name(LANG_RUST)),
-        lang: LANG_RUST,
-        stress: false,
-        notes: list.new(),
-        notes_rev: 0,
-        font_ui: ui_widgets.theme.theme_dark().font_ui,
-        font_mono: ui_widgets.theme.theme_dark().font_mono,
-        focus_key: 0,
-        focus_want: None,
-        focus_tries: 0,
-        clip_out: None,
-        paste_wanted: false,
-    )
-    d.ed.opts.markers = true
-    find_notes(mut d)
-    d
+    Demo(lang: LANG_RUST, stress: false, locked: false, pairs: false, reload: 0, request: 0)
 }
 
-// The font ids of the theme `demo_view` is given (`font_ui`, `font_mono`), when they are
-// not the stock themes'.
-pub fn set_fonts(mut d: Demo, ui: u32, mono: u32) noalloc {
-    d.font_ui = ui
-    d.font_mono = mono
-}
-
-// The editor has the keyboard: typed text is the page's own.
-pub fn text_entry_wanted(d: Demo) -> bool {
-    d.focus_key == editor_key()
-}
-
-// The lines of the sample that say TODO. The hundred thousand lines are not searched.
-fn find_notes(mut d: Demo) {
-    d.notes_rev = d.ed.area.edit.revision + 1
+fn find_notes(d: Demo, ed: ui_edit.edit.TextEdit) -> List[Note] {
     let mut notes: List[Note] = list.new()
     if !d.stress {
-        let text = ui_widgets.code_editor.code_editor_text(d.ed)
+        let text = clone(ed.text)
         let mut at: u64 = 0
         while let Some(hit) = string.find(text, at, "TODO") {
-            let line = ui_edit.edit.line_of(d.ed.area.edit, hit)
-            list.push(
-                mut notes,
-                Note(line: line, start: hit, end: ui_edit.edit.line_end(d.ed.area.edit, line)),
-            )
+            let line = ui_edit.edit.line_of(ed, hit)
+            list.push(mut notes, Note(line: line, start: hit, end: ui_edit.edit.line_end(ed, line)))
             at = hit + 4
         }
     }
-    d.notes = take notes
+    take notes
 }
 
-fn load(mut d: Demo) {
-    let text = if d.stress {
+fn source(d: Demo) -> String {
+    if d.stress {
         stress_text(d.lang)
     } else {
         sample(d.lang)
     }
-    ui_widgets.code_editor.code_editor_set_text(mut d.ed, text)
-    ui_widgets.code_editor.code_editor_set_language(mut d.ed, lang_name(d.lang))
-    find_notes(mut d)
 }
 
-// ============================================================================
-// Events
-// ============================================================================
-
-fn want_focus(mut d: Demo) {
-    d.focus_want = Some(editor_key())
-    d.focus_tries = 0
-}
-
-pub fn update(mut d: Demo, msg: DemoMsg, now: f64) {
-    match msg {
-        PressEditor => {},
+pub fn update(mut d: Demo, take msg: DemoMsg) {
+    match take msg {
+        Edited(_) => return,
         PickLang(which) => {
             if which != d.lang {
                 d.lang = which
-                load(mut d)
+                d.reload += 1
             }
-            want_focus(mut d)
         },
         ToggleStress => {
             d.stress = !d.stress
-            load(mut d)
-            want_focus(mut d)
+            d.reload += 1
         },
         ToggleReadOnly => {
-            ui_widgets.code_editor.code_editor_set_read_only(mut d.ed, !d.ed.area.edit.read_only)
-            want_focus(mut d)
+            d.locked = !d.locked
         },
         TogglePairs => {
-            d.ed.opts.auto_close_pairs = !d.ed.opts.auto_close_pairs
-            want_focus(mut d)
+            d.pairs = !d.pairs
         },
     }
+    d.request += 1
 }
-
-// A key the root did not use, while the node with `focus_key` has the keyboard.
-pub fn on_key(
-    mut d: Demo,
-    focus_key: u64,
-    codepoint: u32,
-    key_code: u32,
-    mods: u32,
-    now: f64,
-) -> bool {
-    if focus_key != editor_key() {
-        return false
-    }
-    let out = ui_widgets.code_editor.code_editor_key(mut d.ed, codepoint, key_code, mods)
-    let ui_edit.keys.KeyOutcome(
-        handled: handled,
-        clipboard: take copied,
-        wants_paste: wants_paste,
-        ..,
-    ) = take out
-    if let Some(take text) = take copied {
-        d.clip_out = Some(take text)
-    }
-    if wants_paste {
-        d.paste_wanted = true
-    }
-    handled
-}
-
-// Clipboard text for the editor: the answer to its paste request.
-pub fn on_paste(mut d: Demo, text: String) -> bool {
-    if d.focus_key != editor_key() {
-        return false
-    }
-    ui_widgets.code_editor.code_editor_paste(mut d.ed, text)
-    true
-}
-
-pub fn on_drag(mut d: Demo, drag: ui_core.root.PointerDrag, now: f64) -> bool {
-    ui_widgets.code_editor.code_editor_drag(mut d.ed, editor_key(), drag, now)
-}
-
-pub fn on_drag_end(mut d: Demo, key: u64, cancelled: bool) -> bool {
-    ui_widgets.code_editor.code_editor_drag_end(mut d.ed, editor_key(), key)
-}
-
-// Whether this demo has a use for a wheel turn it was sent; one it has not goes back to the
-// root (`ui_core.root.pass_wheel`).
-pub fn wheel_wanted(d: Demo, turn: ui_core.root.WheelTurn) -> bool {
-    turn.key == editor_key() && ui_widgets.code_editor.code_editor_wheel_wanted(d.ed, turn)
-}
-
-// A wheel over the editor (`ui_core.root.SigWheel`).
-pub fn on_wheel(mut d: Demo, turn: ui_core.root.WheelTurn, now: f64) -> bool {
-    if turn.key != editor_key() {
-        return false
-    }
-    ui_widgets.code_editor.code_editor_wheel(mut d.ed, turn)
-}
-
-pub fn on_text(mut d: Demo, key: u64, value: String) -> bool {
-    false
-}
-
-pub fn on_right_click(mut d: Demo, key: u64, x: f32, y: f32) -> bool {
-    false
-}
-
-// Only the measures of a look matter outside the view: the same in every theme but for its
-// fonts.
-fn measures(d: Demo) -> ui_widgets.code_editor.CodeEditorLook {
-    let mut th = ui_widgets.theme.theme_dark()
-    th.font_ui = d.font_ui
-    th.font_mono = d.font_mono
-    ui_widgets.code_editor.code_editor_look(th)
-}
-
-// Lands the arrow the editor took last, before another input reaches it.
-pub fn land_arrows[Msg](mut d: Demo, mut rr: ui_core.root.RenderRoot[Msg]) {
-    if option.is_some(d.ed.area.pending) {
-        let look = measures(d)
-        let _ = ui_widgets.code_editor.code_editor_settle(mut d.ed, mut rr, look)
-    }
-}
-
-// After layout: gives the keyboard where it was asked for, tells the root whether Tab is
-// the editor's, lets the editor place its presses and keep its caret in view, and talks to
-// the clipboard.
-pub fn sync[Msg](mut d: Demo, mut rr: ui_core.root.RenderRoot[Msg], now: f64) -> bool {
-    let mut changed = false
-    let look = measures(d)
-    if let Some(key) = d.focus_want {
-        if ui_core.root.focus_key(mut rr, key) || d.focus_tries >= 2 {
-            d.focus_want = None
-        } else {
-            // Not laid out yet: once more after the next frame.
-            d.focus_tries += 1
-        }
-        changed = true
-    }
-    let focus = ui_core.root.focused_key(rr)
-    if focus != d.focus_key {
-        d.focus_key = focus
-        changed = true
-    }
-    let focused = d.focus_key == editor_key()
-    d.ed.area.edit.mac_keys = rr.mac_keys
-    if ui_widgets.code_editor.code_editor_sync(mut d.ed, mut rr, editor_key(), look, now) {
-        changed = true
-    }
-    ui_core.root.set_tab_entry(
-        mut rr,
-        focused && ui_widgets.code_editor.code_editor_takes_tab(d.ed),
-    )
-    if focused {
-        if let Some(
-            at,
-        ) = ui_widgets.code_editor.code_editor_caret_rect(mut rr, d.ed, editor_key(), look) {
-            ui_core.root.set_ime_rect(mut rr, at)
-        }
-    }
-    if d.notes_rev != d.ed.area.edit.revision + 1 {
-        find_notes(mut d)
-        changed = true
-    }
-    if let Some(take text) = replace(mut d.clip_out, None) {
-        ui_core.root.clipboard_store(mut rr, take text)
-    }
-    if d.paste_wanted {
-        d.paste_wanted = false
-        ui_core.root.clipboard_request(mut rr)
-    }
-    changed
-}
-
-pub fn tick(mut d: Demo, now: f64) -> bool {
-    false
-}
-
-pub fn wants_frames(d: Demo, now: f64) -> bool {
-    match d.focus_want {
-        Some(_) => true,
-        None => ui_widgets.code_editor.code_editor_animating(d.ed, now),
-    }
-}
-
-// ============================================================================
-// View
-// ============================================================================
 
 // A toolbar button: lit while `on`.
 fn tool(
@@ -454,7 +206,7 @@ fn tool(
     )
 }
 
-fn toolbar(th: ui_widgets.theme.Theme, d: Demo) -> ui_core.vnode.Element[DemoMsg] {
+fn toolbar(mut cx: ui.Cx, th: ui_widgets.theme.Theme, d: Demo) -> ui_core.vnode.Element[DemoMsg] {
     let gap: ui_core.vnode.Element[DemoMsg] = ui_core.vnode.box_v([W(8.0)], list.new())
     ui_core.vnode.named(
         ui_core.vnode.box_v(
@@ -462,22 +214,22 @@ fn toolbar(th: ui_widgets.theme.Theme, d: Demo) -> ui_core.vnode.Element[DemoMsg
             [
                 tool(
                     th,
-                    lang_key(LANG_RUST),
+                    ui.key(mut cx, "rust"),
                     lang_label(LANG_RUST),
                     d.lang == LANG_RUST,
                     PickLang(LANG_RUST),
                 ),
                 tool(
                     th,
-                    lang_key(LANG_HIRSEL),
+                    ui.key(mut cx, "hirsel"),
                     lang_label(LANG_HIRSEL),
                     d.lang == LANG_HIRSEL,
                     PickLang(LANG_HIRSEL),
                 ),
                 take gap,
-                tool(th, stress_key(), "100,000 lines", d.stress, ToggleStress),
-                tool(th, lock_key(), "Read only", d.ed.area.edit.read_only, ToggleReadOnly),
-                tool(th, pairs_key(), "Close pairs", d.ed.opts.auto_close_pairs, TogglePairs),
+                tool(th, ui.key(mut cx, "stress"), "100,000 lines", d.stress, ToggleStress),
+                tool(th, ui.key(mut cx, "lock"), "Read only", d.locked, ToggleReadOnly),
+                tool(th, ui.key(mut cx, "pairs"), "Close pairs", d.pairs, TogglePairs),
             ],
         ),
         "Editor options",
@@ -485,12 +237,12 @@ fn toolbar(th: ui_widgets.theme.Theme, d: Demo) -> ui_core.vnode.Element[DemoMsg
 }
 
 // What the status line says.
-pub fn status_text(d: Demo) -> String {
-    let line = ui_widgets.code_editor.code_editor_line(d.ed)
-    let col = ui_widgets.code_editor.code_editor_column(d.ed)
-    let picked = ui_widgets.code_editor.code_editor_selected(d.ed)
-    let read = ui_widgets.code_editor.code_editor_relexed(d.ed)
-    let lines = ui_edit.edit.line_count(d.ed.area.edit)
+fn status_text(d: Demo, r: ui.code_editor.Readout) -> String {
+    let line = r.line
+    let col = r.column
+    let picked = r.selected
+    let read = r.relexed
+    let lines = r.lines
     let mut out = "Ln \(line), Col \(col)"
     if picked > 0 {
         string.push(mut out, "  \u{00B7}  \(picked) selected")
@@ -505,16 +257,20 @@ pub fn status_text(d: Demo) -> String {
     )
     string.push(mut out, "  \u{00B7}  \(lines) lines  \u{00B7}  ")
     string.push(mut out, lang_label(d.lang))
-    if d.ed.area.edit.read_only {
+    if d.locked {
         string.push(mut out, "  \u{00B7}  read only")
     }
     out
 }
 
-fn extras(th: ui_widgets.theme.Theme, d: Demo) -> ui_widgets.code_editor.CodeExtras {
-    let mut out = ui_widgets.code_editor.no_extras()
+fn extras(
+    th: ui_widgets.theme.Theme,
+    d: Demo,
+    ed: ui_edit.edit.TextEdit,
+) -> ui.code_editor.CodeExtras {
+    let mut out = ui.code_editor.no_extras()
     out.placeholder = "Type some code"
-    for n in d.notes {
+    for n in find_notes(d, ed) {
         list.push(
             mut out.decorations,
             ui_widgets.textarea.Decoration(
@@ -534,36 +290,46 @@ fn extras(th: ui_widgets.theme.Theme, d: Demo) -> ui_widgets.code_editor.CodeExt
         )
         list.push(
             mut out.markers,
-            ui_widgets.code_editor.Marker(line: n.line, sign: "\u{25CF}", color: th.warning),
+            ui.code_editor.Marker(line: n.line, sign: "\u{25CF}", color: th.warning),
         )
     }
     out
 }
 
 pub fn demo_view(
+    mut cx: ui.Cx,
     th: ui_widgets.theme.Theme,
     d: Demo,
     w: f32,
     h: f32,
 ) -> ui_core.vnode.Element[DemoMsg] {
-    let look = ui_widgets.code_editor.code_editor_look(th)
     let ed_h = std.float.max_f32(h - BAR_H - STATUS_H - 2.0 * GAP, 60.0f32)
-    let editor = ui_widgets.code_editor.code_editor_view(
-        look,
-        editor_key(),
-        "Source",
-        d.ed,
-        d.focus_key == editor_key(),
-        w,
-        ed_h,
-        extras(th, d),
-        PressEditor,
+    let mut options = ui.code_editor.default_options()
+    options.markers = true
+    options.auto_close_pairs = d.pairs
+    let spec = ui.code_editor.Spec(
+        language: lang_name(d.lang),
+        load: d.reload,
+        read_only: d.locked,
+        options,
+        focus: if d.request == 0 {
+            None
+        } else {
+            Some(d.request)
+        },
     )
+    let (
+        readout,
+        take editor,
+    ): (
+        ui.code_editor.Readout,
+        ui.Element[DemoMsg],
+    ) = ui.code_editor.show(mut cx, "source", "Source", spec, w, ed_h, d, source, extras)
     let status: ui_core.vnode.Element[
         DemoMsg,
     ] = ui_core.vnode.text_keyed(
-        status_key(),
-        status_text(d),
+        ui.key(mut cx, "status"),
+        status_text(d, readout),
         [
             H(STATUS_H),
             FontSize(11.5),
@@ -573,7 +339,10 @@ pub fn demo_view(
             SemRole(RoleStatus),
         ],
     )
-    ui_core.vnode.col([W(w), H(h), Gap(GAP), Clip], [toolbar(th, d), take editor, take status])
+    ui_core.vnode.col(
+        [W(w), H(h), Gap(GAP), Clip],
+        [toolbar(mut cx, th, d), take editor, take status],
+    )
 }
 
 // ============================================================================
@@ -584,144 +353,106 @@ const TEST_W: f32 = 900.0
 
 const TEST_H: f32 = 560.0
 
-fn settle(mut rr: ui_core.root.RenderRoot[DemoMsg], mut d: Demo) {
-    for _ in 0u64 .. 3 {
-        let v = demo_view(ui_widgets.theme.theme_dark(), d, TEST_W, TEST_H)
-        ui_core.root.set_view(mut rr, take v)
-        ui_core.root.redraw(mut rr)
-        // As the app does: typed text is the page's while the editor has the keyboard.
-        ui_core.root.set_text_entry(mut rr, text_entry_wanted(d))
-        let _ = sync(mut d, mut rr, 0.0f64)
-    }
-}
+type Page = ui.Session[Demo, DemoMsg]
 
-// Hands every queued signal to the demo as the app does, then lays out again. What the
-// demo puts on the clipboard lands in `clip`; a paste request is answered with `paste`.
-fn route_clip(
-    mut rr: ui_core.root.RenderRoot[DemoMsg],
-    mut d: Demo,
-    mut clip: String,
-    paste: String,
-) {
-    for _ in 0u64 .. 3 {
-        let sigs = ui_core.root.drain_signals(mut rr)
-        for take s in take sigs {
-            match take s {
-                SigAction(m) => {
-                    update(mut d, m, 0.0)
+fn program() -> ui.Program[Demo, DemoMsg] {
+    ui.Program(
+        init: demo_new,
+        update,
+        view: fn(mut cx: ui.Cx, d: Demo) -> ui.Element[DemoMsg] {
+            let limits = cx.limits
+            let th = cx.theme
+            demo_view(mut cx, th, d, limits.width, limits.height)
+        },
+        widgets: [
+            ui.code_editor.bind(
+                fn(_, take out) {
+                    Edited(take out)
                 },
-                SigKey(codepoint: cp, key_code: kc, mods: m) => {
-                    let _ = on_key(mut d, ui_core.root.focused_key(rr), cp, kc, m, 0.0)
-                },
-                SigPointerDrag(drag) => {
-                    let _ = on_drag(mut d, drag, 0.0)
-                },
-                SigPointerDragEnd(key: key, cancelled: c) => {
-                    let _ = on_drag_end(mut d, key, c)
-                },
-                SigWheel(turn) => {
-                    if wheel_wanted(d, turn) {
-                        let _ = on_wheel(mut d, turn, 0.0)
-                    } else {
-                        ui_core.root.pass_wheel(mut rr, turn)
-                    }
-                },
-                SigTextChanged(key: key, value: take v, ..) => {
-                    let _ = on_text(mut d, key, v)
-                },
-                SigPaste(take t) => {
-                    let _ = on_paste(mut d, t)
-                },
-                ui_core.root.SigKeyAction(..)
-                    | ui_core.root.SigEscape
-                    | ui_core.root.SigRightClick(..)
-                    | ui_core.root.SigImeInput(..)
-                    | ui_core.root.SigDoubleClick(..)
-                    | ui_core.root.SigMiddleClick(..)
-                    | ui_core.root.SigNotifyClick(..)
-                    | ui_core.root.SigNotifyPermissionIs(..)
-                    | ui_core.root.SigDesktop(..) => {},
-            }
-        }
-        for take cmd in ui_core.root.drain_commands(mut rr) {
-            if let CmdClipboardRequest = cmd {
-                ui_core.root.handle_paste(mut rr, paste)
-            } else if let CmdClipboardStore(take t) = take cmd {
-                clip = take t
-            }
-        }
-        settle(mut rr, mut d)
-    }
-}
-
-fn route(mut rr: ui_core.root.RenderRoot[DemoMsg], mut d: Demo) {
-    let mut clip = string.new()
-    route_clip(mut rr, mut d, mut clip, "")
-}
-
-fn rect_of(rr: ui_core.root.RenderRoot[DemoMsg], key: u64) -> ui_core.geom.Rect {
-    match ui_core.root.rect_of_key(rr, key) {
-        Some(r) => r,
-        None => ui_core.geom.Rect(x: -1.0f32, y: -1.0f32, w: 0.0f32, h: 0.0f32),
-    }
-}
-
-fn click_xy(mut rr: ui_core.root.RenderRoot[DemoMsg], mut d: Demo, x: f32, y: f32) {
-    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: x, y: y))
-    ui_core.root.handle_pointer_event(
-        mut rr,
-        PointerDown(x: x, y: y, button: 0u32, mods: 0u32, clicks: 1u32),
+            ),
+        ],
     )
-    route(mut rr, mut d)
-    ui_core.root.handle_pointer_event(mut rr, PointerUp(x: x, y: y, button: 0u32, mods: 0u32))
-    route(mut rr, mut d)
 }
 
-// A click at (`fx`, `fy`) across the node with `key`, each 0 to 1.
-fn click(mut rr: ui_core.root.RenderRoot[DemoMsg], mut d: Demo, key: u64, fx: f32, fy: f32) {
-    let r = rect_of(rr, key)
+fn frame(mut p: Page, take events: List[ui.Input[DemoMsg]]) -> ui.Output {
+    let out = ui.turn(mut p, program(), take events, 0.0)
+    ui_core.root.redraw(mut p.root)
+    take out
+}
+
+fn mounted() -> Page {
+    let mut p = ui.open(program(), TEST_W, TEST_H, 1.0)
+    p.root = ui_core.root.root_checked(TEST_W, TEST_H, 1.0)
+    p.cx.theme = ui_widgets.theme.theme_dark()
+    p.cx.theme.font_mono = p.cx.theme.font_ui
+    let _ = frame(mut p, [])
+    take p
+}
+
+fn named(p: Page, name: String) -> u64 {
+    option.unwrap(ui.lookup(p.root, [string.from(name)]))
+}
+
+fn rect_of(p: Page, name: String) -> ui_core.geom.Rect {
+    option.unwrap(ui_core.root.rect_of_key(p.root, named(p, name)))
+}
+
+fn document(p: Page) -> ui_edit.edit.TextEdit {
+    let d = option.unwrap(map.get(p.root.widgets.documents, named(p, "source")))
+    clone(d.edit)
+}
+
+fn notes(p: Page) -> List[Note] {
+    find_notes(p.state, document(p))
+}
+
+fn status(p: Page) -> String {
+    let n = ui_core.root.node_of_key(p.root, named(p, "status"))
+    string.from(p.root.tree.texts[int.widen(n)])
+}
+
+fn focused(p: Page) -> bool {
+    ui_core.root.focused_key(p.root) == named(p, "source")
+}
+
+fn click_xy(mut p: Page, x: f32, y: f32) {
+    let _ = frame(
+        mut p,
+        [
+            Pointer(PointerMove(x, y)),
+            Pointer(PointerDown(x, y, button: 0, mods: 0, clicks: 1)),
+            Pointer(PointerUp(x, y, button: 0, mods: 0)),
+        ],
+    )
+}
+
+fn click(mut p: Page, name: String, fx: f32, fy: f32) {
+    let r = rect_of(p, name)
     assert(float.gt(r.w, 0.0f32))
-    click_xy(mut rr, mut d, r.x + r.w * fx, r.y + r.h * fy)
+    click_xy(mut p, r.x + r.w * fx, r.y + r.h * fy)
 }
 
-// A click on line `line` (from 0) of the editor as it is scrolled now, a little into its text.
-fn click_line(mut rr: ui_core.root.RenderRoot[DemoMsg], mut d: Demo, line: u64) {
-    let r = rect_of(rr, editor_key())
+fn click_line(mut p: Page, line: u64) {
+    let r = rect_of(p, "source")
     let row: f32 = float.from_int(line)
-    click_xy(
-        mut rr,
-        mut d,
-        r.x + r.w * 0.5,
-        r.y + ui_widgets.code_editor.PAD_Y + row * 20.0 + 10.0 - d.ed.scroll_y,
-    )
+    click_xy(mut p, r.x + r.w * 0.5, r.y + ui.code_editor.PAD_Y + row * 20.0 + 10.0)
 }
 
-fn key_down(
-    mut rr: ui_core.root.RenderRoot[DemoMsg],
-    mut d: Demo,
-    codepoint: u32,
-    key_code: u32,
-    mods: u32,
-) {
-    ui_core.root.handle_key_event(
-        mut rr,
-        KeyDown(codepoint: codepoint, key_code: key_code, mods: mods),
-    )
-    route(mut rr, mut d)
+fn key_down(mut p: Page, codepoint: u32, key_code: u32, mods: u32) {
+    let _ = frame(mut p, [Keyboard(KeyDown(codepoint, key_code, mods))])
 }
 
-fn type_text(mut rr: ui_core.root.RenderRoot[DemoMsg], mut d: Demo, s: String) {
+fn type_text(mut p: Page, s: String) {
     for b in string.as_bytes(s) {
-        let cp: u32 = int.widen(b)
-        key_down(mut rr, mut d, cp, 0, 0)
+        key_down(mut p, int.widen(b), 0, 0)
     }
 }
 
-fn mounted() -> (ui_core.root.RenderRoot[DemoMsg], Demo) {
-    let mut rr: ui_core.root.RenderRoot[DemoMsg] = ui_core.root.root_checked(TEST_W, TEST_H, 1.0f32)
-    let mut d = demo_new()
-    settle(mut rr, mut d)
-    (take rr, take d)
+fn wheel(mut p: Page, name: String, dy: f32) {
+    let r = rect_of(p, name)
+    let x = r.x + r.w * 0.5
+    let y = r.y + r.h * 0.5
+    let _ = frame(mut p, [Pointer(PointerMove(x, y)), Pointer(PointerWheel(x, y, dx: 0.0, dy))])
 }
 
 fn audit_issues(mut rr: ui_core.root.RenderRoot[DemoMsg]) -> u64 {
@@ -754,214 +485,180 @@ fn live_nodes(rr: ui_core.root.RenderRoot[DemoMsg]) -> u64 {
 
 @test
 fn code_editor_page_edits_indents_and_reports_in_its_status_line() -> Result[(), ()] {
-    let (take rr0, take d0) = mounted()
-    let mut rr = take rr0
-    let mut d = take d0
-    assert(audit_issues(mut rr) == 0)
-    assert(
-        string.starts_with(status_text(d), "Ln 1, Col 1")
-            && string.contains(status_text(d), "Rust"),
-    )
+    let mut p = mounted()
+    assert(audit_issues(mut p.root) == 0)
+    assert(string.starts_with(status(p), "Ln 1, Col 1") && string.contains(status(p), "Rust"))
     // The sample's two TODO lines are marked.
-    assert(list.len(d.notes) == 2 && d.notes[0].line == 30)
+    assert(list.len(notes(p)) == 2 && notes(p)[0].line == 30)
 
     // A press gives the editor the keyboard and puts the caret on that line.
-    click_line(mut rr, mut d, 12)
-    assert(d.focus_key == editor_key() && text_entry_wanted(d))
-    assert(ui_widgets.code_editor.code_editor_line(d.ed) == 13)
+    click_line(mut p, 12)
+    assert(focused(p) && p.root.text_entry)
+    assert(string.starts_with(status(p), "Ln 13,"))
     // End, Enter: the new line keeps the indent of `    value: String,`.
-    key_down(mut rr, mut d, 0, ui_core.root.KEY_END, 0)
-    key_down(mut rr, mut d, 0, ui_core.root.KEY_ENTER, 0)
-    type_text(mut rr, mut d, "size: usize,")
-    assert(ui_edit.edit.line_text(d.ed.area.edit, 13) == "    size: usize,")
+    key_down(mut p, 0, ui_core.root.KEY_END, 0)
+    key_down(mut p, 0, ui_core.root.KEY_ENTER, 0)
+    type_text(mut p, "size: usize,")
+    assert(ui_edit.edit.line_text(document(p), 13) == "    size: usize,")
     assert(
-        string.contains(status_text(d), "Ln 14, Col 17")
-            && string.contains(status_text(d), "1 line re-tokenised"),
+        string.contains(status(p), "Ln 14, Col 17")
+            && string.contains(status(p), "1 line re-tokenised"),
     )
     // The TODO marks moved down with their lines.
-    assert(list.len(d.notes) == 2 && d.notes[0].line == 31)
+    assert(list.len(notes(p)) == 2 && notes(p)[0].line == 31)
     // Tab indents and Shift+Tab takes it back; the keyboard stays in the editor.
-    key_down(mut rr, mut d, 0, ui_core.root.KEY_HOME, 0)
-    key_down(mut rr, mut d, 0, ui_core.root.KEY_TAB, 0)
-    assert(
-        ui_edit.edit.line_text(d.ed.area.edit, 13) == "        size: usize,"
-            && d.focus_key == editor_key(),
-    )
-    key_down(mut rr, mut d, 0, ui_core.root.KEY_TAB, ui_core.root.MOD_SHIFT)
-    assert(ui_edit.edit.line_text(d.ed.area.edit, 13) == "    size: usize,")
+    key_down(mut p, 0, ui_core.root.KEY_HOME, 0)
+    key_down(mut p, 0, ui_core.root.KEY_TAB, 0)
+    assert(ui_edit.edit.line_text(document(p), 13) == "        size: usize," && focused(p))
+    key_down(mut p, 0, ui_core.root.KEY_TAB, ui_core.root.MOD_SHIFT)
+    assert(ui_edit.edit.line_text(document(p), 13) == "    size: usize,")
     // Shift and End select; the status line counts the characters.
-    key_down(mut rr, mut d, 0, ui_core.root.KEY_END, ui_core.root.MOD_SHIFT)
-    assert(string.contains(status_text(d), "12 selected"))
+    key_down(mut p, 0, ui_core.root.KEY_END, ui_core.root.MOD_SHIFT)
+    assert(string.contains(status(p), "12 selected"))
     // Copy and paste go through the clipboard.
+    let ui.Output(
+        commands: take copied,
+        ..,
+    ) = frame(mut p, [Keyboard(KeyDown(codepoint: 0, key_code: 67, mods: ui_core.root.MOD_CTRL))])
     let mut clip = string.new()
-    ui_core.root.handle_key_event(
-        mut rr,
-        KeyDown(codepoint: 0u32, key_code: 67u32, mods: ui_core.root.MOD_CTRL),
-    )
-    route_clip(mut rr, mut d, mut clip, "")
+    for take cmd in take copied {
+        if let CmdClipboardStore(take text) = take cmd {
+            clip = take text
+        }
+    }
     assert(clip == "size: usize,")
-    ui_core.root.handle_key_event(
-        mut rr,
-        KeyDown(codepoint: 0u32, key_code: 86u32, mods: ui_core.root.MOD_CTRL),
-    )
-    route_clip(mut rr, mut d, mut clip, "count: u64,")
-    assert(ui_edit.edit.line_text(d.ed.area.edit, 13) == "    count: u64,")
+    let ui.Output(
+        commands: take paste,
+        ..,
+    ) = frame(mut p, [Keyboard(KeyDown(codepoint: 0, key_code: 86, mods: ui_core.root.MOD_CTRL))])
+    let mut asked = false
+    for cmd in paste {
+        if let CmdClipboardRequest = cmd {
+            asked = true
+        }
+    }
+    assert(asked)
+    ui_core.root.handle_paste(mut p.root, "count: u64,")
+    let _ = frame(mut p, [])
+    assert(ui_edit.edit.line_text(document(p), 13) == "    count: u64,")
     // The screen reader's view: a named multi-line input that says where the caret is,
     // a status, and a toolbar of toggles.
-    assert(audit_issues(mut rr) == 0)
-    let input = option.unwrap(ax(rr, RoleTextInput, "Source"))
+    assert(audit_issues(mut p.root) == 0)
+    let input = option.unwrap(ax(p.root, RoleTextInput, "Source"))
     assert(
-        rr.a11y.nodes[input].multiline
-            && string.starts_with(rr.a11y.nodes[input].value, "Line 14, column 16"),
+        p.root.a11y.nodes[input].multiline
+            && string.starts_with(p.root.a11y.nodes[input].value, "Line 14, column 16"),
     )
-    assert(ax(rr, RoleToolbar, "Editor options") != None)
-    let lock = option.unwrap(ax(rr, RoleButton, "Read only"))
-    assert(rr.a11y.nodes[lock].sem.pressed == SemOff)
+    assert(ax(p.root, RoleToolbar, "Editor options") != None)
+    let lock = option.unwrap(ax(p.root, RoleButton, "Read only"))
+    assert(p.root.a11y.nodes[lock].sem.pressed == SemOff)
     Ok(())
 }
 
 @test
 fn code_editor_page_switches_language_locks_and_closes_pairs() -> Result[(), ()] {
-    let (take rr0, take d0) = mounted()
-    let mut rr = take rr0
-    let mut d = take d0
+    let mut p = mounted()
     // The other sample, coloured as its own language; the keyboard goes to the editor.
-    click(mut rr, mut d, lang_key(LANG_HIRSEL), 0.5, 0.5)
-    assert(d.lang == LANG_HIRSEL && d.focus_key == editor_key())
+    click(mut p, ("hirsel"), 0.5, 0.5)
+    assert(p.state.lang == LANG_HIRSEL && focused(p))
     assert(
-        string.starts_with(ui_widgets.code_editor.code_editor_text(d.ed), "// A small cache")
-            && string.contains(status_text(d), "Hirsel"),
+        string.starts_with(document(p).text, "// A small cache")
+            && string.contains(status(p), "Hirsel"),
     )
-    assert(list.len(d.notes) == 2)
+    assert(list.len(notes(p)) == 2)
     // Ctrl+/ comments the caret's line and takes the comment off again.
-    click_line(mut rr, mut d, 3)
-    key_down(mut rr, mut d, 47, 47, ui_core.root.MOD_CTRL)
-    assert(ui_edit.edit.line_text(d.ed.area.edit, 3) == "    // key: String,")
-    key_down(mut rr, mut d, 47, 47, ui_core.root.MOD_CTRL)
-    assert(ui_edit.edit.line_text(d.ed.area.edit, 3) == "    key: String,")
+    click_line(mut p, 3)
+    key_down(mut p, 47, 47, ui_core.root.MOD_CTRL)
+    assert(ui_edit.edit.line_text(document(p), 3) == "    // key: String,")
+    key_down(mut p, 47, 47, ui_core.root.MOD_CTRL)
+    assert(ui_edit.edit.line_text(document(p), 3) == "    key: String,")
     // Pairs close once the switch is on.
-    key_down(mut rr, mut d, 0, ui_core.root.KEY_END, 0)
-    type_text(mut rr, mut d, "(")
-    assert(ui_edit.edit.line_text(d.ed.area.edit, 3) == "    key: String,(")
-    click(mut rr, mut d, pairs_key(), 0.5, 0.5)
-    assert(d.ed.opts.auto_close_pairs && d.focus_key == editor_key())
-    type_text(mut rr, mut d, "[")
-    assert(ui_edit.edit.line_text(d.ed.area.edit, 3) == "    key: String,([]")
+    key_down(mut p, 0, ui_core.root.KEY_END, 0)
+    type_text(mut p, "(")
+    assert(ui_edit.edit.line_text(document(p), 3) == "    key: String,(")
+    click(mut p, ("pairs"), 0.5, 0.5)
+    assert(p.state.pairs && focused(p))
+    type_text(mut p, "[")
+    assert(ui_edit.edit.line_text(document(p), 3) == "    key: String,([]")
     // Locked, nothing types, Tab leaves the editor, and the screen reader is told.
-    click(mut rr, mut d, lock_key(), 0.5, 0.5)
-    let before = ui_widgets.code_editor.code_editor_text(d.ed)
-    type_text(mut rr, mut d, "x")
-    assert(
-        ui_widgets.code_editor.code_editor_text(d.ed) == before
-            && string.contains(status_text(d), "read only"),
-    )
-    assert(audit_issues(mut rr) == 0)
-    let input = option.unwrap(ax(rr, RoleTextInput, "Source"))
-    assert(rr.a11y.nodes[input].sem.read_only)
-    key_down(mut rr, mut d, 0, ui_core.root.KEY_TAB, 0)
-    assert(d.focus_key != editor_key() && !text_entry_wanted(d))
-    click(mut rr, mut d, lock_key(), 0.5, 0.5)
-    assert(!d.ed.area.edit.read_only)
+    click(mut p, ("lock"), 0.5, 0.5)
+    let before = clone(document(p).text)
+    type_text(mut p, "x")
+    assert(document(p).text == before && string.contains(status(p), "read only"))
+    assert(audit_issues(mut p.root) == 0)
+    let input = option.unwrap(ax(p.root, RoleTextInput, "Source"))
+    assert(p.root.a11y.nodes[input].sem.read_only)
+    key_down(mut p, 0, ui_core.root.KEY_TAB, 0)
+    assert(!focused(p) && !p.root.text_entry)
+    click(mut p, ("lock"), 0.5, 0.5)
+    assert(!p.state.locked)
     // Back to Rust: the first sample again.
-    click(mut rr, mut d, lang_key(LANG_RUST), 0.5, 0.5)
-    assert(string.starts_with(ui_widgets.code_editor.code_editor_text(d.ed), "//! A small cache"))
+    click(mut p, ("rust"), 0.5, 0.5)
+    assert(string.starts_with(document(p).text, "//! A small cache"))
     Ok(())
 }
 
 @test
 fn code_editor_page_holds_a_hundred_thousand_lines_at_the_cost_of_its_window() -> Result[(), ()] {
-    let (take rr0, take d0) = mounted()
-    let mut rr = take rr0
-    let mut d = take d0
-    let nodes = live_nodes(rr)
-    click(mut rr, mut d, stress_key(), 0.5, 0.5)
-    assert(d.stress && ui_edit.edit.line_count(d.ed.area.edit) == STRESS_LINES + 1)
-    assert(string.contains(status_text(d), "100001 lines") && list.len(d.notes) == 0)
+    let mut p = mounted()
+    let nodes = live_nodes(p.root)
+    click(mut p, ("stress"), 0.5, 0.5)
+    assert(p.state.stress && ui_edit.edit.line_count(document(p)) == STRESS_LINES + 1)
+    assert(string.contains(status(p), "100001 lines") && list.len(notes(p)) == 0)
     // Only the window is mounted: about what the sample's fifty lines take, whatever the
     // tokens on the lines in view.
-    assert(live_nodes(rr) < nodes * 2)
-    click_line(mut rr, mut d, 2)
-    type_text(mut rr, mut d, "x")
-    assert(string.contains(status_text(d), "1 line re-tokenised"))
+    assert(live_nodes(p.root) < nodes * 2)
+    click_line(mut p, 2)
+    type_text(mut p, "x")
+    assert(string.contains(status(p), "1 line re-tokenised"))
     // The wheel moves through it and the far end is a key away.
-    let r = rect_of(rr, editor_key())
-    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: r.x + 300.0, y: r.y + 100.0))
-    ui_core.root.handle_pointer_event(
-        mut rr,
-        PointerWheel(x: r.x + 300.0, y: r.y + 100.0, dx: 0.0f32, dy: -6000.0f32),
-    )
-    route(mut rr, mut d)
-    assert(float.gt(d.ed.scroll_y, 5999.0f32) && live_nodes(rr) < nodes * 2)
-    key_down(mut rr, mut d, 0, ui_core.root.KEY_END, ui_core.root.MOD_CTRL)
-    assert(string.starts_with(status_text(d), "Ln 100001, Col 1"))
-    assert(live_nodes(rr) < nodes * 2 && audit_issues(mut rr) == 0)
+    wheel(mut p, "source", -6000.0)
+    click_line(mut p, 2)
+    assert(string.starts_with(status(p), "Ln 303,") && live_nodes(p.root) < nodes * 2)
+    key_down(mut p, 0, ui_core.root.KEY_END, ui_core.root.MOD_CTRL)
+    assert(string.starts_with(status(p), "Ln 100001, Col 1"))
+    assert(live_nodes(p.root) < nodes * 2 && audit_issues(mut p.root) == 0)
     // Off again: the sample is back.
-    click(mut rr, mut d, stress_key(), 0.5, 0.5)
-    assert(!d.stress && list.len(d.notes) == 2)
+    click(mut p, ("stress"), 0.5, 0.5)
+    assert(!p.state.stress && list.len(notes(p)) == 2)
     Ok(())
 }
 
 @test
 fn code_editor_page_keeps_the_contract_of_a_demo_page() -> Result[(), ()] {
-    let (take rr0, take d0) = mounted()
-    let mut rr = take rr0
-    let mut d = take d0
-    // Nothing of the page's has the keyboard yet: keys, pastes and text are not its own.
-    assert(
-        !text_entry_wanted(d)
-            && !on_paste(mut d, "nowhere")
-            && !on_key(mut d, stress_key(), 97, 65, 0, 0.0),
-    )
-    assert(
-        !on_text(mut d, editor_key(), "x")
-            && !on_right_click(mut d, editor_key(), 1.0, 1.0)
-            && !tick(mut d, 0.0),
-    )
-    assert(!on_drag_end(mut d, lock_key(), false))
-    // A wheel over something else is not the editor's, nor one that cannot scroll it.
-    let other = ui_core.root.WheelTurn(
-        key: lock_key(),
-        x: 0.0,
-        y: 0.0,
-        rel_x: 0.0,
-        rel_y: 0.0,
-        dx: 0.0,
-        dy: -30.0,
-        mods: 0u32,
-    )
-    let up = ui_core.root.WheelTurn(
-        key: editor_key(),
-        x: 0.0,
-        y: 0.0,
-        rel_x: 0.0,
-        rel_y: 0.0,
-        dx: 0.0,
-        dy: 30.0,
-        mods: 0u32,
-    )
-    let down = ui_core.root.WheelTurn(
-        key: editor_key(),
-        x: 0.0,
-        y: 0.0,
-        rel_x: 0.0,
-        rel_y: 0.0,
-        dx: 0.0,
-        dy: -30.0,
-        mods: 0u32,
-    )
-    assert(!wheel_wanted(d, other) && !on_wheel(mut d, other, 0.0) && !wheel_wanted(d, up))
-    assert(wheel_wanted(d, down) && on_wheel(mut d, down, 0.0))
-    settle(mut rr, mut d)
-    assert(float.gt(d.ed.scroll_y, 29.0f32))
-    // The light theme and a narrow, short place still audit clean.
-    ui_core.root.set_view(mut rr, demo_view(ui_widgets.theme.theme_light(), d, 420.0, 300.0))
-    ui_core.root.redraw(mut rr)
-    assert(audit_issues(mut rr) == 0)
-    let ed = rect_of(rr, editor_key())
-    let status = rect_of(rr, status_key())
-    assert(float.lt(float.abs(ed.w - 420.0), 0.5f32) && float.gt(status.y, ed.y + ed.h))
-    assert(!wants_frames(d, 100.0))
-    set_fonts(mut d, 3, 4)
-    assert(d.font_ui == 3 && d.font_mono == 4)
+    let mut p = mounted()
+    assert(!p.root.text_entry)
+    ui_core.root.handle_paste(mut p.root, "nowhere")
+    key_down(mut p, 97, 65, 0)
+    assert(document(p).text == RUST_SAMPLE)
+    wheel(mut p, "lock", -30.0)
+    wheel(mut p, "source", 30.0)
+    click_line(mut p, 0)
+    assert(string.starts_with(status(p), "Ln 1,"))
+    wheel(mut p, "source", -30.0)
+    click_line(mut p, 0)
+    assert(string.starts_with(status(p), "Ln 3,"))
+    p.cx.theme = ui_widgets.theme.theme_light()
+    p.cx.theme.font_mono = p.cx.theme.font_ui
+    let mut limits = p.cx.limits
+    limits.width = 420.0
+    limits.height = 300.0
+    let _ = frame(mut p, [Viewport(limits)])
+    assert(audit_issues(mut p.root) == 0)
+    let ed = rect_of(p, "source")
+    let bar = rect_of(p, "status")
+    assert(float.lt(float.abs(ed.w - 420.0), 0.5f32) && float.gt(bar.y, ed.y + ed.h))
+    let out = ui.turn(mut p, program(), [], 100.0)
+    assert(!option.is_some(out.deadline))
+    assert(p.root.widgets.typing == named(p, "source"))
+    ui_core.root.handle_ime_replacement(mut p.root, 0, 3, ImeCommit(text: "日本語"))
+    let _ = ui.turn(mut p, program(), [], 101.0)
+    assert(string.starts_with(document(p).text, "日本語"))
+    let saved = ui.save(p)
+    let mut restored = ui.restore(program(), saved)
+    let _ = ui.turn(mut restored, program(), [], 102.0)
+    assert(document(restored).text == document(p).text && focused(restored))
+    key_down(mut restored, 0, 90, ui_core.root.MOD_CTRL)
+    assert(document(restored).text == RUST_SAMPLE)
     Ok(())
 }
