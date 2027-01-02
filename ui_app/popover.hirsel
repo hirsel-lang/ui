@@ -1,0 +1,285 @@
+// A popover owns its focus transfer, dismissal and exit animation. A text
+// prompt also owns the uncommitted draft, seeded anew on each opening.
+type Panel: codec {
+    open: bool,
+    pending: bool,
+    fade: ui_widgets.fade.Fade,
+    draft: String,
+}
+
+fn closed() -> Panel {
+    Panel(open: false, pending: false, fade: ui_widgets.fade.fade_new(), draft: "")
+}
+
+fn toggle(mut s: Panel, open: bool) {
+    s.open = open
+    s.pending = open
+}
+
+fn sample[M](mut s: Panel, mut rr: ui_app.Root[M], first: u64) -> ui_app.Schedule {
+    if s.pending && first != 0 && ui_core.root.focus_key(mut rr, first) {
+        s.pending = false
+    }
+    let _ = ui_widgets.fade.fade_step(mut s.fade, s.open, rr.now, rr.reduce_motion)
+    if ui_widgets.fade.fade_moving(s.fade, s.open) {
+        Animate
+    } else {
+        Still
+    }
+}
+
+fn prompt_kind() -> ui_app.Kind[Panel, String, String] {
+    ui_app.Kind(
+        name: "prompt",
+        initial: fn(_: String) -> Panel {
+            closed()
+        },
+        update: fn(mut s: Panel, value: String, take ev: ui_app.Event) -> Option[String] {
+            if let Activate = ev {
+                toggle(mut s, !s.open)
+                if s.open {
+                    s.draft = string.from(value)
+                }
+            } else if let Cancel = ev {
+                toggle(mut s, false)
+            } else if s.open {
+                let accept = match ev {
+                    Choice(0) => true,
+                    Key(code, ..) => code == ui_core.root.KEY_ENTER,
+                    ui_app.Activate
+                        | ui_app.Choice(..)
+                        | ui_app.Edit(..)
+                        | ui_app.Drag(..)
+                        | ui_app.Release
+                        | ui_app.Cancel
+                        | ui_app.Step(..)
+                        | ui_app.Set(..)
+                        | ui_app.LongPress
+                        | ui_app.DoubleTap
+                        | ui_app.Pinch(..) => false,
+                }
+                if let Edit(text) = ev {
+                    s.draft = string.from(text)
+                } else if accept {
+                    toggle(mut s, false)
+                    return Some(string.from(s.draft))
+                }
+            }
+            None
+        },
+    )
+}
+
+pub fn bind[M: codec + shareable](
+    send: fn(String, take String) -> M nowait,
+) -> ui_app.Definition[M] {
+    ui_app.measured(
+        prompt_kind(),
+        send,
+        fn(mut s: Panel, _: String, mut rr: ui_app.Root[M], key: u64) -> ui_app.Schedule {
+            sample(mut s, mut rr, key)
+        },
+    )
+}
+
+pub fn prompt[M: codec + shareable](
+    mut cx: ui_app.Cx,
+    name: String,
+    title: String,
+    caption: String,
+    placeholder: String,
+    value: String,
+    placement: ui_widgets.popover.Placement,
+    width: f32,
+) -> ui_app.Element[M] {
+    let th = cx.theme
+    let level = ui_app.group(mut cx, name)
+    let (id, s) = ui_app.mount(mut cx, "field", prompt_kind(), value)
+    ui_app.watch(mut cx, id)
+    let key = ui_app.key(mut cx, "panel")
+    let mut ops = ui_widgets.controls.push_button_ops(th, false)
+    list.push(mut ops, SemPopup)
+    list.push(mut ops, SemExpanded(s.open))
+    let trigger: ui_app.Element[
+        M,
+    ] = ui_app.styled_button(
+        mut cx,
+        "trigger",
+        string.from(title),
+        ops,
+        [Bg(th.surface_raised)],
+        Invoke(id),
+    )
+    let w = std.float.max_f32(width - 24.0, 0.0f32)
+    let field: ui_app.Element[
+        M,
+    ] = ui_core.vnode.text_input(
+        id,
+        string.from(s.draft),
+        string.from(placeholder),
+        [
+            W(w),
+            PadXY(x: 8.0, y: 6.0),
+            Radius(th.radius_sm),
+            Bg(th.surface_alt),
+            Border(width: 1.0, color: th.border),
+            FontSize(12.5),
+            FontId(th.font_ui),
+            TextColor(th.text),
+        ],
+        [Border(width: 1.0, color: th.border_focus)],
+        None,
+    )
+    let buttons: ui_app.Element[
+        M,
+    ] = ui_core.vnode.row(
+        [Gap(8.0), JustifyContent(JustifyEnd), W(w)],
+        [
+            ui_app.styled_button(
+                mut cx,
+                "cancel",
+                "Cancel",
+                ui_widgets.controls.push_button_ops(th, false),
+                [Bg(th.surface_raised)],
+                Dismiss(id),
+            ),
+            ui_app.styled_button(
+                mut cx,
+                "apply",
+                "Apply",
+                ui_widgets.controls.push_button_ops(th, true),
+                [Bg(th.accent_hover)],
+                Select(id, 0),
+            ),
+        ],
+    )
+    ui_app.leave(mut cx, take level)
+    ui_widgets.popover.panel(
+        th,
+        key,
+        s.open,
+        s.fade,
+        placement,
+        width,
+        string.from(title),
+        take trigger,
+        Dismiss(id),
+        [
+            ui_core.vnode.text_v(
+                string.from(caption),
+                [FontSize(11.5), LineHeight(16.5), FontId(th.font_ui), TextColor(th.text_muted)],
+            ),
+            take field,
+            take buttons,
+        ],
+    )
+}
+
+pub type Item[M] {
+    name: String,
+    title: String,
+    icon: u32,
+    selected: bool,
+    message: M,
+}
+
+type Menu[M]: codec {
+    first: u64,
+    actions: List[M],
+}
+
+fn menu_kind[M: codec + shareable]() -> ui_app.Kind[Panel, Menu[M], M] {
+    ui_app.Kind(
+        name: "action menu",
+        initial: fn(_: Menu[M]) -> Panel {
+            closed()
+        },
+        update: fn(mut s: Panel, i: Menu[M], take ev: ui_app.Event) -> Option[M] {
+            if let Activate = ev {
+                toggle(mut s, !s.open)
+            } else if let Cancel = ev {
+                toggle(mut s, false)
+            } else if let Choice(n) = ev {
+                let at: u64 = int.widen(n)
+                if s.open && at < list.len(i.actions) {
+                    toggle(mut s, false)
+                    return Some(clone(i.actions[at]))
+                }
+            }
+            None
+        },
+    )
+}
+
+pub fn actions[M: codec + shareable]() -> ui_app.Definition[M] {
+    let kind: ui_app.Kind[Panel, Menu[M], M] = menu_kind()
+    ui_app.measured(
+        kind,
+        fn(_, take m) {
+            take m
+        },
+        fn(mut s: Panel, i: Menu[M], mut rr: ui_app.Root[M], _: u64) -> ui_app.Schedule {
+            sample(mut s, mut rr, i.first)
+        },
+    )
+}
+
+pub fn menu[M: codec + shareable](
+    mut cx: ui_app.Cx,
+    name: String,
+    label: String,
+    icon: u32,
+    title: String,
+    placement: ui_widgets.popover.Placement,
+    width: f32,
+    take items: List[Item[M]],
+) -> ui_app.Element[M] {
+    let level = ui_app.group(mut cx, name)
+    let key = ui_app.key(mut cx, "panel")
+    let trigger = ui_app.key(mut cx, "trigger")
+    let group = ui_app.group(mut cx, "items")
+    let mut keys: List[u64] = list.new()
+    let mut input: Menu[M] = Menu(first: 0, actions: list.new())
+    for item in items {
+        let k = ui_app.key(mut cx, item.name)
+        if input.first == 0 {
+            input.first = k
+        }
+        list.push(mut keys, k)
+        list.push(mut input.actions, clone(item.message))
+    }
+    ui_app.leave(mut cx, take group)
+    let kind: ui_app.Kind[Panel, Menu[M], M] = menu_kind()
+    let (id, s) = ui_app.mount(mut cx, "menu", kind, input)
+    ui_app.watch(mut cx, id)
+    ui_app.leave(mut cx, take level)
+    let mut body: List[ui_app.Element[M]] = list.new()
+    if s.open || ui_widgets.fade.fade_visible(s.fade, false) {
+        for item in items {
+            let at = list.len(body)
+            list.push(
+                mut body,
+                ui_widgets.controls.entry(
+                    cx.theme,
+                    keys[at],
+                    item.title,
+                    item.icon,
+                    item.selected,
+                    Select(id, int.narrow(at)),
+                ),
+            )
+        }
+    }
+    ui_widgets.popover.panel(
+        cx.theme,
+        key,
+        s.open,
+        s.fade,
+        placement,
+        width,
+        string.from(title),
+        ui_widgets.controls.tool(trigger, cx.theme, label, icon, s.open, Invoke(id)),
+        Dismiss(id),
+        take body,
+    )
+}

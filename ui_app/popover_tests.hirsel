@@ -1,0 +1,120 @@
+type Scene = ui_app.Session[u32, u32]
+
+fn scene() -> ui_app.Program[u32, u32] {
+    ui_app.Program(
+        init: fn() -> u32 {
+            0
+        },
+        update: fn(mut value: u32, take msg: u32) {
+            value = msg
+        },
+        view: fn(mut cx: ui_app.Cx, _: u32) -> ui_app.Element[u32] {
+            let item: Item[
+                u32,
+            ] = Item(name: "ok", title: "Apply", icon: 0, selected: false, message: 2)
+            let control = menu(
+                mut cx,
+                "filter",
+                "Filter",
+                0,
+                "Filter rows",
+                PlaceBottomStart,
+                160.0,
+                [take item],
+            )
+            ui_core.vnode.row(
+                [Pad(20.0), W(400.0), H(300.0), JustifyContent(JustifyEnd), AlignItems(AlignStart)],
+                [ui_app.button(mut cx, "other", "Other", 1u32), take control],
+            )
+        },
+        widgets: [actions()],
+    )
+}
+
+fn click(mut s: Scene, r: ui_core.geom.Rect, now: f64) {
+    let x = r.x + r.w * 0.5
+    let y = r.y + r.h * 0.5
+    let _ = ui_app.turn(
+        mut s,
+        scene(),
+        [
+            Pointer(PointerDown(x, y, button: 0, mods: 0, clicks: 1)),
+            Pointer(PointerUp(x, y, button: 0, mods: 0)),
+        ],
+        now,
+    )
+}
+
+fn check_dialog(mut s: Scene, open: bool) {
+    let _ = ui_core.root.sync_a11y(mut s.root)
+    let mut trigger = false
+    let mut dialog = false
+    let mut button = false
+    for node in s.root.a11y.nodes {
+        if node.role == RoleButton && node.label == "Filter" {
+            trigger = true
+            assert((node.sem.expanded == SemOn) == open)
+        }
+        if node.role == RoleDialog && node.label == "Filter rows" {
+            dialog = true
+            assert(!node.sem.modal && list.len(node.children) == 1)
+        }
+        if node.role == RoleButton && node.label == "Apply" {
+            button = true
+        }
+    }
+    assert(trigger && dialog == open && button == open)
+    assert(list.is_empty(ui_core.a11y.audit(s.root.a11y)))
+}
+
+@test
+fn popover_takes_focus_on_open_and_gives_it_back_on_escape_and_outside_press() {
+    let p = scene()
+    let mut s = ui_app.open(p, 400.0, 300.0, 1.0)
+    let _ = ui_app.turn(mut s, p, [], 0.0)
+    let key = option.unwrap(ui_app.lookup(s.root, ["filter", "panel"]))
+    let trigger = option.unwrap(ui_app.lookup(s.root, ["filter", "trigger"]))
+    let first = option.unwrap(ui_app.lookup(s.root, ["filter", "items", "ok"]))
+    let other = option.unwrap(ui_app.lookup(s.root, ["other"]))
+    let anchor = option.unwrap(ui_core.root.rect_of_key(s.root, trigger))
+    let outside = option.unwrap(ui_core.root.rect_of_key(s.root, other))
+    let panel = ui_widgets.popover.panel_key(key)
+    let leaving = ui_core.vnode.key_indexed("popover_leaving", key)
+    check_dialog(mut s, false)
+    click(mut s, anchor, 1.0)
+    assert(ui_core.root.focused_key(s.root) == first && ui_core.root.in_motion(s.root))
+    let _ = ui_app.turn(mut s, p, [], 1.5)
+    check_dialog(mut s, true)
+    let box_rect = option.unwrap(ui_core.root.rect_of_key(s.root, panel))
+    let inner = option.unwrap(ui_core.root.rect_of_key(s.root, first))
+    assert(float.le(box_rect.x + box_rect.w, 400.0f32))
+    assert(float.lt(float.abs(box_rect.x + box_rect.w - anchor.x - anchor.w), 0.6f32))
+    assert(float.ge(box_rect.y, anchor.y + anchor.h))
+    assert(!ui_core.root.in_motion(s.root))
+    let _ = ui_app.turn(
+        mut s,
+        p,
+        [Keyboard(KeyDown(codepoint: 0, key_code: ui_core.root.KEY_ESCAPE, mods: 0))],
+        1.6,
+    )
+    assert(ui_core.root.focused_key(s.root) == trigger)
+    check_dialog(mut s, false)
+    assert(
+        ui_core.root.in_motion(s.root) && option.is_some(ui_core.root.rect_of_key(s.root, leaving)),
+    )
+    assert(option.is_none(ui_core.root.rect_of_key(s.root, panel)))
+    click(mut s, inner, 1.61)
+    assert(s.state == 0)
+    let _ = ui_app.turn(mut s, p, [], 2.0)
+    assert(
+        !ui_core.root.in_motion(s.root)
+            && option.is_none(ui_core.root.rect_of_key(s.root, leaving)),
+    )
+    for r in [anchor, outside] {
+        click(mut s, anchor, 3.0)
+        check_dialog(mut s, true)
+        click(mut s, r, 3.1)
+        check_dialog(mut s, false)
+        assert(s.state == 0)
+    }
+}

@@ -1,9 +1,11 @@
 fn paint(mut st: app.State, mut rr: ui_core.root.RenderRoot[app.Msg], now: f64) {
     ui_core.root.set_reduce_motion(mut rr, true)
+    let mut th = ui_widgets.theme.theme_light()
+    th.font_mono = th.font_ui
     let _ = app.render(
         mut st,
         mut rr,
-        ui_widgets.theme.theme_light(),
+        th,
         0,
         [],
         app.defaults(),
@@ -124,7 +126,12 @@ fn inspector_and_sidebar_leave_room_for_editing_and_find() -> Result[(), ()] {
         }
         assert(float.gt(find.w, 100.0))
         for name in ["save", "Find", "Inspector", "More"] {
-            let Some(rect) = ui_core.root.rect_of_key(rr, ui_core.vnode.key_str(name)) else {
+            let key = if name == "More" {
+                option.unwrap(ui.lookup(rr, ["options", "trigger"]))
+            } else {
+                ui_core.vnode.key_str(name)
+            }
+            let Some(rect) = ui_core.root.rect_of_key(rr, key) else {
                 return Error(())
             }
             if float.lt(rect.x, 0.0) || float.gt(rect.x + rect.w, width) {
@@ -153,10 +160,18 @@ fn note_actions_and_options_use_typed_messages() -> Result[(), ()] {
     }
     let mut rr: ui_core.root.RenderRoot[app.Msg] = ui_core.root.root_checked(960.0, 680.0, 1.0)
     paint(mut st, mut rr, 0.1)
-    assert(app.act(mut st, mut rr, More, 0.1))
+    let more = option.unwrap(ui.lookup(rr, ["options", "trigger"]))
+    let target = ui_core.root.target_of(rr, ui_core.root.node_of_key(rr, more))
+    assert(
+        ui_core.root.handle_accessible_action(mut rr, target, ui_core.root.ACCESSIBLE_PRESS)
+            == ActionSent,
+    )
+    ui.dispatch(mut rr, app.widgets())
     paint(mut st, mut rr, 0.2)
     paint(mut st, mut rr, 0.4)
-    let Some(action) = ui_core.root.rect_of_key(rr, ui_core.vnode.key_str("copy")) else {
+    let copy_action = option.unwrap(ui.lookup(rr, ["options", "items", "copy"]))
+    assert(ui_core.root.focused_key(rr) == copy_action)
+    let Some(action) = ui_core.root.rect_of_key(rr, copy_action) else {
         return Error(())
     }
     assert(
@@ -164,7 +179,33 @@ fn note_actions_and_options_use_typed_messages() -> Result[(), ()] {
             && float.ge(action.y, 26.0)
             && float.le(action.x + action.w, 960.0),
     )
-    assert(app.act(mut st, mut rr, Dismiss, 0.5))
-    assert(!st.more.open)
+    ui_core.root.handle_key_event(
+        mut rr,
+        KeyDown(codepoint: 0, key_code: ui_core.root.KEY_ESCAPE, mods: 0),
+    )
+    ui.dispatch(mut rr, app.widgets())
+    paint(mut st, mut rr, 0.5)
+    let panel = ui_widgets.popover.panel_key(option.unwrap(ui.lookup(rr, ["options", "panel"])))
+    assert(option.is_none(ui_core.root.rect_of_key(rr, panel)))
+    let open = ui_core.root.target_of(rr, ui_core.root.node_of_key(rr, more))
+    assert(
+        ui_core.root.handle_accessible_action(mut rr, open, ui_core.root.ACCESSIBLE_PRESS)
+            == ActionSent,
+    )
+    ui.dispatch(mut rr, app.widgets())
+    paint(mut st, mut rr, 0.7)
+    let choose = ui_core.root.target_of(rr, ui_core.root.node_of_key(rr, copy_action))
+    assert(
+        ui_core.root.handle_accessible_action(mut rr, choose, ui_core.root.ACCESSIBLE_PRESS)
+            == ActionSent,
+    )
+    ui.dispatch(mut rr, app.widgets())
+    let sent = ui_core.root.drain_signals(mut rr)
+    assert(list.len(sent) == 1)
+    let SigAction(CopyAll) = sent[0] else {
+        return Error(())
+    }
+    paint(mut st, mut rr, 0.8)
+    assert(option.is_none(ui_core.root.rect_of_key(rr, panel)))
     Ok(())
 }

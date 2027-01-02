@@ -1,9 +1,6 @@
 // The Controls page of the workbench: tooltips, a popover, a hover card, two tab lists, a
 // radio group and a segmented control, each on a card a person can try.
 //
-// The page owns its state (`Demo`) and messages (`DemoMsg`); the app maps them into its own
-// and calls the functions below from its signal routing, its per-frame sync and its tick.
-
 // The page a call of `demo_view` draws: every card (the tests), or one family's.
 const PART_ALL: u32 = 0
 
@@ -21,20 +18,16 @@ pub type DemoMsg: codec + shareable =
     Nop
     // One of the three toolbar buttons that carry tooltips.
     | ToolPressed(u32)
-    | PopToggle
-    | PopClose
-    | PopApply
+    | Rename(String)
     | Top(ui.tabs.Out)
     | TabsReopen
     | Side(ui.tabs.Out)
     | DensityPick(u64)
     | LayoutPick(u64)
 
-pub type Demo {
+pub type Demo: codec {
     tool: u32,
-    pop: ui_widgets.popover.Popover,
     branch: String,
-    branch_draft: String,
     // The top tab list: the tabs still open, by number, and the list's state.
     open_tabs: List[u32],
     top: u64,
@@ -62,9 +55,7 @@ pub fn demo_new() -> Demo {
     }
     Demo(
         tool: 0u32,
-        pop: ui_widgets.popover.popover_new(),
         branch: "main",
-        branch_draft: "main",
         open_tabs: take open_tabs,
         top: 0,
         side: 0,
@@ -83,22 +74,6 @@ pub fn scroll_key() -> u64 {
 
 pub fn tool_button_key(i: u32) -> u64 {
     ui_core.vnode.key_indexed("controls_tool_button", int.widen(i))
-}
-
-pub fn pop_key() -> u64 {
-    ui_core.vnode.key_str("controls_pop")
-}
-
-pub fn pop_trigger_key() -> u64 {
-    ui_core.vnode.key_str("controls_pop_trigger")
-}
-
-pub fn pop_field_key() -> u64 {
-    ui_core.vnode.key_str("controls_pop_field")
-}
-
-pub fn pop_apply_key() -> u64 {
-    ui_core.vnode.key_str("controls_pop_apply")
 }
 
 pub fn card_name_key() -> u64 {
@@ -241,18 +216,10 @@ pub fn update(mut d: Demo, msg: DemoMsg) {
         ToolPressed(i) => {
             d.tool = i + 1
         },
-        PopToggle => {
-            if !d.pop.open {
-                d.branch_draft = string.from(d.branch)
+        Rename(value) => {
+            if string.byte_len(value) > 0 {
+                d.branch = string.from(value)
             }
-            ui_widgets.popover.popover_toggle(mut d.pop)
-        },
-        PopClose => ui_widgets.popover.popover_close(mut d.pop),
-        PopApply => {
-            if string.byte_len(d.branch_draft) > 0 {
-                d.branch = string.from(d.branch_draft)
-            }
-            ui_widgets.popover.popover_close(mut d.pop)
         },
         Top(Pick(i)) => {
             d.top = i
@@ -288,22 +255,6 @@ pub fn update(mut d: Demo, msg: DemoMsg) {
             d.layout = Some(i)
         },
     }
-}
-
-pub fn on_text(mut d: Demo, key: u64, value: String) -> bool {
-    if key == pop_field_key() {
-        d.branch_draft = string.from(value)
-        return true
-    }
-    false
-}
-
-pub fn sync[Msg](mut d: Demo, mut rr: ui_core.root.RenderRoot[Msg], now: f64) -> bool {
-    ui_widgets.popover.popover_sync(mut d.pop, mut rr, pop_key(), pop_field_key(), now)
-}
-
-pub fn wants_frames(d: Demo) -> bool {
-    ui_widgets.popover.popover_moving(d.pop)
 }
 
 // ---------------------------------------------------------------------------------------
@@ -344,7 +295,7 @@ fn push_button(
     ui_core.vnode.button(
         key,
         take text,
-        push_button_ops(th, primary),
+        ui_widgets.controls.push_button_ops(th, primary),
         [
             Bg(
                 if primary {
@@ -356,38 +307,6 @@ fn push_button(
         ],
         take msg,
     )
-}
-
-fn push_button_ops(th: ui_widgets.theme.Theme, primary: bool) -> List[ui_core.style.StyleOp] {
-    [
-        PadXY(x: 12.0, y: 6.0),
-        Radius(th.radius_sm),
-        Bg(
-            if primary {
-                th.accent
-            } else {
-                th.surface_alt
-            },
-        ),
-        Border(
-            width: 1.0,
-            color: if primary {
-                th.accent
-            } else {
-                th.border
-            },
-        ),
-        FontSize(12.5),
-        FontId(th.font_ui),
-        TextColor(
-            if primary {
-                th.text_inverse
-            } else {
-                th.text
-            },
-        ),
-        Cursor(CursorPointer),
-    ]
 }
 
 fn demo_card(
@@ -460,58 +379,23 @@ fn tooltips_card(
     )
 }
 
-fn popover_card(th: ui_widgets.theme.Theme, d: Demo, width: f32) -> ui_core.vnode.Element[DemoMsg] {
-    // The trigger says it opens something, and whether that is open.
-    let mut trigger_ops = push_button_ops(th, false)
-    list.push(mut trigger_ops, SemPopup)
-    list.push(mut trigger_ops, SemExpanded(d.pop.open))
-    let trigger = ui_core.vnode.button(
-        pop_trigger_key(),
+fn popover_card(
+    mut cx: ui.Cx,
+    th: ui_widgets.theme.Theme,
+    d: Demo,
+    width: f32,
+) -> ui.Element[DemoMsg] {
+    let pop: ui.Element[
+        DemoMsg,
+    ] = ui.popover.prompt(
+        mut cx,
+        "branch",
         "Rename branch",
-        trigger_ops,
-        [Bg(th.surface_raised)],
-        PopToggle,
-    )
-    let field = ui_core.vnode.text_input(
-        pop_field_key(),
-        string.from(d.branch_draft),
+        "New name for the branch",
         "Branch name",
-        [
-            W(196.0),
-            PadXY(x: 8.0, y: 6.0),
-            Radius(th.radius_sm),
-            Bg(th.surface_alt),
-            Border(width: 1.0, color: th.border),
-            FontSize(12.5),
-            FontId(th.font_ui),
-            TextColor(th.text),
-        ],
-        [Border(width: 1.0, color: th.border_focus)],
-        Some(PopApply),
-    )
-    let buttons = ui_core.vnode.row(
-        [Gap(8.0), JustifyContent(JustifyEnd), W(196.0)],
-        [
-            push_button(
-                th,
-                ui_core.vnode.key_str("controls_pop_cancel"),
-                "Cancel",
-                false,
-                PopClose,
-            ),
-            push_button(th, pop_apply_key(), "Apply", true, PopApply),
-        ],
-    )
-    let pop = ui_widgets.popover.popover_view(
-        th,
-        pop_key(),
-        d.pop,
+        d.branch,
         PlaceBottomStart,
-        220.0f32,
-        "Rename branch",
-        take trigger,
-        PopClose,
-        [txt(th, "New name for the branch", 11.5, false), take field, take buttons],
+        220.0,
     )
     demo_card(
         th,
@@ -768,7 +652,7 @@ pub fn demo_view(
         list.push(mut cards, tooltips_card(mut cx, th, d, card_w))
     }
     if part == PART_ALL || part == PART_POPOVER {
-        list.push(mut cards, popover_card(th, d, card_w))
+        list.push(mut cards, popover_card(mut cx, th, d, card_w))
     }
     if part == PART_ALL || part == PART_HOVER {
         list.push(mut cards, hover_card_card(mut cx, th, card_w))
@@ -795,8 +679,6 @@ pub fn demo_view(
 // Tests: the page in a root of its own, driven by pointer and key events.
 // ---------------------------------------------------------------------------------------
 
-// Hands every queued signal to the page, then rebuilds, lays out, syncs and ticks, a few
-// times over so focus moves, scrolls and measurements settle.
 pub fn pick(name: String, take n: u64) -> DemoMsg {
     if name == "layout" {
         LayoutPick(n)
@@ -805,50 +687,48 @@ pub fn pick(name: String, take n: u64) -> DemoMsg {
     }
 }
 
-fn frame(mut rr: ui_core.root.RenderRoot[DemoMsg], mut d: Demo, w: f32, h: f32, now: f64) {
-    for _ in 0u64 .. 3 {
-        ui_core.root.tick(mut rr, now)
-        let defs: List[
-            ui.Definition[DemoMsg],
-        ] = [ui.choice.bind(pick), ui.tabs.bind(tab), ui.hints.tips(), ui.hints.cards()]
-        ui.dispatch(mut rr, defs)
-        let sigs = ui_core.root.drain_signals(mut rr)
-        for take s in take sigs {
-            match take s {
-                SigAction(m) => update(mut d, m),
-                SigTextChanged(key: k, value: take v, ..) => {
-                    let _ = on_text(mut d, k, v)
+type Session = ui.Session[Demo, DemoMsg]
+
+fn program() -> ui.Program[Demo, DemoMsg] {
+    ui.Program(
+        init: demo_new,
+        update: fn(mut d: Demo, take m: DemoMsg) {
+            update(mut d, m)
+        },
+        view: fn(mut cx: ui.Cx, d: Demo) -> ui.Element[DemoMsg] {
+            let limits = cx.limits
+            let th = cx.theme
+            demo_view(mut cx, th, d, PART_ALL, limits.width, limits.height)
+        },
+        widgets: [
+            ui.choice.bind(pick),
+            ui.tabs.bind(tab),
+            ui.hints.tips(),
+            ui.hints.cards(),
+            ui.popover.bind(
+                fn(_, take text) {
+                    Rename(take text)
                 },
-                SigEscape
-                    | SigKey(..)
-                    | SigPointerDrag(..)
-                    | SigPointerDragEnd(..)
-                    | SigRightClick(..)
-                    | ui_core.root.SigKeyAction(..)
-                    | ui_core.root.SigWheel(..)
-                    | ui_core.root.SigImeInput(..)
-                    | ui_core.root.SigPaste(..)
-                    | ui_core.root.SigDoubleClick(..)
-                    | ui_core.root.SigMiddleClick(..)
-                    | ui_core.root.SigNotifyClick(..)
-                    | ui_core.root.SigNotifyPermissionIs(..)
-                    | ui_core.root.SigDesktop(..) => {},
-            }
-        }
-        let th = ui_widgets.theme.theme_dark()
-        let mut cx = ui.begin(mut rr, th)
-        let shown = demo_view(mut cx, th, d, PART_ALL, w, h)
-        ui.finish(mut rr, mut cx, defs)
-        ui_core.root.set_view(mut rr, take shown)
-        ui_core.root.redraw(mut rr)
-        let _ = ui.measure(mut rr, defs)
-        let _ = sync(mut d, mut rr, now)
-    }
+            ),
+        ],
+    )
 }
 
-fn mounted(w: f32, h: f32) -> ui_core.root.RenderRoot[DemoMsg] {
-    let rr: ui_core.root.RenderRoot[DemoMsg] = ui_core.root.root_checked(w, h, 1.0f32)
-    rr
+fn frame(mut s: Session, now: f64) {
+    let _ = ui.turn(mut s, program(), [], now)
+    ui_core.root.redraw(mut s.root)
+}
+
+fn mounted(w: f32, h: f32) -> Session {
+    let mut s = ui.open(program(), w, h, 1.0)
+    s.cx.theme = ui_widgets.theme.theme_dark()
+    s.cx.theme.font_mono = s.cx.theme.font_ui
+    s.root = ui_core.root.root_checked(w, h, 1.0)
+    take s
+}
+
+fn popup(rr: ui.Root[DemoMsg], part: String) -> u64 {
+    option.unwrap(ui.lookup(rr, ["branch", string.from(part)]))
 }
 
 fn rect_of(rr: ui_core.root.RenderRoot[DemoMsg], key: u64) -> ui_core.geom.Rect {
@@ -914,8 +794,8 @@ fn card_key(rr: ui.Root[DemoMsg]) -> u64 {
     option.unwrap(ui.lookup(rr, ["author"]))
 }
 
-fn scheduled(rr: ui.Root[DemoMsg], d: Demo) -> bool {
-    option.is_some(rr.widgets.wake) || ui_core.root.in_motion(rr) || wants_frames(d)
+fn scheduled(rr: ui.Root[DemoMsg]) -> bool {
+    option.is_some(rr.widgets.wake) || ui_core.root.in_motion(rr)
 }
 
 fn card_open(mut rr: ui.Root[DemoMsg]) -> bool {
@@ -930,46 +810,49 @@ fn card_open(mut rr: ui.Root[DemoMsg]) -> bool {
 
 @test
 fn controls_page_lays_out_every_card_inside_a_wide_and_a_narrow_pane() -> Result[(), ()] {
-    let mut d = demo_new()
-    let mut rr = mounted(1000.0, 600.0)
-    frame(mut rr, mut d, 1000.0, 600.0, 1.0)
+    let mut session = mounted(1000.0, 600.0)
+    frame(mut session, 1.0)
     // Three across: the tooltip, popover and hover cards share the first row.
-    let a = rect_of(rr, tool_key(rr, 0))
-    let b = rect_of(rr, pop_trigger_key())
-    let c = rect_of(rr, card_key(rr))
+    let a = rect_of(session.root, tool_key(session.root, 0))
+    let b = rect_of(session.root, popup(session.root, "trigger"))
+    let c = rect_of(session.root, card_key(session.root))
     assert(float.gt(b.x, a.x + 200.0) && float.gt(c.x, b.x + 200.0))
-    let seg = rect_of(rr, option.unwrap(ui.lookup(rr, ["layout"])))
+    let seg = rect_of(session.root, option.unwrap(ui.lookup(session.root, ["layout"])))
     assert(float.gt(seg.w, 200.0f32) && float.le(seg.x + seg.w, 1000.0f32))
-    let strip = rect_of(rr, ui_widgets.tabs.strip_key(option.unwrap(ui.lookup(rr, ["files"]))))
+    let strip = rect_of(
+        session.root,
+        ui_widgets.tabs.strip_key(option.unwrap(ui.lookup(session.root, ["files"]))),
+    )
     assert(float.le(strip.x + strip.w, 1000.0f32))
 
     // Two across in a narrow pane: nothing runs past its right edge.
-    let mut n = demo_new()
-    let mut nr = mounted(700.0, 420.0)
-    frame(mut nr, mut n, 700.0, 420.0, 1.0)
-    let seg2 = rect_of(nr, option.unwrap(ui.lookup(nr, ["layout"])))
+    let mut narrow = mounted(700.0, 420.0)
+    frame(mut narrow, 1.0)
+    let seg2 = rect_of(narrow.root, option.unwrap(ui.lookup(narrow.root, ["layout"])))
     assert(float.le(seg2.x + seg2.w, 700.0f32))
-    let strip2 = rect_of(nr, ui_widgets.tabs.strip_key(option.unwrap(ui.lookup(nr, ["files"]))))
+    let strip2 = rect_of(
+        narrow.root,
+        ui_widgets.tabs.strip_key(option.unwrap(ui.lookup(narrow.root, ["files"]))),
+    )
     assert(float.le(strip2.x + strip2.w, 700.0f32))
-    let pop2 = rect_of(nr, pop_trigger_key())
+    let pop2 = rect_of(narrow.root, popup(narrow.root, "trigger"))
     assert(float.gt(pop2.x, 300.0f32) && float.le(pop2.x + pop2.w, 700.0f32))
     // The full first line consumes the available width even when it does
     // not divide evenly. The last line keeps the same column width.
     for width in [701.0f32, 1001.0f32, 1002.0f32] {
-        let mut page = mounted(width, 600.0)
-        let mut demo = demo_new()
-        frame(mut page, mut demo, width, 600.0, 1.0)
-        let grid = page.tree.links[int.widen(page.tree.root)].first_child
-        let mut child = page.tree.links[int.widen(grid)].first_child
+        let mut page_session = mounted(width, 600.0)
+        frame(mut page_session, 1.0)
+        let grid = page_session.root.tree.links[int.widen(page_session.root.tree.root)].first_child
+        let mut child = page_session.root.tree.links[int.widen(grid)].first_child
         let mut right: f32 = 0.0
         while child != ui_core.arena.NONE_NODE {
             let at: u64 = int.widen(child)
-            let r = page.tree.local_rects[at]
+            let r = page_session.root.tree.local_rects[at]
             if float.gt(r.y, 0.0f32) {
                 break
             }
             right = r.x + r.w
-            child = page.tree.links[at].next_sibling
+            child = page_session.root.tree.links[at].next_sibling
         }
         assert(float.eq(right, width - 10.0))
     }
@@ -978,279 +861,295 @@ fn controls_page_lays_out_every_card_inside_a_wide_and_a_narrow_pane() -> Result
 
 @test
 fn controls_page_tooltip_opens_after_a_rest_and_the_next_one_at_once() -> Result[(), ()] {
-    let mut d = demo_new()
-    let mut rr = mounted(1000.0, 600.0)
-    frame(mut rr, mut d, 1000.0, 600.0, 1.0)
-    let first = rect_of(rr, tool_button_key(0))
-    hover(mut rr, mid_x(first), mid_y(first))
-    frame(mut rr, mut d, 1000.0, 600.0, 1.1)
-    assert(!shown(rr, bubble_key(rr, 0)))
-    assert(scheduled(rr, d))
-    frame(mut rr, mut d, 1000.0, 600.0, 1.7)
-    assert(shown(rr, bubble_key(rr, 0)))
+    let mut session = mounted(1000.0, 600.0)
+    frame(mut session, 1.0)
+    let first = rect_of(session.root, tool_button_key(0))
+    hover(mut session.root, mid_x(first), mid_y(first))
+    frame(mut session, 1.1)
+    assert(!shown(session.root, bubble_key(session.root, 0)))
+    assert(scheduled(session.root))
+    frame(mut session, 1.7)
+    assert(shown(session.root, bubble_key(session.root, 0)))
     // It fades in, and frames are wanted until it has.
-    assert(scheduled(rr, d))
-    frame(mut rr, mut d, 1000.0, 600.0, 1.9)
+    assert(scheduled(session.root))
+    frame(mut session, 1.9)
     let face = ui_core.root.node_of_key(
-        rr,
-        ui_core.vnode.key_indexed("tooltip_face", tool_key(rr, 0)),
+        session.root,
+        ui_core.vnode.key_indexed("tooltip_face", tool_key(session.root, 0)),
     )
     assert(face != ui_core.arena.NONE_NODE)
-    assert(float.gt(rr.tree.visuals[int.widen(face)].opacity, 0.99f32) && !scheduled(rr, d))
+    assert(
+        float.gt(session.root.tree.visuals[int.widen(face)].opacity, 0.99f32)
+            && !scheduled(session.root),
+    )
 
     // On to the second button: its tip is there on the next frame.
-    let second = rect_of(rr, tool_button_key(1))
-    hover(mut rr, mid_x(second), mid_y(second))
-    frame(mut rr, mut d, 1000.0, 600.0, 1.95)
-    assert(shown(rr, bubble_key(rr, 1)) && !shown(rr, bubble_key(rr, 0)))
+    let second = rect_of(session.root, tool_button_key(1))
+    hover(mut session.root, mid_x(second), mid_y(second))
+    frame(mut session, 1.95)
+    assert(
+        shown(session.root, bubble_key(session.root, 1))
+            && !shown(session.root, bubble_key(session.root, 0)),
+    )
 
     // Pressing it closes the tip and counts the press; the bubble fades out and is gone.
-    click(mut rr, second)
-    frame(mut rr, mut d, 1000.0, 600.0, 2.0)
-    let _ = ui_core.root.sync_a11y(mut rr)
-    assert(role_count(rr, RoleTooltip) == 0 && scheduled(rr, d))
-    frame(mut rr, mut d, 1000.0, 600.0, 2.3)
-    frame(mut rr, mut d, 1000.0, 600.0, 2.3)
-    assert(!shown(rr, bubble_key(rr, 1)))
-    assert(d.tool == 2)
+    click(mut session.root, second)
+    frame(mut session, 2.0)
+    let _ = ui_core.root.sync_a11y(mut session.root)
+    assert(role_count(session.root, RoleTooltip) == 0 && scheduled(session.root))
+    frame(mut session, 2.3)
+    frame(mut session, 2.3)
+    assert(!shown(session.root, bubble_key(session.root, 1)))
+    assert(session.state.tool == 2)
     Ok(())
 }
 
 @test
 fn controls_page_popover_edits_the_branch_name_and_escape_discards() -> Result[(), ()] {
-    let mut d = demo_new()
-    let mut rr = mounted(1000.0, 600.0)
-    frame(mut rr, mut d, 1000.0, 600.0, 1.0)
-    let panel = ui_widgets.popover.panel_key(pop_key())
-    click_key(mut rr, pop_trigger_key())
-    frame(mut rr, mut d, 1000.0, 600.0, 1.1)
-    assert(shown(rr, panel))
-    assert(ui_core.root.focused_key(rr) == pop_field_key())
+    let mut session = mounted(1000.0, 600.0)
+    frame(mut session, 1.0)
+    let panel = ui_widgets.popover.panel_key(popup(session.root, "panel"))
+    click_key(mut session.root, popup(session.root, "trigger"))
+    frame(mut session, 1.1)
+    assert(shown(session.root, panel))
+    assert(ui_core.root.focused_key(session.root) == popup(session.root, "field"))
 
     // Type into the focused field and press Enter: the name is taken and the panel closes.
-    key_down(mut rr, 50, 50)
-    frame(mut rr, mut d, 1000.0, 600.0, 1.2)
-    assert(d.branch_draft == "main2")
-    key_down(mut rr, 0, ui_core.root.KEY_ENTER)
-    frame(mut rr, mut d, 1000.0, 600.0, 1.3)
-    assert(!d.pop.open && d.branch == "main2")
-    assert(ui_core.root.focused_key(rr) == pop_trigger_key())
+    key_down(mut session.root, 50, 50)
+    frame(mut session, 1.2)
+    assert(
+        ui_core.root.text_input_value(
+            session.root,
+            ui_core.root.node_of_key(session.root, popup(session.root, "field")),
+        )
+            == "main2",
+    )
+    key_down(mut session.root, 0, ui_core.root.KEY_ENTER)
+    frame(mut session, 1.3)
+    assert(!shown(session.root, panel) && session.state.branch == "main2")
+    assert(ui_core.root.focused_key(session.root) == popup(session.root, "trigger"))
     // The panel fades out, out of the keyboard's way, and is then gone.
-    let leaving = ui_core.vnode.key_indexed("popover_leaving", pop_key())
-    assert(!shown(rr, panel) && shown(rr, leaving) && scheduled(rr, d))
-    frame(mut rr, mut d, 1000.0, 600.0, 1.6)
-    assert(!shown(rr, leaving))
+    let leaving = ui_core.vnode.key_indexed("popover_leaving", popup(session.root, "panel"))
+    assert(!shown(session.root, panel) && shown(session.root, leaving) && scheduled(session.root))
+    frame(mut session, 1.6)
+    assert(!shown(session.root, leaving))
 
     // Open, type, Escape: the name stays.
-    click_key(mut rr, pop_trigger_key())
-    frame(mut rr, mut d, 1000.0, 600.0, 2.4)
-    key_down(mut rr, 51, 51)
-    frame(mut rr, mut d, 1000.0, 600.0, 2.5)
-    assert(d.branch_draft == "main23")
-    key_down(mut rr, 0, ui_core.root.KEY_ESCAPE)
-    frame(mut rr, mut d, 1000.0, 600.0, 2.6)
-    assert(!d.pop.open)
-    assert(d.branch == "main2")
-    assert(!shown(rr, panel))
+    click_key(mut session.root, popup(session.root, "trigger"))
+    frame(mut session, 2.4)
+    key_down(mut session.root, 51, 51)
+    frame(mut session, 2.5)
+    assert(
+        ui_core.root.text_input_value(
+            session.root,
+            ui_core.root.node_of_key(session.root, popup(session.root, "field")),
+        )
+            == "main23",
+    )
+    key_down(mut session.root, 0, ui_core.root.KEY_ESCAPE)
+    frame(mut session, 2.6)
+    assert(!shown(session.root, panel))
+    assert(session.state.branch == "main2")
 
     // The Apply button works too.
-    click_key(mut rr, pop_trigger_key())
-    frame(mut rr, mut d, 1000.0, 600.0, 3.7)
-    assert(d.branch_draft == "main2")
-    key_down(mut rr, 52, 52)
-    frame(mut rr, mut d, 1000.0, 600.0, 3.8)
-    click_key(mut rr, pop_apply_key())
-    frame(mut rr, mut d, 1000.0, 600.0, 3.9)
-    assert(d.branch == "main24" && !d.pop.open)
+    click_key(mut session.root, popup(session.root, "trigger"))
+    frame(mut session, 3.7)
+    assert(
+        ui_core.root.text_input_value(
+            session.root,
+            ui_core.root.node_of_key(session.root, popup(session.root, "field")),
+        )
+            == "main2",
+    )
+    key_down(mut session.root, 52, 52)
+    frame(mut session, 3.8)
+    click_key(mut session.root, popup(session.root, "apply"))
+    frame(mut session, 3.9)
+    assert(session.state.branch == "main24" && !shown(session.root, panel))
     Ok(())
 }
 
 @test
 fn controls_page_hover_card_opens_on_the_name_and_stays_under_the_pointer() -> Result[(), ()] {
-    let mut d = demo_new()
-    let mut rr = mounted(1000.0, 600.0)
-    frame(mut rr, mut d, 1000.0, 600.0, 1.0)
-    let panel = ui_core.vnode.key_indexed("hover_card_panel", card_key(rr))
-    let name = rect_of(rr, card_key(rr))
-    hover(mut rr, mid_x(name), mid_y(name))
-    frame(mut rr, mut d, 1000.0, 600.0, 1.1)
-    assert(!shown(rr, panel) && scheduled(rr, d))
-    frame(mut rr, mut d, 1000.0, 600.0, 1.8)
-    assert(shown(rr, panel))
-    let pr = rect_of(rr, panel)
+    let mut session = mounted(1000.0, 600.0)
+    frame(mut session, 1.0)
+    let panel = ui_core.vnode.key_indexed("hover_card_panel", card_key(session.root))
+    let name = rect_of(session.root, card_key(session.root))
+    hover(mut session.root, mid_x(name), mid_y(name))
+    frame(mut session, 1.1)
+    assert(!shown(session.root, panel) && scheduled(session.root))
+    frame(mut session, 1.8)
+    assert(shown(session.root, panel))
+    let pr = rect_of(session.root, panel)
     assert(float.ge(pr.y, name.y + name.h))
 
-    hover(mut rr, mid_x(pr), mid_y(pr))
-    frame(mut rr, mut d, 1000.0, 600.0, 3.0)
-    assert(shown(rr, panel))
-    hover(mut rr, 5.0, 590.0)
-    frame(mut rr, mut d, 1000.0, 600.0, 3.1)
-    assert(shown(rr, panel))
-    frame(mut rr, mut d, 1000.0, 600.0, 3.5)
-    assert(!card_open(mut rr))
-    frame(mut rr, mut d, 1000.0, 600.0, 3.8)
-    frame(mut rr, mut d, 1000.0, 600.0, 3.8)
-    assert(!shown(rr, panel))
+    hover(mut session.root, mid_x(pr), mid_y(pr))
+    frame(mut session, 3.0)
+    assert(shown(session.root, panel))
+    hover(mut session.root, 5.0, 590.0)
+    frame(mut session, 3.1)
+    assert(shown(session.root, panel))
+    frame(mut session, 3.5)
+    assert(!card_open(mut session.root))
+    frame(mut session, 3.8)
+    frame(mut session, 3.8)
+    assert(!shown(session.root, panel))
 
     // Tab to the name: the card opens at once, Escape closes it, and it stays shut until
     // focus has left and come back.
-    key_down(mut rr, 0, ui_core.root.KEY_TAB)
-    assert(ui_core.root.focus_key(mut rr, card_name_key()))
-    frame(mut rr, mut d, 1000.0, 600.0, 4.0)
-    assert(card_open(mut rr) && shown(rr, panel))
-    key_down(mut rr, 0, ui_core.root.KEY_ESCAPE)
-    frame(mut rr, mut d, 1000.0, 600.0, 4.1)
-    assert(!card_open(mut rr))
-    frame(mut rr, mut d, 1000.0, 600.0, 6.0)
-    assert(!card_open(mut rr) && !shown(rr, panel))
+    key_down(mut session.root, 0, ui_core.root.KEY_TAB)
+    assert(ui_core.root.focus_key(mut session.root, card_name_key()))
+    frame(mut session, 4.0)
+    assert(card_open(mut session.root) && shown(session.root, panel))
+    key_down(mut session.root, 0, ui_core.root.KEY_ESCAPE)
+    frame(mut session, 4.1)
+    assert(!card_open(mut session.root))
+    frame(mut session, 6.0)
+    assert(!card_open(mut session.root) && !shown(session.root, panel))
     // Focus moves on and comes back: it opens again; moving on closes it at once.
-    assert(ui_core.root.focus_key(mut rr, pop_trigger_key()))
-    frame(mut rr, mut d, 1000.0, 600.0, 6.1)
-    assert(ui_core.root.focus_key(mut rr, card_name_key()))
-    frame(mut rr, mut d, 1000.0, 600.0, 6.2)
-    assert(card_open(mut rr))
-    assert(ui_core.root.focus_key(mut rr, pop_trigger_key()))
-    frame(mut rr, mut d, 1000.0, 600.0, 6.3)
-    assert(!card_open(mut rr))
+    assert(ui_core.root.focus_key(mut session.root, popup(session.root, "trigger")))
+    frame(mut session, 6.1)
+    assert(ui_core.root.focus_key(mut session.root, card_name_key()))
+    frame(mut session, 6.2)
+    assert(card_open(mut session.root))
+    assert(ui_core.root.focus_key(mut session.root, popup(session.root, "trigger")))
+    frame(mut session, 6.3)
+    assert(!card_open(mut session.root))
     Ok(())
 }
 
 @test
 fn controls_page_tabs_follow_clicks_arrows_and_closes() -> Result[(), ()] {
-    let mut d = demo_new()
-    let mut rr = mounted(1000.0, 600.0)
-    frame(mut rr, mut d, 1000.0, 600.0, 1.0)
-    let key = option.unwrap(ui.lookup(rr, ["files"]))
-    click_key(mut rr, ui_widgets.tabs.tab_key(key, 1))
-    frame(mut rr, mut d, 1000.0, 600.0, 2.0)
-    assert(d.top == 1)
+    let mut session = mounted(1000.0, 600.0)
+    frame(mut session, 1.0)
+    let key = option.unwrap(ui.lookup(session.root, ["files"]))
+    click_key(mut session.root, ui_widgets.tabs.tab_key(key, 1))
+    frame(mut session, 2.0)
+    assert(session.state.top == 1)
     // Right skips Billing and lands on Logs.
-    key_down(mut rr, 0, ui_core.root.KEY_RIGHT)
-    frame(mut rr, mut d, 1000.0, 600.0, 3.0)
-    assert(d.top == 3)
-    assert(ui_core.root.focused_key(rr) == ui_widgets.tabs.tab_key(key, 3))
-    ui_core.root.tick(mut rr, 3.05)
-    assert(ui_core.root.in_motion(rr) && rr.view_due)
-    frame(mut rr, mut d, 1000.0, 600.0, 3.5)
-    let bar = rect_of(rr, ui_core.vnode.key_indexed("tabs_bar", key))
-    let logs = rect_of(rr, ui_widgets.tabs.tab_key(key, 3))
+    key_down(mut session.root, 0, ui_core.root.KEY_RIGHT)
+    frame(mut session, 3.0)
+    assert(session.state.top == 3)
+    assert(ui_core.root.focused_key(session.root) == ui_widgets.tabs.tab_key(key, 3))
+    ui_core.root.tick(mut session.root, 3.05)
+    assert(ui_core.root.in_motion(session.root) && session.root.view_due)
+    frame(mut session, 3.5)
+    let bar = rect_of(session.root, ui_core.vnode.key_indexed("tabs_bar", key))
+    let logs = rect_of(session.root, ui_widgets.tabs.tab_key(key, 3))
     assert(close_to(bar.x, logs.x) && close_to(bar.w, logs.w))
 
     // Delete closes Logs; Notes slides into its place, selected and focused.
-    key_down(mut rr, 0, ui_core.root.KEY_DELETE)
-    frame(mut rr, mut d, 1000.0, 600.0, 4.0)
-    assert(list.len(d.open_tabs) == 5)
-    assert(d.top == 3 && d.open_tabs[3] == 4)
-    assert(ui_core.root.focused_key(rr) == ui_widgets.tabs.tab_key(key, 3))
+    key_down(mut session.root, 0, ui_core.root.KEY_DELETE)
+    frame(mut session, 4.0)
+    assert(list.len(session.state.open_tabs) == 5)
+    assert(session.state.top == 3 && session.state.open_tabs[3] == 4)
+    assert(ui_core.root.focused_key(session.root) == ui_widgets.tabs.tab_key(key, 3))
 
     // Its close button closes Notes; the button that brings them back appears and works.
-    click_key(mut rr, ui_widgets.tabs.close_key(key, 3))
-    frame(mut rr, mut d, 1000.0, 600.0, 5.0)
-    assert(list.len(d.open_tabs) == 4)
-    assert(shown(rr, reopen_key()))
-    click_key(mut rr, reopen_key())
-    frame(mut rr, mut d, 1000.0, 600.0, 6.0)
-    assert(list.len(d.open_tabs) == 6)
-    assert(!shown(rr, reopen_key()))
-    assert(d.open_tabs[d.top] == 5)
+    click_key(mut session.root, ui_widgets.tabs.close_key(key, 3))
+    frame(mut session, 5.0)
+    assert(list.len(session.state.open_tabs) == 4)
+    assert(shown(session.root, reopen_key()))
+    click_key(mut session.root, reopen_key())
+    frame(mut session, 6.0)
+    assert(list.len(session.state.open_tabs) == 6)
+    assert(!shown(session.root, reopen_key()))
+    assert(session.state.open_tabs[session.state.top] == 5)
 
     // In the narrow pane the strip is shorter than its tabs: End scrolls the last one in.
-    let mut n = demo_new()
-    let mut nr = mounted(700.0, 420.0)
-    frame(mut nr, mut n, 700.0, 420.0, 1.0)
-    let key = option.unwrap(ui.lookup(nr, ["files"]))
-    let strip = rect_of(nr, ui_widgets.tabs.strip_key(key))
-    click_key(mut nr, ui_widgets.tabs.tab_key(key, 0))
-    frame(mut nr, mut n, 700.0, 420.0, 2.0)
-    key_down(mut nr, 0, ui_core.root.KEY_END)
-    frame(mut nr, mut n, 700.0, 420.0, 3.0)
-    assert(n.top == 5)
-    let last = rect_of(nr, ui_widgets.tabs.tab_key(key, 5))
+    let mut narrow = mounted(700.0, 420.0)
+    frame(mut narrow, 1.0)
+    let key = option.unwrap(ui.lookup(narrow.root, ["files"]))
+    let strip = rect_of(narrow.root, ui_widgets.tabs.strip_key(key))
+    click_key(mut narrow.root, ui_widgets.tabs.tab_key(key, 0))
+    frame(mut narrow, 2.0)
+    key_down(mut narrow.root, 0, ui_core.root.KEY_END)
+    frame(mut narrow, 3.0)
+    assert(narrow.state.top == 5)
+    let last = rect_of(narrow.root, ui_widgets.tabs.tab_key(key, 5))
     assert(float.le(last.x + last.w, strip.x + strip.w + 0.6) && float.ge(last.x, strip.x - 0.6))
     Ok(())
 }
 
 @test
 fn controls_page_vertical_tabs_move_focus_and_select_on_enter() -> Result[(), ()] {
-    let mut d = demo_new()
-    let mut rr = mounted(1000.0, 600.0)
-    frame(mut rr, mut d, 1000.0, 600.0, 1.0)
-    let key = option.unwrap(ui.lookup(rr, ["sections"]))
-    click_key(mut rr, ui_widgets.tabs.tab_key(key, 1))
-    frame(mut rr, mut d, 1000.0, 600.0, 2.0)
-    assert(d.side == 1)
+    let mut session = mounted(1000.0, 600.0)
+    frame(mut session, 1.0)
+    let key = option.unwrap(ui.lookup(session.root, ["sections"]))
+    click_key(mut session.root, ui_widgets.tabs.tab_key(key, 1))
+    frame(mut session, 2.0)
+    assert(session.state.side == 1)
     // Down twice: focus goes to Shortcuts, then past the disabled Advanced to About.
-    key_down(mut rr, 0, ui_core.root.KEY_DOWN)
-    frame(mut rr, mut d, 1000.0, 600.0, 2.1)
-    key_down(mut rr, 0, ui_core.root.KEY_DOWN)
-    frame(mut rr, mut d, 1000.0, 600.0, 2.2)
-    assert(ui_core.root.focused_key(rr) == ui_widgets.tabs.tab_key(key, 4))
-    assert(d.side == 1)
-    key_down(mut rr, 0, ui_core.root.KEY_ENTER)
-    frame(mut rr, mut d, 1000.0, 600.0, 3.0)
-    assert(d.side == 4)
-    frame(mut rr, mut d, 1000.0, 600.0, 3.5)
-    let bar = rect_of(rr, ui_core.vnode.key_indexed("tabs_bar", key))
-    let about = rect_of(rr, ui_widgets.tabs.tab_key(key, 4))
+    key_down(mut session.root, 0, ui_core.root.KEY_DOWN)
+    frame(mut session, 2.1)
+    key_down(mut session.root, 0, ui_core.root.KEY_DOWN)
+    frame(mut session, 2.2)
+    assert(ui_core.root.focused_key(session.root) == ui_widgets.tabs.tab_key(key, 4))
+    assert(session.state.side == 1)
+    key_down(mut session.root, 0, ui_core.root.KEY_ENTER)
+    frame(mut session, 3.0)
+    assert(session.state.side == 4)
+    frame(mut session, 3.5)
+    let bar = rect_of(session.root, ui_core.vnode.key_indexed("tabs_bar", key))
+    let about = rect_of(session.root, ui_widgets.tabs.tab_key(key, 4))
     assert(close_to(bar.y, about.y) && close_to(bar.h, about.h))
     Ok(())
 }
 
 @test
 fn controls_page_radio_group_and_segmented_control_choose_by_click_and_arrow() -> Result[(), ()] {
-    let mut d = demo_new()
-    let mut rr = mounted(1000.0, 600.0)
-    frame(mut rr, mut d, 1000.0, 600.0, 1.0)
-    let rk = option.unwrap(ui.lookup(rr, ["density"]))
-    click_key(mut rr, ui_widgets.choice.option_key(rk, 1))
-    frame(mut rr, mut d, 1000.0, 600.0, 2.0)
+    let mut session = mounted(1000.0, 600.0)
+    frame(mut session, 1.0)
+    let rk = option.unwrap(ui.lookup(session.root, ["density"]))
+    click_key(mut session.root, ui_widgets.choice.option_key(rk, 1))
+    frame(mut session, 2.0)
     assert(
-        match d.density {
+        match session.state.density {
             Some(i) => i == 1,
             None => false
         },
     )
     // Down skips the disabled third option.
-    key_down(mut rr, 0, ui_core.root.KEY_DOWN)
-    frame(mut rr, mut d, 1000.0, 600.0, 2.1)
+    key_down(mut session.root, 0, ui_core.root.KEY_DOWN)
+    frame(mut session, 2.1)
     assert(
-        match d.density {
+        match session.state.density {
             Some(i) => i == 3,
             None => false
         },
     )
-    assert(ui_core.root.focused_key(rr) == ui_widgets.choice.option_key(rk, 3))
-    key_down(mut rr, 0, ui_core.root.KEY_DOWN)
-    frame(mut rr, mut d, 1000.0, 600.0, 2.2)
+    assert(ui_core.root.focused_key(session.root) == ui_widgets.choice.option_key(rk, 3))
+    key_down(mut session.root, 0, ui_core.root.KEY_DOWN)
+    frame(mut session, 2.2)
     assert(
-        match d.density {
+        match session.state.density {
             Some(i) => i == 0,
             None => false
         },
     )
 
-    let sk = option.unwrap(ui.lookup(rr, ["layout"]))
+    let sk = option.unwrap(ui.lookup(session.root, ["layout"]))
     let thumb = ui_core.vnode.key_indexed("choice_thumb", sk)
-    let list_seg = rect_of(rr, ui_widgets.choice.option_key(sk, 0))
-    assert(close_to(rect_of(rr, thumb).x, list_seg.x))
-    let cal = rect_of(rr, ui_widgets.choice.option_key(sk, 3))
-    click(mut rr, cal)
-    frame(mut rr, mut d, 1000.0, 600.0, 3.0)
+    let list_seg = rect_of(session.root, ui_widgets.choice.option_key(sk, 0))
+    assert(close_to(rect_of(session.root, thumb).x, list_seg.x))
+    let cal = rect_of(session.root, ui_widgets.choice.option_key(sk, 3))
+    click(mut session.root, cal)
+    frame(mut session, 3.0)
     assert(
-        match d.layout {
+        match session.state.layout {
             Some(i) => i == 3,
             None => false
         },
     )
-    assert(ui_core.root.in_motion(rr))
-    frame(mut rr, mut d, 1000.0, 600.0, 4.0)
-    assert(close_to(rect_of(rr, thumb).x, cal.x))
-    assert(!ui_core.root.in_motion(rr) && !scheduled(rr, d))
+    assert(ui_core.root.in_motion(session.root))
+    frame(mut session, 4.0)
+    assert(close_to(rect_of(session.root, thumb).x, cal.x))
+    assert(!ui_core.root.in_motion(session.root) && !scheduled(session.root))
     // Left from Calendar skips Timeline to Board.
-    key_down(mut rr, 0, ui_core.root.KEY_LEFT)
-    frame(mut rr, mut d, 1000.0, 600.0, 5.0)
+    key_down(mut session.root, 0, ui_core.root.KEY_LEFT)
+    frame(mut session, 5.0)
     assert(
-        match d.layout {
+        match session.state.layout {
             Some(i) => i == 1,
             None => false
         },
@@ -1279,36 +1178,46 @@ fn controls_page_passes_the_accessibility_audit_with_its_tip_popover_and_card_op
     (),
     (),
 ] {
-    let mut d = demo_new()
-    let mut rr = mounted(1000.0, 900.0)
-    frame(mut rr, mut d, 1000.0, 900.0, 1.0)
-    assert(audit_clean(mut rr))
-    assert(role_count(rr, RoleHeading) == 7 && role_count(rr, RoleTabList) == 2)
-    assert(role_count(rr, RoleTabPanel) == 2 && role_count(rr, RoleRadioGroup) == 2)
+    let mut session = mounted(1000.0, 900.0)
+    frame(mut session, 1.0)
+    assert(audit_clean(mut session.root))
+    assert(role_count(session.root, RoleHeading) == 7 && role_count(session.root, RoleTabList) == 2)
+    assert(
+        role_count(session.root, RoleTabPanel) == 2
+            && role_count(session.root, RoleRadioGroup) == 2,
+    )
     // Sliding indicators and thumbs are decoration, and nothing is open.
-    assert(role_count(rr, RoleDialog) == 0 && role_count(rr, RoleTooltip) == 0)
+    assert(role_count(session.root, RoleDialog) == 0 && role_count(session.root, RoleTooltip) == 0)
 
     // A tooltip.
-    let first = rect_of(rr, tool_button_key(0))
-    hover(mut rr, mid_x(first), mid_y(first))
-    frame(mut rr, mut d, 1000.0, 900.0, 1.1)
-    frame(mut rr, mut d, 1000.0, 900.0, 1.7)
-    assert(shown(rr, bubble_key(rr, 0)) && audit_clean(mut rr) && role_count(rr, RoleTooltip) == 1)
+    let first = rect_of(session.root, tool_button_key(0))
+    hover(mut session.root, mid_x(first), mid_y(first))
+    frame(mut session, 1.1)
+    frame(mut session, 1.7)
+    assert(
+        shown(session.root, bubble_key(session.root, 0))
+            && audit_clean(mut session.root)
+            && role_count(session.root, RoleTooltip) == 1,
+    )
 
     // The hover card.
-    let name = rect_of(rr, card_key(rr))
-    hover(mut rr, mid_x(name), mid_y(name))
-    frame(mut rr, mut d, 1000.0, 900.0, 2.0)
-    frame(mut rr, mut d, 1000.0, 900.0, 2.8)
-    assert(card_open(mut rr) && audit_clean(mut rr))
-    hover(mut rr, 5.0, 890.0)
-    frame(mut rr, mut d, 1000.0, 900.0, 2.9)
-    frame(mut rr, mut d, 1000.0, 900.0, 4.0)
-    frame(mut rr, mut d, 1000.0, 900.0, 5.0)
+    let name = rect_of(session.root, card_key(session.root))
+    hover(mut session.root, mid_x(name), mid_y(name))
+    frame(mut session, 2.0)
+    frame(mut session, 2.8)
+    assert(card_open(mut session.root) && audit_clean(mut session.root))
+    hover(mut session.root, 5.0, 890.0)
+    frame(mut session, 2.9)
+    frame(mut session, 4.0)
+    frame(mut session, 5.0)
 
     // The popover: a named dialog, its trigger marked open.
-    click_key(mut rr, pop_trigger_key())
-    frame(mut rr, mut d, 1000.0, 900.0, 5.1)
-    assert(d.pop.open && audit_clean(mut rr) && role_count(rr, RoleDialog) == 1)
+    click_key(mut session.root, popup(session.root, "trigger"))
+    frame(mut session, 5.1)
+    assert(
+        shown(session.root, ui_widgets.popover.panel_key(popup(session.root, "panel")))
+            && audit_clean(mut session.root)
+            && role_count(session.root, RoleDialog) == 1,
+    )
     Ok(())
 }

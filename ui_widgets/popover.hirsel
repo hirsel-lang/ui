@@ -1,12 +1,7 @@
 // Panels that hang off a trigger: a popover opened by a click and a hover card opened by
 // resting the pointer.
 //
-// A popover is toggled by its trigger, closes on Escape or a press outside it, takes
-// keyboard focus when it opens and gives it back to where it was when it closes. The app
-// keeps a `Popover`, flips it from its trigger's message, calls `popover_sync` after each
-// layout and shows it with `popover_view`.
-//
-// Hover cards share panel geometry. Their timing and focus are private to ui_app.hints.
+// The mounted controls own focus, input and timing. Both panels share this geometry.
 //
 // Placement names and the surface follow anomalyco/rune (MIT, Copyright (c) 2026 Anomaly):
 // crates/rune-kit/src/overlays/overlay.rs, overlays/popover.rs and overlays/hover_card.rs.
@@ -168,96 +163,31 @@ fn surface[Msg](
 // Popover
 // ---------------------------------------------------------------------------------------
 
-pub type Popover {
-    open: bool,
-    // It opened and focus has not been moved into it yet.
-    focus_pending: bool,
-    fade: fade.Fade,
-}
-
-pub fn popover_new() -> Popover noalloc {
-    Popover(open: false, focus_pending: false, fade: fade.fade_new())
-}
-
-// The panel is fading in or out: keep frames coming.
-pub fn popover_moving(p: Popover) -> bool noalloc {
-    fade.fade_moving(p.fade, p.open)
-}
-
-pub fn popover_open(mut p: Popover) noalloc {
-    if !p.open {
-        p.open = true
-        p.focus_pending = true
-    }
-}
-
-// Escape, a press outside (the popover's `on_dismiss`), or its own close button.
-pub fn popover_close(mut p: Popover) noalloc {
-    p.open = false
-    p.focus_pending = false
-}
-
-// The trigger was clicked. A click on the trigger of an open popover reaches the app as the
-// dismissal instead, so this only ever opens it; it closes one opened by other means.
-pub fn popover_toggle(mut p: Popover) noalloc {
-    if p.open {
-        popover_close(mut p)
-    } else {
-        popover_open(mut p)
-    }
-}
-
 // Key of the panel of the popover with `key`.
 pub fn panel_key(key: u64) -> u64 noalloc {
     ui_core.vnode.key_indexed("popover_panel", key)
 }
 
-// Call after each layout. Moves keyboard focus to the node with `first_focus` once the panel
-// that just opened is in the view. Focus goes back to where it was by itself when the panel
-// leaves the view. Also steps the panel's fade. True when focus moved or the view must be
-// rebuilt.
-pub fn popover_sync[Msg](
-    mut p: Popover,
-    mut rr: ui_core.root.RenderRoot[Msg],
-    key: u64,
-    first_focus: u64,
-    now: f64,
-) -> bool {
-    let faded = fade.fade_step(mut p.fade, p.open, now, rr.reduce_motion)
-    if !p.open || !p.focus_pending {
-        return faded
-    }
-    if ui_core.root.node_of_key(rr, panel_key(key)) == ui_core.arena.NONE_NODE {
-        return faded
-    }
-    p.focus_pending = false
-    let moved = ui_core.root.focus_key(mut rr, first_focus)
-    moved || faded
-}
-
-// `trigger` (the app's own clickable, sending the message that toggles the popover, marked
-// `SemPopup` and `SemExpanded(p.open)`) with the panel beside it while open. `name` is what
-// the panel is read out as. `on_dismiss` is sent on Escape or a press outside the panel,
-// the trigger included.
-pub fn popover_view[Msg](
+pub fn panel[Msg](
     th: theme.Theme,
     key: u64,
-    p: Popover,
+    open: bool,
+    opacity: fade.Fade,
     placement: Placement,
     width: f32,
     take name: String,
     take trigger: ui_core.vnode.Element[Msg],
-    take on_dismiss: Msg,
+    take on_dismiss: ui_core.vnode.Activation[Msg],
     take body: List[ui_core.vnode.Element[Msg]],
 ) -> ui_core.vnode.Element[Msg] {
     let mut kids: List[ui_core.vnode.Element[Msg]] = [take trigger]
-    if p.open {
-        let card = surface(th, panel_key(key), width, p.fade, take body)
+    if open {
+        let card = surface(th, panel_key(key), width, opacity, take body)
         let spec = place_spec(placement, 6.0, 70, DismissLight)
         list.push(
             mut kids,
             ui_core.vnode.named(
-                ui_core.vnode.popup(
+                ui_core.vnode.dismissible(
                     ui_core.vnode.key_indexed("popover_layer", key),
                     spec,
                     [SemRole(RoleDialog)],
@@ -267,7 +197,7 @@ pub fn popover_view[Msg](
                 take name,
             ),
         )
-    } else if fade.fade_visible(p.fade, false) {
+    } else if fade.fade_visible(opacity, false) {
         // Fading out: drawn, but out of the pointer's way, and as a copy beside the popup's
         // place so that the popup's nodes go and the keyboard returns to where it was.
         list.push(mut kids, fade.fade_gap(key))
@@ -275,7 +205,7 @@ pub fn popover_view[Msg](
             th,
             ui_core.vnode.key_indexed("popover_leaving_panel", key),
             width,
-            p.fade,
+            opacity,
             take body,
         )
         let spec = place_spec(placement, 6.0, 70, DismissNone)

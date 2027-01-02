@@ -1,5 +1,5 @@
 // UI shared by a native window and the headless tests. No platform authorities.
-pub type Msg: key =
+pub type Msg: key + codec =
     NewNote
     | OpenNote
     | SaveAs
@@ -15,8 +15,6 @@ pub type Msg: key =
     | Edit(ui_core.root.EditorAction)
     | Side(ui_widgets.shell_page.ShellMsg)
     | Inspector
-    | More
-    | Dismiss
     | History
     | Restore
     | Large
@@ -46,7 +44,6 @@ pub type State {
     searching: bool,
     focus_after: u64,
     shell: ui_widgets.shell_page.Shell,
-    more: ui_widgets.popover.Popover,
 }
 
 pub fn defaults() -> Prefs noalloc {
@@ -59,10 +56,6 @@ pub fn editor() -> u64 noalloc {
 
 pub fn search() -> u64 noalloc {
     ui_core.vnode.key_str("find")
-}
-
-fn more_key() -> u64 noalloc {
-    ui_core.vnode.key_str("options")
 }
 
 fn wrap(take msg: ui_widgets.shell_page.ShellMsg) -> Msg {
@@ -86,7 +79,6 @@ pub fn init(take title: String, take text: String, recent: u64) -> State {
         searching: false,
         focus_after: editor(),
         shell,
-        more: ui_widgets.popover.popover_new(),
     )
 }
 
@@ -208,44 +200,7 @@ fn tool(
     on: bool,
     msg: Msg,
 ) -> ui_core.vnode.Element[Msg] {
-    let mut ops: List[
-        ui_core.style.StyleOp,
-    ] = [
-        W(28.0),
-        H(28.0),
-        Shrink(0.0),
-        Radius(7.0),
-        AlignItems(AlignCenter),
-        JustifyContent(JustifyCenter),
-    ]
-    if on {
-        list.push(mut ops, Bg(th.selected))
-    }
-    if msg == More {
-        list.push(mut ops, SemPopup)
-        list.push(mut ops, SemExpanded(on))
-    }
-    ui_core.vnode.named(
-        ui_core.vnode.pressable(
-            ui_core.vnode.key_str(name),
-            ops,
-            [Bg(th.hover)],
-            [Bg(th.pressed)],
-            Some(msg),
-            [
-                ui_core.vnode.icon(
-                    glyph,
-                    16.0,
-                    if on {
-                        th.accent
-                    } else {
-                        th.text
-                    },
-                ),
-            ],
-        ),
-        string.from(name),
-    )
+    ui_widgets.controls.tool(ui_core.vnode.key_str(name), th, name, glyph, on, Send(msg))
 }
 
 fn entry(
@@ -256,44 +211,7 @@ fn entry(
     selected: bool,
     msg: Msg,
 ) -> ui_core.vnode.Element[Msg] {
-    let mut ops: List[
-        ui_core.style.StyleOp,
-    ] = [
-        Row,
-        H(32.0),
-        WPct(1.0),
-        Radius(7.0),
-        Gap(9.0),
-        AlignItems(AlignCenter),
-        Clip,
-        PadXY(x: 9.0, y: 0.0),
-        Shrink(0.0),
-    ]
-    if selected {
-        list.push(mut ops, Bg(th.selected))
-    }
-    ui_core.vnode.named(
-        ui_core.vnode.pressable(
-            id,
-            ops,
-            [Bg(th.hover)],
-            [Bg(th.pressed)],
-            Some(msg),
-            [
-                ui_core.vnode.icon(
-                    glyph,
-                    15.0,
-                    if selected {
-                        th.accent
-                    } else {
-                        th.text_muted
-                    },
-                ),
-                label(th, title, false),
-            ],
-        ),
-        string.from(title),
-    )
+    ui_widgets.controls.entry(th, id, title, glyph, selected, Send(msg))
 }
 
 fn sidebar(
@@ -376,7 +294,12 @@ fn detail(th: ui_widgets.theme.Theme, name: String, value: String) -> ui_core.vn
     )
 }
 
-fn inspector(th: ui_widgets.theme.Theme, st: State, bold: u32) -> ui_core.vnode.Element[Msg] {
+fn inspector(
+    mut cx: ui.Cx,
+    th: ui_widgets.theme.Theme,
+    st: State,
+    bold: u32,
+) -> ui_core.vnode.Element[Msg] {
     if !ui_widgets.shell_pane.is_open(st.shell.inspector)
         && !ui_widgets.shell_pane.pane_moving(st.shell.inspector, st.shell.clock) {
         return ui_core.vnode.box_v([], [])
@@ -411,61 +334,64 @@ fn inspector(th: ui_widgets.theme.Theme, st: State, bold: u32) -> ui_core.vnode.
             detail(th, "Lines", "\(lines)"),
             detail(th, "Bytes", "\(size)"),
             detail(th, "Encoding", "UTF-8"),
-            ui_widgets.controls.checkbox(
-                th,
-                ui_core.vnode.key_str("pin"),
-                "Keep on top",
-                st.pinned,
-                Send(TogglePin),
-            ),
+            ui.checkbox.show(mut cx, "pin", "Keep on top", st.pinned),
         ],
     )
 }
 
-fn options(th: ui_widgets.theme.Theme, st: State) -> ui_core.vnode.Element[Msg] {
-    ui_widgets.popover.popover_view(
-        th,
-        more_key(),
-        st.more,
+pub fn widgets() -> List[ui.Definition[Msg]] {
+    [
+        ui.popover.actions(),
+        ui.checkbox.bind(
+            fn(_, take _) {
+                TogglePin
+            },
+        ),
+    ]
+}
+
+fn options(mut cx: ui.Cx, st: State) -> ui.Element[Msg] {
+    let choices: List[
+        ui.popover.Item[Msg],
+    ] = [
+        ui.popover.Item(
+            name: "copy",
+            title: "Copy All",
+            icon: ui_text.outline.ICON_COPY,
+            selected: false,
+            message: CopyAll,
+        ),
+        ui.popover.Item(
+            name: "paste",
+            title: "Paste",
+            icon: ui_text.outline.ICON_PASTE,
+            selected: false,
+            message: Paste,
+        ),
+        ui.popover.Item(
+            name: "pin",
+            title: "Keep on Top",
+            icon: ui_text.outline.ICON_LAPTOP,
+            selected: st.pinned,
+            message: TogglePin,
+        ),
+        ui.popover.Item(
+            name: "settings",
+            title: "Settings…",
+            icon: ui_text.outline.ICON_SETTINGS,
+            selected: false,
+            message: Settings,
+        ),
+    ]
+    ui.popover.menu(
+        mut cx,
+        "options",
+        "More",
+        ui_text.outline.ICON_ELLIPSIS,
+        "Note actions",
         PlaceBottomEnd,
         210.0,
-        "Note actions",
-        tool(th, "More", ui_text.outline.ICON_ELLIPSIS, st.more.open, More),
-        Dismiss,
-        [
-            entry(
-                th,
-                ui_core.vnode.key_str("copy"),
-                "Copy All",
-                ui_text.outline.ICON_COPY,
-                false,
-                CopyAll,
-            ),
-            entry(
-                th,
-                ui_core.vnode.key_str("paste"),
-                "Paste",
-                ui_text.outline.ICON_PASTE,
-                false,
-                Paste,
-            ),
-            entry(
-                th,
-                ui_core.vnode.key_str("more-pin"),
-                "Keep on Top",
-                ui_text.outline.ICON_LAPTOP,
-                st.pinned,
-                TogglePin,
-            ),
-            entry(
-                th,
-                ui_core.vnode.key_str("more-settings"),
-                "Settings…",
-                ui_text.outline.ICON_SETTINGS,
-                false,
-                Settings,
-            ),
-        ],
+        take choices,
     )
 }
 
@@ -625,6 +551,7 @@ fn paper(
 }
 
 fn tree(
+    mut cx: ui.Cx,
     th: ui_widgets.theme.Theme,
     bold: u32,
     st: State,
@@ -683,7 +610,7 @@ fn tree(
             ui_widgets.shell_pane.is_open(st.shell.inspector),
             Inspector,
         ),
-        options(th, st),
+        options(mut cx, st),
     ]
     ui_widgets.shell_page.shell_view_with_sidebar_title(
         th,
@@ -697,7 +624,7 @@ fn tree(
         take title,
         take trailing,
         paper(th, st, prefs, size),
-        inspector(th, st, bold),
+        inspector(mut cx, th, st, bold),
         wrap,
     )
 }
@@ -742,14 +669,12 @@ pub fn render(
     fit(mut st, rr.viewport.w)
     let _ = ui_core.root.set_focus_look(mut rr, ui_widgets.theme.focus_look(th))
     let _ = ui_widgets.shell_page.tick(mut st.shell, now)
-    let _ = ui_widgets.popover.popover_sync(
-        mut st.more,
-        mut rr,
-        more_key(),
-        ui_core.vnode.key_str("copy"),
-        now,
-    )
+    ui_core.root.tick(mut rr, now)
+    let defs = widgets()
+    let _ = ui.measure(mut rr, defs)
+    let mut cx = ui.begin(mut rr, th)
     let body = tree(
+        mut cx,
         th,
         bold,
         st,
@@ -760,22 +685,18 @@ pub fn render(
         ui_core.root.can_edit(rr, editor(), Undo),
         ui_core.root.can_edit(rr, editor(), Redo),
     )
+    ui.finish(mut rr, mut cx, defs)
     ui_core.root.set_view(mut rr, take body)
     if st.focus_after != 0 {
         let _ = ui_core.root.focus_key(mut rr, st.focus_after)
         st.focus_after = 0
     }
-    let _ = ui_widgets.popover.popover_sync(
-        mut st.more,
-        mut rr,
-        more_key(),
-        ui_core.vnode.key_str("copy"),
-        now,
-    )
+    let moved = ui.measure(mut rr, defs)
     let changed = ui_widgets.shell_page.sync(mut st.shell, mut rr, now)
     changed
+        || moved
         || ui_widgets.shell_page.wants_frames(st.shell, now)
-        || ui_widgets.popover.popover_moving(st.more)
+        || ui_core.root.in_motion(rr)
 }
 
 fn find(
@@ -804,9 +725,6 @@ pub fn changed(mut st: State, mut rr: ui_core.root.RenderRoot[Msg], key: u64, ta
 
 // Return true for a command wholly handled by the scene.
 pub fn act(mut st: State, mut rr: ui_core.root.RenderRoot[Msg], msg: Msg, now: f64) -> bool {
-    if st.more.open && msg != More {
-        ui_widgets.popover.popover_close(mut st.more)
-    }
     match msg {
         Side(m) => {
             if float.lt(rr.viewport.w, 630.0) && !ui_widgets.shell_pane.is_open(st.shell.sidebar) {
@@ -815,8 +733,6 @@ pub fn act(mut st: State, mut rr: ui_core.root.RenderRoot[Msg], msg: Msg, now: f
             let _ = ui_widgets.shell_page.update(mut st.shell, m, now)
         },
         Inspector => ui_widgets.shell_pane.toggle(mut st.shell.inspector),
-        More => ui_widgets.popover.popover_toggle(mut st.more),
-        Dismiss => {},
         Find => {
             st.searching = true;
             st.focus_after = search()
