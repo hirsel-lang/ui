@@ -166,6 +166,7 @@ fn retire(mut cx: Cx, id: u64) {
     ) = option.unwrap(map.remove(mut cx.tree.nodes, id))
     let _ = map.remove(mut cx.tree.names, (parent, take name))
     if let Some(take s) = take slot {
+        clear_shortcuts(mut cx, id, s.shortcuts)
         for part in s.parts {
             let _ = map.remove(mut cx.tree.parts, part)
         }
@@ -288,7 +289,7 @@ fn mounted[S: codec, I: codec, O: codec](
     let shown = map.update(
         mut cx.tree.nodes,
         k,
-        scoped fn(mut e: Entry) -> (S, List[u64]) {
+        scoped fn(mut e: Entry) -> (S, List[u64], List[ui_core.keymap.Keystroke]) {
             let args = pack(input)
             if let Some(take held) = replace(mut e.slot, None) {
                 let mut slot = take held
@@ -308,8 +309,9 @@ fn mounted[S: codec, I: codec, O: codec](
                     fail("Widget state type changed for \(kind.name)")
                 }
                 let parts = replace(mut slot.parts, list.new())
+                let shortcuts = replace(mut slot.shortcuts, list.new())
                 e.slot = Some(take slot)
-                return (take value, take parts)
+                return (take value, take parts, take shortcuts)
             }
             let value = initial(input)
             e
@@ -324,15 +326,41 @@ fn mounted[S: codec, I: codec, O: codec](
                 state: pack(value),
                 input: take args,
                 parts: list.new(),
+                shortcuts: list.new(),
             ))
-            (take value, list.new())
+            (take value, list.new(), list.new())
         },
     )
-    let (take value, take parts) = option.unwrap(take shown)
+    let (take value, take parts, take shortcuts) = option.unwrap(take shown)
+    clear_shortcuts(mut cx, k, shortcuts)
     for part in parts {
         let _ = map.remove(mut cx.tree.parts, part)
     }
     (k, take value)
+}
+
+fn clear_shortcuts(mut cx: Cx, id: u64, strokes: List[ui_core.keymap.Keystroke]) {
+    for stroke in strokes {
+        if std.map.get_or(cx.tree.shortcuts, stroke, 0u64) == id {
+            let _ = map.remove(mut cx.tree.shortcuts, stroke)
+        }
+    }
+}
+
+// A mounted control can also be activated by a keystroke. A kept section
+// keeps its bindings, and removal or a changed binding releases the old ones.
+pub fn accelerator(mut cx: Cx, id: u64, code: u32, mods: u32) {
+    let stroke = ui_core.keymap.Keystroke(code, mods)
+    let _ = option.unwrap(map.update(
+        mut cx.tree.nodes,
+        id,
+        scoped fn(mut e: Entry) {
+            let mut slot = option.unwrap(replace(mut e.slot, None))
+            list.push(mut slot.shortcuts, stroke)
+            e.slot = Some(take slot)
+        },
+    ))
+    map.insert(mut cx.tree.shortcuts, stroke, id)
 }
 
 // Register a hit target or focus stop belonging to a compound control. All

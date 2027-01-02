@@ -1,6 +1,6 @@
 // The data widgets, each in a card to try: a 100,000-row log of mixed row heights with pinned
 // section headers (`vrows`), two tables (`table`) and a command palette over them
-// (`palette_cmd`, Ctrl+K or Cmd+K).
+// (`ui.palette`, Ctrl+K or Cmd+K).
 //
 // The first table has 3,000 rows: its columns resize (a double press on a handle fits one to
 // its content), sort, hide, and move when a header is dragged; its first column stays in
@@ -25,8 +25,6 @@ pub type DemoMsg: codec + shareable =
     | LogFollow
     | TableSort(u32)
     | TableColumns
-    | PaletteOpen
-    | PaletteClose
     | PalettePick(u32)
 
 const LOG_ROWS: u64 = 100000
@@ -103,8 +101,7 @@ pub type Demo {
     copied: String,
     last_copy: String,
     clip: Option[String],
-    cmds: List[ui_widgets.palette_cmd.Command],
-    pal: ui_widgets.palette_cmd.Palette,
+    cmds: List[ui.palette.Command],
     // Id of the command last run from the palette, 0 for none.
     last_cmd: u32,
     focus_key: u64,
@@ -120,10 +117,6 @@ fn grid_key() -> u64 {
 
 fn wide_key() -> u64 {
     ui_core.vnode.key_str("data_wide")
-}
-
-fn pal_key() -> u64 {
-    ui_core.vnode.key_str("data_palette")
 }
 
 pub fn demo_new() -> Demo {
@@ -162,36 +155,21 @@ pub fn demo_new() -> Demo {
     }
 
     let mut cmds: List[
-        ui_widgets.palette_cmd.Command,
+        ui.palette.Command,
     ] = [
-        ui_widgets.palette_cmd.command(CMD_JUMP, "Jump to Another Row", "Log", "J"),
-        ui_widgets.palette_cmd.command(CMD_FOLLOW, "Follow or Leave the Tail", "Log", "F"),
-        ui_widgets.palette_cmd.command(CMD_LOG_TOP, "Scroll Log to Top", "Log", string.new()),
-        ui_widgets.palette_cmd.command(CMD_LOG_END, "Scroll Log to End", "Log", string.new()),
-        ui_widgets.palette_cmd.command(CMD_SORT_NAME, "Sort Table by Name", "Table", string.new()),
-        ui_widgets.palette_cmd.command(CMD_SORT_KIND, "Sort Table by Kind", "Table", string.new()),
-        ui_widgets.palette_cmd.command(CMD_SORT_SIZE, "Sort Table by Size", "Table", string.new()),
-        ui_widgets.palette_cmd.command(
-            CMD_SORT_AGE,
-            "Sort Table by Modified",
-            "Table",
-            string.new(),
-        ),
-        ui_widgets.palette_cmd.command(
-            CMD_RESET_COLS,
-            "Reset Column Widths",
-            "Table",
-            string.new(),
-        ),
-        ui_widgets.palette_cmd.command(CMD_TABLE_TOP, "Scroll Table to Top", "Table", string.new()),
-        ui_widgets
-            .palette_cmd
-            .disabled(ui_widgets.palette_cmd.command(
-            CMD_EXPORT,
-            "Export Table as CSV",
-            "Table",
-            "Ctrl+E",
-        )),
+        ui.palette.command(CMD_JUMP, "Jump to Another Row", "Log", "J"),
+        ui.palette.command(CMD_FOLLOW, "Follow or Leave the Tail", "Log", "F"),
+        ui.palette.command(CMD_LOG_TOP, "Scroll Log to Top", "Log", string.new()),
+        ui.palette.command(CMD_LOG_END, "Scroll Log to End", "Log", string.new()),
+        ui.palette.command(CMD_SORT_NAME, "Sort Table by Name", "Table", string.new()),
+        ui.palette.command(CMD_SORT_KIND, "Sort Table by Kind", "Table", string.new()),
+        ui.palette.command(CMD_SORT_SIZE, "Sort Table by Size", "Table", string.new()),
+        ui.palette.command(CMD_SORT_AGE, "Sort Table by Modified", "Table", string.new()),
+        ui.palette.command(CMD_RESET_COLS, "Reset Column Widths", "Table", string.new()),
+        ui.palette.command(CMD_TABLE_TOP, "Scroll Table to Top", "Table", string.new()),
+        ui
+            .palette
+            .disabled(ui.palette.command(CMD_EXPORT, "Export Table as CSV", "Table", "Ctrl+E")),
     ]
     // Enough more that the list scrolls.
     for i in 0u64 .. 18 {
@@ -199,10 +177,7 @@ pub fn demo_new() -> Demo {
         string.push(mut title, "\(i + 1)")
         let step: u32 = int.narrow(i)
         let id = CMD_FILLER + step
-        list.push(
-            mut cmds,
-            ui_widgets.palette_cmd.command(id, take title, "Workspaces", string.new()),
-        )
+        list.push(mut cmds, ui.palette.command(id, take title, "Workspaces", string.new()))
     }
     let mut log = ui_widgets.vrows.rows_new(LOG_ROWS, 30.0, 3)
     // Rows scrolled to land under the pinned section header, not behind it.
@@ -256,7 +231,6 @@ pub fn demo_new() -> Demo {
         last_copy: string.new(),
         clip: None,
         cmds: take cmds,
-        pal: ui_widgets.palette_cmd.palette_new(),
         last_cmd: 0u32,
         focus_key: 0u64,
     )
@@ -617,10 +591,6 @@ fn sort_msg(col: u32) -> DemoMsg {
     TableSort(col)
 }
 
-fn pick_msg(id: u32) -> DemoMsg {
-    PalettePick(id)
-}
-
 // ============================================================================
 // Messages, keys and drags
 // ============================================================================
@@ -802,16 +772,8 @@ pub fn update(mut d: Demo, msg: DemoMsg, now: f64) {
             let hide = !d.grid.hidden[4]
             let _ = ui_widgets.table.set_hidden(mut d.grid, 4, hide)
         },
-        PaletteOpen => {
-            ui_widgets.palette_cmd.open(mut d.pal, d.cmds)
-        },
-        PaletteClose => {
-            ui_widgets.palette_cmd.close(mut d.pal)
-        },
         PalettePick(id) => {
-            if ui_widgets.palette_cmd.picked(mut d.pal, d.cmds, id) {
-                run_command(mut d, id, now)
-            }
+            run_command(mut d, id, now)
         },
     }
 }
@@ -827,27 +789,7 @@ pub fn on_key(
     now: f64,
 ) -> bool {
     let _ = codepoint
-    let command = (mods & (ui_core.root.MOD_CTRL | ui_core.root.MOD_META)) != 0
-    let palette_key = command && (key_code == KEY_K || key_code == KEY_K + 32)
-    if d.pal.open {
-        // The key that opened it closes it again.
-        if palette_key {
-            ui_widgets.palette_cmd.close(mut d.pal)
-            return true
-        }
-        return match ui_widgets.palette_cmd.key_pressed(mut d.pal, d.cmds, key_code, mods) {
-            KeyRun(id) => {
-                run_command(mut d, id, now)
-                true
-            },
-            KeyIgnored => false,
-            ui_widgets.palette_cmd.KeyMoved | ui_widgets.palette_cmd.KeyClosed => true,
-        }
-    }
-    if palette_key {
-        ui_widgets.palette_cmd.open(mut d.pal, d.cmds)
-        return true
-    }
+    let _ = now
     let used = ui_widgets.table.on_key(mut d.grid, grid_key(), focus_key, key_code, mods)
         || ui_widgets.table.on_key(mut d.wide, wide_key(), focus_key, key_code, mods)
     table_events(mut d)
@@ -855,9 +797,9 @@ pub fn on_key(
 }
 
 pub fn on_drag(mut d: Demo, drag: ui_core.root.PointerDrag, now: f64) -> bool {
+    let _ = now
     let used = ui_widgets.table.on_drag(mut d.grid, grid_key(), drag)
         || ui_widgets.table.on_drag(mut d.wide, wide_key(), drag)
-        || ui_widgets.palette_cmd.on_drag(mut d.pal, pal_key(), drag, now)
     table_events(mut d)
     used
 }
@@ -867,18 +809,6 @@ pub fn on_drag_end(mut d: Demo, key: u64, cancelled: bool) -> bool {
         || ui_widgets.table.on_drag_end(mut d.wide, wide_key(), key, cancelled)
     table_events(mut d)
     used
-}
-
-pub fn on_text(mut d: Demo, key: u64, value: String) -> bool {
-    ui_widgets.palette_cmd.text_changed(mut d.pal, d.cmds, pal_key(), key, value)
-}
-
-pub fn on_right_click(mut d: Demo, key: u64, x: f32, y: f32) -> bool {
-    let _ = d.focus_key
-    let _ = key
-    let _ = x
-    let _ = y
-    false
 }
 
 pub fn sync[Msg](mut d: Demo, mut rr: ui_core.root.RenderRoot[Msg], now: f64) -> bool {
@@ -895,9 +825,6 @@ pub fn sync[Msg](mut d: Demo, mut rr: ui_core.root.RenderRoot[Msg], now: f64) ->
     // What was copied goes to the host's clipboard.
     if let Some(take text) = replace(mut d.clip, None) {
         ui_core.root.clipboard_store(mut rr, take text)
-    }
-    if ui_widgets.palette_cmd.sync(mut d.pal, mut rr, pal_key(), now) {
-        changed = true
     }
     let focus = ui_core.root.focused_key(rr)
     if focus != d.focus_key {
@@ -926,7 +853,6 @@ pub fn wants_frames(d: Demo, now: f64) -> bool {
     ui_widgets.vrows.following(d.log)
         || ui_widgets.table.animating(d.grid, now)
         || ui_widgets.table.animating(d.wide, now)
-        || ui_widgets.palette_cmd.animating(d.pal, now)
 }
 
 // ============================================================================
@@ -961,7 +887,7 @@ fn tool_button(
     key_name: String,
     take label: String,
     held: Option[bool],
-    take msg: DemoMsg,
+    take msg: ui_core.vnode.Activation[DemoMsg],
 ) -> ui_core.vnode.Element[DemoMsg] {
     let lit = held == Some(true)
     let mut ops: List[ui_core.style.StyleOp] = list.with_capacity(10u64)
@@ -1003,7 +929,7 @@ fn tool_button(
             Cursor(CursorPointer),
         ],
     )
-    ui_core.vnode.button(
+    ui_core.vnode.trigger(
         ui_core.vnode.key_str(key_name),
         take label,
         ops,
@@ -1081,8 +1007,11 @@ fn log_card(th: ui_widgets.theme.Theme, d: Demo, w: f32, h: f32) -> ui_core.vnod
     if float.gt(inner_w, 330.0f32) {
         list.push(mut tools, plain(th, take count, 11.5f32, false))
     }
-    list.push(mut tools, tool_button(th, "data_jump", "Jump to row", None, LogJump))
-    list.push(mut tools, tool_button(th, "data_follow", "Follow tail", Some(following), LogFollow))
+    list.push(mut tools, tool_button(th, "data_jump", "Jump to row", None, Send(LogJump)))
+    list.push(
+        mut tools,
+        tool_button(th, "data_follow", "Follow tail", Some(following), Send(LogFollow)),
+    )
     card(th, w, h, "Log", take tools, take body)
 }
 
@@ -1147,7 +1076,7 @@ fn table_card(
     }
     list.push(
         mut tools,
-        tool_button(th, "data_columns", "Mode column", Some(!d.grid.hidden[4]), TableColumns),
+        tool_button(th, "data_columns", "Mode column", Some(!d.grid.hidden[4]), Send(TableColumns)),
     )
     card(th, w, h, "Table", take tools, take body)
 }
@@ -1223,15 +1152,29 @@ fn command_title(d: Demo, id: u32) -> String {
 
 // Named `demo_view` because `view` is a reserved word.
 pub fn demo_view(
+    mut cx: ui.Cx,
     th: ui_widgets.theme.Theme,
     d: Demo,
     part: u32,
     w: f32,
     h: f32,
 ) -> ui_core.vnode.Element[DemoMsg] {
+    let (
+        take launch,
+        take palette,
+    ): (
+        ui_core.vnode.Activation[DemoMsg],
+        ui.Element[DemoMsg],
+    ) = ui.palette.show(
+        mut cx,
+        "commands",
+        d.cmds,
+        std.float.min_f32(460.0f32, w - 32.0),
+        Some(KEY_K),
+    )
     let mut bar: List[
         ui_core.vnode.Element[DemoMsg],
-    ] = [tool_button(th, "data_palette_open", "Command palette  Ctrl+K", None, PaletteOpen)]
+    ] = [tool_button(th, "data_palette_open", "Command palette  Ctrl+K", None, take launch)]
     let mut last = "Last command: "
     string.push(mut last, command_title(d, d.last_cmd))
     list.push(mut bar, plain(th, take last, 12.0f32, false))
@@ -1241,16 +1184,6 @@ pub fn demo_view(
             take bar,
         ),
         "Data",
-    )
-    // The palette is over every page of the module: Ctrl+K opens it from any of them.
-    let palette = ui_widgets.palette_cmd.palette_view(
-        th,
-        pal_key(),
-        d.pal,
-        d.cmds,
-        std.float.min_f32(460.0f32, w - 32.0),
-        PaletteClose,
-        pick_msg,
     )
     let box_key = ui_core.vnode.key_str("data_demo")
     if part == PART_PALETTE {
@@ -1328,10 +1261,20 @@ fn frame_clip(
     h: f32,
     now: f64,
 ) -> String {
-    let th = ui_widgets.theme.theme_dark()
+    let mut th = ui_widgets.theme.theme_dark()
+    th.font_mono = th.font_ui
+    let defs: List[ui.Definition[DemoMsg]] = [
+        ui.palette.bind(
+            fn(_, take id) {
+                PalettePick(id)
+            },
+        ),
+    ]
+    ui_core.root.tick(mut rr, now)
     let mut stored = string.new()
     let _ = tick(mut d, now)
     for _ in 0u64 .. 4 {
+        ui.dispatch(mut rr, defs)
         let sigs = ui_core.root.drain_signals(mut rr)
         for take s in take sigs {
             match s {
@@ -1352,10 +1295,8 @@ fn frame_clip(
                 SigPointerDragEnd(key: k, cancelled: c) => {
                     let _ = on_drag_end(mut d, k, c)
                 },
-                SigTextChanged(key: k, value: take v, ..) => {
-                    let _ = on_text(mut d, k, v)
-                },
-                ui_core.root.SigKeyAction(..)
+                SigTextChanged(..)
+                    | ui_core.root.SigKeyAction(..)
                     | ui_core.root.SigRightClick(..)
                     | ui_core.root.SigWheel(..)
                     | ui_core.root.SigImeInput(..)
@@ -1373,11 +1314,31 @@ fn frame_clip(
             }
         }
         let _ = sync(mut d, mut rr, now)
-        ui_core.root.set_view(mut rr, demo_view(th, d, PART_ALL, w, h))
+        let mut cx = ui.begin(mut rr, th)
+        let shown_page = demo_view(mut cx, th, d, PART_ALL, w, h)
+        ui.finish(mut rr, mut cx, defs)
+        ui_core.root.set_view(mut rr, take shown_page)
         ui_core.root.redraw(mut rr)
+        let _ = ui.measure(mut rr, defs)
         let _ = sync(mut d, mut rr, now)
     }
+    let _ = ui_core.root.sync_a11y(mut rr)
     stored
+}
+
+fn pal_key(rr: ui.Root[DemoMsg]) -> u64 {
+    option.unwrap(ui.lookup(rr, ["commands"]))
+}
+
+fn query(rr: ui.Root[DemoMsg]) -> String {
+    ui_core.root.text_input_value(rr, rr.focused_node)
+}
+
+fn first_command(rr: ui.Root[DemoMsg], id: u64, recent: bool) -> bool {
+    let node = ui_core.root.node_of_key(rr, ui.palette.row_key(pal_key(rr), id, recent))
+    node != ui_core.arena.NONE_NODE
+        && rr.tree.sems[int.widen(node)].pos == 1
+        && rr.a11y.focused_id == node
 }
 
 fn rect_of(rr: ui_core.root.RenderRoot[DemoMsg], key: u64) -> ui_core.geom.Rect {
@@ -1742,55 +1703,59 @@ fn data_palette_opens_on_its_key_filters_as_you_type_and_runs_on_enter() -> Resu
     ] = ui_core.root.root_checked(1000.0f32, 600.0f32, 1.0f32)
     let mut d = demo_new()
     frame(mut rr, mut d, 1000.0, 600.0, 0.0)
-    assert(!shown(rr, pal_key()))
+    assert(!shown(rr, pal_key(rr)))
 
     // Ctrl+K opens it with the keyboard in its search field.
     press_key(mut rr, 107, 75, ui_core.root.MOD_CTRL)
     frame(mut rr, mut d, 1000.0, 600.0, 1.0)
-    assert(d.pal.open && shown(rr, pal_key()))
-    assert(ui_core.root.focused_key(rr) == ui_widgets.palette_cmd.input_key(pal_key(), d.pal))
+    assert(shown(rr, pal_key(rr)))
+    assert(rr.tree.sems[int.widen(rr.focused_node)].role == RoleComboBox)
     // 29 commands under 3 headings, of which ten rows are built (and the overscan).
-    assert(list.len(d.pal.rows) == 32)
-    assert(close_to(rect_of(rr, ui_widgets.palette_cmd.list_key(pal_key())).h, 300.0))
+    let first = ui_core.root.node_of_key(rr, ui.palette.row_key(pal_key(rr), 0, false))
+    assert(rr.tree.sems[int.widen(first)].count == 29)
+    let scroller = ui_core.root.node_of_key(rr, ui.palette.list_key(pal_key(rr)))
+    assert(close_to(rr.tree.scrolls[int.widen(scroller)].content_h, 32.0 * ui.palette.ROW_H))
+    assert(close_to(rect_of(rr, ui.palette.list_key(pal_key(rr))).h, 300.0))
 
     // Typing narrows the list to what matches, best first.
     type_text(mut rr, "sosi")
     frame(mut rr, mut d, 1000.0, 600.0, 2.0)
-    assert(d.pal.query == "sosi")
-    assert(list.len(d.pal.rows) >= 1 && d.cmds[d.pal.rows[0].cmd].id == CMD_SORT_SIZE)
+    assert(query(rr) == "sosi")
+    assert(first_command(rr, 6, false) && d.cmds[6].id == CMD_SORT_SIZE)
     // Enter runs it: the table sorts by size and the palette is gone.
     press_key(mut rr, 0, ui_core.root.KEY_ENTER, 0)
     frame(mut rr, mut d, 1000.0, 600.0, 3.0)
-    assert(!d.pal.open && !shown(rr, pal_key()))
+    assert(!shown(rr, pal_key(rr)))
     assert(d.last_cmd == CMD_SORT_SIZE && d.grid.sort_col == Some(2u64) && sorted_by(d, 2, false))
 
     // Opened from its button, it lists what ran under "Recent"; Down then Enter runs the
     // next command, and a press on a row runs that one.
     click(mut rr, ui_core.vnode.key_str("data_palette_open"))
     frame(mut rr, mut d, 1000.0, 600.0, 4.0)
-    assert(d.pal.open && d.pal.rows[0].recent && d.cmds[d.pal.rows[1].cmd].id == CMD_SORT_SIZE)
-    assert(string.byte_len(d.pal.query) == 0)
-    click(mut rr, ui_widgets.palette_cmd.row_key(pal_key(), 1, false))
+    assert(shown(rr, pal_key(rr)) && first_command(rr, 6, true))
+    assert(string.byte_len(query(rr)) == 0)
+    let follow = ui.palette.row_key(pal_key(rr), 1, false)
+    click(mut rr, follow)
     frame(mut rr, mut d, 1000.0, 600.0, 5.0)
-    assert(!d.pal.open && d.last_cmd == CMD_FOLLOW && ui_widgets.vrows.following(d.log))
+    assert(!shown(rr, pal_key(rr)) && d.last_cmd == CMD_FOLLOW && ui_widgets.vrows.following(d.log))
 
     // Escape closes it without running anything, and so does a press outside.
-    press_key(mut rr, 107, 75, ui_core.root.MOD_META)
+    press_key(mut rr, 107, 107, ui_core.root.MOD_META)
     frame(mut rr, mut d, 1000.0, 600.0, 6.0)
-    assert(d.pal.open)
+    assert(shown(rr, pal_key(rr)))
     press_key(mut rr, 0, ui_core.root.KEY_DOWN, 0)
     press_key(mut rr, 0, ui_core.root.KEY_ESCAPE, 0)
     frame(mut rr, mut d, 1000.0, 600.0, 7.0)
-    assert(!d.pal.open && d.last_cmd == CMD_FOLLOW)
+    assert(!shown(rr, pal_key(rr)) && d.last_cmd == CMD_FOLLOW)
     press_key(mut rr, 107, 75, ui_core.root.MOD_CTRL)
     frame(mut rr, mut d, 1000.0, 600.0, 8.0)
     // The opening key closes it too, and opens it again.
     press_key(mut rr, 107, 75, ui_core.root.MOD_CTRL)
     frame(mut rr, mut d, 1000.0, 600.0, 8.2)
-    assert(!d.pal.open)
+    assert(!shown(rr, pal_key(rr)))
     press_key(mut rr, 107, 75, ui_core.root.MOD_CTRL)
     frame(mut rr, mut d, 1000.0, 600.0, 8.4)
-    assert(d.pal.open)
+    assert(shown(rr, pal_key(rr)))
     ui_core.root.handle_pointer_event(mut rr, PointerMove(x: 20.0, y: 580.0))
     ui_core.root.handle_pointer_event(
         mut rr,
@@ -1801,7 +1766,7 @@ fn data_palette_opens_on_its_key_filters_as_you_type_and_runs_on_enter() -> Resu
         PointerUp(x: 20.0, y: 580.0, button: 0u32, mods: 0u32),
     )
     frame(mut rr, mut d, 1000.0, 600.0, 9.0)
-    assert(!d.pal.open && d.last_cmd == CMD_FOLLOW)
+    assert(!shown(rr, pal_key(rr)) && d.last_cmd == CMD_FOLLOW)
     Ok(())
 }
 
@@ -1826,7 +1791,7 @@ fn data_demo_fits_a_small_pane() -> Result[(), ()] {
     assert(ui_widgets.table.overflows_x(d.grid) && shown(rr, ui_widgets.table.hbar_key(grid_key())))
     press_key(mut rr, 107, 75, ui_core.root.MOD_CTRL)
     frame(mut rr, mut d, 700.0, 420.0, 1.0)
-    let pal = rect_of(rr, pal_key())
+    let pal = rect_of(rr, pal_key(rr))
     assert(
         float.ge(pal.x, 0.0f32)
             && float.le(pal.x + pal.w, 700.0f32)

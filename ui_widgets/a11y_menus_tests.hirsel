@@ -2,7 +2,7 @@
 // command palette and toasts tell assistive technology: each view mounted in a
 // RenderRoot, its accessibility tree read back, and read again after the widget changed.
 
-type AmMsg = AmNop | AmToggle | AmDismiss | AmItem(u64) | AmPick(u64) | AmClose(u64) | AmCmd(u32)
+type AmMsg = AmNop | AmToggle | AmDismiss | AmItem(u64) | AmPick(u64) | AmClose(u64)
 
 fn am_item(i: u64) -> AmMsg noalloc {
     AmItem(i)
@@ -14,10 +14,6 @@ fn am_pick(i: u64) -> AmMsg noalloc {
 
 fn am_close(i: u64) -> AmMsg noalloc {
     AmClose(i)
-}
-
-fn am_cmd(id: u32) -> AmMsg noalloc {
-    AmCmd(id)
 }
 
 type Rr = ui_core.root.RenderRoot[AmMsg]
@@ -147,7 +143,7 @@ fn menu_frame(mut rr: Rr, m: menu.MenuModel, mut st: menu.MenuState) {
                 let _ = menu.key_pressed(m, mut st, cp, kc, md, 0.0)
             },
             ui_core.root.SigAction(
-                AmNop | AmToggle | AmDismiss | AmItem(..) | AmPick(..) | AmClose(..) | AmCmd(..),
+                AmNop | AmToggle | AmDismiss | AmItem(..) | AmPick(..) | AmClose(..),
             )
                 | ui_core.root.SigKeyAction(..)
                 | ui_core.root.SigKey(..)
@@ -223,7 +219,7 @@ fn menu_rows_are_menu_items_and_the_highlight_is_the_focused_one() -> Result[(),
                 let _ = menu.key_pressed(m, mut st, 0, ui_core.root.KEY_ESCAPE, 0, 0.0)
             },
             ui_core.root.SigAction(
-                AmNop | AmToggle | AmDismiss | AmItem(..) | AmPick(..) | AmClose(..) | AmCmd(..),
+                AmNop | AmToggle | AmDismiss | AmItem(..) | AmPick(..) | AmClose(..),
             )
                 | ui_core.root.SigKeyAction(..)
                 | ui_core.root.SigKey(..)
@@ -347,7 +343,7 @@ fn select_frame(mut rr: Rr, mut st: select.SelectState, chosen: Option[u64]) -> 
             },
             SigAction(AmDismiss) => select.close_select(mut st),
             ui_core.root.SigAction(
-                AmNop | AmToggle | AmDismiss | AmItem(..) | AmPick(..) | AmClose(..) | AmCmd(..),
+                AmNop | AmToggle | AmDismiss | AmItem(..) | AmPick(..) | AmClose(..),
             )
                 | ui_core.root.SigKeyAction(..)
                 | ui_core.root.SigKey(..)
@@ -591,106 +587,8 @@ fn tabs_are_a_named_tab_list_with_one_selected_tab_and_named_close_buttons() -> 
 }
 
 // ---------------------------------------------------------------------------------------
-// Command palette and toasts
+// Toasts
 // ---------------------------------------------------------------------------------------
-
-fn am_cmds() -> List[palette_cmd.Command] {
-    let mut c: List[
-        palette_cmd.Command,
-    ] = [
-        palette_cmd.command(1, "Open File", "File", "Ctrl+O"),
-        palette_cmd.command(2, "Save All", "File", ""),
-        palette_cmd.disabled(palette_cmd.command(3, "Zoom In", "View", "")),
-        palette_cmd.command(4, "Toggle Theme", "View", ""),
-    ]
-    c
-}
-
-fn palette_scene(p: palette_cmd.Palette) -> ui_core.vnode.Element[AmMsg] {
-    let pal = palette_cmd.palette_view(
-        theme.theme_dark(),
-        ui_core.vnode.key_str("am_pal"),
-        p,
-        am_cmds(),
-        420.0f32,
-        AmDismiss,
-        am_cmd,
-    )
-    ui_core.vnode.col([W(800.0), H(600.0)], [take pal])
-}
-
-fn palette_frame(mut rr: Rr, mut p: palette_cmd.Palette) {
-    let k = ui_core.vnode.key_str("am_pal")
-    for _ in 0u64 .. 3 {
-        for take s in ui_core.root.drain_signals(mut rr) {
-            match take s {
-                SigKey(codepoint: _, key_code: kc, mods: md) => {
-                    let _ = palette_cmd.key_pressed(mut p, am_cmds(), kc, md)
-                },
-                SigTextChanged(key: tk, value: take v, ..) => {
-                    let _ = palette_cmd.text_changed(mut p, am_cmds(), k, tk, v)
-                },
-                ui_core.root.SigAction(..)
-                    | ui_core.root.SigKeyAction(..)
-                    | ui_core.root.SigEscape
-                    | ui_core.root.SigRightClick(..)
-                    | ui_core.root.SigPointerDrag(..)
-                    | ui_core.root.SigPointerDragEnd(..)
-                    | ui_core.root.SigWheel(..)
-                    | ui_core.root.SigImeInput(..)
-                    | ui_core.root.SigPaste(..)
-                    | ui_core.root.SigDoubleClick(..)
-                    | ui_core.root.SigMiddleClick(..)
-                    | ui_core.root.SigNotifyClick(..)
-                    | ui_core.root.SigNotifyPermissionIs(..)
-                    | ui_core.root.SigDesktop(..) => {},
-            }
-        }
-        ui_core.root.set_view(mut rr, palette_scene(p))
-        ui_core.root.redraw(mut rr)
-        let _ = palette_cmd.sync(mut p, mut rr, k, 0.0)
-    }
-    let _ = ui_core.root.sync_a11y(mut rr)
-}
-
-@test
-fn command_palette_is_a_modal_dialog_with_a_combo_box_over_a_list_of_commands() -> Result[(), ()] {
-    let mut p = palette_cmd.palette_new()
-    let mut rr: Rr = ui_core.root.root_checked(800.0f32, 600.0f32, 1.0f32)
-    palette_frame(mut rr, mut p)
-    assert(list.len(rr.a11y.nodes) == 1)
-
-    palette_cmd.open(mut p, am_cmds())
-    palette_frame(mut rr, mut p)
-    let dlg = node_at(rr, RoleDialog, "Command palette")
-    assert(
-        dlg != 9999 && rr.a11y.nodes[dlg].sem.modal && list.len(rr.a11y.nodes[dlg].children) == 2,
-    )
-    let input = node_at(rr, RoleComboBox, "Command")
-    assert(input != 9999 && rr.a11y.nodes[input].sem.expanded == SemOn)
-    assert(has(rr, RoleListBox, "Commands"))
-    assert(has(rr, RoleHeading, "File") && has(rr, RoleHeading, "View"))
-    // A command is named by its title and what else its row says, and knows its place.
-    let open_file = node_at(rr, RoleOption, "Open File Ctrl+O")
-    assert(rr.a11y.nodes[open_file].sem.pos == 1 && rr.a11y.nodes[open_file].sem.count == 4)
-    assert(rr.a11y.nodes[open_file].sem.selected == SemOn)
-    let zoom = node_at(rr, RoleOption, "Zoom In")
-    assert(rr.a11y.nodes[zoom].disabled && rr.a11y.nodes[zoom].sem.pos == 3)
-    // The keyboard is in the input; the highlighted command is the focused node.
-    assert(focus_is(rr, RoleOption, "Open File Ctrl+O"))
-    assert(clean(rr))
-
-    key(mut rr, ui_core.root.KEY_DOWN)
-    palette_frame(mut rr, mut p)
-    assert(focus_is(rr, RoleOption, "Save All"))
-    assert(rr.a11y.nodes[node_at(rr, RoleOption, "Open File Ctrl+O")].sem.selected == SemOff)
-
-    palette_cmd.set_query(mut p, am_cmds(), "qqq")
-    palette_frame(mut rr, mut p)
-    assert(count_role(rr, RoleOption) == 0 && has(rr, RoleStatus, "No matching commands"))
-    assert(clean(rr))
-    Ok(())
-}
 
 fn toast_scene(st: toast.ToastStack) -> ui_core.vnode.Element[AmMsg] {
     let stack = toast.toast_stack(

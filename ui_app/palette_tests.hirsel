@@ -1,0 +1,413 @@
+fn score_of(text: String, query: String) -> i32 {
+    match fuzzy_match(text, query) {
+        Some(m) => m.score,
+        None => -99999,
+    }
+}
+
+fn hits_of(text: String, query: String) -> List[u64] {
+    match fuzzy_match(text, query) {
+        Some(take m) => {
+            let Match(score: _, hits: take h) = take m
+            h
+        },
+        None => list.new(),
+    }
+}
+
+@test
+fn fuzzy_match_prefers_word_starts_and_runs_and_marks_what_matched() -> Result[(), ()] {
+    // Missing characters, wrong order, or a query longer than the text: no match.
+    assert(score_of("Toggle Theme", "xyz") == -99999)
+    assert(score_of("Toggle Theme", "emt") == -99999)
+    assert(score_of("Run", "runs") == -99999)
+    assert(score_of("Anything", "") == 0)
+
+    // Word starts beat letters scattered inside words.
+    assert(score_of("Toggle Theme", "tt") > score_of("Settings: Fonts", "tt"))
+    // A run beats the same letters apart.
+    assert(score_of("Open File", "file") > score_of("Find in Selected Lines", "file"))
+    // A match at the start beats one later.
+    assert(score_of("Run Suite", "run") > score_of("Dry Run", "run"))
+    // Of two equal matches the shorter title wins.
+    assert(score_of("Close", "clo") > score_of("Close All Other Tabs", "clo"))
+    // Case does not matter, and spaces in the query are skipped.
+    assert(score_of("Toggle Theme", "TOG TH") == score_of("Toggle Theme", "togth"))
+
+    let h = hits_of("Toggle Theme", "tt")
+    assert(list.len(h) == 2 && h[0] == 0 && h[1] == 7)
+    let run = hits_of("Open File", "file")
+    assert(list.len(run) == 4 && run[0] == 5 && run[3] == 8)
+    let camel = hits_of("openRecentFile", "orf")
+    assert(camel[0] == 0 && camel[1] == 4 && camel[2] == 10)
+
+    // Runs for drawing: "Toggle Theme" with T and T marked.
+    let rs = runs("Toggle Theme", h)
+    assert(list.len(rs) == 4)
+    assert(rs[0].hit && rs[0].lo == 0 && rs[0].hi == 1)
+    assert(!rs[1].hit && rs[1].hi == 7)
+    assert(rs[2].hit && rs[3].hi == 12)
+    // A matched character of several bytes is marked whole.
+    let wide = hits_of("Café Menu", "ém")
+    let wrs = runs("Café Menu", wide)
+    assert(wrs[1].hit && wrs[1].lo == 3 && wrs[1].hi == 5)
+    Ok(())
+}
+
+fn sample_commands() -> List[Command] {
+    let mut c: List[
+        Command,
+    ] = [
+        command(1, "Open File", "File", "Ctrl+O"),
+        command(2, "Save All", "File", string.new()),
+        command(3, "Toggle Theme", "View", "Ctrl+T"),
+        disabled(command(4, "Zoom In", "View", string.new())),
+        command(5, "Run Suite", "Run", "F5"),
+    ]
+    for i in 0u64 .. 20 {
+        let mut title = "Task "
+        string.push(mut title, "\(i)")
+        let id: u32 = int.narrow(100 + i)
+        list.push(mut c, command(id, take title, "Tasks", string.new()))
+    }
+    c
+}
+
+fn cmd_at(p: Palette, cmds: List[Command]) -> u32 {
+    match p.at {
+        Some(i) => cmds[p.rows[i].cmd].id,
+        None => 0,
+    }
+}
+
+@test
+fn palette_lists_groups_filters_by_score_and_remembers_what_ran() -> Result[(), ()] {
+    let cmds = sample_commands()
+    let mut p = palette_new()
+    assert(key_pressed(mut p, cmds, ui_core.root.KEY_DOWN, 0) == KeyIgnored)
+    open(mut p, cmds)
+    // Four headings (File, View, Run, Tasks) over 25 commands; the highlight starts on the
+    // first command, not the heading above it.
+    assert(list.len(p.rows) == 29)
+    assert(p.rows[0].heading && p.at == Some(1u64) && cmd_at(p, cmds) == 1)
+
+    // Down steps over headings and the disabled command; Up from the top wraps to the end.
+    assert(key_pressed(mut p, cmds, ui_core.root.KEY_DOWN, 0) == KeyMoved)
+    assert(key_pressed(mut p, cmds, ui_core.root.KEY_DOWN, 0) == KeyMoved)
+    assert(cmd_at(p, cmds) == 3)
+    assert(key_pressed(mut p, cmds, ui_core.root.KEY_DOWN, 0) == KeyMoved)
+    assert(cmd_at(p, cmds) == 5)
+    assert(key_pressed(mut p, cmds, ui_core.root.KEY_HOME, 0) == KeyMoved)
+    assert(cmd_at(p, cmds) == 1)
+    assert(key_pressed(mut p, cmds, ui_core.root.KEY_UP, 0) == KeyMoved)
+    assert(cmd_at(p, cmds) == 119)
+    // The last row is kept in view: the list shows ten rows of thirty pixels.
+    assert(near64(ui_widgets.vlist.scroll_y(p.list), 29.0 * 30.0 - 300.0))
+    assert(key_pressed(mut p, cmds, ui_core.root.KEY_PAGE_UP, 0) == KeyMoved)
+    assert(cmd_at(p, cmds) == 110)
+    assert(float.le(ui_widgets.vlist.scroll_y(p.list), 19.0 * 30.0))
+    // Keys that are the text's are left alone.
+    assert(key_pressed(mut p, cmds, ui_core.root.KEY_LEFT, 0) == KeyIgnored)
+
+    // Typing filters and ranks; the highlight goes to the best match.
+    set_query(mut p, cmds, "tt")
+    assert(cmd_at(p, cmds) == 3 && list.len(p.rows) == 1)
+    assert(!p.rows[0].heading)
+    set_query(mut p, cmds, "task 1")
+    assert(cmd_at(p, cmds) == 101)
+    // "Task 1" and "Task 10" to "Task 19".
+    assert(list.len(p.rows) == 11)
+    // With text in the field Home is the text's.
+    assert(key_pressed(mut p, cmds, ui_core.root.KEY_END, 0) == KeyIgnored)
+    set_query(mut p, cmds, "qqq")
+    assert(list.len(p.rows) == 0 && p.at == None)
+    assert(key_pressed(mut p, cmds, ui_core.root.KEY_ENTER, 0) == KeyMoved)
+    assert(p.open)
+
+    // Enter runs the highlighted command and closes.
+    set_query(mut p, cmds, "run")
+    assert(key_pressed(mut p, cmds, ui_core.root.KEY_ENTER, 0) == KeyRun(5u32))
+    assert(!p.open)
+    // A disabled command cannot be picked.
+    open(mut p, cmds)
+    assert(!picked(mut p, cmds, 4) && p.open)
+    assert(picked(mut p, cmds, 3) && !p.open)
+
+    // Reopened: what ran is listed first under "Recent", the latest on top.
+    open(mut p, cmds)
+    assert(string.byte_len(p.query) == 0)
+    assert(p.rows[0].heading && p.rows[0].recent)
+    assert(cmds[p.rows[1].cmd].id == 3 && cmds[p.rows[2].cmd].id == 5)
+    assert(p.rows[3].heading && !p.rows[3].recent)
+    assert(list.len(p.rows) == 32 && cmd_at(p, cmds) == 3)
+    assert(key_pressed(mut p, cmds, ui_core.root.KEY_ESCAPE, 0) == KeyClosed)
+    assert(!p.open)
+    Ok(())
+}
+
+@test
+fn fuzzy_match_folds_case_beyond_ascii_and_marks_whole_characters() -> Result[(), ()] {
+    // An upper-case query letter finds its lower-case form, accented or Greek or Cyrillic.
+    assert(score_of("café menu", "CAFÉ") > 0)
+    assert(score_of("Ärger", "är") > 0)
+    assert(score_of("Οδός Αθηνών", "οδ") > 0)
+    assert(score_of("Настройки", "нас") > 0)
+    // The hits are the bytes the matched characters start at.
+    let h = hits_of("Éa Öb", "éö")
+    assert(list.len(h) == 2 && h[0] == 0 && h[1] == 4)
+    let rs = runs("Éa Öb", h)
+    assert(list.len(rs) == 4 && rs[0].hit && rs[0].hi == 2 && rs[2].lo == 4 && rs[2].hi == 6)
+    // A letter still does not match a different one.
+    assert(score_of("café", "cafe") == -99999)
+    Ok(())
+}
+
+fn am_cmds() -> List[Command] {
+    let mut c: List[
+        Command,
+    ] = [
+        command(1, "Open File", "File", "Ctrl+O"),
+        command(2, "Save All", "File", ""),
+        disabled(command(3, "Zoom In", "View", "")),
+        command(4, "Toggle Theme", "View", ""),
+    ]
+    c
+}
+
+fn rect_of(rr: ui_core.root.RenderRoot[u32], key: u64) -> ui_core.geom.Rect {
+    match ui_core.root.rect_of_key(rr, key) {
+        Some(r) => r,
+        None => ui_core.geom.Rect(x: -1000.0f32, y: -1000.0f32, w: 0.0f32, h: 0.0f32),
+    }
+}
+
+fn press_at(mut rr: ui_core.root.RenderRoot[u32], x: f32, y: f32) {
+    ui_core.root.handle_pointer_event(mut rr, PointerMove(x: x, y: y))
+    ui_core.root.handle_pointer_event(
+        mut rr,
+        PointerDown(x: x, y: y, button: 0u32, mods: 0u32, clicks: 1u32),
+    )
+}
+
+fn release_at(mut rr: ui_core.root.RenderRoot[u32], x: f32, y: f32) {
+    ui_core.root.handle_pointer_event(mut rr, PointerUp(x: x, y: y, button: 0u32, mods: 0u32))
+}
+
+fn cx(r: ui_core.geom.Rect) -> f32 {
+    r.x + r.w / 2.0
+}
+
+fn cy(r: ui_core.geom.Rect) -> f32 {
+    r.y + r.h / 2.0
+}
+
+fn node_at(rr: ui_app.Root[u32], role: ui_core.a11y.A11yRole, label: String) -> u64 {
+    for i in 0u64 .. list.len(rr.a11y.nodes) {
+        if rr.a11y.nodes[i].role == role && rr.a11y.nodes[i].label == label {
+            return i
+        }
+    }
+    9999
+}
+
+fn has(rr: ui_app.Root[u32], role: ui_core.a11y.A11yRole, label: String) -> bool {
+    node_at(rr, role, label) != 9999
+}
+
+fn count_role(rr: ui_app.Root[u32], role: ui_core.a11y.A11yRole) -> u64 {
+    let mut n: u64 = 0
+    for node in rr.a11y.nodes {
+        if node.role == role {
+            n += 1
+        }
+    }
+    n
+}
+
+// The focused node of the tree is the one with `role` and `label`.
+fn focus_is(rr: ui_app.Root[u32], role: ui_core.a11y.A11yRole, label: String) -> bool {
+    let i = node_at(rr, role, label)
+    i != 9999 && rr.a11y.nodes[i].node_id == rr.a11y.focused_id && rr.a11y.nodes[i].focused
+}
+
+fn clean(rr: ui_app.Root[u32]) -> bool {
+    list.len(ui_core.a11y.audit(rr.a11y)) == 0
+}
+
+type Host = ui_app.Session[(List[Command], u32), u32]
+
+fn program() -> ui_app.Program[(List[Command], u32), u32] {
+    ui_app.Program(
+        init: fn() -> (List[Command], u32) {
+            (sample_commands(), 0)
+        },
+        update: fn(mut state: (List[Command], u32), take id: u32) {
+            let (take cmds, _) = replace(mut state, (list.new(), 0))
+            state = (take cmds, id)
+        },
+        view: fn(mut cx: ui_app.Cx, state: (List[Command], u32)) -> ui_app.Element[u32] {
+            let (cmds, _) = state
+            let (
+                _,
+                take popup,
+            ): (
+                ui_core.vnode.Activation[u32],
+                ui_app.Element[u32],
+            ) = show(mut cx, "palette", cmds, 400.0, Some(75u32))
+            ui_core.vnode.col([W(cx.limits.width), H(cx.limits.height)], [take popup])
+        },
+        widgets: [
+            bind(
+                fn(_, take id) {
+                    id
+                },
+            ),
+        ],
+    )
+}
+
+fn frame(mut s: Host) {
+    let _ = ui_app.turn(mut s, program(), [], 0.0)
+    ui_core.root.redraw(mut s.root)
+    let _ = ui_core.root.sync_a11y(mut s.root)
+}
+
+fn mounted(w: f32, h: f32, take cmds: List[Command]) -> Host {
+    let mut s = ui_app.open(program(), w, h, 1.0)
+    s.state = (take cmds, 0)
+    s.cx.theme = ui_widgets.theme.theme_dark()
+    s.cx.theme.font_mono = s.cx.theme.font_ui
+    s.root = ui_core.root.root_checked(w, h, 1.0)
+    frame(mut s)
+    take s
+}
+
+fn toggle(mut s: Host) {
+    ui_core.root.handle_key_event(
+        mut s.root,
+        KeyDown(codepoint: 107u32, key_code: 75u32, mods: ui_core.root.MOD_CTRL),
+    )
+    frame(mut s)
+}
+
+fn current(s: Host) -> Palette {
+    let id = option.unwrap(ui_app.lookup(s.root, ["palette"]))
+    let e = option.unwrap(map.get(s.root.widgets.nodes, id))
+    let slot = option.unwrap(clone(e.slot))
+    ui_app.unpack(slot.state)
+}
+
+@test
+fn palette_highlight_follows_a_moving_pointer_but_not_one_the_list_scrolls_under() -> Result[
+    (),
+    (),
+] {
+    let cmds = sample_commands()
+    let mut s = mounted(600.0, 500.0, clone(cmds))
+    let id = option.unwrap(ui_app.lookup(s.root, ["palette"]))
+    // The pointer rests where the list is about to appear.
+    ui_core.root.handle_pointer_event(mut s.root, PointerMove(x: 300.0, y: 300.0))
+    toggle(mut s)
+    // Opening under a resting pointer leaves the highlight on the first command.
+    assert(cmd_at(current(s), cmds) == 1)
+    let first = current(s).at
+
+    // Moving onto "Save All" takes the highlight there; the keys then move the same one on.
+    let save = rect_of(s.root, row_key(id, 1, false))
+    assert(float.gt(save.w, 100.0f32))
+    ui_core.root.handle_pointer_event(mut s.root, PointerMove(x: cx(save), y: cy(save)))
+    frame(mut s)
+    assert(cmd_at(current(s), cmds) == 2 && current(s).at != first)
+    ui_core.root.handle_key_event(
+        mut s.root,
+        KeyDown(codepoint: 0u32, key_code: ui_core.root.KEY_DOWN, mods: 0u32),
+    )
+    frame(mut s)
+    assert(cmd_at(current(s), cmds) == 3)
+    // The pointer has not moved since: it still rests on "Save All" and takes nothing back.
+    frame(mut s)
+    assert(cmd_at(current(s), cmds) == 3)
+
+    // A disabled command is passed over; a heading too.
+    let zoom_row = rect_of(s.root, row_key(id, 3, false))
+    ui_core.root.handle_pointer_event(mut s.root, PointerMove(x: cx(zoom_row), y: cy(zoom_row)))
+    frame(mut s)
+    assert(cmd_at(current(s), cmds) == 3)
+
+    // The wheel scrolls rows under the resting pointer: the highlight stays where it was.
+    let held = current(s).at
+    ui_core.root.handle_pointer_event(
+        mut s.root,
+        PointerWheel(x: cx(zoom_row), y: cy(zoom_row), dx: 0.0, dy: -120.0),
+    )
+    frame(mut s)
+    assert(float.gt(ui_widgets.vlist.scroll_y(current(s).list), 110.0) && current(s).at == held)
+    // One more move, and it goes to the command now under the pointer.
+    ui_core.root.handle_pointer_event(
+        mut s.root,
+        PointerMove(x: cx(zoom_row) + 3.0, y: cy(zoom_row)),
+    )
+    frame(mut s)
+    assert(current(s).at != held)
+    let under = cmd_at(current(s), cmds)
+
+    // A press runs the row under the pointer and closes the palette.
+    press_at(mut s.root, cx(zoom_row) + 3.0, cy(zoom_row))
+    release_at(mut s.root, cx(zoom_row) + 3.0, cy(zoom_row))
+    frame(mut s)
+    let (_, ran) = s.state
+    assert(ran == under && !current(s).open)
+    Ok(())
+}
+
+@test
+fn command_palette_is_a_modal_dialog_with_a_combo_box_over_a_list_of_commands() -> Result[(), ()] {
+    let mut s = mounted(800.0, 600.0, am_cmds())
+    assert(list.len(s.root.a11y.nodes) == 1)
+
+    toggle(mut s)
+    let dlg = node_at(s.root, RoleDialog, "Command palette")
+    assert(
+        dlg != 9999
+            && s.root.a11y.nodes[dlg].sem.modal
+            && list.len(s.root.a11y.nodes[dlg].children) == 2,
+    )
+    let input = node_at(s.root, RoleComboBox, "Command")
+    assert(input != 9999 && s.root.a11y.nodes[input].sem.expanded == SemOn)
+    assert(has(s.root, RoleListBox, "Commands"))
+    assert(has(s.root, RoleHeading, "File") && has(s.root, RoleHeading, "View"))
+    // A command is named by its title and what else its row says, and knows its place.
+    let open_file = node_at(s.root, RoleOption, "Open File Ctrl+O")
+    assert(s.root.a11y.nodes[open_file].sem.pos == 1 && s.root.a11y.nodes[open_file].sem.count == 4)
+    assert(s.root.a11y.nodes[open_file].sem.selected == SemOn)
+    let zoom = node_at(s.root, RoleOption, "Zoom In")
+    assert(s.root.a11y.nodes[zoom].disabled && s.root.a11y.nodes[zoom].sem.pos == 3)
+    // The keyboard is in the input; the highlighted command is the focused node.
+    assert(focus_is(s.root, RoleOption, "Open File Ctrl+O"))
+    assert(clean(s.root))
+
+    ui_core.root.handle_key_event(
+        mut s.root,
+        KeyDown(codepoint: 0u32, key_code: ui_core.root.KEY_DOWN, mods: 0u32),
+    )
+    frame(mut s)
+    assert(focus_is(s.root, RoleOption, "Save All"))
+    assert(
+        s.root.a11y.nodes[node_at(s.root, RoleOption, "Open File Ctrl+O")].sem.selected == SemOff,
+    )
+
+    for _ in 0u64 .. 3 {
+        ui_core.root.handle_key_event(
+            mut s.root,
+            KeyDown(codepoint: 113u32, key_code: 81u32, mods: 0u32),
+        )
+    }
+    frame(mut s)
+    assert(count_role(s.root, RoleOption) == 0 && has(s.root, RoleStatus, "No matching commands"))
+    assert(clean(s.root))
+    Ok(())
+}
+
+fn near64(a: f64, b: f64) -> bool {
+    float.lt(float.abs(a - b), 0.01)
+}

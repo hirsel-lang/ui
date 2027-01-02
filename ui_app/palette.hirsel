@@ -9,11 +9,6 @@
 // command, and Escape or a press outside closes the palette. Only the rows on screen are
 // built, and the highlighted row is kept in view.
 //
-// The app keeps a `Palette` and its `Command`s, shows `palette_view` while it is open, and
-// hands it its keys (`key_pressed`), the field's text (`text_changed`), a press on a row
-// (`picked`), drags (`on_drag`) and, after each layout and on each frame while `animating`,
-// `sync`.
-//
 // Matching is by character, compared in Unicode case-folded form: "É" finds "é". A
 // character whose fold is several characters ("ß") is compared by the first of them.
 //
@@ -21,9 +16,7 @@
 // highlight on it, while a pointer that rests as the list scrolls under it leaves the
 // highlight where the keys put it.
 //
-// The keyboard policy for a list under a search field follows anomalyco/rune (MIT, Copyright
-// (c) 2026 Anomaly): crates/rune-kit/src/overlays/popup_list.rs. The fuzzy scoring is this
-// module's own.
+// Keyboard navigation is shared with the other searchable lists.
 
 pub const ROW_H: f32 = 30.0
 
@@ -32,7 +25,7 @@ pub const ROWS_MAX: u64 = 10
 
 pub const RECENT_MAX: u64 = 5
 
-pub type Command {
+pub type Command: codec {
     id: u32,
     title: String,
     group: String,
@@ -307,7 +300,7 @@ pub fn runs(text: String, hits: List[u64]) -> List[TextRun] {
 // The palette
 // ============================================================================
 
-pub type PaletteRow {
+type PaletteRow: codec {
     // A group heading (`cmd` is then a command of that group) or a command.
     heading: bool,
     // The heading is "Recent", or the command is listed under it.
@@ -319,7 +312,8 @@ pub type PaletteRow {
     hits: List[u64],
 }
 
-pub type Palette {
+type Palette: codec {
+    bar_moves: List[(f32, bool)],
     open: bool,
     query: String,
     rows: List[PaletteRow],
@@ -327,7 +321,7 @@ pub type Palette {
     at: Option[u64],
     // Ids of the commands last run, the latest first.
     recent: List[u32],
-    list: vlist.VList,
+    list: ui_widgets.vlist.VList,
     // The search field takes the keyboard focus at the next `sync`.
     focus_wanted: bool,
     // Counts openings, so each opening gets a fresh search field.
@@ -339,24 +333,25 @@ pub type Palette {
     pointer_y: f32,
     // The list's scroll bar, and whether the next `sync` shows it for a moment: a list
     // that opens longer than it shows says so.
-    bar: scrollbar.Bar,
+    bar: ui_widgets.scrollbar.Bar,
     bar_reveal: bool,
 }
 
-pub fn palette_new() -> Palette {
+fn palette_new() -> Palette {
     Palette(
+        bar_moves: list.new(),
         open: false,
         query: string.new(),
         rows: list.new(),
         at: None,
         recent: list.new(),
-        list: vlist.list_new(0, ROW_H, ROW_H, 2),
+        list: ui_widgets.vlist.list_new(0, ROW_H, ROW_H, 2),
         focus_wanted: false,
         opened: 0u64,
         pointer_seen: false,
         pointer_x: 0.0f32,
         pointer_y: 0.0f32,
-        bar: scrollbar.bar_new(true, ROW_H),
+        bar: ui_widgets.scrollbar.bar_new(true, ROW_H),
         bar_reveal: false,
     )
 }
@@ -446,7 +441,7 @@ fn refill(mut p: Palette, cmds: List[Command]) {
     let n = list.len(cmds)
     if n == 0 {
         p.at = None
-        p.list = vlist.list_new(0, ROW_H, ROW_H, 2)
+        p.list = ui_widgets.vlist.list_new(0, ROW_H, ROW_H, 2)
         return
     }
     if filtering(p) {
@@ -493,11 +488,11 @@ fn refill(mut p: Palette, cmds: List[Command]) {
         grouped_rows(mut p.rows, cmds)
     }
     p.at = first_command_row(p)
-    p.list = vlist.list_new(list.len(p.rows), ROW_H, list_height(p), 2)
+    p.list = ui_widgets.vlist.list_new(list.len(p.rows), ROW_H, list_height(p), 2)
 }
 
 // Height of the list: its rows, up to `ROWS_MAX` of them.
-pub fn list_height(p: Palette) -> f32 noalloc {
+fn list_height(p: Palette) -> f32 noalloc {
     let n = list.len(p.rows)
     let shown: f32 = float.from_int(
         if n < ROWS_MAX {
@@ -514,32 +509,33 @@ fn keep_in_view(mut p: Palette) noalloc {
         Some(i) => {
             // A heading just above the first command stays in sight with it.
             if i > 0 && p.rows[i - 1].heading {
-                vlist.reveal(mut p.list, i - 1)
+                ui_widgets.vlist.reveal(mut p.list, i - 1)
             }
-            vlist.reveal(mut p.list, i)
+            ui_widgets.vlist.reveal(mut p.list, i)
         },
         None => {},
     }
 }
 
 // Opens the palette on an empty query.
-pub fn open(mut p: Palette, cmds: List[Command]) {
+fn open(mut p: Palette, cmds: List[Command]) {
     p.open = true
     p.query = string.new()
     p.focus_wanted = true
     p.opened += 1
     p.pointer_seen = false
-    p.bar = scrollbar.bar_new(true, ROW_H)
+    p.bar = ui_widgets.scrollbar.bar_new(true, ROW_H)
     p.bar_reveal = true
     refill(mut p, cmds)
 }
 
-pub fn close(mut p: Palette) noalloc {
+fn close(mut p: Palette) noalloc {
+    list.clear(mut p.bar_moves)
     p.open = false
     p.focus_wanted = false
 }
 
-pub fn set_query(mut p: Palette, cmds: List[Command], take query: String) {
+fn set_query(mut p: Palette, cmds: List[Command], take query: String) {
     p.query = take query
     refill(mut p, cmds)
 }
@@ -557,7 +553,7 @@ fn remember(mut p: Palette, id: u32) {
 
 // The command with `id` was chosen (a press on its row): the palette closes and remembers it.
 // False when there is no such enabled command.
-pub fn picked(mut p: Palette, cmds: List[Command], id: u32) -> bool {
+fn picked(mut p: Palette, cmds: List[Command], id: u32) -> bool {
     match index_of_id(cmds, id) {
         Some(i) => {
             if !cmds[i].enabled {
@@ -571,7 +567,7 @@ pub fn picked(mut p: Palette, cmds: List[Command], id: u32) -> bool {
     }
 }
 
-pub type PaletteKey: key =
+type PaletteKey: key =
 // Not the palette's key.
     KeyIgnored
     // The highlight moved, or could not.
@@ -581,13 +577,13 @@ pub type PaletteKey: key =
     | KeyClosed
 
 // A key press while the palette is open.
-pub fn key_pressed(mut p: Palette, cmds: List[Command], key_code: u32, mods: u32) -> PaletteKey {
+fn key_pressed(mut p: Palette, cmds: List[Command], key_code: u32, mods: u32) -> PaletteKey {
     if !p.open {
         return KeyIgnored
     }
     let n = list.len(p.rows)
-    let policy = list_nav.policy_search_list(string.byte_len(p.query) == 0)
-    match list_nav.decode(policy, key_code, mods, ROWS_MAX - 1) {
+    let policy = ui_widgets.list_nav.policy_search_list(string.byte_len(p.query) == 0)
+    match ui_widgets.list_nav.decode(policy, key_code, mods, ROWS_MAX - 1) {
         Some(NavMove(step, extend: _)) => {
             let mut off: List[bool] = list.with_capacity(n)
             for r in p.rows {
@@ -596,12 +592,12 @@ pub fn key_pressed(mut p: Palette, cmds: List[Command], key_code: u32, mods: u32
             let wrap = match step {
                 StepUp => true,
                 StepDown => true,
-                list_nav.StepPageUp(..)
-                    | list_nav.StepPageDown(..)
-                    | list_nav.StepHome
-                    | list_nav.StepEnd => false,
+                ui_widgets.list_nav.StepPageUp(..)
+                    | ui_widgets.list_nav.StepPageDown(..)
+                    | ui_widgets.list_nav.StepHome
+                    | ui_widgets.list_nav.StepEnd => false,
             }
-            p.at = list_nav.step_target(step, p.at, n, wrap, off)
+            p.at = ui_widgets.list_nav.step_target(step, p.at, n, wrap, off)
             keep_in_view(mut p)
             KeyMoved
         },
@@ -624,10 +620,10 @@ pub fn key_pressed(mut p: Palette, cmds: List[Command], key_code: u32, mods: u32
         },
         None
             | Some(
-                list_nav.NavMove(..)
-                    | list_nav.NavSelectAll
-                    | list_nav.NavActivate
-                    | list_nav.NavEscape,
+                ui_widgets.list_nav.NavMove(..)
+                    | ui_widgets.list_nav.NavSelectAll
+                    | ui_widgets.list_nav.NavActivate
+                    | ui_widgets.list_nav.NavEscape,
             ) => KeyIgnored,
     }
 }
@@ -637,7 +633,7 @@ fn mix(key: u64, i: u64) -> u64 noalloc {
 }
 
 // Key of the search field (a text input) of the palette with `key`.
-pub fn input_key(key: u64, p: Palette) -> u64 noalloc {
+fn input_key(key: u64, p: Palette) -> u64 noalloc {
     ui_core.vnode.key_indexed("palette_input", mix(key, p.opened))
 }
 
@@ -650,28 +646,17 @@ pub fn bar_key(key: u64) -> u64 noalloc {
     ui_core.vnode.key_indexed("palette_bar", key)
 }
 
-fn list_pos(p: Palette) -> scrollbar.ScrollPos noalloc {
-    scrollbar.scroll_pos(list_height(p), vlist.total_height(p.list), vlist.scroll_y(p.list))
+fn list_pos(p: Palette) -> ui_widgets.scrollbar.ScrollPos noalloc {
+    ui_widgets.scrollbar.scroll_pos(
+        list_height(p),
+        ui_widgets.vlist.total_height(p.list),
+        ui_widgets.vlist.scroll_y(p.list),
+    )
 }
 
 // The scroll bar is fading or paging: keep drawing frames and calling `sync`.
-pub fn animating(p: Palette, now: f64) -> bool noalloc {
-    p.open && scrollbar.animating(p.bar, now)
-}
-
-// A drag step on the palette with `key`. True when it was on its scroll bar.
-pub fn on_drag(mut p: Palette, key: u64, d: ui_core.root.PointerDrag, now: f64) -> bool {
-    if !p.open || d.key != bar_key(key) {
-        return false
-    }
-    let track = list_height(p)
-    let jump = (d.mods & ui_core.root.MOD_ALT) != 0
-    let at = list_pos(p)
-    match scrollbar.dragged(mut p.bar, at, track, d.rel_y * track, jump, now) {
-        Some(y) => vlist.scrolled_to(mut p.list, y),
-        None => {},
-    }
-    true
+fn animating(p: Palette, now: f64) -> bool noalloc {
+    p.open && ui_widgets.scrollbar.animating(p.bar, now)
 }
 
 // Key of the row of the command at index `cmd`.
@@ -686,26 +671,16 @@ pub fn row_key(key: u64, cmd: u64, recent: bool) -> u64 noalloc {
     )
 }
 
-// The text of the input with `text_key` changed. True when it was the palette's field.
-pub fn text_changed(
-    mut p: Palette,
-    cmds: List[Command],
-    key: u64,
-    text_key: u64,
-    value: String,
-) -> bool {
-    if !p.open || text_key != input_key(key, p) {
-        return false
-    }
-    set_query(mut p, cmds, string.from(value))
-    true
-}
-
 // After each layout: gives the search field the keyboard when the palette has just opened,
 // takes in a scroll of the list, puts the highlight on the command the pointer has moved
 // onto, and moves the scroll bar on. `now` is the app's clock in seconds. True when the view
 // must be rebuilt.
-pub fn sync[Msg](mut p: Palette, mut rr: ui_core.root.RenderRoot[Msg], key: u64, now: f64) -> bool {
+fn measure_list[Msg](
+    mut p: Palette,
+    mut rr: ui_core.root.RenderRoot[Msg],
+    key: u64,
+    now: f64,
+) -> bool {
     if !p.open {
         return false
     }
@@ -714,7 +689,7 @@ pub fn sync[Msg](mut p: Palette, mut rr: ui_core.root.RenderRoot[Msg], key: u64,
         p.focus_wanted = false
         changed = true
     }
-    if vlist.sync(mut p.list, rr, list_key(key)) {
+    if ui_widgets.vlist.sync(mut p.list, rr, list_key(key)) {
         changed = true
     }
     let at = rr.mouse_pos
@@ -729,7 +704,7 @@ pub fn sync[Msg](mut p: Palette, mut rr: ui_core.root.RenderRoot[Msg], key: u64,
     }
     p.pointer_seen = true
     if moved && rr.mouse_inside {
-        let vr = vlist.window(p.list)
+        let vr = ui_widgets.vlist.window(p.list)
         for i in vr.start .. vr.end {
             let r = p.rows[i]
             if r.live
@@ -741,15 +716,24 @@ pub fn sync[Msg](mut p: Palette, mut rr: ui_core.root.RenderRoot[Msg], key: u64,
         }
     }
     let track = list_height(p)
+    for (along, jump) in replace(mut p.bar_moves, list.new()) {
+        let at = list_pos(p)
+        if let Some(
+            y,
+        ) = ui_widgets.scrollbar.dragged(mut p.bar, at, track, along * track, jump, now) {
+            ui_widgets.vlist.scrolled_to(mut p.list, y)
+            changed = true
+        }
+    }
     let pos = list_pos(p)
     if p.bar_reveal {
         p.bar_reveal = false
-        scrollbar.reveal(mut p.bar, pos, track, now)
+        ui_widgets.scrollbar.reveal(mut p.bar, pos, track, now)
     }
-    let bs = scrollbar.sync(mut p.bar, mut rr, bar_key(key), pos, now)
+    let bs = ui_widgets.scrollbar.sync(mut p.bar, mut rr, bar_key(key), pos, now)
     match bs.scroll_to {
         Some(y) => {
-            vlist.scrolled_to(mut p.list, y);
+            ui_widgets.vlist.scrolled_to(mut p.list, y);
             changed = true
         },
         None => {},
@@ -764,7 +748,7 @@ fn piece(text: String, lo: u64, hi: u64) -> String {
 }
 
 fn title_spans(
-    th: theme.Theme,
+    th: ui_widgets.theme.Theme,
     title: String,
     hits: List[u64],
     enabled: bool,
@@ -796,14 +780,13 @@ fn title_spans(
 
 // Row `i` of the list. A command row is command `pos` (from 1) of `count` listed.
 fn row_view[Msg](
-    th: theme.Theme,
+    th: ui_widgets.theme.Theme,
     key: u64,
     p: Palette,
     cmds: List[Command],
     i: u64,
     pos: u32,
     count: u32,
-    on_pick: fn(u32) -> Msg,
 ) -> ui_core.vnode.Element[Msg] {
     let r = p.rows[i]
     let c = cmds[r.cmd]
@@ -815,7 +798,11 @@ fn row_view[Msg](
                 } else {
                     string.from(c.group)
                 },
-                [FontSize(theme.size(th, Annotation)), FontId(th.font_ui), TextColor(th.text_muted)],
+                [
+                    FontSize(ui_widgets.theme.size(th, Annotation)),
+                    FontId(th.font_ui),
+                    TextColor(th.text_muted),
+                ],
             ),
         ]
         return ui_core.vnode.keyed_box(
@@ -845,7 +832,11 @@ fn row_view[Msg](
             mut right,
             ui_core.vnode.text_v(
                 string.from(c.group),
-                [FontSize(theme.size(th, Caption)), FontId(th.font_ui), TextColor(th.text_muted)],
+                [
+                    FontSize(ui_widgets.theme.size(th, Caption)),
+                    FontId(th.font_ui),
+                    TextColor(th.text_muted),
+                ],
             ),
         )
     }
@@ -855,7 +846,11 @@ fn row_view[Msg](
         ] = [
             ui_core.vnode.text_v(
                 string.from(c.shortcut),
-                [FontSize(theme.size(th, Annotation)), FontId(th.font_mono), TextColor(th.text_muted)],
+                [
+                    FontSize(ui_widgets.theme.size(th, Annotation)),
+                    FontId(th.font_mono),
+                    TextColor(th.text_muted),
+                ],
             ),
         ]
         list.push(
@@ -915,23 +910,25 @@ fn row_view[Msg](
     }
     if c.enabled {
         // No hover look of its own: the pointer moves the one highlight (`sync`).
-        ui_core.vnode.clickable(row_key(key, r.cmd, r.recent), ops, [], on_pick(c.id), take kids)
+        ui_core.vnode.press_target(
+            row_key(key, r.cmd, r.recent),
+            ops,
+            [],
+            [],
+            Some(Select(key, c.id)),
+            take kids,
+        )
     } else {
         ui_core.vnode.keyed_box(row_key(key, r.cmd, r.recent), ops, take kids)
     }
 }
 
-// The open palette, `width` wide, hung from the top of its parent: put it in a node that
-// fills the window. Nothing when it is closed. `on_dismiss` is sent on Escape or a press
-// outside it; `on_pick` makes the message for a press on the command with the given id.
-pub fn palette_view[Msg](
-    th: theme.Theme,
+fn palette_view[Msg](
+    th: ui_widgets.theme.Theme,
     key: u64,
     p: Palette,
     cmds: List[Command],
     width: f32,
-    take on_dismiss: Msg,
-    on_pick: fn(u32) -> Msg,
 ) -> ui_core.vnode.Element[Msg] {
     if !p.open {
         return ui_core.vnode.empty()
@@ -951,7 +948,7 @@ pub fn palette_view[Msg](
                 Radius(th.radius_sm),
                 Bg(th.surface_alt),
                 Border(width: 1.0, color: th.border),
-                FontSize(theme.size(th, Prompt)),
+                FontSize(ui_widgets.theme.size(th, Prompt)),
                 FontId(th.font_ui),
                 TextColor(th.text),
             ],
@@ -962,7 +959,7 @@ pub fn palette_view[Msg](
     )
     let n = list.len(p.rows)
     let list_h = list_height(p)
-    let win = vlist.window(p.list)
+    let win = ui_widgets.vlist.window(p.list)
     let mut rows: List[ui_core.vnode.Element[Msg]] = list.new()
     if n == 0 {
         let mut one: List[
@@ -970,7 +967,11 @@ pub fn palette_view[Msg](
         ] = [
             ui_core.vnode.text_v(
                 "No matching commands",
-                [FontSize(theme.size(th, Label)), FontId(th.font_ui), TextColor(th.text_muted)],
+                [
+                    FontSize(ui_widgets.theme.size(th, Label)),
+                    FontId(th.font_ui),
+                    TextColor(th.text_muted),
+                ],
             ),
         ]
         list.push(
@@ -1002,7 +1003,7 @@ pub fn palette_view[Msg](
             if !p.rows[i].heading {
                 before += 1
             }
-            list.push(mut rows, row_view(th, key, p, cmds, i, before, total, on_pick))
+            list.push(mut rows, row_view(th, key, p, cmds, i, before, total))
         }
     }
     let scroller = ui_core.vnode.named(
@@ -1013,7 +1014,7 @@ pub fn palette_view[Msg](
             win.scroll_y,
             ui_core.vnode.col(
                 [AlignItems(AlignStretch)],
-                vlist.stacked(list_key(key), win, take rows),
+                ui_widgets.vlist.stacked(list_key(key), win, take rows),
             ),
         ),
         "Commands",
@@ -1025,7 +1026,14 @@ pub fn palette_view[Msg](
         ui_core.vnode.key_indexed("palette_bar_at", key),
         ui_core.vnode.spec_inline(AnchorTopRight, AnchorTopRight, 9.0, 0.0),
         [SemHidden],
-        scrollbar.scrollbar_v(th, bar_key(key), list_key(key), p.bar, list_pos(p), list_h),
+        ui_widgets.scrollbar.scrollbar_v(
+            th,
+            bar_key(key),
+            list_key(key),
+            p.bar,
+            list_pos(p),
+            list_h,
+        ),
     )
     let scrolled = ui_core.vnode.box_v(
         [Col, H(list_h), AlignItems(AlignStretch)],
@@ -1058,7 +1066,90 @@ pub fn palette_view[Msg](
     // The page behind is inert while the palette is open, so it is dimmed to show that.
     let ops: List[ui_core.style.StyleOp] = [SemRole(RoleDialog), SemModal, Scrim(th.scrim)]
     ui_core.vnode.named(
-        ui_core.vnode.popup(key, spec, ops, take on_dismiss, take card),
+        ui_core.vnode.dismissible(key, spec, ops, Dismiss(key), take card),
         "Command palette",
     )
+}
+
+fn update(mut p: Palette, cmds: List[Command], take event: ui_app.Event) -> Option[u32] {
+    if let Activate = event {
+        if p.open {
+            close(mut p)
+        } else {
+            open(mut p, cmds)
+        }
+    } else if p.open {
+        if let Edit(text) = event {
+            set_query(mut p, cmds, string.from(text))
+        } else if let Choice(id) = event {
+            if picked(mut p, cmds, id) {
+                return Some(id)
+            }
+        } else if let Key(code, mods, ..) = event {
+            if let KeyRun(id) = key_pressed(mut p, cmds, code, mods) {
+                return Some(id)
+            }
+        } else if let Drag(d) = event {
+            list.push(mut p.bar_moves, (d.rel_y, (d.mods & ui_core.root.MOD_ALT) != 0))
+        } else if let Cancel = event {
+            if ui_widgets.scrollbar.pressed(p.bar) || !list.is_empty(p.bar_moves) {
+                list.clear(mut p.bar_moves)
+                ui_widgets.scrollbar.released(mut p.bar)
+            } else {
+                close(mut p)
+            }
+        }
+    }
+    None
+}
+
+fn kind() -> ui_app.Kind[Palette, List[Command], u32] {
+    ui_app.Kind(
+        name: "palette",
+        initial: fn(_: List[Command]) -> Palette {
+            palette_new()
+        },
+        update,
+    )
+}
+
+pub fn bind[M: codec + shareable](send: fn(String, take u32) -> M nowait) -> ui_app.Definition[M] {
+    ui_app.measured(
+        kind(),
+        send,
+        fn(mut p: Palette, _: List[Command], mut rr: ui_app.Root[M], id: u64) -> ui_app.Schedule {
+            let now = rr.now
+            let _ = measure_list(mut p, mut rr, id, now)
+            if animating(p, now) {
+                Animate
+            } else {
+                Still
+            }
+        },
+    )
+}
+
+// The toolbar trigger and keyboard shortcut address the same palette.
+pub fn show[M](
+    mut cx: ui_app.Cx,
+    name: String,
+    commands: List[Command],
+    width: f32,
+    shortcut: Option[u32],
+) -> (ui_core.vnode.Activation[M], ui_app.Element[M]) {
+    let (id, take p) = ui_app.derived(mut cx, name, kind(), commands)
+    if let Some(code) = shortcut {
+        ui_app.accelerator(mut cx, id, code, ui_core.root.MOD_CTRL)
+        ui_app.accelerator(mut cx, id, code, ui_core.root.MOD_META)
+        if code >= 65 && code <= 90 {
+            ui_app.accelerator(mut cx, id, code + 32, ui_core.root.MOD_CTRL)
+            ui_app.accelerator(mut cx, id, code + 32, ui_core.root.MOD_META)
+        }
+    }
+    if p.open {
+        ui_app.attach(mut cx, id, input_key(id, p), 0)
+        ui_app.attach(mut cx, id, bar_key(id), 1)
+        ui_app.watch(mut cx, id)
+    }
+    (Invoke(id), palette_view(cx.theme, id, p, commands, width))
 }
