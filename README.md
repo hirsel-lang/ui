@@ -1,6 +1,6 @@
 # hirsel-ui
 
-A custom-rendered UI framework written in [Hirsel](https://hirsel.ai) for Linux (Wayland + Vulkan 1.3), macOS (AppKit + Metal) and the web (WebAssembly + WebGPU or WebGL2).
+A custom-rendered UI framework written in [Hirsel](https://hirsel.ai) for Linux (Wayland + Vulkan 1.1), macOS (AppKit + Metal) and the web (WebAssembly + WebGPU or WebGL2).
 
 ![Hirsel Studio, the workbench example, rendered by hirsel-ui](docs/workbench.png)
 
@@ -80,13 +80,15 @@ tools/ci/macos.sh                 # macOS host, bundles and reference images
 
 Run `shaders/build.sh` with a Hirsel compiler supporting `--emit vulkan` and `--emit metal`, Node 22 or newer and `spirv-val`. WebGPU, Vulkan and Metal share [scene](ui_host_web/web/shaders/scene.hirsel), [paint](ui_host_web/web/shaders/paint.hirsel) and [post-processing](ui_host_web/web/shaders/post.hirsel) code. The build checks source digests, bindings, parameter layouts, source maps and SPIR-V before replacing the packaged shaders. Use `shaders/build.sh --check` to validate the checked-in products without recompiling.
 
-The Linux window and offscreen hosts embed all eight modules. An app using the built-in shaders passes two empty byte lists to `open_window` or `open_offscreen` and needs no shader directory grant. For a custom alpha shader pair, match the entries and layout in [the scene product](shaders/scene.vulkan.json). The UI, paint and full scene passes share its vertex stage. The paint pass handles effects and images without paying for the field of animated cards.
+The [Vulkan 1.1 renderer](native/vulkan_renderer.h) owns the pipelines, render passes, uploads, frame recording and recovery. The [Linux adapter](ui_host_linux/native/linux_gpu.c) supplies the Wayland surface and the event loop wakeup. See [the window lifetime contract](hosts/PROTOCOL.md#vulkan-windows) to integrate another host.
+
+The Linux window and offscreen hosts embed all eight modules. An app using the built-in shaders passes two empty byte lists to `open_window` or `open_offscreen` and needs no shader directory grant. The [Hirsel offscreen reference](ui_host_linux/vulkan/service.hirsel) uses the Vulkan 1.3 system interface for dynamic rendering and synchronization. It runs the same shaders in `gpu_diff` and `bench_gpu`. For a custom alpha shader pair, match the entries and layout in [the scene product](shaders/scene.vulkan.json). The UI, paint and full scene passes share its vertex stage. The paint pass handles effects and images without paying for the field of animated cards.
 
 To package the same Vulkan shaders for another host, run `node shaders/vulkan.mjs out/shader_spv_embedded.h` with `spirv-val` on your path. It reads the five checked-in pairs, validates them for Vulkan 1.1 and shares the common vertex module. No Linux build or device is needed. The Linux native build also generates the Hirsel offscreen module from those same bytes.
 
 The macOS host embeds the generated Metal source for opaque shapes, translucent scenes, live frames and post-processing. Apps can supply the precompiled library to skip source compilation on launch. The [live frame fragment](ui_host_web/video.hirsel) reads up to eight BGRA or NV12 surfaces. The host retains both planes until completion and uses the ordinary image when no matching surface is available.
 
-After changing Linux native code or SPIR-V, run `ui_host_linux/native/build.sh` to update both hosts and archive pins. After changing Darwin native code or Metal shaders, run `ui_host_darwin/native/build.sh`. Rebuild on a Mac with the Metal toolchain to update the offline library as well as the embedded source.
+After changing Linux native code or SPIR-V, run `ui_host_linux/native/build.sh` with Vulkan development headers, Node and `spirv-val` installed to update both hosts and archive pins. After changing Darwin native code or Metal shaders, run `ui_host_darwin/native/build.sh`. Rebuild on a Mac with the Metal toolchain to update the offline library as well as the embedded source.
 
 The Vulkan and Metal builds print device compiler errors with the Hirsel expression and its callers. For example, an error in a rounded clip can point into `geometry.hirsel` and show the path from the post-processing entry. The build interprets `spirv-val` line numbers as instruction ordinals in the decoded module. Metal reports line and column in the generated `uber.metal`. Only the shader binaries go into the Vulkan archive.
 

@@ -18,8 +18,8 @@ pass uses `post.gpu.json --emit metal` directly.
 
 Run `shaders/build.sh` at the repository root to regenerate three browser
 assets, five Vulkan pairs and four Metal pairs. Each Vulkan pair uses
-SPIR-V 1.3 and is validated for Vulkan 1.1. The Linux host still
-requires Vulkan 1.3 for its own rendering and synchronization. See the
+SPIR-V 1.3 and is validated for Vulkan 1.1. The Linux window renderer
+uses Vulkan 1.1. The separate Hirsel offscreen reference uses 1.3. See the
 [native build instructions](../README.md) to refresh embedded copies.
 
 The renderer takes entry names, resource slots and parameter word offsets

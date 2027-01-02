@@ -9,9 +9,19 @@ The native hosts (`ui_host_darwin`, `ui_host_linux`) separate window and GPU ope
    - Takes window operations through `window_command(cap, win, command)` and `set_min_size(cap, win, width, height)` (Linux and macOS).
 
 2. **`gpu` module (`thread: Some(Any)`)**
-   - Encodes Metal (`.metallib`) or Vulkan 1.3 (`SPIR-V`) commands from `ui_core`'s flat `instances: List[u32]` (128 B = `32 x u32` per instance), `outlines: List[u32]` (Windfoil `Rgba32Uint` bands), and `layers: List[u32]` via zero-copy immutable `FFI-5` scalar list loans.
+   - Encodes Metal (`.metallib`) or Vulkan 1.1 (`SPIR-V`) commands from `ui_core`'s flat `instances: List[u32]` (128 B = `32 x u32` per instance), `outlines: List[u32]` (Windfoil `Rgba32Uint` bands), and `layers: List[u32]` via zero-copy immutable `FFI-5` scalar list loans.
    - Exposes a non-blocking `wake_pump(g) -> i32` (`dispatch_async` to the main queue on macOS or an `eventfd`/`pipe` write on Linux) so background Hirsel tasks wake a sleeping `Initial` pump without serializing behind the `Initial` lane.
    - Shares native surface state (`CAMetalLayer*` on macOS or `(wl_display*, wl_surface*)` on Linux) with the `Initial` archive via prefixed archive symbols under an archive-owned lock (handles never cross Hirsel interfaces under `FFI-6`).
+
+## Vulkan windows
+
+Compile [the C renderer](../native/vulkan_renderer.c) with the generated `shader_spv_embedded.h` on the include path and link the platform Vulkan loader. Include [the public C header](../native/vulkan_renderer.h) from C or C++. The Linux archive includes the same implementation with internal linkage to expose only its Hirsel FFI symbols.
+
+* Serialize calls for one renderer on the render thread. A zero `HuiVulkanSurface` at creation selects permanent offscreen rendering. For a window, supply the platform extension name, borrowed handles and a callback that creates a surface for the given instance. The renderer owns the returned Vulkan surface. It can call the factory again on surface loss while the window is attached.
+* Call `hui_vulkan_detach` before returning a borrowed window to the system. Wait for it to finish before releasing the handles. The renderer retires pending draws and releases the surface. While detached, submit returns `HUI_VULKAN_NOT_SHOWN` without drawing, consuming recovery attempts or calling the host.
+* If submission returns a negative result, stop drawing and call `hui_vulkan_detach` before attaching again. Detach is safe to repeat after a failed surface replacement.
+* Use `hui_vulkan_attach` with the same extension and a new window. On `HUI_VULKAN_RETAINED`, the device still holds both upload stores. On `HUI_VULKAN_REUPLOAD`, send the full outlines and images before drawing. A negative result leaves the renderer detached. Resize in pixels and redraw the latest scene even if the application has been idle.
+* Presentation defaults to FIFO. Set `prefer_mailbox` to prefer MAILBOX where available. The renderer asks for an identity transform where supported. It uses display-space RGBA or BGRA values and can copy into a surface requiring sRGB. On a device limited to 16-bit depth, the renderer draws in painter order to preserve overlaps.
 
 ## 8-word (`32 B`) scalar event record
 
