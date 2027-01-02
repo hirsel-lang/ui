@@ -20,9 +20,10 @@ private struct Accessory: Encodable, Sendable {
 // Delegate calls use the main queue. A new manager for each request keeps
 // callbacks for a cancelled connection out of its successor.
 @MainActor
-private final class BluetoothRequest: NSObject, @preconcurrency CBCentralManagerDelegate, @preconcurrency CBPeripheralDelegate {
+final class BluetoothRequest: NSObject, @preconcurrency CBCentralManagerDelegate, @preconcurrency CBPeripheralDelegate {
     private let ready = Response<DeviceAccess>()
     private let read = Response<Data>()
+    private var requirePower = false
     private var central: CBCentralManager?
     private var connected: CBPeripheral?
     private var service: CBUUID?
@@ -30,10 +31,15 @@ private final class BluetoothRequest: NSObject, @preconcurrency CBCentralManager
     private var discovered: [UUID: Accessory] = [:]
     private static var next: UInt32 = 0
 
-    func prepare() async throws -> DeviceAccess {
-        try await ready.wait(seconds: 120) {
-            central = CBCentralManager(delegate: self, queue: .main,
-                                       options: [CBCentralManagerOptionShowPowerAlertKey: false])
+    func prepare(requirePower: Bool = false, start: (() -> Void)? = nil) async throws -> DeviceAccess {
+        self.requirePower = requirePower
+        return try await ready.wait(seconds: requirePower ? 15 : 120) {
+            if let start {
+                start()
+            } else {
+                central = CBCentralManager(delegate: self, queue: .main,
+                                           options: [CBCentralManagerOptionShowPowerAlertKey: false])
+            }
         }
     }
 
@@ -50,13 +56,32 @@ private final class BluetoothRequest: NSObject, @preconcurrency CBCentralManager
         central = nil
     }
 
-    func centralManagerDidUpdateState(_ central: CBCentralManager) {
-        let status = BluetoothService.status()
-        if status != .notDetermined { ready.resolve(status) }
-        if central.state != .poweredOn { read.fail(.unavailable) }
+    func handleState(_ state: CBManagerState, access: DeviceAccess) {
+        if state != .poweredOn { read.fail(.unavailable) }
+        if !requirePower {
+            if access != .notDetermined { ready.resolve(access) }
+            else if state == .unsupported { ready.resolve(.unavailable) }
+            else if state == .unauthorized { ready.resolve(.denied) }
+            return
+        }
+        if access != .authorized && access != .notDetermined {
+            ready.resolve(access)
+            return
+        }
+        switch state {
+        case .unknown, .resetting: break
+        case .poweredOn: ready.resolve(access)
+        case .unauthorized: ready.resolve(access == .authorized ? .denied : access)
+        case .poweredOff, .unsupported: ready.fail(.unavailable)
+        @unknown default: ready.fail(.unavailable)
+        }
     }
 
-    func nearby(_ service: CBUUID, seconds: Int) async throws -> [UUID: Accessory] {
+    func centralManagerDidUpdateState(_ central: CBCentralManager) {
+        handleState(central.state, access: BluetoothService.status())
+    }
+
+    fileprivate func nearby(_ service: CBUUID, seconds: Int) async throws -> [UUID: Accessory] {
         guard let central, central.state == .poweredOn else { throw Failure.unavailable }
         self.service = service
         central.scanForPeripherals(withServices: [service])
@@ -176,7 +201,7 @@ public final class BluetoothService: Service {
             try input.end()
             guard (1...15).contains(seconds) else { throw Failure.invalid }
             try Self.status().require()
-            try await request.prepare().require()
+            try await request.prepare(requirePower: true).require()
             let found = try await request.nearby(service, seconds: seconds)
             try Task.checkCancellation()
             peers = Dictionary(uniqueKeysWithValues: found.map { ($0.value.token, $0.key) })
@@ -188,7 +213,7 @@ public final class BluetoothService: Service {
             try input.end()
             guard let id = peers[token], let advertised else { throw Failure.notFound }
             try Self.status().require()
-            try await request.prepare().require()
+            try await request.prepare(requirePower: true).require()
             return try await request.value(id: id, service: advertised, characteristic: field)
         case 5:
             try input.end()

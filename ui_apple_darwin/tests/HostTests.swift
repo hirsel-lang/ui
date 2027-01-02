@@ -2,6 +2,9 @@
 import AppKit
 import Security
 import LocalAuthentication
+#if HIRSEL_BLUETOOTH
+import CoreBluetooth
+#endif
 
 private func u32(_ value: Int) -> Data {
     withUnsafeBytes(of: UInt32(value).littleEndian) { Data($0) }
@@ -230,9 +233,56 @@ private struct HostTests {
         try await expect(.notFound) { _ = try await vault.apply(1, data: name) }
     }
 
+    #if HIRSEL_BLUETOOTH
+    @MainActor static func checkBluetooth() async throws {
+        var settled = false
+        let powered = BluetoothRequest()
+        let access = try await powered.prepare(requirePower: true) {
+            Task { @MainActor in
+                powered.handleState(.unknown, access: .authorized)
+                await Task.yield()
+                powered.handleState(.resetting, access: .authorized)
+                await Task.yield()
+                settled = true
+                powered.handleState(.poweredOn, access: .authorized)
+            }
+        }
+        precondition(settled && access == .authorized)
+        for (state, perm, expected): (CBManagerState, DeviceAccess, Failure) in [
+            (.poweredOff, .authorized, .unavailable),
+            (.unsupported, .authorized, .unavailable),
+            (.unauthorized, .denied, .denied),
+            (.unauthorized, .authorized, .denied),
+            (.unknown, .denied, .denied),
+        ] {
+            let start = ContinuousClock.now
+            let req = BluetoothRequest()
+            try await expect(expected) {
+                try await req.prepare(requirePower: true) {
+                    Task { @MainActor in req.handleState(state, access: perm) }
+                }.require()
+            }
+            precondition(ContinuousClock.now - start < .seconds(2))
+        }
+        let unsupported = BluetoothRequest()
+        let result = try await unsupported.prepare {
+            Task { @MainActor in unsupported.handleState(.unsupported, access: .notDetermined) }
+        }
+        precondition(result == .unavailable)
+        let off = BluetoothRequest()
+        let granted = try await off.prepare {
+            Task { @MainActor in off.handleState(.poweredOff, access: .authorized) }
+        }
+        precondition(granted == .authorized)
+    }
+    #endif
+
     @MainActor
     static func main() async throws {
         try await checkVault()
+        #if HIRSEL_BLUETOOTH
+        try await checkBluetooth()
+        #endif
         _ = NSApplication.shared
         let w = NSWindow(contentRect: .zero, styleMask: [], backing: .buffered, defer: true)
         #if HIRSEL_ALL_TESTS
