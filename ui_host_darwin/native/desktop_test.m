@@ -4,6 +4,7 @@
 #import <QuartzCore/CAMetalLayer.h>
 #import <UserNotifications/UserNotifications.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#import <dlfcn.h>
 #import <objc/runtime.h>
 #include "hirsel_plugin.h"
 #import "hdarw_abi.h"
@@ -1596,6 +1597,45 @@ static void notifications(Fixture *a, Fixture *b) {
     localCenter.settings = nil;
 }
 
+static BOOL recordA11yFocus;
+static unsigned a11yFocusPosts;
+static id a11yFocusTarget;
+
+void NSAccessibilityPostNotification(id element, NSAccessibilityNotificationName notification) {
+    if (recordA11yFocus && [notification isEqual:NSAccessibilityFocusedUIElementChangedNotification]) {
+        ++a11yFocusPosts;
+        a11yFocusTarget = element;
+    }
+    static void (*realPost)(id, NSAccessibilityNotificationName);
+    if (!realPost) realPost = dlsym(RTLD_NEXT, "NSAccessibilityPostNotification");
+    if (realPost) realPost(element, notification);
+}
+
+static void accessibleFocusReplacement(void) {
+    Fixture f = {0};
+    NSWindow *window = create(&f, @"Accessible focus", 0);
+    uint32_t nodes[46] = {[0] = 1, [11] = 1, [23] = 2, [24] = 2, [25] = 1, [43] = 7};
+    recordA11yFocus = YES;
+    a11yFocusPosts = 0;
+    a11yFocusTarget = nil;
+    assert(hdarw_sync_a11y(f.host, 1, 2, 1, nodes, 46, NULL, 0) == 1);
+    id first = window.contentView.accessibilityChildren.firstObject;
+    assert(first && a11yFocusPosts == 1 && a11yFocusTarget == first);
+    assert(hdarw_sync_a11y(f.host, 1, 2, 2, nodes, 46, NULL, 0) == 1);
+    assert(window.contentView.accessibilityChildren.firstObject == first && a11yFocusPosts == 1);
+    nodes[43] = 8;
+    assert(hdarw_sync_a11y(f.host, 1, 2, 3, nodes, 46, NULL, 0) == 1);
+    id second = window.contentView.accessibilityChildren.firstObject;
+    assert(second && second != first && window.contentView.accessibilityFocusedUIElement == second);
+    assert(a11yFocusPosts == 2 && a11yFocusTarget == second);
+    uint32_t empty[23] = {[0] = 1};
+    assert(hdarw_sync_a11y(f.host, 1, 2, 4, empty, 23, NULL, 0) == 0);
+    assert(a11yFocusPosts == 3 && a11yFocusTarget == window.contentView);
+    recordA11yFocus = NO;
+    a11yFocusTarget = nil;
+    hdarw_close(f.host);
+}
+
 #include "input_test.h"
 #include "plugin_test.h"
 #include "print_test.h"
@@ -1661,6 +1701,7 @@ int main(int argc, char **argv) {
         nativeControls();
         gesturesAndKeys();
         accessibleEditing();
+        accessibleFocusReplacement();
         authentication();
         printingTests();
         imageTests();

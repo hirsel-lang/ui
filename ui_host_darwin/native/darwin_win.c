@@ -2467,6 +2467,7 @@ uint32_t hdarw_sync_a11y(
     }
 
     // Elements of nodes that are gone, then the new set (each retained once by this state).
+    BOOL focus_changed = focused != st->a11y_focused || focused_id != st->a11y_focused_id;
     for (uint32_t k = 0; k < st->a11y_count; k++) {
         if (st->a11y_elems[k]) MSG0(void, st->a11y_elems[k], sel_registerName("release"));
     }
@@ -2492,7 +2493,7 @@ uint32_t hdarw_sync_a11y(
         if (changed[i] & 2) NSAccessibilityPostNotification(elems[i], a11y_cstring("AXSelectedTextChanged"));
     }
 
-    if (focused_id != st->a11y_focused_id) {
+    if (focus_changed) {
         st->a11y_focused_id = focused_id;
         // NSAccessibilityFocusedUIElementChangedNotification
         NSAccessibilityPostNotification(focused ? focused : st->view, a11y_cstring("AXFocusedUIElementChanged"));
