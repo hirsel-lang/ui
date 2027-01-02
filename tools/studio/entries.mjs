@@ -7,14 +7,15 @@ if (!/^[a-z][a-z_0-9]*$/.test(name ?? '') || !/^[\w .-]+$/.test(title ?? '')) {
   throw Error('Usage: node tools/studio/entries.mjs PACKAGE "Window title"');
 }
 const examples = fileURLToPath(new URL('../../examples/', import.meta.url));
-const parents = { linux: 'Linux', darwin: 'Darwin' };
-for (const os of ['linux', 'darwin', 'web']) {
+const parents = { linux: 'Linux', darwin: 'Darwin', windows: 'Windows' };
+for (const os of ['linux', 'darwin', 'windows', 'web']) {
   const pkg = name + '_' + os;
   const dir = join(examples, pkg);
   const web = os === 'web';
   const mac = os === 'darwin';
+  const win = os === 'windows';
   const mod = web ? 'web' : 'main';
-  const grants = web ? '[]' : mac ? '[Foreign]' : '[Clock, Foreign]';
+  const grants = web ? '[]' : mac ? '[Foreign]' : win ? '[Clock, Foreign, Tasks]' : '[Clock, Foreign]';
   const cap = 'hirsel.ai/ui_host_' + os + '@0/host/' + parents[os];
   const system = web ? `    compute_state: Some("web.Window"),
     compute_exports: Some(["web.open", "web.step", "web.stage_font_chunk", "web.commit_font", "web.save", "web.restore"]),
@@ -23,7 +24,7 @@ for (const os of ['linux', 'darwin', 'web']) {
         Foreign("${cap}Win"),
         Foreign("${cap}Gpu"),
         Clock,
-        ${mac ? 'Foreign("' + cap + 'Text")' : 'ReadOnlyDir("/usr/share/fonts/truetype")'},
+        ${mac ? 'Foreign("' + cap + 'Text")' : win ? 'Tasks' : 'ReadOnlyDir("/usr/share/fonts/truetype")'},
     ]))),
     build: Some(Build(root_limit: Some(134217728))),`;
   mkdirSync(dir, { recursive: true });
@@ -48,9 +49,10 @@ ${system}
     win: Foreign[platform.host.${parents[os]}Win],
     gpu: Foreign[platform.host.${parents[os]}Gpu],
     clock: Clock,
-    ${mac ? 'text: Foreign[platform.host.DarwinText]' : 'fonts: Dir'},
+    ${mac ? 'text: Foreign[platform.host.DarwinText]' : win ? 'tasks: Tasks' : 'fonts: Dir'},
 ) -> Result[(), platform.host.HostError] {
 ${mac ? '    platform.runner.run(win, gpu, scoped fn() -> u64 { host.mono_ns(clock) }, text,' :
+  win ? '    platform.runner.run(win, gpu, clock, tasks,' :
 `    let mut font: Bytes = list.new()
     let _ = std.file.read(fonts, mut font, "liberation/LiberationSans-Regular.ttf")
     platform.runner.run(win, gpu, clock, take font,`} "${title}", app.program())

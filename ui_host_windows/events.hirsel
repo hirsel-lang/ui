@@ -1,0 +1,253 @@
+// The messages that `policy` forwards, as the events of hosts/PROTOCOL.md: eight words each.
+pub const EVENT_WORDS: u64 = 8
+
+pub const EV_POINTER_MOVE: u32 = 1
+
+pub const EV_POINTER_DOWN: u32 = 2
+
+pub const EV_POINTER_UP: u32 = 3
+
+pub const EV_POINTER_WHEEL: u32 = 4
+
+pub const EV_POINTER_LEAVE: u32 = 5
+
+pub const EV_KEY_DOWN: u32 = 6
+
+pub const EV_KEY_UP: u32 = 7
+
+pub const EV_RESIZE: u32 = 8
+
+pub const EV_SCALE: u32 = 9
+
+pub const EV_CLOSE_REQ: u32 = 11
+
+pub const EV_FOCUS: u32 = 12
+
+// Logical pixels that one notch of a wheel scrolls, and what Windows reports for it.
+const NOTCH_PIXELS: f32 = 48.0
+
+const NOTCH: f32 = 120.0
+
+// Presses this near each other, in pixels of the screen, count as a double click.
+const DOUBLE_CLICK_REACH: i64 = 2
+
+// What one message needs to know of those before it.
+pub type Reader {
+    dpi: u32,
+    // The size in pixels of the screen. Zero while the window is minimized.
+    width: u32,
+    height: u32,
+    double_click_ms: u32,
+    // The first half of a character outside the basic plane, and the key that typed it.
+    surrogate: u32,
+    surrogate_key: u32,
+    clicks: u32,
+    click_button: u32,
+    click_time: u32,
+    click_x: i64,
+    click_y: i64,
+}
+
+pub fn reader(dpi: u32, width: u32, height: u32, double_click_ms: u32) -> Reader {
+    Reader(
+        dpi: dpi,
+        width: width,
+        height: height,
+        double_click_ms: double_click_ms,
+        surrogate: 0,
+        surrogate_key: 0,
+        clicks: 0,
+        click_button: 0,
+        click_time: 0,
+        click_x: 0,
+        click_y: 0,
+    )
+}
+
+pub fn scale(r: Reader) -> f32 {
+    let dpi: f32 = float.from_int(r.dpi)
+    dpi / 96.0
+}
+
+pub fn logical(r: Reader, pixels: u32) -> u32 {
+    let p: f32 = float.from_int(pixels)
+    result.unwrap_or(float.to_int(float.round(p / scale(r))), pixels)
+}
+
+fn signed(half: u32) -> i64 {
+    let low: i64 = int.widen(half & 0xffff)
+    if low >= 0x8000 {
+        low - 0x10000
+    } else {
+        low
+    }
+}
+
+fn number(x: i64) -> f32 {
+    float.from_int(x)
+}
+
+fn push(mut out: List[u32], words: List[u32]) {
+    for i in 0u64 .. EVENT_WORDS {
+        list.push(
+            mut out,
+            if i < list.len(words) {
+                words[i]
+            } else {
+                0
+            },
+        )
+    }
+}
+
+// An event of this kind right before says nothing any more.
+fn replace_last(mut out: List[u32], kind: u32) {
+    let n = list.len(out)
+    if n >= EVENT_WORDS && out[n - EVENT_WORDS] == kind {
+        list.truncate(mut out, n - EVENT_WORDS)
+    }
+}
+
+// The codes of ui_core.root. `typed` is what the key types without modifiers.
+fn key_code(virtual: u32, typed: u32) -> u32 {
+    if virtual >= 0x21 && virtual <= 0x28 {
+        return 0x100 + virtual
+    }
+    if virtual == 0x2e {
+        return 127
+    }
+    if virtual == 8 || virtual == 9 || virtual == 13 || virtual == 27 || virtual == 32 {
+        return virtual
+    }
+    if typed > 32 && typed < 127 {
+        return typed
+    }
+    0x1000 + virtual
+}
+
+fn resized(mut r: Reader, mut out: List[u32]) {
+    if r.width == 0 || r.height == 0 {
+        return
+    }
+    replace_last(mut out, EV_RESIZE)
+    push(mut out, [EV_RESIZE, logical(r, r.width), logical(r, r.height)])
+}
+
+fn press(mut r: Reader, button: u32, x: i64, y: i64, time: u32) -> u32 {
+    let near = int.abs(x - r.click_x) <= DOUBLE_CLICK_REACH
+        && int.abs(y - r.click_y) <= DOUBLE_CLICK_REACH
+    let soon = int.wrapping_sub(time, r.click_time) <= r.double_click_ms
+    r
+        .clicks = if near && soon && r.clicks != 0 && r.click_button == button {
+        r.clicks + 1
+    } else {
+        1
+    }
+    r.click_button = button
+    r.click_time = time
+    r.click_x = x
+    r.click_y = y
+    r.clicks
+}
+
+// A key event. Ctrl and the Windows keys type nothing.
+fn typed(mut r: Reader, mut out: List[u32], unit: u32, key: u32, mods: u32, again: u32, time: u32) {
+    let mut point = unit
+    let mut code = key
+    if unit >= 0xd800 && unit <= 0xdbff {
+        r.surrogate = unit
+        r.surrogate_key = key
+        return
+    }
+    if unit >= 0xdc00 && unit <= 0xdfff {
+        if r.surrogate == 0 {
+            return
+        }
+        point = 0x10000 + ((r.surrogate - 0xd800) << 10) + (unit - 0xdc00)
+        code = r.surrogate_key
+        r.surrogate = 0
+    }
+    if point < 32 || point == 127 || mods & 10 != 0 {
+        point = 0
+    }
+    if point != 0 || code != 0 {
+        push(mut out, [EV_KEY_DOWN, point, code, mods, again, 0, time])
+    }
+}
+
+// Adds the event of one message. `wparam` has the message's own in its low half.
+pub fn read(
+    mut r: Reader,
+    mut out: List[u32],
+    message: u32,
+    wparam: u64,
+    lparam: u64,
+    time: u32,
+) {
+    let word: u32 = int.truncate(wparam)
+    let extra: u32 = int.truncate(wparam >> 32)
+    let place: u32 = int.truncate(lparam)
+    let mods = extra & 15
+    let x = signed(place)
+    let y = signed(place >> 16)
+    let s = scale(r)
+    let at_x = float.to_bits32(number(x) / s)
+    let at_y = float.to_bits32(number(y) / s)
+    match message {
+        0x200 => {
+            replace_last(mut out, EV_POINTER_MOVE)
+            push(mut out, [EV_POINTER_MOVE, at_x, at_y, 0, 0, mods, time])
+        },
+        0x201 | 0x204 | 0x207 => {
+            let button = (message - 0x201) / 3
+            let clicks = press(mut r, button, x, y, time)
+            push(mut out, [EV_POINTER_DOWN, at_x, at_y, button, mods | clicks << 8, 0, time])
+        },
+        0x202 | 0x205 | 0x208 => {
+            push(mut out, [EV_POINTER_UP, at_x, at_y, (message - 0x202) / 3, mods, 0, time])
+        },
+        0x20a | 0x20e => {
+            let turned = number(signed(word >> 16)) / NOTCH * NOTCH_PIXELS
+            let none = float.to_bits32(0.0f32)
+            if message == 0x20a {
+                let dy = float.to_bits32(turned)
+                push(mut out, [EV_POINTER_WHEEL, at_x, at_y, none, dy, mods, time])
+            } else {
+                let dx = float.to_bits32(-turned)
+                push(mut out, [EV_POINTER_WHEEL, at_x, at_y, dx, none, mods, time])
+            }
+        },
+        0x2a3 => push(mut out, [EV_POINTER_LEAVE]),
+        0x100 => {
+            let code = key_code(word & 0xff, (word >> 8) & 0xff)
+            typed(mut r, mut out, extra >> 16, code, mods, (place >> 30) & 1, time)
+        },
+        0x102 => typed(mut r, mut out, extra >> 16, 0, mods, 0, time),
+        0x101 => {
+            push(mut out, [EV_KEY_UP, 0, key_code(word & 0xff, (word >> 8) & 0xff), mods, 0, 0, time])
+        },
+        0x5 => {
+            r.width = place & 0xffff
+            r.height = place >> 16
+            resized(mut r, mut out)
+        },
+        0x2e0 => {
+            r.dpi = word & 0xffff
+            push(mut out, [EV_SCALE, r.dpi * 120 / 96])
+            resized(mut r, mut out)
+        },
+        0x7 | 0x8 => push(
+            mut out,
+            [
+                EV_FOCUS,
+                if message == 0x7 {
+                    1
+                } else {
+                    0
+                },
+            ],
+        ),
+        0x10 => push(mut out, [EV_CLOSE_REQ]),
+        _ => {},
+    }
+}

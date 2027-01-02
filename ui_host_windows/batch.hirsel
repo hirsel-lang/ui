@@ -1,0 +1,87 @@
+// A batch of Windows calls that one thread makes in a row (`system32.call`).
+pub type Batch {
+    calls: List[u64],
+    data: Bytes,
+    results: List[u64],
+}
+
+// The function number is a slot of the COM object in argument 0.
+pub const SLOT: u64 = 0x8000
+
+// The batch ends after this call when it failed, or when its result is zero.
+pub const CHECKED: u64 = 0x1000000
+
+pub const NONZERO: u64 = 0x2000000
+
+pub fn new() -> Batch {
+    Batch(calls: [], data: [], results: [])
+}
+
+// The bits of `places` are the arguments that are offsets into the data.
+pub fn add(mut b: Batch, head: u64, places: u64, args: List[u64]) {
+    list.push(mut b.calls, head | list.len(args) << 16 | places << 32)
+    list.append(mut b.calls, args)
+    list.push(mut b.results, 0)
+}
+
+fn align(mut b: Batch) -> u64 {
+    while list.len(b.data) % 16 != 0 {
+        list.push(mut b.data, 0)
+    }
+    list.len(b.data)
+}
+
+pub fn put(mut b: Batch, words: List[u32]) -> u64 {
+    let at = align(mut b)
+    for word in words {
+        list.put_word_le(mut b.data, word)
+    }
+    at
+}
+
+pub fn put_bytes(mut b: Batch, raw: Bytes) -> u64 {
+    let at = align(mut b)
+    list.append(mut b.data, raw)
+    at
+}
+
+pub fn room(mut b: Batch, size: u64) -> u64 {
+    let at = align(mut b)
+    list.fill(mut b.data, at + size, 0u8)
+    at
+}
+
+pub fn word(b: Batch, at: u64) -> u32 {
+    list.word_le(b.data, at)
+}
+
+pub fn wide(b: Batch, at: u64) -> u64 {
+    list.word_le(b.data, at)
+}
+
+pub fn low(x: u64) -> u32 noalloc {
+    int.truncate(x)
+}
+
+pub fn high(x: u64) -> u32 noalloc {
+    int.truncate(x >> 32)
+}
+
+// Text with a terminator as Windows wants it.
+pub fn utf16(text: String) -> Bytes {
+    let mut out: Bytes = []
+    let mut at = 0u64
+    while let Some((c, next)) = string.next_scalar(text, at) {
+        at = next
+        let point = char.to_u32(c)
+        if point >= 0x10000 {
+            let rest = point - 0x10000
+            list.put_word_le(mut out, int.truncate::[u32, u16](0xd800 + (rest >> 10)))
+            list.put_word_le(mut out, int.truncate::[u32, u16](0xdc00 + (rest & 0x3ff)))
+        } else {
+            list.put_word_le(mut out, int.truncate::[u32, u16](point))
+        }
+    }
+    list.put_word_le(mut out, 0u16)
+    take out
+}

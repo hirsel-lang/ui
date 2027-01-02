@@ -1,0 +1,496 @@
+// The Direct3D 12 device of one window, its two back buffers and the frame around what is drawn.
+
+// The numbers of the functions in the package's list, which `host` uses too.
+pub const MOVE: u64 = 0
+
+pub const WAIT: u64 = 1
+
+pub const EVENT: u64 = 2
+
+pub const CLOSE_HANDLE: u64 = 3
+
+const FACTORY: u64 = 4
+
+const DEVICE: u64 = 5
+
+pub const GLOBAL_ALLOC: u64 = 24
+
+pub const GLOBAL_FREE: u64 = 34
+
+const RELEASE: u64 = 2
+
+// No handle of Windows waits longer than this for a frame: a device that stops is lost first.
+const PATIENCE_MS: u64 = 5000
+
+const TIMED_OUT: u32 = 258
+
+pub const REMOVED: u32 = 0x887a0005
+
+pub const RESET: u32 = 0x887a0007
+
+// B8G8R8A8_UNORM, what the screen shows without a conversion.
+pub const FORMAT: u32 = 87
+
+// The chain hands out an event for when it takes another frame.
+const WAITABLE: u32 = 64
+
+pub type Gpu {
+    cap: Foreign[host.WindowsGpu],
+    window: u64,
+    software: bool,
+    // Every object, in the order it was made.
+    objects: List[u64],
+    device: u64,
+    queue: u64,
+    fence: u64,
+    event: u64,
+    chain: u64,
+    // Set while the chain takes another frame.
+    ready: u64,
+    views: u64,
+    view_step: u64,
+    allocators: Inline[u64, 2],
+    commands: u64,
+    buffers: Inline[u64, 2],
+    // The number of the last frame, and of the last one in each buffer.
+    frame: u64,
+    used: Inline[u64, 2],
+    at: u64,
+    width: u32,
+    height: u32,
+}
+
+pub type Failure {
+    step: String,
+    code: u32,
+}
+
+fn failed(step: String, code: u32) -> Failure {
+    Failure(step: string.from(step), code: code)
+}
+
+// Makes every call of the batch. The result is that of the last one.
+pub fn run(cap: Foreign[host.WindowsGpu], step: String, mut b: batch.Batch) -> Result[u64, Failure] {
+    let n = list.len(b.results)
+    let made = draw_native.call(cap, b.calls, mut b.data, mut b.results)
+    if made <= 0 {
+        return Error(failed(step, int.truncate(made)))
+    }
+    let done: u64 = int.widen(int.unsigned_abs(made))
+    let last = b.results[done - 1]
+    if done != n {
+        return Error(failed(step, batch.low(last)))
+    }
+    Ok(last)
+}
+
+// An object from a call whose last two arguments are an interface and the place of the object.
+pub fn create(
+    mut g: Gpu,
+    step: String,
+    take b: batch.Batch,
+    head: u64,
+    places: u64,
+    take args: List[u64],
+    interface: Inline[u32, 4],
+) -> Result[u64, Failure] {
+    let mut b = take b
+    let id = batch.put(
+        mut b,
+        [interface[0], interface[1], interface[2], interface[3]],
+    )
+    let out = batch.room(mut b, 8)
+    let n = list.len(args)
+    list.push(mut args, id)
+    list.push(mut args, out)
+    batch.add(mut b, head | batch.CHECKED, places | 3 << n, args)
+    let code = batch.low(run(g.cap, step, mut b)?)
+    let made = batch.wide(b, out)
+    if code & 0x80000000 != 0 || made == 0 {
+        return Error(failed(step, code))
+    }
+    list.push(mut g.objects, made)
+    Ok(made)
+}
+
+// Lets go of an object before the rest.
+pub fn release(mut g: Gpu, object: u64) {
+    for i in 0u64 .. list.len(g.objects) {
+        if g.objects[i] == object {
+            let _ = list.remove(mut g.objects, i)
+            break
+        }
+    }
+    let mut b = batch.new()
+    batch.add(mut b, batch.SLOT | RELEASE, 0, [object])
+    let _ = run(g.cap, "Release", mut b)
+}
+
+// The fields of DXGI_SWAP_CHAIN_DESC1 from `Width` for a window: two buffers that are flipped.
+fn chain_words(width: u32, height: u32) -> List[u32] {
+    [width, height, FORMAT, 0, 1, 0, 0x30, 2, 0, 4, 0, WAITABLE]
+}
+
+pub fn open(
+    cap: Foreign[host.WindowsGpu],
+    window: u64,
+    width: u32,
+    height: u32,
+    software: bool,
+) -> Result[Gpu, Failure] {
+    let mut g = Gpu(
+        cap: cap,
+        window: window,
+        software: software,
+        objects: [],
+        device: 0,
+        queue: 0,
+        fence: 0,
+        event: 0,
+        chain: 0,
+        ready: 0,
+        views: 0,
+        view_step: 0,
+        allocators: [0; 2],
+        commands: 0,
+        buffers: [0; 2],
+        frame: 0,
+        used: [0; 2],
+        at: 0,
+        width: if width == 0 {
+            1
+        } else {
+            width
+        },
+        height: if height == 0 {
+            1
+        } else {
+            height
+        },
+    )
+    match fill(mut g) {
+        Ok(()) => Ok(take g),
+        Error(take why) => {
+            close(g)
+            Error(take why)
+        },
+    }
+}
+
+const ADAPTER: Inline[u32, 4] = [0x2411e7e1, 0x4ccf12ac, 0x989714bd, 0xc04d53e8]
+
+const DEVICE_ID: Inline[u32, 4] = [0x189819f1, 0x4b571db6, 0x211854be, 0xf7859b33]
+
+fn device_of(mut g: Gpu, adapter: u64) -> Result[u64, Failure] {
+    create(mut g, "D3D12CreateDevice", batch.new(), DEVICE, 0, [adapter, 0xb000], DEVICE_ID)
+}
+
+// The device of the system's first choice, or the one that draws on the processor.
+fn pick_device(mut g: Gpu, factory: u64) -> Result[u64, Failure] {
+    if !g.software {
+        if let Ok(device) = device_of(mut g, 0) {
+            return Ok(device)
+        }
+    }
+    let adapter = create(mut g, "EnumWarpAdapter", batch.new(), batch.SLOT | 27, 0, [factory], ADAPTER)?
+    device_of(mut g, adapter)
+}
+
+fn fill(mut g: Gpu) -> Result[(), Failure] {
+    let factory = create(
+        mut g,
+        "CreateDXGIFactory2",
+        batch.new(),
+        FACTORY,
+        0,
+        [0],
+        [0x1bc6ea02, 0x464fef36, 0xca210cbf, 0x8a16e539],
+    )?
+    let device = pick_device(mut g, factory)?
+    g.device = device
+    let mut b = batch.new()
+    let plain = batch.put(mut b, [0, 0, 0, 0])
+    let queue = create(
+        mut g,
+        "CreateCommandQueue",
+        take b,
+        batch.SLOT | 8,
+        2,
+        [device, plain],
+        [0x0ec870a6, 0x4c225d7e, 0xaa5bfc8c, 0xed1676e0],
+    )?
+    g.queue = queue
+    let fence = create(
+        mut g,
+        "CreateFence",
+        batch.new(),
+        batch.SLOT | 36,
+        0,
+        [device, 0, 0],
+        [0x0a753dcf, 0x4b91c4d8, 0x5abef6ad, 0x765ad960],
+    )?
+    g.fence = fence
+    b = batch.new()
+    batch.add(mut b, EVENT, 0, [0, 0, 0, 0])
+    g.event = run(g.cap, "CreateEventW", mut b)?
+    for i in 0u64 .. 2 {
+        let allocator = create(
+            mut g,
+            "CreateCommandAllocator",
+            batch.new(),
+            batch.SLOT | 9,
+            0,
+            [device, 0],
+            [0x6102dee4, 0x4b09af59, 0x4db499b9, 0x249bf073],
+        )?
+        g.allocators[i] = allocator
+    }
+    let first = g.allocators[0]
+    let commands = create(
+        mut g,
+        "CreateCommandList",
+        batch.new(),
+        batch.SLOT | 12,
+        0,
+        [device, 0, 0, first, 0],
+        [0x5b160d0f, 0x4185ac1b, 0xaeb3a88b, 0x55a4a542],
+    )?
+    g.commands = commands
+    b = batch.new()
+    batch.add(mut b, batch.SLOT | batch.CHECKED | 9, 0, [g.commands])
+    let _ = run(g.cap, "Close", mut b)?
+    b = batch.new()
+    let heap = batch.put(mut b, [2, 2, 0, 0])
+    let views = create(
+        mut g,
+        "CreateDescriptorHeap",
+        take b,
+        batch.SLOT | 14,
+        2,
+        [device, heap],
+        [0x8efb471d, 0x4f49616c, 0x7b12f790, 0x51fa63b7],
+    )?
+    b = batch.new()
+    let start = batch.room(mut b, 8)
+    batch.add(mut b, batch.SLOT | 9, 2, [views, start])
+    batch.add(mut b, batch.SLOT | 15, 0, [device, 2])
+    g.view_step = run(g.cap, "GetDescriptorHandleIncrementSize", mut b)? & 0xffffffff
+    g.views = batch.wide(b, start)
+    // The first version of a chain, which then gives the one that this file uses.
+    b = batch.new()
+    let words = batch.put(mut b, chain_words(g.width, g.height))
+    let out = batch.room(mut b, 8)
+    batch.add(mut b, batch.SLOT | batch.CHECKED | 15, 72, [factory, g.queue, g.window, words, 0, 0, out])
+    // Alt+Enter is the app's to use.
+    batch.add(mut b, batch.SLOT | batch.CHECKED | 8, 0, [factory, g.window, 2])
+    let _ = run(g.cap, "CreateSwapChainForHwnd", mut b)?
+    let old = batch.wide(b, out)
+    list.push(mut g.objects, old)
+    let chain = create(
+        mut g,
+        "IDXGISwapChain3",
+        batch.new(),
+        batch.SLOT,
+        0,
+        [old],
+        [0x94d99bdb, 0x4ab0f1f8, 0xa07d36b2, 0xb1da0e17],
+    )?
+    g.chain = chain
+    release(mut g, old)
+    b = batch.new()
+    batch.add(mut b, batch.SLOT | batch.CHECKED | 31, 0, [chain, 1])
+    batch.add(mut b, batch.SLOT | 33, 0, [chain])
+    g.ready = run(g.cap, "GetFrameLatencyWaitableObject", mut b)?
+    take_buffers(mut g)
+}
+
+fn take_buffers(mut g: Gpu) -> Result[(), Failure] {
+    for i in 0u64 .. 2 {
+        let chain = g.chain
+        let buffer = create(
+            mut g,
+            "GetBuffer",
+            batch.new(),
+            batch.SLOT | 9,
+            0,
+            [chain, i],
+            [0x696442be, 0x4059a72e, 0x5c5b79bc, 0xad0f0498],
+        )?
+        g.buffers[i] = buffer
+        let mut b = batch.new()
+        batch.add(mut b, batch.SLOT | 20, 0, [g.device, buffer, 0, g.views + i * g.view_step])
+        let _ = run(g.cap, "CreateRenderTargetView", mut b)?
+    }
+    Ok(())
+}
+
+// Waits until the device has finished every frame.
+pub fn finish(mut g: Gpu) -> Result[(), Failure] {
+    g.frame += 1
+    let mut b = batch.new()
+    batch.add(mut b, batch.SLOT | batch.CHECKED | 14, 0, [g.queue, g.fence, g.frame])
+    batch.add(mut b, batch.SLOT | batch.CHECKED | 9, 0, [g.fence, g.frame, g.event])
+    batch.add(mut b, WAIT, 0, [g.event, PATIENCE_MS])
+    if batch.low(run(g.cap, "Wait for the device", mut b)?) == TIMED_OUT {
+        return Error(failed("Wait for the device", TIMED_OUT))
+    }
+    Ok(())
+}
+
+pub fn resize(mut g: Gpu, width: u32, height: u32) -> Result[(), Failure] {
+    if width == 0 || height == 0 || width == g.width && height == g.height {
+        return Ok(())
+    }
+    finish(mut g)?
+    for i in 0u64 .. 2 {
+        let buffer = g.buffers[i]
+        release(mut g, buffer)
+        g.buffers[i] = 0
+    }
+    let (wide, high): (u64, u64) = (int.widen(width), int.widen(height))
+    let mut b = batch.new()
+    batch.add(mut b, batch.SLOT | batch.CHECKED | 13, 0, [g.chain, 2, wide, high, 87, 64])
+    let _ = run(g.cap, "ResizeBuffers", mut b)?
+    g.width = width
+    g.height = height
+    take_buffers(mut g)
+}
+
+// Starts a frame that is `colour` all over. What is drawn goes into the batch.
+pub fn begin(mut g: Gpu, colour: ui_core.geom.Color) -> Result[batch.Batch, Failure] {
+    let mut b = batch.new()
+    batch.add(mut b, WAIT, 0, [g.ready, PATIENCE_MS])
+    batch.add(mut b, batch.SLOT | 36, 0, [g.chain])
+    let at = run(g.cap, "Wait for the screen", mut b)? & 1
+    g.at = at
+    let buffer = g.buffers[at]
+    let shown = g.views + at * g.view_step
+    let commands = g.commands
+    b = batch.new()
+    if g.used[at] != 0 {
+        batch.add(mut b, batch.SLOT | batch.CHECKED | 9, 0, [g.fence, g.used[at], g.event])
+        batch.add(mut b, WAIT, 0, [g.event, PATIENCE_MS])
+    }
+    batch.add(mut b, batch.SLOT | batch.CHECKED | 8, 0, [g.allocators[at]])
+    batch.add(mut b, batch.SLOT | batch.CHECKED | 10, 0, [commands, g.allocators[at], 0])
+    become(mut b, commands, buffer, 0, 4)
+    let target = batch.put(mut b, [batch.low(shown), batch.high(shown)])
+    batch.add(mut b, batch.SLOT | 46, 4, [commands, 1, target, 0, 0])
+    let (wide, high): (f32, f32) = (float.from_int(g.width), float.from_int(g.height))
+    let port = batch.put(
+        mut b,
+        [0, 0, float.to_bits32(wide), float.to_bits32(high), 0, float.to_bits32(1.0f32)],
+    )
+    batch.add(mut b, batch.SLOT | 21, 4, [commands, 1, port])
+    let area = batch.put(mut b, [0, 0, g.width, g.height])
+    batch.add(mut b, batch.SLOT | 22, 4, [commands, 1, area])
+    let paint = batch.put(
+        mut b,
+        [
+            float.to_bits32(colour.r),
+            float.to_bits32(colour.g),
+            float.to_bits32(colour.b),
+            float.to_bits32(1.0f32),
+        ],
+    )
+    batch.add(mut b, batch.SLOT | 48, 4, [commands, shown, paint, 0, 0])
+    Ok(take b)
+}
+
+// Changes what the whole of `object` is used for.
+pub fn become(mut b: batch.Batch, commands: u64, object: u64, before: u32, after: u32) {
+    let words: List[u32] = [0, 0, batch.low(object), batch.high(object), 0xffffffff, before, after, 0]
+    let barrier = batch.put(mut b, words)
+    batch.add(mut b, batch.SLOT | 26, 4, [commands, 1, barrier])
+}
+
+// Draws and shows what the batch holds.
+pub fn end(mut g: Gpu, take b: batch.Batch) -> Result[(), Failure] {
+    let mut b = take b
+    let at = g.at
+    become(mut b, g.commands, g.buffers[at], 4, 0)
+    batch.add(mut b, batch.SLOT | batch.CHECKED | 9, 0, [g.commands])
+    let lists = batch.put(mut b, [batch.low(g.commands), batch.high(g.commands)])
+    g.frame += 1
+    batch.add(mut b, batch.SLOT | 10, 4, [g.queue, 1, lists])
+    batch.add(mut b, batch.SLOT | batch.CHECKED | 8, 0, [g.chain, 1, 0])
+    batch.add(mut b, batch.SLOT | batch.CHECKED | 14, 0, [g.queue, g.fence, g.frame])
+    let _ = run(g.cap, "Present", mut b)?
+    g.used[at] = g.frame
+    Ok(())
+}
+
+// Shows what the batch holds and reads it back: RGBA, row by row.
+pub fn end_read(mut g: Gpu, take b: batch.Batch) -> Result[Bytes, Failure] {
+    let mut b = take b
+    let pitch = (g.width * 4 + 255) & 0xffffff00
+    let size: u64 = int.widen(pitch) * int.widen(g.height)
+    let mut m = batch.new()
+    let memory = batch.put(mut m, [3, 0, 0, 1, 1])
+    let shape: List[u32] = [1, 0, 0, 0, batch.low(size), batch.high(size), 1, 0x10001, 0, 1, 0, 1, 0, 0]
+    let shape_at = batch.put(mut m, shape)
+    let device = g.device
+    let staging = create(
+        mut g,
+        "CreateCommittedResource",
+        take m,
+        batch.SLOT | 27,
+        10,
+        [device, memory, 0, shape_at, 0x400, 0],
+        [0x696442be, 0x4059a72e, 0x5c5b79bc, 0xad0f0498],
+    )?
+    let (commands, buffer) = (g.commands, g.buffers[g.at])
+    become(mut b, commands, buffer, 4, 0x800)
+    let to = batch.put(
+        mut b,
+        [batch.low(staging), batch.high(staging), 1, 0, 0, 0, FORMAT, g.width, g.height, 1, pitch, 0],
+    )
+    let from = batch.put(mut b, [batch.low(buffer), batch.high(buffer), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    batch.add(mut b, batch.SLOT | 16, 34, [commands, to, 0, 0, 0, from, 0])
+    become(mut b, commands, buffer, 0x800, 4)
+    end(mut g, take b)?
+    finish(mut g)?
+    let mut r = batch.new()
+    let out = batch.room(mut r, 8)
+    batch.add(mut r, batch.SLOT | batch.CHECKED | 8, 8, [staging, 0, 0, out])
+    let _ = run(g.cap, "Map", mut r)?
+    let address = batch.wide(r, out)
+    r = batch.new()
+    let copied = batch.room(mut r, size)
+    batch.add(mut r, MOVE, 1, [copied, address, size])
+    let _ = run(g.cap, "RtlMoveMemory", mut r)?
+    release(mut g, staging)
+    let (wide, step): (u64, u64) = (int.widen(g.width), int.widen(pitch))
+    let high: u64 = int.widen(g.height)
+    let mut pixels: Bytes = list.with_capacity(wide * high * 4)
+    for y in 0u64 .. high {
+        for x in 0u64 .. wide {
+            let word = batch.word(r, copied + y * step + x * 4)
+            let swapped = word & 0xff00ff00 | (word & 0xff) << 16 | (word >> 16) & 0xff
+            list.put_word_le(mut pixels, swapped)
+        }
+    }
+    Ok(take pixels)
+}
+
+pub fn close(g: Gpu) {
+    if g.commands != 0 {
+        let mut b = batch.new()
+        batch.add(mut b, batch.SLOT | batch.CHECKED | 14, 0, [g.queue, g.fence, g.frame + 1])
+        batch.add(mut b, batch.SLOT | batch.CHECKED | 9, 0, [g.fence, g.frame + 1, g.event])
+        batch.add(mut b, WAIT, 0, [g.event, PATIENCE_MS])
+        let _ = run(g.cap, "Wait for the device", mut b)
+    }
+    for i in 0u64 .. list.len(g.objects) {
+        let mut b = batch.new()
+        batch.add(mut b, batch.SLOT | RELEASE, 0, [g.objects[list.len(g.objects) - 1 - i]])
+        let _ = run(g.cap, "Release", mut b)
+    }
+    for handle in [g.ready, g.event] {
+        if handle != 0 {
+            let mut b = batch.new()
+            batch.add(mut b, CLOSE_HANDLE, 0, [handle])
+            let _ = run(g.cap, "CloseHandle", mut b)
+        }
+    }
+}

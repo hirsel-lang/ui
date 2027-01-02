@@ -1,0 +1,102 @@
+// Runs a program of ui_app in a window.
+
+pub type App[S, M] {
+    window: host.WindowsWindow,
+    session: ui.Session[S, M],
+    clock: Clock,
+    // How long the next step may wait for an event.
+    wait: u32,
+}
+
+fn seconds(clock: Clock) -> f64 {
+    let ns: f64 = float.from_int(core.host.mono_ns(clock))
+    ns / 1000000000.0
+}
+
+fn settle[S: codec, M: codec + shareable](
+    mut w: host.WindowsWindow,
+    mut s: ui.Session[S, M],
+    p: ui.Program[S, M],
+    now: f64,
+) -> u32 {
+    loop {
+        let out = ui.turn(mut s, p, [], now)
+        for command in out.commands {
+            host.perform_command(mut w, mut s.root, command)
+        }
+        if list.is_empty(s.root.signals) {
+            return ui.wait_ms(out.deadline, now)
+        }
+    }
+}
+
+// Opens the window of the program. `data` is a TrueType font.
+pub fn open[S: codec, M: codec + shareable](
+    win: Foreign[host.WindowsWin],
+    gpu: Foreign[host.WindowsGpu],
+    clock: Clock,
+    tasks: Tasks,
+    take data: Bytes,
+    title: String,
+    p: ui.Program[S, M],
+    software: bool,
+) -> Result[App[S, M], host.HostError] {
+    let mut w = host.open_window(win, gpu, tasks, title, 720, 420, software)?
+    let (wide, high) = host.size(w)
+    let mut s = ui.open(p, wide, high, host.scale_factor(w))
+    let Ok(id) = ui_text.text.register_ttf(mut s.root.fonts, take data) else {
+        return Error(MissingUiFont)
+    }
+    s.cx.theme.font_ui = id
+    s.cx.theme.font_mono = id
+    let settings = host.system_settings(w)
+    ui_core.root.set_reduce_motion(mut s.root, settings.reduce_motion)
+    ui_core.root.set_text_scale(mut s.root, settings.text_scale)
+    let wait = settle(mut w, mut s, p, seconds(clock))
+    Ok(App(window: take w, session: take s, clock: clock, wait: wait))
+}
+
+// Draws what changed, waits for the next event or deadline and hands it to the program. False once
+// the window should close.
+pub fn step[S: codec, M: codec + shareable](
+    mut a: App[S, M],
+    p: ui.Program[S, M],
+) -> Result[bool, host.HostError] {
+    if host.should_close(a.window) {
+        return Ok(false)
+    }
+    if host.present_root(mut a.window, mut a.session.root, a.session.cx.theme.bg)? {
+        let _ = ui_core.root.record_presented_frame(
+            mut a.session.root,
+            core.host.mono_ns(a.clock),
+        )
+    }
+    let n = host.poll(mut a.window, a.wait)
+    let now = seconds(a.clock)
+    ui_core.root.reset_stats(mut a.session.root)
+    ui_core.root.tick(mut a.session.root, now)
+    for i in 0 .. n {
+        host.dispatch(mut a.window, mut a.session.root, i)
+        let _ = settle(mut a.window, mut a.session, p, now)
+    }
+    host.dispatched(mut a.window)
+    a.wait = settle(mut a.window, mut a.session, p, now)
+    Ok(true)
+}
+
+pub fn run[S: codec, M: codec + shareable](
+    win: Foreign[host.WindowsWin],
+    gpu: Foreign[host.WindowsGpu],
+    clock: Clock,
+    tasks: Tasks,
+    title: String,
+    p: ui.Program[S, M],
+) -> Result[(), host.HostError] {
+    let data = host.system_font(gpu)
+    if list.is_empty(data) {
+        return Error(MissingUiFont)
+    }
+    let mut a = open(win, gpu, clock, tasks, take data, title, p, false)?
+    while step(mut a, p)? {}
+    Ok(())
+}

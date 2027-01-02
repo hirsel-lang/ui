@@ -1,6 +1,6 @@
 # Host FFI protocol (`FFI-5` / `FFI-7`)
 
-The native hosts (`ui_host_darwin`, `ui_host_linux`) separate window and GPU operations under Hirsel `FFI-7`. macOS also has optional [native services and plugins](../docs/macos-plugins.md). See the [macOS app guide](../docs/macos.md) for the public window API. The web host uses typed events without FFI.
+The native hosts (`ui_host_darwin`, `ui_host_linux`) separate window and GPU operations under Hirsel `FFI-7`. macOS also has optional [native services and plugins](../docs/macos-plugins.md). See the [macOS app guide](../docs/macos.md) for the public window API. The web host uses typed events without FFI. The [Windows host](../ui_host_windows/host.hirsel) calls Win32 and Direct3D 12 from Hirsel, one thread for the window and one for the device, and has no native code of its own.
 
 1. **`window` module (`thread: Some(Initial)`)**
    - Owns the OS main-thread event loop, window handles, IME mirror, clipboard, cursors, and native compositor layers (`CALayer` on macOS and `wl_subsurface` on Linux).

@@ -1,0 +1,310 @@
+// The thread of the checks that runs the app, and the one that plays the user.
+pub opaque type Hand {}
+
+pub opaque type Other {}
+
+// The functions of both lists.
+const INPUT: u64 = 0
+
+const SEND: u64 = 1
+
+const POST: u64 = 2
+
+const PLACE: u64 = 3
+
+const TO_SCREEN: u64 = 4
+
+const METRIC: u64 = 5
+
+const TO_FRONT: u64 = 6
+
+const IS_WINDOW: u64 = 7
+
+const CREATE: u64 = 8
+
+const SLEEP: u64 = 9
+
+const HANDLES: u64 = 10
+
+const TIMES: u64 = 11
+
+const MEMORY: u64 = 12
+
+const DRAWN: u64 = 13
+
+const RECT: u64 = 14
+
+const NEW_EVENT: u64 = 15
+
+const SET: u64 = 16
+
+const CLEAR: u64 = 17
+
+const NEW_FILE: u64 = 18
+
+const CLOSE: u64 = 19
+
+const SET_STANDARD: u64 = 20
+
+const THIS_PROCESS: u64 = 0xffffffffffffffff
+
+fn made(f: Foreign[Hand], mut b: platform.batch.Batch) -> u64 {
+    let n = list.len(b.results)
+    let done = hand.call(f, b.calls, mut b.data, mut b.results)
+    assert(done == int.narrow(n))
+    b.results[n - 1]
+}
+
+fn one(f: Foreign[Hand], head: u64, args: List[u64]) -> u64 {
+    let mut b = platform.batch.new()
+    platform.batch.add(mut b, head, 0, args)
+    made(f, mut b)
+}
+
+pub fn sleep(f: Foreign[Hand], ms: u64) {
+    let _ = one(f, SLEEP, [ms])
+}
+
+pub fn is_window(f: Foreign[Hand], window: u64) -> bool {
+    one(f, IS_WINDOW, [window]) & 0xffffffff != 0
+}
+
+pub fn post(f: Foreign[Hand], window: u64, message: u64, w: u64, l: u64) {
+    let _ = one(f, POST, [window, message, w, l])
+}
+
+pub fn to_front(f: Foreign[Hand], window: u64) {
+    let _ = one(f, TO_FRONT, [window])
+}
+
+pub fn new_file(f: Foreign[Hand], name: String) -> u64 {
+    let mut b = platform.batch.new()
+    let path = platform.batch.put_bytes(mut b, platform.batch.utf16(name))
+    platform.batch.add(mut b, NEW_FILE, 1, [path, 0x40000000, 3, 0, 2, 0x80, 0])
+    made(f, mut b)
+}
+
+pub fn close(f: Foreign[Hand], handle: u64) {
+    let _ = one(f, CLOSE, [handle])
+}
+
+// The handle that the process has for its standard error from here on.
+pub fn set_standard_error(f: Foreign[Hand], handle: u64) {
+    let _ = one(f, SET_STANDARD, [0xfffffff4, handle])
+}
+
+// A window that belongs to the thread of this module.
+pub fn own_window(f: Foreign[Hand]) -> u64 {
+    let mut b = platform.batch.new()
+    let class = platform.batch.put_bytes(mut b, platform.batch.utf16("STATIC"))
+    platform.batch.add(mut b, CREATE, 2, [0, class, 0, 0x10000000, 0, 0, 200, 100, 0, 0, 0, 0])
+    made(f, mut b)
+}
+
+// What a side of the window has beyond its inner size.
+fn frame(b: platform.batch.Batch, at: u64, inner: u32) -> u64 {
+    let side = int.wrapping_sub(platform.batch.word(b, at + 8), platform.batch.word(b, at))
+    int.widen(side - inner)
+}
+
+pub fn move_window(f: Foreign[Hand], window: u64, x: u64, y: u64) {
+    let _ = one(f, PLACE, [window, 0, x, y, 0, 0, 0x15])
+}
+
+// A signal that `waits.patch` has the window thread wait for. It is on while no frame is held.
+pub fn frame_signal(f: Foreign[Hand]) -> u64 {
+    let mut b = platform.batch.new()
+    let name = platform.batch.put_bytes(mut b, platform.batch.utf16("hirsel-ui-frame"))
+    platform.batch.add(mut b, NEW_EVENT, 8, [0, 1, 1, name])
+    made(f, mut b)
+}
+
+// Keeps the calling thread from its frame for `ms`.
+pub fn hold(f: Foreign[Hand], signal: u64, ms: u64) {
+    let mut b = platform.batch.new()
+    platform.batch.add(mut b, CLEAR, 0, [signal])
+    platform.batch.add(mut b, SLEEP, 0, [ms])
+    platform.batch.add(mut b, SET, 0, [signal])
+    let _ = made(f, mut b)
+}
+
+// The width of the frame at the left and right of the window together.
+pub fn borders(f: Foreign[Hand], window: u64, inner: u32) -> u64 {
+    let mut b = platform.batch.new()
+    let rect = platform.batch.room(mut b, 16)
+    platform.batch.add(mut b, RECT, 2, [window, rect])
+    let _ = made(f, mut b)
+    frame(b, rect, inner)
+}
+
+// The window with an inner size of `width` by `height` pixels.
+pub fn size_window(f: Foreign[Hand], window: u64, inner: (u32, u32), width: u32, height: u32) {
+    let mut b = platform.batch.new()
+    let rect = platform.batch.room(mut b, 16)
+    platform.batch.add(mut b, RECT, 2, [window, rect])
+    let _ = made(f, mut b)
+    let (had_w, had_h) = inner
+    let (
+        w,
+        h,
+    ) = (int.widen(width) + frame(b, rect, had_w), int.widen(height) + frame(b, rect + 4, had_h))
+    let _ = one(f, PLACE, [window, 0, 0, 0, w, h, 0x16])
+}
+
+// As when the window moves to a monitor of another scale, where Windows suggests another rectangle.
+pub fn scale_window(f: Foreign[Hand], window: u64, dpi: u64, width: u32, height: u32) {
+    let mut b = platform.batch.new()
+    let rect = platform.batch.put(mut b, [0, 0, width, height])
+    let got = platform.batch.room(mut b, 8)
+    platform.batch.add(mut b, SEND, 72, [window, 0x2e0, dpi | dpi << 16, rect, 0, 5000, got])
+    let _ = made(f, mut b)
+}
+
+// The mouse at a place of the window, and what its buttons do there.
+pub fn mouse(f: Foreign[Hand], window: u64, x: u32, y: u32, flags: u32, turned: u32) {
+    let mut b = platform.batch.new()
+    let at = platform.batch.put(mut b, [x, y])
+    platform.batch.add(mut b, TO_SCREEN, 2, [window, at])
+    platform.batch.add(mut b, METRIC, 0, [0])
+    platform.batch.add(mut b, METRIC, 0, [1])
+    let high = made(f, mut b) & 0xffffffff
+    let wide = b.results[1] & 0xffffffff
+    let (
+        px,
+        py,
+    ): (
+        u64,
+        u64,
+    ) = (int.widen(platform.batch.word(b, at)), int.widen(platform.batch.word(b, at + 4)))
+    let to: List[
+        u32,
+    ] = [int.truncate((px * 65536 + wide - 1) / wide), int.truncate((py * 65536 + high - 1) / high)]
+    let mut c = platform.batch.new()
+    let input = platform.batch.put(mut c, [0, 0, to[0], to[1], turned, 0x8001 | flags, 0, 0, 0, 0])
+    platform.batch.add(mut c, INPUT, 2, [1, input, 40])
+    assert(made(f, mut c) & 0xffffffff == 1)
+}
+
+// Keys by their numbers, each with the flags of KEYBDINPUT: 2 lets go and 4 types a character.
+pub fn keys(f: Foreign[Hand], rows: List[(u32, u32)]) {
+    let mut b = platform.batch.new()
+    let mut words: List[u32] = []
+    for (key, flags) in rows {
+        let code = if flags & 4 != 0 {
+            key << 16
+        } else {
+            key
+        }
+        list.append(mut words, [1u32, 0, code, flags, 0, 0, 0, 0, 0, 0])
+    }
+    let input = platform.batch.put(mut b, words)
+    platform.batch.add(mut b, INPUT, 2, [list.len(rows), input, 40])
+    assert(made(f, mut b) & 0xffffffff == list.len(rows))
+}
+
+// Nanoseconds of processor time that the process took.
+pub fn cpu_ns(f: Foreign[Hand]) -> u64 {
+    let mut b = platform.batch.new()
+    let t = platform.batch.room(mut b, 32)
+    platform.batch.add(mut b, TIMES, 30, [THIS_PROCESS, t, t + 8, t + 16, t + 24])
+    let _ = made(f, mut b)
+    (platform.batch.wide(b, t + 16) + platform.batch.wide(b, t + 24)) * 100
+}
+
+// The handles, the window and drawing objects, and the private bytes of the process.
+pub fn holds(f: Foreign[Hand]) -> (u64, u64, u64) {
+    let mut b = platform.batch.new()
+    let n = platform.batch.room(mut b, 8)
+    let m = platform.batch.put(mut b, [80, 0])
+    let _ = platform.batch.room(mut b, 72)
+    platform.batch.add(mut b, HANDLES, 2, [THIS_PROCESS, n])
+    platform.batch.add(mut b, MEMORY, 2, [THIS_PROCESS, m, 80])
+    platform.batch.add(mut b, DRAWN, 0, [THIS_PROCESS, 0])
+    platform.batch.add(mut b, DRAWN, 0, [THIS_PROCESS, 1])
+    let _ = made(f, mut b)
+    (
+        int.widen(platform.batch.word(b, n)),
+        (b.results[2] & 0xffffffff) + (b.results[3] & 0xffffffff),
+        platform.batch.wide(b, m + 72),
+    )
+}
+
+fn now(clock: Clock) -> u64 {
+    core.host.mono_ns(clock)
+}
+
+// Asks the window for an answer again and again, and with `sizes` resizes it in between, for `ms`. The longest
+// that it took, in nanoseconds, and how many answers came.
+pub fn prod(f: Foreign[Other], clock: Clock, window: u64, ms: u64, sizes: bool) -> (u64, u64) {
+    let start = now(clock)
+    let mut worst = 0u64
+    let mut n = 0u64
+    while now(clock) - start < ms * 1000000 {
+        let mut b = platform.batch.new()
+        let got = platform.batch.room(mut b, 8)
+        let before = now(clock)
+        platform.batch.add(mut b, SEND, 64, [window, 0, 0, 0, 0, 5000, got])
+        if sizes && n % 8 == 0 {
+            platform.batch.add(mut b, PLACE, 0, [window, 0, 0, 0, 700 + n % 64, 400 + n % 48, 0x16])
+        }
+        platform.batch.add(mut b, SLEEP, 0, [2])
+        let all: i32 = int.narrow(list.len(b.results))
+        assert(other.call(f, b.calls, mut b.data, mut b.results) == all)
+        worst = std.order.max(worst, now(clock) - before)
+        n += 1
+    }
+    (worst, n)
+}
+
+fn next(mut seed: u64) -> u64 {
+    seed = int.wrapping_add(int.wrapping_mul(seed, 6364136223846793005), 1442695040888963407)
+    seed >> 33
+}
+
+// Hands `rounds` numbers to the app, each with a wake, in bursts with random gaps. The number that
+// the app never took, or zero.
+pub fn hurry(
+    wake: Foreign[platform.host.WindowsWake],
+    clock: Clock,
+    thread: u64,
+    take work: Sender[u64],
+    take took: Receiver[u64],
+    rounds: u64,
+) -> u64 {
+    let mut seed = 20270102u64
+    let mut i = 0u64
+    while i < rounds {
+        let burst = 1 + next(mut seed) % 40 * (next(mut seed) % 8 / 7)
+        for _ in 0u64 .. burst {
+            i += 1
+            let spins = next(mut seed) % 4096
+            for _ in 0u64 .. spins {
+                let _ = next(mut seed)
+            }
+            let _ = channel.send(work, i)
+            let _ = platform.host.wake(wake, thread)
+        }
+        loop {
+            match channel.receive_until(took, At(clock, now(clock) + 2000000000)) {
+                Ok(n) => if n == i {
+                    break
+                },
+                Error(_) => {
+                    let _ = channel.send(work, 0)
+                    let _ = platform.host.wake(wake, thread)
+                    return i
+                },
+            }
+        }
+    }
+    let _ = channel.send(work, 0)
+    let _ = platform.host.wake(wake, thread)
+    0
+}
+
+pub fn close_later(f: Foreign[Other], window: u64, ms: u64) {
+    let mut b = platform.batch.new()
+    platform.batch.add(mut b, SLEEP, 0, [ms])
+    platform.batch.add(mut b, POST, 0, [window, 0x10, 0, 0])
+    let _ = other.call(f, b.calls, mut b.data, mut b.results)
+}

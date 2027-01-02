@@ -1,0 +1,737 @@
+// A window of Windows, drawn with Direct3D 12. A task of its own owns the window, pumps its messages
+// and hands them to the task that runs the app, which draws. So the window answers while it draws.
+
+// The grant to own a window.
+pub opaque type WindowsWin {}
+
+// The grant to draw in it and to ask Windows about it.
+pub opaque type WindowsGpu {}
+
+// The grant to end the wait of an app from another task.
+pub opaque type WindowsWake {}
+
+pub opaque type WindowsWinHandle {}
+
+pub type HostError = NoWindow | MissingUiFont | Drawing(d3d.Failure)
+
+// The functions of the package's list after those that `d3d` uses.
+const THREAD: u64 = 6
+
+const WAIT_INPUT: u64 = 7
+
+const PEEK: u64 = 8
+
+const POST: u64 = 9
+
+const SEND: u64 = 10
+
+const TITLE: u64 = 11
+
+const LOAD_CURSOR: u64 = 12
+
+const PARAMETERS: u64 = 13
+
+const DOUBLE_CLICK: u64 = 14
+
+const CLIENT: u64 = 15
+
+const DPI: u64 = 16
+
+const FRONT: u64 = 17
+
+const TO_FRONT: u64 = 18
+
+const OPEN_CLIPBOARD: u64 = 19
+
+const EMPTY_CLIPBOARD: u64 = 20
+
+const GET_CLIPBOARD: u64 = 21
+
+const SET_CLIPBOARD: u64 = 22
+
+const CLOSE_CLIPBOARD: u64 = 23
+
+const LOCK: u64 = 25
+
+const UNLOCK: u64 = 26
+
+const SIZE: u64 = 27
+
+const WINDOWS_DIRECTORY: u64 = 28
+
+const OPEN_FILE: u64 = 29
+
+const FILE_SIZE: u64 = 30
+
+const READ_FILE: u64 = 31
+
+const WINDOW_THREAD: u64 = 32
+
+const POST_THREAD: u64 = 33
+
+const STANDARD: u64 = 35
+
+const WRITE_FILE: u64 = 36
+
+const QUIT: u64 = 0x12
+
+// A message that only ends the wait.
+const WAKE: u64 = 0xbfff
+
+const MESSAGES: u64 = 32
+
+const MESSAGE_BYTES: u64 = 48
+
+const UNICODE_TEXT: u64 = 13
+
+const FOREVER: u32 = 0xffffffff
+
+const PUMP_BYTES: u64 = 8388608
+
+pub opaque resource type WindowsWindow grant bytes 65536 {
+    cap: Foreign[WindowsGpu],
+    handle: u64,
+    // The thread that owns the window, and the one that runs the app.
+    owner: u64,
+    thread: u64,
+    software: bool,
+    reader: events.Reader,
+    ring: List[u32],
+    cursor: u64,
+    gpu: Option[d3d.Gpu],
+    pictures: Option[renderer.Renderer],
+    should_close: bool,
+    unshown: bool,
+    // How often the device was lost and made again.
+    losses: u32,
+    pump: Task[()],
+} drop(w) {
+    if let Some(gpu) = w.gpu {
+        d3d.close(gpu)
+    }
+    let _ = ask(w.cap, POST_THREAD, [w.owner, QUIT, 0, 0])
+}
+
+fn ask(cap: Foreign[WindowsGpu], head: u64, args: List[u64]) -> u64 {
+    let mut b = batch.new()
+    batch.add(mut b, head, 0, args)
+    result.unwrap_or(d3d.run(cap, "", mut b), 0)
+}
+
+resource type Session {
+    grant: Foreign[WindowsWin],
+    handle: foreign.Ptr[WindowsWinHandle],
+} drop(s) {
+    window_native.close(s.grant, s.handle)
+}
+
+fn session(win: Foreign[WindowsWin]) -> Option[Session] {
+    let Some(handle) = window_native.open(win) else {
+        return None
+    }
+    match Session(grant: win, handle: handle) {
+        Ok(take s) => Some(take s),
+        Error((_, (g, h))) => {
+            window_native.close(g, h)
+            None
+        },
+    }
+}
+
+fn create(s: Session, title: String, width: u32, height: u32) -> Option[u64] {
+    let mut data: Bytes = list.with_capacity_aligned(128, 8)
+    list.append(mut data, string.as_bytes(title))
+    let mut out: List[u64] = [0]
+    let size: List[u64] = [0, int.widen(width), int.widen(height)]
+    if window_native.packet(s.grant, s.handle, 331, size, 1, [], mut data, mut out) != 0 {
+        return None
+    }
+    data = list.with_capacity_aligned(128, 8)
+    list.fill(mut data, 108, 0u8)
+    if window_native.packet(s.grant, s.handle, 340, [out[0], 0], 2, [], mut data, mut out) != 0 {
+        return None
+    }
+    Some(list.word_le(data, 0))
+}
+
+// The life of the window. Zero tells that it did not open.
+fn pump(
+    win: Foreign[WindowsWin],
+    take title: String,
+    width: u32,
+    height: u32,
+    take tell: Sender[u64],
+) {
+    let Some(take s) = session(win) else {
+        let _ = channel.try_send(tell, 0)
+        return
+    }
+    let Some(handle) = create(s, title, width, height) else {
+        let _ = channel.try_send(tell, 0)
+        return
+    }
+    let mut b = batch.new()
+    // The session asks for raw input of the mouse, which an app of this kind has no use for.
+    let mouse = batch.put(mut b, [0x20001, 1, 0, 0])
+    batch.add(mut b, 3, 1, [mouse, 1, 16])
+    let _ = window_native.call(win, b.calls, mut b.data, mut b.results)
+    let _ = channel.try_send(tell, handle)
+    b = batch.new()
+    let message = batch.room(mut b, MESSAGE_BYTES)
+    for _ in 0u64 .. 8 {
+        batch.add(mut b, batch.NONZERO, 1, [message, 0, 0, 0])
+        batch.add(mut b, 1, 1, [message])
+        batch.add(mut b, 2, 1, [message])
+    }
+    let all: i32 = int.narrow(list.len(b.results))
+    loop {
+        if window_native.call(win, b.calls, mut b.data, mut b.results) != all {
+            return
+        }
+    }
+}
+
+// A window of `width` by `height` logical pixels. Without a device of its own the machine draws with
+// the processor, as it does when `software` asks for that.
+pub fn open_window(
+    win: Foreign[WindowsWin],
+    gpu: Foreign[WindowsGpu],
+    tasks: Tasks,
+    title: String,
+    width: u32,
+    height: u32,
+    software: bool,
+) -> Result[WindowsWindow, HostError] {
+    // The queue has to be there before the window thread puts anything in it.
+    let mut b = batch.new()
+    let room = batch.room(mut b, MESSAGE_BYTES)
+    batch.add(mut b, PEEK, 1, [room, 0, 0, 0, 0])
+    batch.add(mut b, THREAD, 0, [0])
+    let thread = d3d.run(gpu, "GetCurrentThreadId", mut b) ?=> |e| Drawing(clone(e))
+    let (take tell, take told) = channel.new::[u64](1)
+    let child = task.spawn(
+        tasks,
+        bytes PUMP_BYTES,
+        win,
+        string.from(title),
+        width,
+        height,
+        take tell,
+        pump,
+    )
+    let handle = result.unwrap_or(channel.receive(told), 0)
+    if handle == 0 {
+        return Error(NoWindow)
+    }
+    let owner = ask(gpu, WINDOW_THREAD, [handle, 0]) & 0xffffffff
+    let made = match WindowsWindow(
+        cap: gpu,
+        handle: handle,
+        owner: owner,
+        thread: thread & 0xffffffff,
+        software: software,
+        reader: events.reader(96, 0, 0, 500),
+        ring: [],
+        cursor: ask(gpu, LOAD_CURSOR, [0, 32512]),
+        gpu: None,
+        pictures: None,
+        should_close: false,
+        unshown: true,
+        losses: 0,
+        pump: take child,
+    ) {
+        Ok(take w) => Some(take w),
+        Error(take _back) => {
+            let _ = ask(gpu, POST_THREAD, [owner, QUIT, 0, 0])
+            None
+        },
+    }
+    let Some(take w) = made else {
+        return Error(NoWindow)
+    }
+    let mut w = take w
+    // From here on the window thread forwards its messages, so nothing after this is missed.
+    let _ = ask(gpu, SEND, [handle, int.widen(policy.ATTACH), w.thread, w.cursor])
+    b = batch.new()
+    let area = batch.room(mut b, 16)
+    batch.add(mut b, CLIENT, 2, [handle, area])
+    batch.add(mut b, DOUBLE_CLICK, 0, [0])
+    batch.add(mut b, FRONT, 0, [0])
+    batch.add(mut b, DPI, 0, [handle])
+    let dpi = d3d.run(gpu, "GetDpiForWindow", mut b) ?=> |e| Drawing(clone(e))
+    w
+        .reader = events.reader(
+        batch.low(dpi),
+        batch.word(b, area + 8),
+        batch.word(b, area + 12),
+        batch.low(b.results[1]),
+    )
+    if b.results[2] == handle {
+        list.append(mut w.ring, [events.EV_FOCUS, 1, 0, 0, 0, 0, 0, 0])
+    }
+    make_device(mut w) ?=> |e| Drawing(clone(e))
+    Ok(take w)
+}
+
+pub fn should_close(w: WindowsWindow) -> bool noalloc {
+    w.should_close
+}
+
+pub fn request_close(mut w: WindowsWindow) noalloc {
+    w.should_close = true
+}
+
+// Draws again although nothing changed, as after a part of the picture came from elsewhere.
+pub fn request_frame(mut w: WindowsWindow) noalloc {
+    w.unshown = true
+}
+
+pub fn scale_factor(w: WindowsWindow) -> f32 {
+    events.scale(w.reader)
+}
+
+// The size in logical pixels.
+pub fn size(w: WindowsWindow) -> (f32, f32) {
+    (
+        float.from_int(events.logical(w.reader, w.reader.width)),
+        float.from_int(events.logical(w.reader, w.reader.height)),
+    )
+}
+
+pub fn window_handle(w: WindowsWindow) -> u64 noalloc {
+    w.handle
+}
+
+pub fn device_losses(w: WindowsWindow) -> u32 noalloc {
+    w.losses
+}
+
+// What `wake` needs to know of the app.
+pub fn wake_thread(w: WindowsWindow) -> u64 noalloc {
+    w.thread
+}
+
+// Ends the wait of an app, from any task. A wake before the wait ends the next one.
+pub fn wake(cap: Foreign[WindowsWake], thread: u64) -> bool {
+    let mut b = batch.new()
+    batch.add(mut b, 0, 0, [thread, WAKE, 0, 0])
+    wake_native.call(cap, b.calls, mut b.data, mut b.results) == 1 && b.results[0] & 0xffffffff != 0
+}
+
+pub fn set_title(w: WindowsWindow, title: String) {
+    let mut b = batch.new()
+    let text = batch.put_bytes(mut b, batch.utf16(title))
+    batch.add(mut b, TITLE, 2, [w.handle, text])
+    let _ = d3d.run(w.cap, "SetWindowTextW", mut b)
+}
+
+// The cursors of Windows for the kinds of hosts/PROTOCOL.md.
+fn cursor_of(kind: u32) -> u64 {
+    match kind {
+        1 => 32649,
+        2 | 13 => 32513,
+        3 | 14 | 15 => 32644,
+        4 | 16 | 17 => 32645,
+        5 | 6 => 32646,
+        7 => 32515,
+        8 => 32648,
+        _ => 32512,
+    }
+}
+
+pub fn set_cursor(mut w: WindowsWindow, kind: u32) {
+    let cursor = ask(w.cap, LOAD_CURSOR, [0, cursor_of(kind)])
+    if cursor != 0 && cursor != w.cursor {
+        w.cursor = cursor
+        let _ = ask(w.cap, POST, [w.handle, int.widen(policy.ATTACH), w.thread, cursor])
+    }
+}
+
+// Another app can hold the clipboard for a moment.
+fn open_clipboard(w: WindowsWindow) -> bool {
+    for _ in 0u64 .. 10 {
+        if ask(w.cap, OPEN_CLIPBOARD, [w.handle]) & 0xffffffff != 0 {
+            return true
+        }
+        let _ = ask(w.cap, WAIT_INPUT, [0, 0, 10, 0, 0])
+    }
+    false
+}
+
+fn with_returns(text: String) -> String {
+    let mut out: String = string.with_capacity(string.byte_len(text))
+    let mut before = 0u32
+    let mut at = 0u64
+    while let Some((c, next)) = string.next_scalar(text, at) {
+        at = next
+        let point = char.to_u32(c)
+        if point == 10 && before != 13 {
+            string.push(mut out, "\r")
+        }
+        string.push_char(mut out, c)
+        before = point
+    }
+    take out
+}
+
+fn without_returns(text: String) -> String {
+    let mut out: String = string.new()
+    std.string.push_replaced(mut out, text, "\r\n", "\n")
+    take out
+}
+
+pub fn clipboard_set(w: WindowsWindow, text: String) -> bool {
+    let wide = batch.utf16(with_returns(text))
+    let n = list.len(wide)
+    let memory = ask(w.cap, d3d.GLOBAL_ALLOC, [2, n])
+    if memory == 0 {
+        return false
+    }
+    let place = ask(w.cap, LOCK, [memory])
+    let mut b = batch.new()
+    let from = batch.put_bytes(mut b, wide)
+    batch.add(mut b, d3d.MOVE, 2, [place, from, n])
+    batch.add(mut b, UNLOCK, 0, [memory])
+    let _ = d3d.run(w.cap, "RtlMoveMemory", mut b)
+    let mut kept = false
+    if open_clipboard(w) {
+        let _ = ask(w.cap, EMPTY_CLIPBOARD, [0])
+        kept = ask(w.cap, SET_CLIPBOARD, [UNICODE_TEXT, memory]) != 0
+        let _ = ask(w.cap, CLOSE_CLIPBOARD, [0])
+    }
+    if !kept {
+        let _ = ask(w.cap, d3d.GLOBAL_FREE, [memory])
+    }
+    kept
+}
+
+// The text of the clipboard, or an empty one.
+pub fn clipboard_text(w: WindowsWindow) -> String {
+    let mut out: String = string.new()
+    if !open_clipboard(w) {
+        return take out
+    }
+    let memory = ask(w.cap, GET_CLIPBOARD, [UNICODE_TEXT])
+    if memory != 0 {
+        let n = ask(w.cap, SIZE, [memory])
+        let place = ask(w.cap, LOCK, [memory])
+        if place != 0 {
+            let mut b = batch.new()
+            let to = batch.room(mut b, n)
+            batch.add(mut b, d3d.MOVE, 1, [to, place, n])
+            batch.add(mut b, UNLOCK, 0, [memory])
+            if let Ok(_) = d3d.run(w.cap, "RtlMoveMemory", mut b) {
+                let mut end = 0u64
+                while end + 1 < n && (b.data[to + end] != 0 || b.data[to + end + 1] != 0) {
+                    end += 2
+                }
+                let _ = string.push_utf16_le(mut out, list.slice(b.data, to, to + end))
+            }
+        }
+    }
+    let _ = ask(w.cap, CLOSE_CLIPBOARD, [0])
+    without_returns(out)
+}
+
+pub fn system_settings(w: WindowsWindow) -> ui_core.desktop.Settings {
+    let mut b = batch.new()
+    let animates = batch.put(mut b, [1])
+    batch.add(mut b, PARAMETERS, 4, [0x1042, 0, animates, 0])
+    let _ = d3d.run(w.cap, "SystemParametersInfoW", mut b)
+    ui_core.desktop.Settings(
+        text_scale: 1.0,
+        dark: false,
+        accent: ui_core.geom.Color(r: 0.0, g: 0.47, b: 0.83, a: 1.0),
+        increase_contrast: false,
+        reduce_motion: batch.word(b, animates) == 0,
+        reduce_transparency: false,
+        differentiate_without_color: false,
+        voice_over: false,
+        app_active: true,
+        app_hidden: false,
+        locale: string.new(),
+    )
+}
+
+// A font of the system's own, in the order of preference. Empty when there is none.
+pub fn system_font(cap: Foreign[WindowsGpu]) -> Bytes {
+    for name in ["segoeui.ttf", "arial.ttf", "tahoma.ttf"] {
+        let found = font(cap, name)
+        if !list.is_empty(found) {
+            return take found
+        }
+    }
+    []
+}
+
+fn font(cap: Foreign[WindowsGpu], name: String) -> Bytes {
+    let mut b = batch.new()
+    let room = batch.room(mut b, 520)
+    batch.add(mut b, WINDOWS_DIRECTORY, 1, [room, 260])
+    let n = result.unwrap_or(d3d.run(cap, "GetWindowsDirectoryW", mut b), 0) & 0xffffffff
+    if n == 0 || n >= 260 {
+        return []
+    }
+    let mut path: Bytes = []
+    list.append(mut path, list.slice(b.data, room, room + n * 2))
+    list.append(mut path, batch.utf16("\\Fonts\\\(name)"))
+    b = batch.new()
+    let at = batch.put_bytes(mut b, path)
+    batch.add(mut b, OPEN_FILE, 1, [at, 0x80000000, 1, 0, 3, 0, 0])
+    let file = result.unwrap_or(d3d.run(cap, "CreateFileW", mut b), 0)
+    if file == 0 || file == 0xffffffffffffffff {
+        return []
+    }
+    let size = ask(cap, FILE_SIZE, [file, 0]) & 0xffffffff
+    b = batch.new()
+    let count = batch.room(mut b, 16)
+    let to = batch.room(mut b, size)
+    batch.add(mut b, READ_FILE, 10, [file, to, size, count, 0])
+    batch.add(mut b, d3d.CLOSE_HANDLE, 0, [file])
+    let _ = d3d.run(cap, "ReadFile", mut b)
+    let read: u64 = int.widen(batch.word(b, count))
+    if read != size {
+        return []
+    }
+    let mut out: Bytes = []
+    list.append(mut out, list.slice(b.data, to, to + size))
+    take out
+}
+
+// Waits until a message, a wake or the end of `timeout_ms`, and says how many events there are.
+pub fn poll(mut w: WindowsWindow, timeout_ms: u32) -> u64 {
+    let waiting = !list.is_empty(w.ring)
+    let wait = if waiting {
+        0u32
+    } else {
+        timeout_ms
+    }
+    let mut b = batch.new()
+    let room = batch.room(mut b, MESSAGES * MESSAGE_BYTES)
+    batch.add(mut b, WAIT_INPUT, 0, [0, 0, int.widen(wait), 0x4ff, 4])
+    for i in 0u64 .. MESSAGES {
+        batch.add(mut b, PEEK | batch.NONZERO, 1, [room + i * MESSAGE_BYTES, 0, 0, 0, 1])
+    }
+    let _ = draw_native.call(w.cap, b.calls, mut b.data, mut b.results)
+    for i in 0u64 .. MESSAGES {
+        if b.results[1 + i] & 0xffffffff == 0 {
+            break
+        }
+        let at = room + i * MESSAGE_BYTES
+        let message = batch.word(b, at + 8)
+        if message & policy.FORWARD != 0 && int.widen::[u32, u64](message) != WAKE {
+            events.read(
+                mut w.reader,
+                mut w.ring,
+                message & (policy.FORWARD - 1),
+                batch.wide(b, at + 16),
+                batch.wide(b, at + 24),
+                batch.word(b, at + 32),
+            )
+        }
+    }
+    list.len(w.ring) / events.EVENT_WORDS
+}
+
+// Hands event `i` of the last `poll` to the root.
+pub fn dispatch[Msg: shareable](
+    mut w: WindowsWindow,
+    mut rr: ui_core.root.RenderRoot[Msg],
+    i: u64,
+) {
+    let base = i * events.EVENT_WORDS
+    let kind = w.ring[base]
+    let a = w.ring[base + 1]
+    let b = w.ring[base + 2]
+    let c = w.ring[base + 3]
+    let d = w.ring[base + 4]
+    let x = float.from_bits32(a)
+    let y = float.from_bits32(b)
+    if kind == events.EV_POINTER_MOVE {
+        ui_core.root.handle_pointer_event(mut rr, PointerMove(x: x, y: y))
+    } else if kind == events.EV_POINTER_DOWN {
+        ui_core.root.handle_pointer_event(
+            mut rr,
+            PointerDown(x: x, y: y, button: c, mods: d & 0xff, clicks: d >> 8),
+        )
+    } else if kind == events.EV_POINTER_UP {
+        ui_core.root.handle_pointer_event(mut rr, PointerUp(x: x, y: y, button: c, mods: d))
+    } else if kind == events.EV_POINTER_WHEEL {
+        ui_core.root.set_held_mods(mut rr, w.ring[base + 5])
+        let (dx, dy) = (float.from_bits32(c), float.from_bits32(d))
+        ui_core.root.handle_pointer_event(mut rr, PointerWheel(x: x, y: y, dx: dx, dy: dy))
+    } else if kind == events.EV_POINTER_LEAVE {
+        ui_core.root.handle_pointer_event(mut rr, PointerLeave)
+    } else if kind == events.EV_KEY_DOWN {
+        ui_core.root.handle_key_event(mut rr, KeyDown(codepoint: a, key_code: b, mods: c))
+    } else if kind == events.EV_KEY_UP {
+        ui_core.root.handle_key_event(mut rr, KeyUp(key_code: b, mods: c))
+    } else if kind == events.EV_RESIZE || kind == events.EV_SCALE {
+        let (wide, high) = size(w)
+        if wide > 0.0 && high > 0.0 {
+            ui_core.root.set_viewport(mut rr, wide, high, scale_factor(w))
+        }
+        w.unshown = true
+    } else if kind == events.EV_FOCUS {
+        ui_core.root.handle_window_focus(mut rr, a != 0)
+    } else if kind == events.EV_CLOSE_REQ {
+        w.should_close = true
+    }
+}
+
+// Forgets the events of the last `poll`.
+pub fn dispatched(mut w: WindowsWindow) {
+    list.clear(mut w.ring)
+}
+
+pub fn flush_commands[Msg](mut w: WindowsWindow, mut rr: ui_core.root.RenderRoot[Msg]) {
+    while !list.is_empty(rr.commands) {
+        for cmd in ui_core.root.drain_commands(mut rr) {
+            perform_command(mut w, mut rr, cmd)
+        }
+    }
+}
+
+pub fn perform_command[Msg](
+    mut w: WindowsWindow,
+    mut rr: ui_core.root.RenderRoot[Msg],
+    command: ui_core.root.Command,
+) {
+    match command {
+        CmdSetTitle(t) => set_title(w, t),
+        CmdSetCursor(k) => set_cursor(mut w, k),
+        CmdWindowActivate(token: _) => {
+            let _ = ask(w.cap, TO_FRONT, [w.handle])
+        },
+        CmdClipboardStore(text) => {
+            let _ = clipboard_set(w, text)
+        },
+        CmdClipboardRequest => {
+            let text = clipboard_text(w)
+            if string.byte_len(text) > 0 {
+                ui_core.root.handle_paste(mut rr, text)
+            }
+        },
+        // The title bar is the system's own, and input methods and notifications are still to come.
+        CmdWindowDrag(double_click: _)
+            | CmdStartIme
+            | CmdEndIme
+            | CmdImeMoved(_)
+            | CmdNotifyPost(_)
+            | CmdNotifyRemove(_)
+            | CmdNotifyPermission(ask: _)
+            | CmdSyncCompositorLayer(..) => {},
+    }
+}
+
+fn make_device(mut w: WindowsWindow) -> Result[(), d3d.Failure] {
+    if let Some(old) = w.gpu {
+        d3d.close(old)
+    }
+    w.gpu = None
+    w.pictures = None
+    let (wide, high) = (w.reader.width, w.reader.height)
+    let mut gpu = d3d.open(w.cap, w.handle, wide, high, w.software)?
+    match renderer.open(mut gpu) {
+        Ok(take pictures) => {
+            w.pictures = Some(take pictures)
+            w.gpu = Some(take gpu)
+            Ok(())
+        },
+        Error(take why) => {
+            d3d.close(gpu)
+            Error(take why)
+        },
+    }
+}
+
+// Writes to standard error. A program without a console may have none.
+fn report(cap: Foreign[WindowsGpu], text: String) {
+    let to = ask(cap, STANDARD, [0xfffffff4])
+    if to == 0 || to == 0xffffffffffffffff {
+        return
+    }
+    let mut b = batch.new()
+    let at = batch.put_bytes(mut b, string.as_bytes(text))
+    let count = batch.room(mut b, 8)
+    batch.add(mut b, WRITE_FILE, 10, [to, at, string.byte_len(text), count, 0])
+    let _ = d3d.run(cap, "WriteFile", mut b)
+}
+
+// Ends a turn: draws the picture when it is out of date. False when the last one still stands.
+pub fn present_root[Msg](
+    mut w: WindowsWindow,
+    mut rr: ui_core.root.RenderRoot[Msg],
+    bg: ui_core.geom.Color,
+) -> Result[bool, HostError] {
+    flush_commands(mut w, mut rr)
+    if w.reader.width == 0 || w.reader.height == 0 {
+        return Ok(false)
+    }
+    if !w.unshown && !ui_core.root.wants_frame(rr) {
+        return Ok(false)
+    }
+    if let Some(message) = ui_core.root.redraw_live(mut rr) {
+        report(w.cap, "\(message)\n")
+    }
+    flush_commands(mut w, mut rr)
+    let mut tries = 0u32
+    loop {
+        match paint(mut w, rr, bg, false) {
+            Ok(_) => {
+                w.unshown = false
+                return Ok(true)
+            },
+            Error(take why) => {
+                // A device that is removed or reset takes all that it held with it.
+                let lost = why.code == d3d.REMOVED || why.code == d3d.RESET
+                if !lost || tries == 3 {
+                    return Error(Drawing(take why))
+                }
+            },
+        }
+        tries += 1
+        w.losses += 1
+        make_device(mut w) ?=> |e| Drawing(clone(e))
+    }
+}
+
+// Draws the root and gives what the device drew: RGBA, row by row, in pixels of the screen.
+pub fn picture[Msg](
+    mut w: WindowsWindow,
+    rr: ui_core.root.RenderRoot[Msg],
+    bg: ui_core.geom.Color,
+) -> Result[(u32, u32, Bytes), HostError] {
+    let pixels = paint(mut w, rr, bg, true) ?=> |e| Drawing(clone(e))
+    Ok((w.reader.width, w.reader.height, take pixels))
+}
+
+fn paint[Msg](
+    mut w: WindowsWindow,
+    rr: ui_core.root.RenderRoot[Msg],
+    bg: ui_core.geom.Color,
+    read: bool,
+) -> Result[Bytes, d3d.Failure] {
+    let (wide, high) = (w.reader.width, w.reader.height)
+    if let Some(mut gpu) = w.gpu {
+        if let Some(mut pictures) = w.pictures {
+            d3d.resize(mut gpu, wide, high)?
+            let mut b = d3d.begin(mut gpu, bg)?
+            renderer.scene(
+                mut pictures,
+                mut gpu,
+                mut b,
+                rr.scene.words,
+                rr.fonts.outlines.texels,
+                rr.images.pixels,
+                rr.scale_factor,
+            )?
+            if read {
+                return d3d.end_read(mut gpu, take b)
+            }
+            d3d.end(mut gpu, take b)?
+            return Ok([])
+        }
+    }
+    Error(d3d.Failure(step: "No device", code: d3d.REMOVED))
+}

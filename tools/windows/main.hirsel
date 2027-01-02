@@ -1,0 +1,826 @@
+// Checks of ui_host_windows against a real window, real input and a real device.
+type App = platform.runner.App[app.State, app.Msg]
+
+type Session = ui.Session[app.State, app.Msg]
+
+type Input = ui.Input[app.Msg]
+
+type Caps {
+    win: Foreign[platform.host.WindowsWin],
+    gpu: Foreign[platform.host.WindowsGpu],
+    wake: Foreign[platform.host.WindowsWake],
+    hand: Foreign[system.Hand],
+    other: Foreign[system.Other],
+    clock: Clock,
+    tasks: Tasks,
+    out: Stdout,
+    dir: Dir,
+    // Draw with the processor.
+    software: bool,
+}
+
+// The app in its window, and the same app that gets its input straight from here.
+type Twins {
+    shown: App,
+    twin: Session,
+    window: u64,
+    now: f64,
+    clip: String,
+}
+
+const MOVE: u32 = 0
+
+const LEFT_DOWN: u32 = 2
+
+const LEFT_UP: u32 = 4
+
+const EXTENDED: u32 = 1
+
+const RELEASED: u32 = 2
+
+const TYPED: u32 = 4
+
+fn say(c: Caps, text: String) {
+    let _ = core.stdout.write_line(c.out, text)
+}
+
+fn why(e: platform.host.HostError) -> String {
+    match e {
+        NoWindow => "no window",
+        MissingUiFont => "no font",
+        Drawing(f) => "\(f.step) gave \(f.code)",
+    }
+}
+
+fn now(c: Caps) -> u64 {
+    core.host.mono_ns(c.clock)
+}
+
+fn open(c: Caps) -> Result[App, String] {
+    let font = platform.host.system_font(c.gpu)
+    let p = app.program()
+    let a = platform.runner.open(
+        c.win,
+        c.gpu,
+        c.clock,
+        c.tasks,
+        take font,
+        "Task list",
+        p,
+        c.software,
+    )
+        ?=> |e| why(e)
+    system.move_window(c.hand, platform.host.window_handle(a.window), 20, 20)
+    system.to_front(c.hand, platform.host.window_handle(a.window))
+    Ok(take a)
+}
+
+fn step(mut a: App, at_most: u32) -> Result[bool, String] {
+    a.wait = std.order.min(a.wait, at_most)
+    Ok(platform.runner.step(mut a, app.program()) ?=> |e| why(e))
+}
+
+fn steps(c: Caps, mut a: App, ms: u64) -> Result[(), String] {
+    let end = now(c) + ms * 1000000
+    while now(c) < end {
+        if !step(mut a, 20)? {
+            return Error("the window closed")
+        }
+    }
+    Ok(())
+}
+
+// A cleared frame reads back exactly, and the window goes away.
+fn clear(c: Caps) -> Result[(), String] {
+    let blank: ui.Program[u32, u32] = ui.Program(
+        init: fn() -> u32 {
+            0
+        },
+        update: fn(mut _: u32, take _: u32) {},
+        view: fn(mut _: ui.Cx, _: u32) -> ui.Element[u32] {
+            ui_core.vnode.col([], [])
+        },
+        widgets: [],
+    )
+    let mut handle = 0u64
+    {
+        let font = platform.host.system_font(c.gpu)
+        let mut a = platform.runner.open(
+            c.win,
+            c.gpu,
+            c.clock,
+            c.tasks,
+            take font,
+            "Cleared",
+            blank,
+            c.software,
+        )
+            ?=> |e| why(e)
+        handle = platform.host.window_handle(a.window)
+        let bg = ui_core.geom.hex(0x336699)
+        ui_core.root.redraw(mut a.session.root)
+        let (w, h, pixels) = platform.host.picture(mut a.window, a.session.root, bg) ?=> |e| why(e)
+        say(c, "\(w) by \(h)")
+        if w != 720
+            || h != 420
+            || list.len(pixels) != 720 * 420 * 4
+            || !system.is_window(c.hand, handle) {
+            return Error("the wrong size")
+        }
+        let want: List[u8] = [0x33, 0x66, 0x99, 0xff]
+        for i in 0u64 .. list.len(pixels) {
+            if pixels[i] != want[i % 4] {
+                let got = pixels[i]
+                return Error("byte \(i) is \(got)")
+            }
+        }
+    }
+    if system.is_window(c.hand, handle) {
+        return Error("the window is still there")
+    }
+    Ok(())
+}
+
+fn whole(x: f32) -> u32 {
+    let n: Result[u32, FloatError] = float.to_int(float.round(x))
+    result.unwrap(n)
+}
+
+fn save(c: Caps, name: String, fb: ui_test.raster.FrameBuffer) -> Result[(), String] {
+    if result.is_err(std.file.write(c.dir, "\(name).png", ui_test.png.encode_rgba(fb))) {
+        return Error("cannot write \(name)")
+    }
+    Ok(())
+}
+
+fn compared(c: Caps, mut a: App, name: String) -> Result[(), String] {
+    let bg = a.session.cx.theme.bg
+    ui_core.root.redraw(mut a.session.root)
+    let (w, h, take pixels) = platform.host.picture(mut a.window, a.session.root, bg) ?=> |e| why(e)
+    let got = ui_test.raster.FrameBuffer(width: w, height: h, pixels: take pixels, owners: [])
+    let want = ui_test.raster.render_scene_with_images(
+        a.session.root.scene,
+        a.session.root.fonts.outlines,
+        a.session.root.images,
+        w,
+        h,
+        a.session.root.scale_factor,
+        bg,
+    )
+    save(c, name, got)?
+    save(c, "\(name)-want", want)?
+    let d = ui_test.raster.diff_framebuffers(got, want, 24)
+    say(
+        c, "\(name): \(w) by \(h), \(d.mismatched_pixels) pixels apart, at most by \(d.max_channel_delta)",
+    )
+    if d.mismatched_pixels * 1000 > int.widen(w) * int.widen(h) {
+        return Error("\(name) is another picture than that of the reference")
+    }
+    Ok(())
+}
+
+// Linear fills, curved edges and groups cut by a curve. A device may round a colour before it
+// blends or after, so one of the two references has to match all over.
+fn curves(c: Caps, mut a: App, scale: f32) -> Result[(), String] {
+    let bg = ui_core.geom.hex(0x11111B)
+    let root = gpu_scene.brush.build_root(scale)
+    let (w, h, take pixels) = platform.host.picture(mut a.window, root, bg) ?=> |e| why(e)
+    let got = ui_test.raster.FrameBuffer(width: w, height: h, pixels: take pixels, owners: [])
+    let name = "curves-\(float.round(scale * 100.0))"
+    save(c, name, got)?
+    let mut off: List[u64] = []
+    let precisions: List[ui_test.raster.BlendPrecision] = [FloatSource, Unorm8Source]
+    for precision in precisions {
+        let want = ui_test.raster.render_scene_with_precision(
+            root.scene,
+            root.fonts.outlines,
+            root.images,
+            w,
+            h,
+            scale,
+            bg,
+            precision,
+        )
+        let d = ui_test.raster.diff_framebuffers(got, want, 2)
+        say(c, "\(name): \(d.mismatched_pixels) pixels apart, at most by \(d.max_channel_delta)")
+        list.push(mut off, int.widen(d.mismatched_pixels))
+    }
+    if off[0] != 0 && off[1] != 0 {
+        return Error("\(name) is another picture than that of the reference")
+    }
+    Ok(())
+}
+
+// What the device draws is what the reference on the processor draws, at two scales.
+fn picture(c: Caps) -> Result[(), String] {
+    let mut a = open(c)?
+    steps(c, mut a, 300)?
+    compared(c, mut a, "window")?
+    system.scale_window(c.hand, platform.host.window_handle(a.window), 192, 1200, 760)
+    steps(c, mut a, 300)?
+    if whole(platform.host.scale_factor(a.window)) != 2 {
+        return Error("the scale did not change")
+    }
+    compared(c, mut a, "window-2x")?
+    for scale in gpu_scene.scene.EDGE_SCALES {
+        curves(c, mut a, scale)?
+    }
+    Ok(())
+}
+
+fn key(s: Session, row: String, name: String) -> u64 {
+    option.unwrap(ui.lookup(s.root, ["tasks", string.from(row), string.from(name)]))
+}
+
+// A place in a part of a row, `at` of its width from the left.
+fn place(s: Session, row: String, name: String, at: f32) -> (u32, u32) {
+    let r = option.unwrap(ui_core.root.rect_of_key(s.root, key(s, row, name)))
+    (whole(r.x + at * r.w), whole(r.y + r.h / 2.0))
+}
+
+fn slider(s: Session) -> u32 {
+    for node in s.root.a11y.nodes {
+        if node.role == RoleSlider {
+            return whole(node.sem.val_now)
+        }
+    }
+    999
+}
+
+fn feed(mut t: Twins, take e: Input) {
+    let p = app.program()
+    t.now += 0.08
+    let mut events: List[Input] = [take e]
+    loop {
+        let out = ui.turn(mut t.twin, p, take events, t.now)
+        events = []
+        for command in out.commands {
+            if let CmdClipboardStore(text) = command {
+                t.clip = string.from(text)
+            } else if let CmdClipboardRequest = command {
+                ui_core.root.handle_paste(mut t.twin.root, t.clip)
+            }
+        }
+        if list.is_empty(t.twin.root.signals) && list.is_empty(out.commands) {
+            break
+        }
+    }
+    let _ = ui_core.root.sync_a11y(mut t.twin.root)
+}
+
+fn apart(mut t: Twins) -> Option[String] {
+    let _ = ui_core.root.sync_a11y(mut t.shown.session.root)
+    if ui.pack(t.shown.session.state) != ui.pack(t.twin.state) {
+        return Some("another state")
+    }
+    let a = ui_core.a11y.pack_wire(t.shown.session.root.a11y)
+    let b = ui_core.a11y.pack_wire(t.twin.root.a11y)
+    if a.node_count != b.node_count {
+        return Some("\(a.node_count) nodes for \(b.node_count)")
+    }
+    if a.focused_id != b.focused_id {
+        return Some("focus on \(a.focused_id) for \(b.focused_id)")
+    }
+    if a.utf8 != b.utf8 {
+        return Some("other words")
+    }
+    for i in 0u64 .. list.len(a.words) {
+        if a.words[i] != b.words[i] {
+            let (n, field) = (i / ui_core.a11y.A11Y_NODE_WORDS, i % ui_core.a11y.A11Y_NODE_WORDS)
+            let (x, y) = (a.words[i], b.words[i])
+            return Some("node \(n) has \(x) for \(y) in word \(field)")
+        }
+    }
+    None
+}
+
+// Runs the window until both have come to the same, which its messages take a moment for.
+fn agree(c: Caps, mut t: Twins, what: String) -> Result[(), String] {
+    let end = now(c) + 5000000000
+    loop {
+        if !step(mut t.shown, 20)? {
+            return Error("\(what): the window closed")
+        }
+        let Some(take how) = apart(mut t) else {
+            return Ok(())
+        }
+        if now(c) > end {
+            return Error("\(what): \(how)")
+        }
+    }
+}
+
+fn mouse(c: Caps, mut t: Twins, at: (u32, u32), flags: u32) {
+    let (px, py) = at
+    system.mouse(c.hand, t.window, px, py, flags, 0)
+    let (x, y): (f32, f32) = (float.from_int(px), float.from_int(py))
+    feed(mut t, Pointer(PointerMove(x: x, y: y)))
+    if flags == LEFT_DOWN {
+        feed(mut t, Pointer(PointerDown(x: x, y: y, button: 0, mods: 0, clicks: 1)))
+    } else if flags == LEFT_UP {
+        feed(mut t, Pointer(PointerUp(x: x, y: y, button: 0, mods: 0)))
+    }
+}
+
+fn click(c: Caps, mut t: Twins, at: (u32, u32)) {
+    mouse(c, mut t, at, LEFT_DOWN)
+    mouse(c, mut t, at, LEFT_UP)
+}
+
+// A key of Windows that `code` names here and that makes the character `unit`.
+fn press(c: Caps, mut t: Twins, windows: u32, flags: u32, code: u32, unit: u32) {
+    system.keys(c.hand, [(windows, flags), (windows, flags | RELEASED)])
+    feed(mut t, Keyboard(KeyDown(codepoint: unit, key_code: code, mods: 0)))
+    feed(mut t, Keyboard(KeyUp(key_code: code, mods: 0)))
+}
+
+fn with_ctrl(c: Caps, mut t: Twins, code: u32) {
+    system.keys(c.hand, [(0x11, 0), (code, 0), (code, RELEASED), (0x11, RELEASED)])
+    feed(mut t, Keyboard(KeyDown(codepoint: 0, key_code: code, mods: ui_core.root.MOD_CTRL)))
+    feed(mut t, Keyboard(KeyUp(key_code: code, mods: ui_core.root.MOD_CTRL)))
+}
+
+fn rows(s: Session) -> String {
+    let mut out = ""
+    for r in s.state {
+        string.push(mut out, "\(r.id) \(r.title) \(whole(r.level)) \(r.month);")
+    }
+    take out
+}
+
+fn expect(t: Twins, want: String) -> Result[(), String] {
+    let got = rows(t.shown.session)
+    if got != want {
+        return Error("\(got) for \(want)")
+    }
+    Ok(())
+}
+
+// The recording of the other systems and then an edit of each kind, from Windows' own input. After
+// each step the app in the window has the states and the accessibility nodes of its twin.
+fn same(c: Caps) -> Result[(), String] {
+    let p = app.program()
+    let shown = open(c)?
+    let window = platform.host.window_handle(shown.window)
+    let mut twin = ui.open(p, 720.0, 420.0, 1.0)
+    let font = platform.host.system_font(c.gpu)
+    let Ok(id) = ui_text.text.register_ttf(mut twin.root.fonts, take font) else {
+        return Error("no font")
+    }
+    twin.cx.theme.font_ui = id
+    twin.cx.theme.font_mono = id
+    let _ = ui.turn(mut twin, p, [], 0.0)
+    ui_core.root.handle_window_focus(mut twin.root, true)
+    let mut t = Twins(shown: take shown, twin: take twin, window: window, now: 0.0, clip: "")
+    let mut values: List[u32] = []
+    // The kind of event, its place and the key with the number that Windows has for it.
+    let tape: List[
+        (u32, u32, u32, u32),
+    ] = [
+        (2, 450, 42, 0),
+        (3, 450, 42, 0),
+        (6, 0, 295, 0x27),
+        (2, 356, 42, 0),
+        (6, 0, 27, 0x1b),
+        (3, 356, 42, 0),
+        (2, 553, 42, 0),
+        (3, 553, 42, 0),
+    ]
+    for (kind, x, y, windows) in tape {
+        match kind {
+            2 => mouse(c, mut t, (x, y), LEFT_DOWN),
+            3 => mouse(c, mut t, (x, y), LEFT_UP),
+            _ => {
+                let flags = if windows == 0x27 {
+                    EXTENDED
+                } else {
+                    0
+                }
+                press(c, mut t, windows, flags, y, 0)
+            },
+        }
+        let n = list.len(values)
+        agree(c, mut t, "event \(n) of the recording")?
+        list.push(mut values, slider(t.shown.session))
+    }
+    let nodes = list.len(t.shown.session.root.a11y.nodes)
+    if values != [68, 68, 69, 23, 69, 69, 69, 69] || nodes != 30 {
+        let text = list.len(values)
+        return Error("the recording gives other values (\(text), \(nodes) nodes)")
+    }
+    say(c, "the recording: 30 nodes and its eight values")
+    press(c, mut t, 0x1b, 0, ui_core.root.KEY_ESCAPE, 0)
+    agree(c, mut t, "Escape in the months")?
+
+    let end = place(t.twin, "garden", "title", 0.9)
+    click(c, mut t, end)
+    press(c, mut t, 0x20, 0, ui_core.root.KEY_SPACE, 32)
+    press(c, mut t, 0x32, 0, 0x32, 0x32)
+    system.keys(c.hand, [(0xe9, TYPED), (0xe9, TYPED | RELEASED)])
+    feed(mut t, Keyboard(KeyDown(codepoint: 0xe9, key_code: 0, mods: 0)))
+    agree(c, mut t, "text from keys")?
+    expect(t, "garden Plant herbs 2é 69 3;shelves Paint shelves 25 4;bike Tune bike 75 5;")?
+
+    with_ctrl(c, mut t, ui_core.root.KEY_A)
+    with_ctrl(c, mut t, ui_core.root.KEY_C)
+    agree(c, mut t, "copy")?
+    let second = place(t.twin, "shelves", "title", 0.5)
+    click(c, mut t, second)
+    with_ctrl(c, mut t, ui_core.root.KEY_A)
+    with_ctrl(c, mut t, ui_core.root.KEY_V)
+    agree(c, mut t, "paste")?
+    expect(t, "garden Plant herbs 2é 69 3;shelves Plant herbs 2é 25 4;bike Tune bike 75 5;")?
+
+    let from = place(t.twin, "shelves", "level", 0.25)
+    let to = place(t.twin, "shelves", "level", 0.8)
+    mouse(c, mut t, from, LEFT_DOWN)
+    mouse(c, mut t, to, MOVE)
+    agree(c, mut t, "a drag of the slider")?
+    press(c, mut t, 0x1b, 0, ui_core.root.KEY_ESCAPE, 0)
+    mouse(c, mut t, to, LEFT_UP)
+    agree(c, mut t, "Escape in the drag")?
+    expect(t, "garden Plant herbs 2é 69 3;shelves Plant herbs 2é 25 4;bike Tune bike 75 5;")?
+
+    let handle = place(t.twin, "garden", "handle", 0.5)
+    let (x, y) = handle
+    mouse(c, mut t, handle, LEFT_DOWN)
+    for by in [20u32, 50u32, 68u32] {
+        mouse(c, mut t, (x, y + by), MOVE)
+    }
+    mouse(c, mut t, (x, y + 68), LEFT_UP)
+    agree(c, mut t, "a new order")?
+    expect(t, "shelves Plant herbs 2é 25 4;garden Plant herbs 2é 69 3;bike Tune bike 75 5;")?
+
+    let delete = place(t.twin, "bike", "delete", 0.5)
+    click(c, mut t, delete)
+    agree(c, mut t, "a row less")?
+    expect(t, "shelves Plant herbs 2é 25 4;garden Plant herbs 2é 69 3;")?
+
+    steps(c, mut t.shown, 200)?
+    agree(c, mut t, "the end")?
+    system.post(c.hand, window, 0x10, 0, 0)
+    let last = now(c) + 5000000000
+    while step(mut t.shown, 20)? {
+        if now(c) > last {
+            return Error("the window does not close")
+        }
+    }
+    Ok(())
+}
+
+fn prodded(c: Caps, mut a: App, sizes: bool) -> Result[(), String] {
+    let window = platform.host.window_handle(a.window)
+    let signal = system.frame_signal(c.hand)
+    let child = task.spawn(
+        c.tasks,
+        bytes 16777216,
+        (c.other, c.clock, window, sizes),
+        fn(take x: (Foreign[system.Other], Clock, u64, bool)) -> (u64, u64) {
+            system.prod(x.0, x.1, x.2, 900, x.3)
+        },
+    )
+    system.hold(c.hand, signal, 1000)
+    let Ok((worst, n)) = task.join(take child) else {
+        return Error("the other thread failed")
+    }
+    let ms = worst / 1000000
+    say(c, "\(n) answers while a frame took a second, the slowest after \(ms) ms")
+    if ms > 200 || n < 50 {
+        return Error("the window did not answer")
+    }
+    Ok(())
+}
+
+// The window answers while its app is held back by a frame, also in the loop that Windows has for a
+// drag of the border.
+fn responsive(c: Caps) -> Result[(), String] {
+    let mut a = open(c)?
+    steps(c, mut a, 300)?
+    prodded(c, mut a, true)?
+    steps(c, mut a, 300)?
+    let window = platform.host.window_handle(a.window)
+    let (wide, high) = platform.host.size(a.window)
+    let (w, h) = (whole(wide), whole(high))
+    say(c, "now \(w) by \(h)")
+    if w == 720 && h == 420 {
+        return Error("the window kept its size")
+    }
+    if system.borders(c.hand, window, w) < 8 {
+        say(c, "no border to drag")
+        return Ok(())
+    }
+    system.mouse(c.hand, window, w + 3, h / 2, MOVE, 0)
+    system.mouse(c.hand, window, w + 3, h / 2, LEFT_DOWN, 0)
+    for by in [10u32, 30u32, 60u32] {
+        system.mouse(c.hand, window, w + 3 + by, h / 2, MOVE, 0)
+        system.sleep(c.hand, 30)
+    }
+    let answered = prodded(c, mut a, false)
+    system.mouse(c.hand, window, w + 63, h / 2, LEFT_UP, 0)
+    answered?
+    steps(c, mut a, 300)?
+    let (after, _) = platform.host.size(a.window)
+    let dragged = whole(after)
+    say(c, "dragged to \(dragged)")
+    if dragged < w + 40 {
+        return Error("the border did not move")
+    }
+    Ok(())
+}
+
+// A window without work takes no processor time, and no wake from another thread is lost.
+fn sleep(c: Caps) -> Result[(), String] {
+    let mut a = open(c)?
+    steps(c, mut a, 1000)?
+    let window = platform.host.window_handle(a.window)
+    let child = task.spawn(
+        c.tasks,
+        bytes 1048576,
+        (c.other, window),
+        fn(take x: (Foreign[system.Other], u64)) {
+            system.close_later(x.0, x.1, 3000)
+        },
+    )
+    let before = system.cpu_ns(c.hand)
+    let mut n = 0u64
+    while platform.runner.step(mut a, app.program()) ?=> |e| why(e) {
+        n += 1
+    }
+    let ms = (system.cpu_ns(c.hand) - before) / 1000000
+    let _ = task.join(take child)
+    say(c, "\(n) steps and \(ms) ms of processor time in three seconds")
+    let (take work, take todo) = channel.new::[u64](4096)
+    let (take took, take seen) = channel.new::[u64](4096)
+    let rounds = 20000u64
+    let hurried = task.spawn(
+        c.tasks,
+        bytes 16777216,
+        (c.wake, c.clock, platform.host.wake_thread(a.window), take work, take seen, rounds),
+        fn(
+            take x: (
+                Foreign[platform.host.WindowsWake],
+                Clock,
+                u64,
+                Sender[u64],
+                Receiver[u64],
+                u64,
+            ),
+        ) -> u64 {
+            let (w, clock, thread, take to, take from, rounds) = take x
+            system.hurry(w, clock, thread, take to, take from, rounds)
+        },
+    )
+    let mut waits = 0u64
+    let mut on = true
+    while on {
+        let _ = platform.host.poll(mut a.window, 0xffffffff)
+        platform.host.dispatched(mut a.window)
+        waits += 1
+        while let Ok(i) = channel.try_receive(todo) {
+            if i == 0 {
+                on = false
+            }
+            let _ = channel.try_send(took, i)
+        }
+    }
+    let Ok(lost) = task.join(take hurried) else {
+        return Error("the other thread failed")
+    }
+    say(c, "\(rounds) wakes in \(waits) waits")
+    if lost != 0 {
+        return Error("wake \(lost) is lost")
+    }
+    if ms > 100 {
+        return Error("the window does not sleep")
+    }
+    Ok(())
+}
+
+// Ends the device for everyone in the process, as a new driver or a hang does.
+fn lose(c: Caps, window: u64) -> Result[(), String] {
+    let mut g = platform.d3d.open(c.gpu, window, 64, 64, c.software)
+        ?=> |e| "\(e.step) gave \(e.code)"
+    let device = g.device
+    let newer = platform.d3d.create(
+        mut g,
+        "ID3D12Device5",
+        platform.batch.new(),
+        platform.batch.SLOT,
+        0,
+        [device],
+        [0x8b4f173b, 0x4b802fea, 0x0743588f, 0x5db91a19],
+    )
+        ?=> |e| "\(e.step) gave \(e.code)"
+    let mut b = platform.batch.new()
+    platform.batch.add(mut b, platform.batch.SLOT | 58, 0, [newer])
+    let _ = platform.d3d.run(c.gpu, "RemoveDevice", mut b)
+    platform.d3d.close(g)
+    Ok(())
+}
+
+// Resizes and lost devices leave nothing behind.
+fn lasting(c: Caps) -> Result[(), String] {
+    let mut a = open(c)?
+    steps(c, mut a, 300)?
+    let window = platform.host.window_handle(a.window)
+    let other = system.own_window(c.hand)
+    let mut held: List[(u64, u64, u64)] = []
+    for i in 0u32 .. 100 {
+        if i == 10 || i == 55 {
+            list.push(mut held, system.holds(c.hand))
+        }
+        let (wide, high) = platform.host.size(a.window)
+        system.size_window(
+            c.hand,
+            window,
+            (whole(wide), whole(high)),
+            600 + i % 7 * 20,
+            300 + i % 5 * 20,
+        )
+        lose(c, other)?
+        platform.host.request_frame(mut a.window)
+        let _ = step(mut a, 0)?
+        let _ = step(mut a, 0)?
+    }
+    list.push(mut held, system.holds(c.hand))
+    for (handles, drawn, memory) in held {
+        say(c, "\(handles) handles, \(drawn) window objects, \(memory) bytes")
+    }
+    let losses = platform.host.device_losses(a.window)
+    say(c, "\(losses) devices lost")
+    if losses < 100 {
+        return Error("the device did not go away")
+    }
+    let (first, last) = (held[0], held[2])
+    if first.0 == 0 || first.2 == 0 {
+        return Error("this system does not count them")
+    }
+    if last.0 > first.0 + 8 || last.1 > first.1 + 2 || last.2 > first.2 + 16777216 {
+        return Error("something stays behind")
+    }
+    compared(c, mut a, "after-losses")
+}
+
+// Fades a parent so far that the curve of its child is one group too deep, and back.
+fn fades(mut a: platform.runner.App[u32, u32]) -> Result[(), String] {
+    for opacity in [1.0f32, 0.5f32, 0.6f32, 1.0f32] {
+        ui_core.root.set_opacity(mut a.session.root, 18, opacity)
+        platform.host.request_frame(mut a.window)
+        let bg = a.session.cx.theme.bg
+        let shown = platform.host.present_root(mut a.window, mut a.session.root, bg) ?=> |e| why(e)
+        if !shown || platform.host.should_close(a.window) {
+            return Error("nothing drawn at \(opacity)")
+        }
+    }
+    Ok(())
+}
+
+// A curve that cannot be drawn is reported once and the window goes on, also when standard error
+// is closed or there is none, as in a program without a console.
+fn refused(c: Caps) -> Result[(), String] {
+    let deep: ui.Program[u32, u32] = ui.Program(
+        init: fn() -> u32 {
+            0
+        },
+        update: fn(mut _: u32, take _: u32) {},
+        view: fn(mut _: ui.Cx, _: u32) -> ui.Element[u32] {
+            let curve = ui_core.brush.Curve(
+                side: Left,
+                u1: 0.3,
+                u2: 0.7,
+                v0: 0.5,
+                v1: 0.5,
+                v2: 0.5,
+                v3: 0.5,
+            )
+            let mut child: ui.Element[
+                u32,
+            ] = ui_core.vnode.keyed_box(
+                19,
+                [W(80.0), H(60.0), ClipCurve(curve)],
+                [ui_core.vnode.box_v([W(80.0), H(60.0), Bg(ui_core.geom.hex(0xff0000))], [])],
+            )
+            for _ in 0u64 .. 3 {
+                child = ui_core.vnode.box_v([W(80.0), H(60.0), Opacity(0.9)], [take child])
+            }
+            ui_core.vnode.keyed_box(18, [W(80.0), H(60.0)], [take child])
+        },
+        widgets: [],
+    )
+    let font = platform.host.system_font(c.gpu)
+    let mut a = platform.runner.open(
+        c.win,
+        c.gpu,
+        c.clock,
+        c.tasks,
+        take font,
+        "Refused",
+        deep,
+        c.software,
+    )
+        ?=> |e| why(e)
+    let file = system.new_file(c.hand, "refused.txt")
+    system.set_standard_error(c.hand, file)
+    fades(mut a)?
+    system.close(c.hand, file)
+    fades(mut a)?
+    system.set_standard_error(c.hand, 0)
+    fades(mut a)?
+    let mut text: Bytes = []
+    std.file.read_bounded(c.dir, mut text, "refused.txt", 4096) ?=> |_| "no report"
+    let node = ui_core.root.node_of_key(a.session.root, 19)
+    let want = "ClipCurve on node \(node) exceeds four nested opacity or curve groups\n"
+    if text != string.as_bytes(want) {
+        let n = list.len(text)
+        return Error("another report, of \(n) bytes")
+    }
+    say(c, "reported once, and 12 frames drawn")
+    Ok(())
+}
+
+fn watch(c: Caps) -> Result[(), String] {
+    let mut a = open(c)?
+    steps(c, mut a, 4000)
+}
+
+fn cause(k: CauseKind) -> String {
+    match k {
+        Overflow => "overflow",
+        Bounds => "bounds",
+        Division => "division",
+        Unwrap => "unwrap",
+        Fail(text) => "fail: \(text)",
+        Cancelled => "cancelled",
+        Capacity(_) => "capacity",
+        OutOfTime(_) => "out of time",
+        Stack => "stack",
+    }
+}
+
+fn word(a: Args, i: u64) -> String {
+    match core.args.get(a, i) {
+        Some(text) => string.from(text),
+        None => "",
+    }
+}
+
+pub fn main(
+    args: Args,
+    win: Foreign[platform.host.WindowsWin],
+    gpu: Foreign[platform.host.WindowsGpu],
+    wake: Foreign[platform.host.WindowsWake],
+    hand: Foreign[system.Hand],
+    other: Foreign[system.Other],
+    clock: Clock,
+    tasks: Tasks,
+    out: Stdout,
+    dir: Dir,
+) -> Result[(), String] {
+    let c = Caps(
+        win: win,
+        gpu: gpu,
+        wake: wake,
+        hand: hand,
+        other: other,
+        clock: clock,
+        tasks: tasks,
+        out: out,
+        dir: dir,
+        software: word(args, 1) == "software",
+    )
+    let check = match word(args, 0) {
+        "clear" => clear,
+        "picture" => picture,
+        "same" => same,
+        "responsive" => responsive,
+        "sleep" => sleep,
+        "lasting" => lasting,
+        "refused" => refused,
+        "watch" => watch,
+        _ => return Error("unknown check"),
+    }
+    let child = task.spawn(
+        tasks,
+        bytes 201326592,
+        (c, check),
+        fn(take x: (Caps, fn(Caps) -> Result[(), String])) -> Result[(), String] {
+            (x.1)(x.0)
+        },
+    )
+    let done = match task.join(take child) {
+        Ok(take r) => take r,
+        Error(Failed(causes) | Cancelled(causes)) => {
+            let mut text = "stopped:"
+            for k in causes {
+                let what = cause(k.kind)
+                string.push(mut text, " \(what)")
+            }
+            Error(take text)
+        },
+    }
+    match done {
+        Ok(()) => say(c, "ok"),
+        Error(text) => say(c, "FAILED: \(text)"),
+    }
+    done
+}

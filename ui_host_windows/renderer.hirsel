@@ -1,0 +1,807 @@
+// Draws a scene of ui_core with the shaders of `shaders`, whose tables say where each value goes.
+
+const TARGET: u32 = 4
+
+const READ: u32 = 0x80
+
+const DEPTH_WRITE: u32 = 0x10
+
+const DEPTH_FORMAT: u32 = 40
+
+// The places of a program, and of a pipeline that uses it.
+const SCENE: u64 = 0
+
+const UI: u64 = 1
+
+const PAINT: u64 = 2
+
+const OPAQUE: u64 = 3
+
+const POST: u64 = 4
+
+const POST_OVER: u64 = 5
+
+// What the shaders read: the instances, the outlines of the glyphs and the pixels of the images.
+type Store {
+    buffer: u64,
+    address: u64,
+    size: u64,
+    held: List[u32],
+    slot: u64,
+}
+
+type Target {
+    object: u64,
+    // Where the device finds it to draw on and to read.
+    surface: u64,
+    slot: u64,
+    state: u32,
+}
+
+type Retired {
+    object: u64,
+    frame: u64,
+}
+
+pub type Renderer {
+    programs: List[shaders.Program],
+    roots: List[u64],
+    pipes: List[u64],
+    slots: u64,
+    slots_cpu: u64,
+    slots_gpu: u64,
+    slot_step: u64,
+    taps: u64,
+    taps_gpu: u64,
+    surfaces: u64,
+    surface_step: u64,
+    depths: u64,
+    // Three stores for each of the two frames that the device can have.
+    stores: List[Store],
+    depth: u64,
+    layers: List[Target],
+    scratch: Option[Target],
+    retired: List[Retired],
+    width: u32,
+    height: u32,
+}
+
+// Slots for the stores, the two buffers of the window, the scratch picture and the layers.
+const SLOTS: u32 = 64
+
+const BACK_SLOT: u64 = 6
+
+const SCRATCH_SLOT: u64 = 8
+
+const LAYER_SLOT: u64 = 9
+
+fn bits(x: f32) -> u32 {
+    float.to_bits32(x)
+}
+
+fn size_of(x: u32) -> f32 {
+    float.from_int(x)
+}
+
+fn heap(mut g: d3d.Gpu, kind: u32, n: u32, visible: u32) -> Result[(u64, u64), d3d.Failure] {
+    let mut b = batch.new()
+    let shape = batch.put(mut b, [kind, n, visible, 0])
+    let device = g.device
+    let made = d3d.create(
+        mut g,
+        "CreateDescriptorHeap",
+        take b,
+        batch.SLOT | 14,
+        2,
+        [device, shape],
+        [0x8efb471d, 0x4f49616c, 0x7b12f790, 0x51fa63b7],
+    )?
+    b = batch.new()
+    let start = batch.room(mut b, 8)
+    batch.add(mut b, batch.SLOT | 9, 2, [made, start])
+    let _ = d3d.run(g.cap, "GetCPUDescriptorHandle", mut b)?
+    Ok((made, batch.wide(b, start)))
+}
+
+fn heap_gpu(g: d3d.Gpu, heap: u64) -> Result[u64, d3d.Failure] {
+    let mut b = batch.new()
+    let start = batch.room(mut b, 8)
+    batch.add(mut b, batch.SLOT | 10, 2, [heap, start])
+    let _ = d3d.run(g.cap, "GetGPUDescriptorHandle", mut b)?
+    Ok(batch.wide(b, start))
+}
+
+fn step_of(g: d3d.Gpu, kind: u64) -> Result[u64, d3d.Failure] {
+    let mut b = batch.new()
+    batch.add(mut b, batch.SLOT | 15, 0, [g.device, kind])
+    Ok(d3d.run(g.cap, "GetDescriptorHandleIncrementSize", mut b)? & 0xffffffff)
+}
+
+pub fn open(mut g: d3d.Gpu) -> Result[Renderer, d3d.Failure] {
+    let (slots, slots_cpu) = heap(mut g, 0, SLOTS, 1)?
+    let (taps, taps_cpu) = heap(mut g, 1, 1, 1)?
+    let (_, surfaces) = heap(mut g, 2, SLOTS, 0)?
+    let (_, depths) = heap(mut g, 3, 1, 0)?
+    let mut b = batch.new()
+    let nearest = batch.put(mut b, [0, 3, 3, 3, 0, 1, 1, 0, 0, 0, 0, 0, bits(1000.0f32)])
+    batch.add(mut b, batch.SLOT | 22, 2, [g.device, nearest, taps_cpu])
+    let _ = d3d.run(g.cap, "CreateSampler", mut b)?
+    let mut r = Renderer(
+        programs: [
+            shaders.scene_pass(),
+            shaders.ui_pass(),
+            shaders.paint_pass(),
+            shaders.opaque_pass(),
+            shaders.post_pass(),
+        ],
+        roots: [],
+        pipes: [],
+        slots: slots,
+        slots_cpu: slots_cpu,
+        slots_gpu: heap_gpu(g, slots)?,
+        slot_step: step_of(g, 0)?,
+        taps: taps,
+        taps_gpu: heap_gpu(g, taps)?,
+        surfaces: surfaces,
+        surface_step: step_of(g, 2)?,
+        depths: depths,
+        stores: [],
+        depth: 0,
+        layers: [],
+        scratch: None,
+        retired: [],
+        width: 0,
+        height: 0,
+    )
+    for i in 0u64 .. 6 {
+        list.push(mut r.stores, Store(buffer: 0, address: 0, size: 0, held: [], slot: i))
+    }
+    for program in r.programs {
+        let mut root = batch.new()
+        let code = batch.put_bytes(mut root, program.root)
+        let size = list.len(program.root)
+        let device = g.device
+        let made = d3d.create(
+            mut g,
+            "CreateRootSignature",
+            take root,
+            batch.SLOT | 16,
+            4,
+            [device, 0, code, size],
+            [0xc54a6b66, 0x4ee872df, 0x46a9e58b, 0x149242a1],
+        )?
+        list.push(mut r.roots, made)
+    }
+    for pipe in SCENE .. POST_OVER + 1 {
+        let made = pipeline(mut g, r, pipe)?
+        list.push(mut r.pipes, made)
+    }
+    Ok(take r)
+}
+
+fn program_of(pipe: u64) -> u64 {
+    std.order.min(pipe, POST)
+}
+
+fn set(mut data: Bytes, at: u64, values: List[u32]) {
+    for i in 0u64 .. list.len(values) {
+        list.set_word_le(mut data, at + 4 * i, values[i])
+    }
+}
+
+// D3D12_GRAPHICS_PIPELINE_STATE_DESC and after it the two shaders that it points to.
+fn pipeline(mut g: d3d.Gpu, r: Renderer, pipe: u64) -> Result[u64, d3d.Failure] {
+    let post = pipe >= POST
+    let over = pipe != OPAQUE && pipe != POST
+    let program = r.programs[program_of(pipe)]
+    let mut data: Bytes = []
+    list.fill(mut data, 656, 0u8)
+    let vertex = list.len(data)
+    list.append(mut data, program.vertex.code)
+    while list.len(data) % 16 != 0 {
+        list.push(mut data, 0)
+    }
+    let fragment = list.len(data)
+    list.append(mut data, program.fragment.code)
+    let mut b = batch.new()
+    batch.add(mut b, d3d.GLOBAL_ALLOC, 0, [0, list.len(data)])
+    let memory = d3d.run(g.cap, "GlobalAlloc", mut b)?
+    if memory == 0 {
+        return Error(d3d.Failure(step: "GlobalAlloc", code: 0))
+    }
+    list.set_word_le(mut data, 0, r.roots[program_of(pipe)])
+    list.set_word_le(mut data, 8, memory + vertex)
+    list.set_word_le(mut data, 16, list.len(program.vertex.code))
+    list.set_word_le(mut data, 24, memory + fragment)
+    list.set_word_le(mut data, 32, list.len(program.fragment.code))
+    let blended = if over {
+        1u32
+    } else {
+        0
+    }
+    set(mut data, 128, [blended, 0, 2, 6, 1, 2, 6, 1, 4, 15])
+    set(mut data, 448, [0xffffffff, 3, 1, 0, 0, 0, 0, 1])
+    if !post {
+        let writes = if pipe == OPAQUE {
+            1u32
+        } else {
+            0
+        }
+        set(mut data, 496, [1, writes, 4])
+        set(mut data, 612, [DEPTH_FORMAT])
+    }
+    set(mut data, 516, [1, 1, 1, 8, 1, 1, 1, 8])
+    set(mut data, 572, [3, 1, d3d.FORMAT])
+    set(mut data, 616, [1])
+    b = batch.new()
+    let size = list.len(data)
+    let from = batch.put_bytes(mut b, data)
+    batch.add(mut b, d3d.MOVE, 2, [memory, from, size])
+    let _ = d3d.run(g.cap, "RtlMoveMemory", mut b)?
+    let device = g.device
+    let made = d3d.create(
+        mut g, "CreateGraphicsPipelineState \(pipe)",
+        batch.new(),
+        batch.SLOT | 10,
+        0,
+        [device, memory],
+        [0x765a30f3, 0x4c6ff624, 0xe9ac28a8, 0x45246248],
+    )
+    b = batch.new()
+    batch.add(mut b, d3d.GLOBAL_FREE, 0, [memory])
+    let _ = d3d.run(g.cap, "GlobalFree", mut b)?
+    made
+}
+
+// Memory of the device. `heap` is 1 for its own and 2 for memory that the processor fills.
+fn allocate(
+    mut g: d3d.Gpu,
+    step: String,
+    heap: u32,
+    state: u32,
+    shape: List[u32],
+    clear: List[u32],
+) -> Result[u64, d3d.Failure] {
+    let mut b = batch.new()
+    let memory = batch.put(mut b, [heap, 0, 0, 1, 1])
+    let shape_at = batch.put(mut b, shape)
+    let device = g.device
+    let mut places = 10u64
+    let mut clear_at = 0u64
+    if !list.is_empty(clear) {
+        clear_at = batch.put(mut b, clear)
+        places = 42
+    }
+    d3d.create(
+        mut g,
+        step,
+        take b,
+        batch.SLOT | 27,
+        places,
+        [device, memory, 0, shape_at, int.widen(state), clear_at],
+        [0x696442be, 0x4059a72e, 0x5c5b79bc, 0xad0f0498],
+    )
+}
+
+fn picture(
+    mut g: d3d.Gpu,
+    width: u32,
+    height: u32,
+    format: u32,
+    use_as: u32,
+    state: u32,
+) -> Result[u64, d3d.Failure] {
+    let shape: List[u32] = [3, 0, 0, 0, width, 0, height, 0x10001, format, 1, 0, 0, use_as, 0]
+    let clear: List[u32] = if format == DEPTH_FORMAT {
+        [format, bits(1.0f32), 0, 0, 0]
+    } else {
+        [format, 0, 0, 0, 0]
+    }
+    allocate(mut g, "CreateCommittedResource", 1, state, shape, clear)
+}
+
+fn target(mut g: d3d.Gpu, r: Renderer, slot: u64) -> Result[Target, d3d.Failure] {
+    let object = picture(mut g, r.width, r.height, d3d.FORMAT, 1, TARGET)?
+    let surface = r.surfaces + slot * r.surface_step
+    let mut b = batch.new()
+    batch.add(mut b, batch.SLOT | 20, 0, [g.device, object, 0, surface])
+    batch.add(mut b, batch.SLOT | 18, 0, [g.device, object, 0, r.slots_cpu + slot * r.slot_step])
+    let _ = d3d.run(g.cap, "CreateRenderTargetView", mut b)?
+    Ok(Target(object: object, surface: surface, slot: slot, state: TARGET))
+}
+
+fn retire(mut r: Renderer, g: d3d.Gpu, object: u64) {
+    if object != 0 {
+        list.push(mut r.retired, Retired(object: object, frame: g.frame))
+    }
+}
+
+// Lets go of what the device has stopped using.
+fn sweep(mut r: Renderer, mut g: d3d.Gpu) -> Result[(), d3d.Failure] {
+    if list.is_empty(r.retired) {
+        return Ok(())
+    }
+    let mut b = batch.new()
+    batch.add(mut b, batch.SLOT | 8, 0, [g.fence])
+    let done = d3d.run(g.cap, "GetCompletedValue", mut b)?
+    let mut kept: List[Retired] = []
+    for old in r.retired {
+        if old.frame <= done {
+            d3d.release(mut g, old.object)
+        } else {
+            list.push(mut kept, old)
+        }
+    }
+    r.retired = take kept
+    Ok(())
+}
+
+// Pictures of the size of the window. Those of another size go once the device is done with them.
+fn fit(mut r: Renderer, mut g: d3d.Gpu) -> Result[(), d3d.Failure] {
+    if r.width == g.width && r.height == g.height {
+        return Ok(())
+    }
+    let old = replace(mut r.layers, [])
+    for layer in old {
+        retire(mut r, g, layer.object)
+    }
+    if let Some(old_scratch) = r.scratch {
+        retire(mut r, g, old_scratch.object)
+    }
+    r.scratch = None
+    let old_depth = r.depth
+    retire(mut r, g, old_depth)
+    r.width = g.width
+    r.height = g.height
+    r.depth = 0
+    let depth = picture(mut g, r.width, r.height, DEPTH_FORMAT, 2, DEPTH_WRITE)?
+    r.depth = depth
+    let mut b = batch.new()
+    batch.add(mut b, batch.SLOT | 21, 0, [g.device, r.depth, 0, r.depths])
+    for i in 0u64 .. 2 {
+        let slot = r.slots_cpu + (BACK_SLOT + i) * r.slot_step
+        batch.add(mut b, batch.SLOT | 18, 0, [g.device, g.buffers[i], 0, slot])
+    }
+    let _ = d3d.run(g.cap, "CreateDepthStencilView", mut b)?
+    Ok(())
+}
+
+// A store that holds `words`, of which only the changed parts are sent.
+fn send(
+    mut r: Renderer,
+    mut g: d3d.Gpu,
+    mut b: batch.Batch,
+    at: u64,
+    words: List[u32],
+) -> Result[(), d3d.Failure] {
+    let n = list.len(words)
+    if r.stores[at].size < n * 4 || r.stores[at].size == 0 {
+        let mut size = 65536u64
+        while size < n * 4 {
+            size *= 2
+        }
+        let old = r.stores[at].buffer
+        retire(mut r, g, old)
+        r.stores[at].size = 0
+        r.stores[at].buffer = 0
+        list.clear(mut r.stores[at].held)
+        let shape: List[
+            u32,
+        ] = [1, 0, 0, 0, batch.low(size), batch.high(size), 1, 0x10001, 0, 1, 0, 1, 0, 0]
+        let buffer = allocate(mut g, "CreateCommittedResource", 2, 0xac3, shape, [])?
+        r.stores[at].buffer = buffer
+        let mut m = batch.new()
+        let nothing = batch.put(mut m, [0, 0, 0, 0])
+        let out = batch.room(mut m, 8)
+        batch.add(mut m, batch.SLOT | batch.CHECKED | 8, 12, [buffer, 0, nothing, out])
+        let count: u32 = int.truncate(size / 4)
+        let shape_at = batch.put(mut m, [39, 1, 0x1688, 0, 0, 0, count, 0, 1, 0])
+        let slot = r.slots_cpu + r.stores[at].slot * r.slot_step
+        batch.add(mut m, batch.SLOT | 18, 4, [g.device, buffer, shape_at, slot])
+        let _ = d3d.run(g.cap, "Map", mut m)?
+        r.stores[at].address = batch.wide(m, out)
+        r.stores[at].size = size
+    }
+    let address = r.stores[at].address
+    let held = list.len(r.stores[at].held)
+    let mut from = 0u64
+    while from < n {
+        let end = std.order.min(from + 1024, n)
+        if end > held || list.slice(words, from, end) != list.slice(r.stores[at].held, from, end) {
+            let size = (end - from) * 4
+            let part = batch.put(mut b, list.slice(words, from, end))
+            batch.add(mut b, d3d.MOVE, 2, [address + from * 4, part, size])
+        }
+        from = end
+    }
+    r.stores[at].held = clone(words)
+    Ok(())
+}
+
+fn become(mut b: batch.Batch, commands: u64, mut t: Target, state: u32) {
+    if t.state != state {
+        d3d.become(mut b, commands, t.object, t.state, state)
+        t.state = state
+    }
+}
+
+fn aim(mut b: batch.Batch, r: Renderer, commands: u64, t: Target, depth: bool) {
+    let surface = batch.put(mut b, [batch.low(t.surface), batch.high(t.surface)])
+    if depth {
+        let depths = batch.put(mut b, [batch.low(r.depths), batch.high(r.depths)])
+        batch.add(mut b, batch.SLOT | 46, 20, [commands, 1, surface, 0, depths])
+        let far: u64 = int.widen(bits(1.0f32))
+        batch.add(mut b, batch.SLOT | 47, 0, [commands, r.depths, 1, far, 0, 0, 0])
+    } else {
+        batch.add(mut b, batch.SLOT | 46, 4, [commands, 1, surface, 0, 0])
+    }
+}
+
+fn clip(mut b: batch.Batch, commands: u64, x: u32, y: u32, right: u32, bottom: u32) {
+    let area = batch.put(mut b, [x, y, right, bottom])
+    batch.add(mut b, batch.SLOT | 22, 4, [commands, 1, area])
+}
+
+type Draw {
+    pipe: u64,
+    vertices: u64,
+    first: u32,
+    count: u64,
+    // The names of the shaders and their values: a word of the constants or a slot.
+    values: List[(String, u32)],
+    views: List[(String, u64)],
+}
+
+fn value_of(d: Draw, name: String) -> u32 {
+    for (key, value) in d.values {
+        if key == name {
+            return value
+        }
+    }
+    0
+}
+
+fn constants(
+    mut b: batch.Batch,
+    commands: u64,
+    base: u32,
+    stage: shaders.Stage,
+    r: Renderer,
+    d: Draw,
+) {
+    if stage.constants.words != 0 {
+        let mut words: List[u32] = []
+        for field in stage.fields {
+            list.push(mut words, value_of(d, field.name))
+        }
+        let at = batch.put(mut b, words)
+        let place: u64 = int.widen(base + stage.constants.parameter)
+        batch.add(
+            mut b,
+            batch.SLOT | 36,
+            8,
+            [commands, place, int.widen(stage.constants.words), at, 0],
+        )
+    }
+    if stage.draw.words != 0 {
+        let at = batch.put(mut b, [0, d.first])
+        let place: u64 = int.widen(base + stage.draw.parameter)
+        batch.add(mut b, batch.SLOT | 36, 8, [commands, place, int.widen(stage.draw.words), at, 0])
+    }
+    for field in stage.fields {
+        let mut table = r.taps_gpu
+        if field.kind == shaders.Word {
+            continue
+        }
+        if field.kind == shaders.View {
+            for (key, slot) in d.views {
+                if key == field.name {
+                    table = r.slots_gpu + slot * r.slot_step
+                }
+            }
+        }
+        batch.add(mut b, batch.SLOT | 32, 0, [commands, int.widen(base + field.parameter), table])
+    }
+}
+
+fn draw(mut b: batch.Batch, r: Renderer, commands: u64, d: Draw) {
+    let program = r.programs[program_of(d.pipe)]
+    let topology = if d.vertices == 3 {
+        4u64
+    } else {
+        5
+    }
+    batch.add(mut b, batch.SLOT | 30, 0, [commands, r.roots[program_of(d.pipe)]])
+    batch.add(mut b, batch.SLOT | 25, 0, [commands, r.pipes[d.pipe]])
+    batch.add(mut b, batch.SLOT | 20, 0, [commands, topology])
+    constants(mut b, commands, 0, program.vertex, r, d)
+    constants(mut b, commands, program.vertex.parameters, program.fragment, r, d)
+    batch.add(mut b, batch.SLOT | 12, 0, [commands, d.vertices, d.count, 0, 0])
+}
+
+fn run_of(
+    mut b: batch.Batch,
+    r: Renderer,
+    g: d3d.Gpu,
+    scale: f32,
+    first: u64,
+    end: u64,
+    has_opaque: bool,
+    pipe: u64,
+) {
+    if first == end {
+        return
+    }
+    let at = g.at * 3
+    let start: u32 = int.narrow(first)
+    let mut d = Draw(
+        pipe: OPAQUE,
+        vertices: 4,
+        first: start,
+        count: end - first,
+        values: [
+            ("width", bits(size_of(r.width) / scale)),
+            ("height", bits(size_of(r.height) / scale)),
+            ("scale", bits(scale)),
+            ("reverse_base", int.narrow(first + end - 1)),
+        ],
+        views: [("instances", at), ("outlines", at + 1), ("images", at + 2)],
+    )
+    if has_opaque {
+        draw(mut b, r, g.commands, d)
+    }
+    d.pipe = pipe
+    draw(mut b, r, g.commands, d)
+}
+
+fn edge(v: f32, limit: u32) -> u32 {
+    result.unwrap_or(float.to_int(std.float.clamp(v, 0.0f32, float.from_int(limit))), 0u32)
+}
+
+// The pixels that a frosted panel covers, and the rows above and below that it reads.
+type Panel {
+    left: u32,
+    top: u32,
+    right: u32,
+    bottom: u32,
+    above: u32,
+    below: u32,
+    radius: u32,
+}
+
+fn panel_of(r: Renderer, words: List[u32], scale: f32) -> Panel {
+    let filter = std.float.max_f32(scale, 0.25f32)
+    let radius = std.order.max(1u32, edge(float.from_bits32(words[18]) * filter + 0.5f32, 16))
+    let fringe = 0.5f32 * scale / filter
+    let x = float.from_bits32(words[0])
+    let y = float.from_bits32(words[1])
+    let right = x + float.from_bits32(words[2])
+    let bottom = y + float.from_bits32(words[3])
+    let from_x = std.float.max_f32(x * scale - fringe, float.from_bits32(words[24]) * scale)
+    let from_y = std.float.max_f32(y * scale - fringe, float.from_bits32(words[25]) * scale)
+    let to_x = std.float.min_f32(right * scale + fringe, float.from_bits32(words[26]) * scale)
+    let to_y = std.float.min_f32(bottom * scale + fringe, float.from_bits32(words[27]) * scale)
+    let left = edge(float.ceil(from_x - 0.5f32), r.width)
+    let top = edge(float.ceil(from_y - 0.5f32), r.height)
+    let low = std.order.max(top, edge(float.floor(to_y - 0.5f32) + 1.0f32, r.height))
+    Panel(
+        left: left,
+        top: top,
+        right: std.order.max(left, edge(float.floor(to_x - 0.5f32) + 1.0f32, r.width)),
+        bottom: low,
+        above: top - std.order.min(top, radius),
+        below: std.order.min(r.height, low + radius),
+        radius: radius,
+    )
+}
+
+// Draws the whole of `from` on the present target.
+fn post(
+    mut b: batch.Batch,
+    r: Renderer,
+    commands: u64,
+    from: Target,
+    pipe: u64,
+    take values: List[(String, u32)],
+) {
+    list.push(mut values, ("src_w", bits(size_of(r.width))))
+    list.push(mut values, ("src_h", bits(size_of(r.height))))
+    let d = Draw(
+        pipe: pipe,
+        vertices: 3,
+        first: 0,
+        count: 1,
+        values: take values,
+        views: [("src", from.slot)],
+    )
+    draw(mut b, r, commands, d)
+}
+
+const PANEL_WORDS: Inline[
+    (String, u64),
+    12,
+] = [
+    ("x", 0),
+    ("y", 1),
+    ("width", 2),
+    ("height", 3),
+    ("tl", 4),
+    ("tr", 5),
+    ("br", 6),
+    ("bl", 7),
+    ("clip_l", 24),
+    ("clip_t", 25),
+    ("clip_r", 26),
+    ("clip_b", 27),
+]
+
+// Blurs what `on` shows behind a panel: across into the scratch picture, then down and back.
+fn frost(
+    mut r: Renderer,
+    mut g: d3d.Gpu,
+    mut b: batch.Batch,
+    mut on: Target,
+    words: List[u32],
+    scale: f32,
+) -> Result[(), d3d.Failure] {
+    let p = panel_of(r, words, scale)
+    if p.left == p.right || p.top == p.bottom {
+        return Ok(())
+    }
+    let mut across = match r.scratch {
+        Some(scratch) => scratch,
+        None => target(mut g, r, SCRATCH_SLOT)?
+    }
+    let commands = g.commands
+    let mut values: List[
+        (String, u32),
+    ] = [
+        ("scale", bits(scale)),
+        ("radius", p.radius),
+        ("clip_flags", words[30] & ui_core.scene.CLIP_RADII_MASK),
+        ("mode", 0),
+    ]
+    for (name, at) in PANEL_WORDS {
+        list.push(mut values, (string.from(name), words[at]))
+    }
+    become(mut b, commands, mut on, READ)
+    become(mut b, commands, mut across, TARGET)
+    aim(mut b, r, commands, across, false)
+    clip(mut b, commands, p.left, p.above, p.right, p.below)
+    post(mut b, r, commands, on, POST, clone(values))
+    become(mut b, commands, mut across, READ)
+    become(mut b, commands, mut on, TARGET)
+    aim(mut b, r, commands, on, false)
+    clip(mut b, commands, p.left, p.top, p.right, p.bottom)
+    values[3] = ("mode", 1)
+    post(mut b, r, commands, across, POST_OVER, take values)
+    clip(mut b, commands, 0, 0, r.width, r.height)
+    aim(mut b, r, commands, on, true)
+    r.scratch = Some(across)
+    Ok(())
+}
+
+const CURVE_WORDS: Inline[
+    (String, u64),
+    12,
+] = [
+    ("x", 0),
+    ("y", 1),
+    ("width", 2),
+    ("height", 3),
+    ("origin_x", 14),
+    ("origin_y", 15),
+    ("tl", 20),
+    ("tr", 21),
+    ("br", 22),
+    ("bl", 23),
+    ("clip_flags", 28),
+    ("radius", 29),
+]
+
+// The constants that put a finished group on what is under it, cut by a curve if its end has one.
+fn group_of(end: List[u32], opacity: u32, scale: f32) -> List[(String, u32)] {
+    let mut values: List[(String, u32)] = [("opacity", opacity)]
+    if end[28] == 0 {
+        list.push(mut values, ("mode", 2))
+        return values
+    }
+    list.push(mut values, ("mode", 5))
+    list.push(mut values, ("scale", bits(scale)))
+    for (name, at) in CURVE_WORDS {
+        list.push(mut values, (string.from(name), end[at]))
+    }
+    values
+}
+
+// Adds the scene to the frame that `d3d.begin` started.
+pub fn scene(
+    mut r: Renderer,
+    mut g: d3d.Gpu,
+    mut b: batch.Batch,
+    words: List[u32],
+    outlines: List[u32],
+    images: List[u32],
+    scale: f32,
+) -> Result[(), d3d.Failure] {
+    sweep(mut r, mut g)?
+    fit(mut r, mut g)?
+    let base = g.at * 3
+    send(mut r, mut g, mut b, base, words)?
+    send(mut r, mut g, mut b, base + 1, outlines)?
+    send(mut r, mut g, mut b, base + 2, images)?
+    let commands = g.commands
+    let heaps = batch.put(
+        mut b,
+        [batch.low(r.slots), batch.high(r.slots), batch.low(r.taps), batch.high(r.taps)],
+    )
+    batch.add(mut b, batch.SLOT | 28, 4, [commands, 2, heaps])
+    let mut stack: List[
+        Target,
+    ] = [
+        Target(
+            object: g.buffers[g.at],
+            surface: g.views + g.at * g.view_step,
+            slot: BACK_SLOT + g.at,
+            state: TARGET,
+        ),
+    ]
+    let mut opacity: List[u32] = []
+    aim(mut b, r, commands, stack[0], true)
+    let mut first = 0u64
+    let mut has_opaque = false
+    let mut pipe = UI
+    let n = list.len(words) / ui_core.scene.INSTANCE_WORDS
+    for i in 0u64 .. n {
+        let at = i * ui_core.scene.INSTANCE_WORDS
+        let kind = words[at + 17]
+        if kind != ui_core.scene.KIND_BACKDROP_BLUR
+            && kind != ui_core.scene.KIND_LAYER
+            && kind != ui_core.scene.KIND_LAYER_END {
+            has_opaque = has_opaque || words[at + 30] & ui_core.scene.FLAG_OPAQUE != 0
+            if kind == ui_core.scene.KIND_CARD_FIELD {
+                pipe = SCENE
+            } else if pipe == UI
+                && kind != ui_core.scene.KIND_RECT
+                && kind != ui_core.scene.KIND_GLYPH
+                && kind != ui_core.scene.KIND_SEGMENT
+                && kind != ui_core.scene.KIND_SPACE {
+                pipe = PAINT
+            }
+            continue
+        }
+        run_of(mut b, r, g, scale, first, i, has_opaque, pipe)
+        first = i + 1
+        has_opaque = false
+        pipe = UI
+        let top = list.len(stack) - 1
+        if kind == ui_core.scene.KIND_BACKDROP_BLUR {
+            let record = list.slice(words, at, at + ui_core.scene.INSTANCE_WORDS)
+            let mut on = stack[top]
+            frost(mut r, mut g, mut b, mut on, record, scale)?
+            stack[top] = on
+        } else if kind == ui_core.scene.KIND_LAYER {
+            if top == list.len(r.layers) {
+                let layer = target(mut g, r, LAYER_SLOT + top)?
+                list.push(mut r.layers, layer)
+            }
+            let mut layer = r.layers[top]
+            become(mut b, commands, mut layer, TARGET)
+            let clear = batch.put(mut b, [0, 0, 0, 0])
+            batch.add(mut b, batch.SLOT | 48, 4, [commands, layer.surface, clear, 0, 0])
+            aim(mut b, r, commands, layer, true)
+            list.push(mut stack, layer)
+            list.push(mut opacity, words[at + 18])
+        } else if let Some(shown) = list.pop(mut opacity) {
+            let mut layer = option.unwrap(list.pop(mut stack))
+            become(mut b, commands, mut layer, READ)
+            r.layers[top - 1] = layer
+            aim(mut b, r, commands, stack[top - 1], false)
+            let end = list.slice(words, at, at + ui_core.scene.INSTANCE_WORDS)
+            post(mut b, r, commands, layer, POST_OVER, group_of(end, shown, scale))
+            aim(mut b, r, commands, stack[top - 1], true)
+        }
+    }
+    run_of(mut b, r, g, scale, first, n, has_opaque, pipe)
+    Ok(())
+}

@@ -1,0 +1,217 @@
+// What the window does with a message, on the thread that owns it. It hands the message to the
+// thread that runs the app and never waits for that thread, so a window that is moved or resized
+// answers while the app draws.
+
+// The window's words: the flags, the thread of the app and the two halves of the cursor. A row after
+// the first is what a call gave: its result in the first two words and its memory in `data`.
+pub type Row: codec {
+    slot: u32,
+    life: u32,
+    kind: u32,
+    length: u32,
+    at: u32,
+    words: Inline[u32, 24],
+    data: Bytes,
+}
+
+// `args` are the window, the message, WPARAM and LPARAM, low half first.
+pub type Ask: codec {
+    method: u32,
+    state: Inline[u32, 4],
+    args: Inline[u32, 16],
+    rows: List[Row],
+}
+
+pub type Act: codec {
+    call: u32,
+    words: Inline[u32, 8],
+    data: Bytes,
+}
+
+pub type Note: codec {
+    merge: u32,
+    kind: u32,
+    words: Inline[u32, 3],
+}
+
+// The answer to Windows is the result of call `from`, counted from 1, or `answer` for 0.
+pub type Turn: codec {
+    words: Inline[u32, 24],
+    notes: List[Note],
+    acts: List[Act],
+    answer: u32,
+    from: u32,
+}
+
+pub type Reply: codec = Refuse(u32) | Learn(List[Act]) | React(Turn)
+
+const DEFAULT: u32 = 0
+
+const POST: u32 = 1
+
+const SET_CAPTURE: u32 = 7
+
+const RELEASE_CAPTURE: u32 = 8
+
+const SET_CURSOR: u32 = 9
+
+const TRACK_LEAVE: u32 = 13
+
+const PLACE: u32 = 16
+
+const TRACKED: u32 = 1
+
+// A forwarded message keeps its number with this bit, so that it is the app's own.
+pub const FORWARD: u32 = 0x8000
+
+// From the app: WPARAM is its thread and LPARAM the cursor to show.
+pub const ATTACH: u32 = 0x8001
+
+fn make(mut t: Turn, call: u32, words: List[u32], take data: Bytes) {
+    let mut all = [0u32; 8]
+    for i in 0u64 .. list.len(words) {
+        all[i] = words[i]
+    }
+    list.push(mut t.acts, Act(call: call, words: all, data: take data))
+}
+
+fn leave_to_windows(mut t: Turn) {
+    make(mut t, DEFAULT, [], [])
+    t.from = int.narrow(list.len(t.acts))
+}
+
+// The low half of WPARAM and of LPARAM, and a word of our own in between.
+fn forward(mut t: Turn, message: u32, wparam: u32, extra: u32, lparam: u32) {
+    if t.words[1] != 0 {
+        let to = t.words[1]
+        make(mut t, POST, [to, FORWARD | message, wparam, extra, lparam, 0], [])
+    }
+}
+
+// Shift 1, Ctrl 2, Alt 4 and the Windows keys 8, from the calls listed first for the message.
+fn modifiers(ask: Ask) -> u32 {
+    let mut mods = 0u32
+    for i in 0u64 .. 5 {
+        if ask.rows[1 + i].words[0] & 0x8000 != 0 {
+            mods = mods | [1u32, 2u32, 4u32, 8u32, 8u32][i]
+        }
+    }
+    mods
+}
+
+// Windows calls Ctrl and Alt held while AltGr makes a character.
+fn without_altgr(mods: u32, unit: u32) -> u32 {
+    if unit >= 32 && unit != 127 && mods & 6 == 6 {
+        mods & 9
+    } else {
+        mods
+    }
+}
+
+pub fn decide(ask: Ask) -> Reply {
+    let mut t = Turn(words: ask.rows[0].words, notes: [], acts: [], answer: 0, from: 0)
+    let message = ask.args[2]
+    let wparam = ask.args[4]
+    let lparam = ask.args[6]
+    match message {
+        0x5 | 0x7 | 0x8 | 0x10 => forward(mut t, message, wparam, 0, lparam),
+        0x14 => {
+            t.answer = 1
+        },
+        0x20 => if lparam & 0xffff == 1 && t.words[1] != 0 {
+            let cursor: List[u32] = [t.words[2], t.words[3]]
+            make(mut t, SET_CURSOR, cursor, [])
+            t.answer = 1
+        } else {
+            leave_to_windows(mut t)
+        },
+        // The character that the key made waits behind it. An input method takes key 0xe5.
+        0x100 | 0x104 => {
+            if wparam != 0xe5 {
+                let unit: u32 = if ask.rows[7].words[0] != 0 {
+                    list.word_le(ask.rows[7].data, 16)
+                } else {
+                    0
+                }
+                let extra = without_altgr(modifiers(ask), unit) | unit << 16
+                forward(mut t, 0x100, wparam | (ask.rows[6].words[0] & 0xff) << 8, extra, lparam)
+            }
+            if message == 0x104 {
+                leave_to_windows(mut t)
+            }
+        },
+        0x101 | 0x105 => {
+            let key = wparam | (ask.rows[6].words[0] & 0xff) << 8
+            forward(mut t, 0x101, key, modifiers(ask), lparam)
+            if message == 0x105 {
+                leave_to_windows(mut t)
+            }
+        },
+        0x102 => forward(mut t, 0x102, 0, without_altgr(modifiers(ask), wparam) | wparam << 16, 0),
+        // Windows opens the window menu on Alt+Space and beeps for every other character.
+        0x106 => if wparam == 32 {
+            leave_to_windows(mut t)
+        } else {
+            forward(mut t, 0x102, 0, modifiers(ask) | wparam << 16, 0)
+        },
+        // Alt alone would wait for a key of a menu that the window does not have.
+        0x112 => if wparam & 0xfff0 != 0xf100 || lparam == 32 {
+            leave_to_windows(mut t)
+        },
+        0x200 => {
+            if t.words[0] & TRACKED == 0 {
+                t.words[0] = t.words[0] | TRACKED
+                let mut ask_leave: Bytes = []
+                for word in [24u32, 2u32, ask.args[0], ask.args[1], 0u32, 0u32] {
+                    list.put_word_le(mut ask_leave, word)
+                }
+                make(mut t, TRACK_LEAVE, [], take ask_leave)
+            }
+            forward(mut t, message, wparam, modifiers(ask), lparam)
+        },
+        0x201 | 0x204 | 0x207 => {
+            make(mut t, SET_CAPTURE, [], [])
+            forward(mut t, message, wparam, modifiers(ask), lparam)
+        },
+        0x202 | 0x205 | 0x208 => {
+            if wparam & 0x73 == 0 {
+                make(mut t, RELEASE_CAPTURE, [], [])
+            }
+            forward(mut t, message, wparam, modifiers(ask), lparam)
+        },
+        // The place of the wheel is on the screen, so the corner of the window comes off.
+        0x20a | 0x20e => {
+            let x: u32 = list.word_le(ask.rows[6].data, 0)
+            let y: u32 = list.word_le(ask.rows[6].data, 4)
+            let across = int.wrapping_sub(lparam, x) & 0xffff
+            let down = int.wrapping_sub(lparam >> 16, y) & 0xffff
+            forward(mut t, message, wparam, modifiers(ask), across | down << 16)
+        },
+        0x2a3 => {
+            t.words[0] = t.words[0] & (0xffffffff ^ TRACKED)
+            forward(mut t, message, 0, 0, 0)
+        },
+        0x2e0 => {
+            let rect = view ask.rows[1].data
+            let x: u32 = list.word_le(rect, 0)
+            let y: u32 = list.word_le(rect, 4)
+            let right: u32 = list.word_le(rect, 8)
+            let bottom: u32 = list.word_le(rect, 12)
+            forward(mut t, message, wparam, 0, 0)
+            make(
+                mut t,
+                PLACE,
+                [x, y, int.wrapping_sub(right, x), int.wrapping_sub(bottom, y)],
+                [],
+            )
+        },
+        0x8001 => {
+            t.words[1] = wparam
+            t.words[2] = lparam
+            t.words[3] = ask.args[7]
+            make(mut t, SET_CURSOR, [lparam, ask.args[7]], [])
+        },
+        _ => leave_to_windows(mut t),
+    }
+    React(take t)
+}

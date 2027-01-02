@@ -1,6 +1,6 @@
 # Using the packages
 
-## An editable list on three hosts
+## An editable list on four hosts
 
 [Task list](../examples/editable/editable.hirsel) uses `ui_app` under the name `ui`. Its
 `program()` supplies the initial rows, the function that changes them, the view and the
@@ -26,7 +26,9 @@ the row’s identifier and the new month. Removing a row retires its controls.
 
 From the workspace root, build the matching entry package with
 `hirsel build examples/editable_linux -o out/tasks` or
-`hirsel build examples/editable_darwin -o out/tasks`. The browser entry uses
+`hirsel build examples/editable_darwin -o out/tasks`. For Windows, on any system, use
+`hirsel build examples/editable_windows --target x86_64-pc-windows-msvc --no-console -o out/tasks.exe`.
+The browser entry uses
 `hirsel sdk ts examples/editable_web --target wasm32-unknown-unknown -o out/tasks-web/sdk`.
 Place [index.html](../examples/editable_web/index.html), the [web host](../ui_host_web/web)
 as `web/`, and a TrueType font at `fonts/regular.ttf` beside `sdk/`.
@@ -43,6 +45,7 @@ Add the host you need from Git. It brings the rest of the UI with it:
 hirsel add github:hirsel-lang/ui/ui_host_linux@COMMIT --allow Clock,Foreign  # Linux
 hirsel add github:hirsel-lang/ui/ui_host_web@COMMIT                          # web
 hirsel add github:hirsel-lang/ui/ui_host_darwin@COMMIT --allow Foreign       # macOS
+hirsel add github:hirsel-lang/ui/ui_host_windows@COMMIT --allow Clock,Foreign,Tasks  # Windows
 ```
 
 Source can name only what its own package binds, so also bind each UI package your code mentions. The host's archive already holds them: take the package's root from the new `hirsel.lock` and add it with `hirsel add sha256:ROOT --as ui_core`. Bind them all before you write code that uses them, because `add` checks the package first. The manifest then has one fetch and any number of these:
@@ -61,6 +64,7 @@ Source can name only what its own package binds, so also bind each UI package yo
 - **Linux**: grant `Foreign("hirsel.ai/ui_host_linux@0/host/LinuxWin")` and `Foreign("hirsel.ai/ui_host_linux@0/host/LinuxGpu")`. Pass empty lists for the shaders of `open_window` to use the ones built into the host.
 - **Web**: `hirsel assets export . --from ui_host_web --output dist/ui` writes the page runtime to `dist/ui/ui_host_web/web`, with `host.js` and the shaders in it. Set `compute.wire_bytes`, below.
 - **macOS**: grant `Foreign("hirsel.ai/ui_host_darwin@0/host/DarwinWin")` and `Foreign("hirsel.ai/ui_host_darwin@0/host/DarwinGpu")`.
+- **Windows**: grant `Foreign("hirsel.ai/ui_host_windows@0/host/WindowsWin")` and `Foreign("hirsel.ai/ui_host_windows@0/host/WindowsGpu")`. Build with `--no-console`, or Windows opens a console beside the window.
 
 ## Replacing a web app
 

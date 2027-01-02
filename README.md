@@ -17,7 +17,7 @@ Views are pure Hirsel values. One engine lays them out, handles input and access
 | `spatial_rtree` | Nearest points and points within a radius, in 2D or 3D, without measuring them all |
 | `ui_qr` | Optional: shows a [`hirsel.ai/qr`](https://github.com/hirsel-lang/codecs/tree/main/qr) code, sharp at every display scale |
 | `ui_test` | CPU reference renderer, image diffs and semantic UI queries for tests |
-| `ui_host_linux`, `ui_host_darwin`, `ui_host_web` | Platform hosts |
+| `ui_host_linux`, `ui_host_darwin`, `ui_host_windows`, `ui_host_web` | Platform hosts |
 | `ui_apple_darwin`, `ui_login_darwin` | Optional [Apple services](docs/macos-apple-services.md), [device access](docs/macos-device-services.md) and [browser sign-in](docs/macos-plugins.md#authentication) |
 
 ## Flexible layout
