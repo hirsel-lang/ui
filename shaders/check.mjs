@@ -8,6 +8,12 @@ import { shaderByteLocation, validatePair, validateSourceMap } from '../ui_host_
 const digest = data => createHash('sha256').update(data).digest('hex');
 const member = name => readFileSync(new URL('../ui_host_web/' + name, import.meta.url));
 
+export function current(inputs) {
+  return inputs.every(([path, , hash]) => {
+    try { return digest(member(path)) === hash; } catch { return false; }
+  });
+}
+
 // Check the source coordinates against the same bytes whose digests we verified.
 // The browser doesn't need to download the Hirsel sources to load a pipeline.
 function checkSpans(pair, files) {
@@ -100,10 +106,7 @@ function validateSpirv(stage, bytes, inputs) {
     const offsets = [...instructions(bytes)];
     const site = shaderByteLocation(stage, inputs, offsets[n - 1], offsets[n]);
     if (site) {
-      const current = inputs.every(([path, , hash]) => {
-        try { return digest(member(path)) === hash; } catch { return false; }
-      });
-      if (current) {
+      if (current(inputs)) {
         const at = p => `ui_host_web/${p.path}:${p.line}:${p.column}`;
         const what = site.generated ? 'generated operation' : 'expression';
         message += `\n${at(site)}: note: ${what} in ${site.calls[0].stack}`;
@@ -209,9 +212,32 @@ export async function check(name, product, pair) {
 
 export { checkSpans, digest, member, postPair, scenePair };
 
+// Linux and Android bind the same eight modules. Verify the complete set
+// before either native consumer can replace its current shaders.
+export async function vulkanModules(folder = new URL('./', import.meta.url)) {
+  const modules = new Map();
+  const inputs = [];
+  for (const name of ['scene', 'opaque', 'ui', 'paint', 'post']) {
+    const pair = JSON.parse(readFileSync(new URL(name + '.vulkan.json', folder)));
+    await check(name, 'vulkan', pair);
+    inputs.push(...pair.inputs);
+    const prefix = name === 'scene' ? 'uber' : name;
+    const vertex = Buffer.from(pair.vertex.spirv, 'base64');
+    if (name === 'ui' || name === 'paint') {
+      assert.ok(vertex.equals(modules.get('uber_vert')), 'Mismatched ' + name + ' vertex program');
+    } else {
+      modules.set(prefix + '_vert', vertex);
+    }
+    modules.set(prefix + '_frag', Buffer.from(pair.fragment.spirv, 'base64'));
+  }
+  assert.ok(current(inputs), 'Shader inputs changed during Vulkan validation. Run shaders/build.sh again.');
+  return modules;
+}
+
 if (import.meta.url === pathToFileURL(process.argv[1]).href) {
   const staging = process.argv[2] && pathToFileURL(process.argv[2] + '/');
-  for (const product of ['web', 'vulkan', 'metal']) {
+  await vulkanModules(staging);
+  for (const product of ['web', 'metal']) {
     const web = product === 'web';
     const folder = staging || new URL(web ? '../ui_host_web/web/shaders/' : './', import.meta.url);
     const verify = name => check(name, product, JSON.parse(readFileSync(
@@ -219,8 +245,6 @@ if (import.meta.url === pathToFileURL(process.argv[1]).href) {
     const scene = await verify('scene');
     await verify('post');
     await verify('opaque');
-    if (web) continue;
-    if (product === 'vulkan') assert.equal(await verify('paint'), scene, 'Mismatched paint vertex program');
-    assert.equal(await verify(product === 'metal' ? 'frames' : 'ui'), scene, 'Mismatched scene vertex program');
+    if (!web) assert.equal(await verify('frames'), scene, 'Mismatched scene vertex program');
   }
 }

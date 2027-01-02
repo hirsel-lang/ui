@@ -4,8 +4,9 @@ import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } f
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { check } from './check.mjs';
+import { embed } from './vulkan.mjs';
 
 const read = file => JSON.parse(readFileSync(new URL(file, import.meta.url)));
 
@@ -99,6 +100,42 @@ test('Vulkan maps exclude the header, operands, partial words and incomplete ins
     change(pair.fragment);
     await assert.rejects(check('post', 'vulkan', pair), reason);
   }
+});
+
+test('the C and Hirsel Vulkan consumers share eight checked modules and keep them on failure', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'ui vulkan '));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const header = join(root, 'include', 'shader_spv_embedded.h');
+  const hirsel = join(root, 'shaders.hirsel');
+  const folder = pathToFileURL(root + '/');
+  const bytes = new Map();
+  for (const name of ['scene', 'opaque', 'ui', 'paint', 'post']) {
+    const file = name + '.vulkan.json';
+    const pair = read(file);
+    cpSync(new URL(file, import.meta.url), join(root, file));
+    for (const stage of [pair.vertex, pair.fragment]) bytes.set(stage.spirv, stage.entry);
+  }
+  assert.equal(bytes.size, 8);
+  await embed(header, hirsel, folder);
+  const c = readFileSync(header, 'utf8');
+  const h = readFileSync(hirsel, 'utf8');
+  assert.equal(h, readFileSync(new URL('../ui_host_linux/vulkan/shaders.hirsel', import.meta.url), 'utf8'));
+  const arrays = [...c.matchAll(/uint32_t k_(\w+)_spv\[\] = \{ (.*) \};/g)];
+  assert.equal(arrays.length, 8);
+  for (const [, name, words] of arrays) {
+    const parts = words.split(', ');
+    const data = Buffer.alloc(parts.length * 4);
+    parts.forEach((word, i) => data.writeUInt32LE(parseInt(word, 16), i * 4));
+    assert.ok(bytes.delete(data.toString('base64')), name);
+    assert.ok(h.includes('const ' + name.toUpperCase() + ': FrozenBytes =\n    b"' +
+      data.toString('hex').replace(/../g, '\\x$&') + '"'), name);
+  }
+  const last = read('post.vulkan.json');
+  last.inputs[0][2] = '0'.repeat(64);
+  writeFileSync(join(root, 'post.vulkan.json'), JSON.stringify(last));
+  await assert.rejects(embed(header, hirsel, folder), /Stale post shaders/);
+  assert.equal(readFileSync(header, 'utf8'), c);
+  assert.equal(readFileSync(hirsel, 'utf8'), h);
 });
 
 test('an offline Metal error in the combined file points back to the helper and its callers', t => {

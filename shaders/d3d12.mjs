@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { shaderByteLocation, validateSourceMap } from '../ui_host_web/web/shader.js';
-import { checkSpans, digest, member, postPair, scenePair } from './check.mjs';
+import { checkSpans, current, digest, member, postPair, scenePair } from './check.mjs';
 
 const dxc = () => process.env.DXC || 'dxc';
 const plans = {
@@ -58,12 +58,6 @@ function validate(name, pair) {
   const wire = ['d3d12', JSON.stringify(vertex), JSON.stringify(fragment)].join('\n');
   assert.equal(pair.interface, digest(wire), 'D3D12 interface digest mismatch for ' + name);
   checkSpans(pair, files);
-}
-
-function current(inputs) {
-  return inputs.every(([path, , hash]) => {
-    try { return digest(member(path)) === hash; } catch { return false; }
-  });
 }
 
 function diagnostics(log, file, stage, inputs) {

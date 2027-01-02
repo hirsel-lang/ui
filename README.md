@@ -82,6 +82,8 @@ Run `shaders/build.sh` with a Hirsel compiler supporting `--emit vulkan` and `--
 
 The Linux window and offscreen hosts embed all eight modules. An app using the built-in shaders passes two empty byte lists to `open_window` or `open_offscreen` and needs no shader directory grant. For a custom alpha shader pair, match the entries and layout in [the scene product](shaders/scene.vulkan.json). The UI, paint and full scene passes share its vertex stage. The paint pass handles effects and images without paying for the field of animated cards.
 
+To package the same Vulkan shaders for another host, run `node shaders/vulkan.mjs out/shader_spv_embedded.h` with `spirv-val` on your path. It reads the five checked-in pairs, validates them for Vulkan 1.1 and shares the common vertex module. No Linux build or device is needed. The Linux native build also generates the Hirsel offscreen module from those same bytes.
+
 The macOS host embeds the generated Metal source for opaque shapes, translucent scenes, live frames and post-processing. Apps can supply the precompiled library to skip source compilation on launch. The [live frame fragment](ui_host_web/video.hirsel) reads up to eight BGRA or NV12 surfaces. The host retains both planes until completion and uses the ordinary image when no matching surface is available.
 
 After changing Linux native code or SPIR-V, run `ui_host_linux/native/build.sh` to update both hosts and archive pins. After changing Darwin native code or Metal shaders, run `ui_host_darwin/native/build.sh`. Rebuild on a Mac with the Metal toolchain to update the offline library as well as the embedded source.
